@@ -1,0 +1,29 @@
+{
+  "workers": [
+    {
+      "name": "codex",
+      "adapter": "workers/codex.sh",
+      "enabled": true,
+      "weight": 1.0,
+      "reset": { "type": "rolling", "window_hours": 5, "note": "ChatGPT Plus 5h rolling + weekly. Expiring soon, drain hard." }
+    },
+    {
+      "name": "gemini",
+      "adapter": "workers/gemini.sh",
+      "enabled": true,
+      "weight": 1.0,
+      "reset": { "type": "daily", "note": "Gemini Pro plan. Fill in real window after probe." }
+    },
+    {
+      "name": "vibe",
+      "adapter": "workers/vibe.sh",
+      "enabled": true,
+      "weight": 1.0,
+      "reset": { "type": "unknown", "note": "Mistral Vibe CLI. Fill in real window after probe." }
+    }
+  ],
+  "claude": {
+    "cmd": "claude",
+    "note": "The boss/judge/critic. Not a worker. Ping the human before spending its reset."
+  }
+}

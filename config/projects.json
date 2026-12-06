@@ -1,0 +1,9 @@
+{
+  "projects": [
+    { "name": "proofinfer", "path": "~/proofinfer", "base": "main", "enabled": true,
+      "playbook": "agent-playbooks/proofinfer/AGENTS.md" },
+    { "name": "fleet", "path": "~/fleet-dev", "base": "main", "enabled": false,
+      "playbook": null }
+  ],
+  "note": "Active projects share each worker's capacity. Flip enabled to bring one into the rotation."
+}
