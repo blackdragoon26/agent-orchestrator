@@ -64,3 +64,9 @@ Original item list:
 - Review start.json records `checkout` and `provider` (worker start.json records `provider` too).
 - Manual `requeue` resets the task's interrupted-attempt count (e.g. store a requeue timestamp and count only ambiguous attempts after it).
 - fallback mode: workers.json `"fallback": true` means picked only when every drain provider is benched or disabled. Set vibe and antigravity enabled + fallback. Fallback work keeps cross-model review (vibe writes, antigravity reviews, or reverse). Log `codex benched, falling back` to burn.log once per switch, and `codex back, resuming` when it returns; codex first again as soon as it is off the bench. config_validate allows `fallback` (bool).
+
+## After step 5 (2026-12-07)
+- Step 5 complete (c44d01c). Burner restarted on it 21:18. First live fallback at 21:20: "codex benched, falling back to vibe". memory/agent-orchestrator/brief.md auto-created 21:20 (template; Sankalp fills it in and commits; lessons.md git-ignored).
+- usage_doc_v3 (USAGE.md) running.
+- bench_reset QUEUED (jobs/phase2-n.jsonl): parse_reset + bench until printed reset, JSON limit flag, old-format flags keep mtime rule.
+- close_cmd WRITTEN (jobs/phase2-o.jsonl): queue after bench_reset AND usage_doc_v3 are applied; it also updates USAGE.md (close, status --all, new bench rule) because test_usage_doc requires every subcommand documented.
