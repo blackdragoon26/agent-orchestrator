@@ -1,6 +1,7 @@
 # Boss notes
 
 ## Preferences
+- Work in a loop without waiting: check status, verify ready patches, queue follow-ups, keep 4 active. Message only for patches ready to apply, Codex hitting its limit, or a decision. Keep checks short.
 - Drain Codex completely, it is expiring. Vibe and Antigravity only when the work has real value, never just to burn credits.
 - Never push or publish. Sankalp applies patches and pushes from his own account. Commits are his, DCO signed off, short conventional message, no AI attribution lines.
 - Wants to see and steer the work, not approve blind yes/no prompts.
@@ -36,6 +37,7 @@
 - config_validate.py stale vs current schema: queued as config_validate_v2.
 - est_calls for codex set to 40 (2026-12-07): the one window that ran dry (about 11:00 to the 14:17 limit) had 40 attributable Codex worker runs plus up to 38 reviews whose provider is not recorded. Review receipts lack `cmd`; fix in step 5 so calibration works. Nothing auto-corrects est_calls yet.
 - My 2b spec took the window start as the first call in the last 5h, which is wrong under continuous use (always claims an imminent reset). Fix test: acceptance/test_budget_window.py, queue after budget_waste is applied.
+- memory escalated 3 times (memory2-4), each on a new, narrower edge case; memory4's last candidate passes all 12 canonical tests, with O_NOFOLLOW + dir_fd + flock. Its last rejects were check-then-write symlink races, out of scope for a single-user local folder. Recommended applying the escalated candidate instead of a 5th attempt. Lesson: state the threat model in the spec (single-user, no concurrent attacker) or reviewers keep raising the bar.
 - Reviewers flip-flop: preflight_v2 was rejected once for allowing lazy fetch, then for the --no-lazy-fetch flag (Git 2.44+). When escalating, merge both reasons into one spec.
 - Reviewers reject for stale docs outside the task's paths (reconcile_policy: README.md, SCHEMA.md). Include the docs that describe the behavior in paths.
 - ~/ao-phase3 shares this repo's .git, so `git worktree list` here shows Boss 2's fleet-wt-* worktrees too. Name-based pruning is unsafe; gc_v3 prunes only worktrees named as `checkout` in our own receipts. /tmp/fleet-wt-vwrcp9dc (14:25, 6c61fc1) has no receipt, probably an old review worktree of ours: Sankalp removes it by hand.

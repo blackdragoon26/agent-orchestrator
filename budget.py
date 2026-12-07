@@ -103,7 +103,8 @@ def would_waste(worker, now=None, config=None, db_path=None, horizon_hours=2.0) 
         return None
 
     window_seconds = window_hours * 3600.0
-    used_calls, first_call = 0, None
+    lookback_seconds = max(7 * 24 * 3600.0, 3 * window_seconds)
+    used_calls, resets_at = 0, None
     path = _ledger_path(db_path)
     if path.exists():
         uri = path.absolute().as_uri() + "?mode=ro"
@@ -113,13 +114,22 @@ def would_waste(worker, now=None, config=None, db_path=None, horizon_hours=2.0) 
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'usage'"
             ).fetchone()
             if table is not None:
-                used_calls, first_call = db.execute(
-                    "SELECT COUNT(*), MIN(ts) FROM usage WHERE worker = ? AND ts BETWEEN ? AND ?",
-                    (worker, now - window_seconds, now),
-                ).fetchone()
+                for (ts,) in db.execute(
+                    """
+                    SELECT ts FROM usage
+                    WHERE worker = ? AND ts BETWEEN ? AND ?
+                    ORDER BY ts
+                    """,
+                    (worker, now - lookback_seconds, now),
+                ):
+                    if resets_at is None or ts >= resets_at:
+                        resets_at = ts + window_seconds
+                        used_calls = 0
+                    used_calls += 1
 
+    if resets_at is not None and resets_at <= now:
+        used_calls, resets_at = 0, None
     remaining_calls = max(0, est_calls - used_calls)
-    resets_at = first_call + window_seconds if first_call is not None else None
     hours_left = (resets_at - now) / 3600.0 if resets_at is not None else None
     return {
         "worker": worker,
