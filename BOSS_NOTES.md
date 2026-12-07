@@ -29,7 +29,8 @@
 - Decided: reconcile keeps requeueing, escalates after 2 interrupted attempts (task reconcile_policy).
 - Open: fleet.py never runs the acceptance command; 'ready' only means a reviewer said pass. Fix: run acceptance in the review worktree and auto-reject on nonzero exit (fold into the phase-2 wiring task).
 - Fixed: "bin": "agy" added to workers.json (uncommitted until Sankalp commits).
-- Open: config_validate.py requires an `adapter` key but workers.json uses `worker`/`review`; it fails on HEAD.
+- config_validate.py stale vs current schema: queued as config_validate_v2.
+- budget_waste needs a per-worker `est_calls` in workers.json before it says anything about codex. Sankalp's estimate.
 - Open: guardrails.is_excluded_process fails open on a broken config. Fold into step 5.
 - Friction: chained commands containing rm -rf or copies of ~/.fleet get denied by the permission prompt. Run them as single, simple commands.
-- Open: 3 stale fleet worktrees in /tmp at 6c61fc1 (fleet-wt-*). gc or drop_worktree is not cleaning them.
+- Stale fleet worktrees: cause is drop_worktree running only in `finally`, which SIGTERM/SIGKILL on burner restart skips. Pruning queued as gc_v2 --worktrees; the SIGTERM handler (raise SystemExit so finally runs) goes in step 5.
