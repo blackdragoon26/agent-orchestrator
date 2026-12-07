@@ -19,7 +19,7 @@ remaining preflight inputs and are deliberately not answered here - they need
 to run the CLI, which is the thing we are deciding whether to do.
 
 Read-only and offline: no network, no writes anywhere. The worker binary comes
-from the config/workers.json registry entry (its "cmd"/"bin", else its name),
+from the config/workers.json registry entry (its "bin"/"cmd", else its name),
 so adding a worker needs no change here.
 
 Usage:
@@ -28,6 +28,7 @@ Usage:
 Exit code 0 when the preflight passes, 1 when it fails, 2 on bad arguments.
 """
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -62,9 +63,9 @@ def load_workers():
 
 
 def worker_binary(worker_name):
-    """The executable to resolve for this worker: registry cmd/bin, else name."""
+    """The executable to resolve for this worker: registry bin/cmd, else name."""
     entry = load_workers().get(worker_name) or {}
-    cmd = entry.get("cmd") or entry.get("bin") or worker_name
+    cmd = entry.get("bin") or entry.get("cmd") or worker_name
     parts = cmd.split()
     return parts[0] if parts else worker_name
 
@@ -103,10 +104,15 @@ def check_base(repo, base):
     if not path.is_dir():
         info["detail"] = "repo directory not found"
         return info
+    git = ["git", "-C", str(path)]
+    git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    git_env["GIT_NO_LAZY_FETCH"] = "1"
+    # Block every transport even on Git versions that ignore GIT_NO_LAZY_FETCH.
+    git_env["GIT_ALLOW_PROTOCOL"] = ""
     try:
         exists = subprocess.run(
-            ["git", "-C", str(path), "cat-file", "-e", f"{base}^{{commit}}"],
-            capture_output=True, text=True, timeout=GIT_TIMEOUT,
+            [*git, "cat-file", "-e", f"{base}^{{commit}}"],
+            capture_output=True, text=True, timeout=GIT_TIMEOUT, env=git_env,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         info["detail"] = f"git could not be run: {exc}"
@@ -128,8 +134,8 @@ def check_base(repo, base):
     info["ok"] = True
     try:
         resolved = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--verify", f"{base}^{{commit}}"],
-            capture_output=True, text=True, timeout=GIT_TIMEOUT,
+            [*git, "rev-parse", "--verify", f"{base}^{{commit}}"],
+            capture_output=True, text=True, timeout=GIT_TIMEOUT, env=git_env,
         )
         if resolved.returncode == 0:
             info["commit"] = resolved.stdout.strip()

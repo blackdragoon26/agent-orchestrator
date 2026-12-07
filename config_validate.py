@@ -8,9 +8,11 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
+NUMBER = (int, float)
+RESET_TYPES = ("rolling", "credits", "plan")
 
 
-def check_object(value, location, problems, *, required, optional=None):
+def check_object(value, location, problems, *, required, optional=None, allow_extra=True):
     if not isinstance(value, dict):
         problems.append(f"{location}: expected an object")
         return False
@@ -27,10 +29,53 @@ def check_object(value, location, problems, *, required, optional=None):
         if type(value[key]) not in types:
             names = " or ".join(kind.__name__ for kind in types)
             problems.append(f"{location}.{key}: expected {names}")
+
+    if not allow_extra:
+        for key in value:
+            if key not in fields:
+                problems.append(f"{location}.{key}: unknown key")
     return True
 
 
-def check_workers(config, location, problems):
+def check_positive(value, location, problems, types=NUMBER):
+    if type(value) in types and value <= 0:
+        problems.append(f"{location}: must be greater than zero")
+
+
+def check_worker_file(value, location, problems, root):
+    if not isinstance(value, str):
+        return
+
+    path = Path(value)
+    if path.is_absolute():
+        problems.append(f"{location}: expected a file path relative to the root")
+        return
+
+    try:
+        exists = (root / path).is_file()
+    except (OSError, ValueError) as error:
+        problems.append(f"{location}: could not check the file: {error}")
+    else:
+        if not exists:
+            problems.append(f"{location}: file does not exist: {value!r}")
+
+
+def check_reset(reset, location, problems):
+    required = {"type": str}
+    optional = {"window_hours": NUMBER, "est_calls": int, "note": str}
+    reset_type = reset.get("type")
+    if reset_type == "rolling":
+        required["window_hours"] = optional.pop("window_hours")
+
+    check_object(reset, location, problems, required=required,
+                 optional=optional, allow_extra=False)
+    if isinstance(reset_type, str) and reset_type not in RESET_TYPES:
+        problems.append(f"{location}.type: expected one of {', '.join(RESET_TYPES)}")
+    check_positive(reset.get("window_hours"), f"{location}.window_hours", problems)
+    check_positive(reset.get("est_calls"), f"{location}.est_calls", problems, (int,))
+
+
+def check_workers(config, location, problems, root):
     if not check_object(
         config, location, problems,
         required={"workers": list}, optional={"claude": dict},
@@ -39,25 +84,31 @@ def check_workers(config, location, problems):
 
     workers = config.get("workers")
     if isinstance(workers, list):
+        names = set()
         for index, worker in enumerate(workers):
             worker_location = f"{location}.workers[{index}]"
             if not check_object(
                 worker, worker_location, problems,
-                required={"name": str, "adapter": str, "reset": dict},
-                optional={"enabled": bool, "weight": (int, float)},
+                required={"name": str, "worker": str, "reset": dict},
+                optional={"enabled": bool, "weight": NUMBER, "drain": bool,
+                          "review": str, "bin": str, "cmd": str, "note": str},
+                allow_extra=False,
             ):
                 continue
 
+            name = worker.get("name")
+            if isinstance(name, str):
+                if name in names:
+                    problems.append(f"{worker_location}.name: duplicate name {name!r}")
+                names.add(name)
+
+            for key in ("worker", "review"):
+                check_worker_file(worker.get(key), f"{worker_location}.{key}", problems, root)
+            check_positive(worker.get("weight"), f"{worker_location}.weight", problems)
+
             reset = worker.get("reset")
             if isinstance(reset, dict):
-                required = {"type": str}
-                if reset.get("type") == "rolling":
-                    required["window_hours"] = (int, float)
-                check_object(
-                    reset, f"{worker_location}.reset", problems,
-                    required=required,
-                    optional={"window_hours": (int, float), "note": str},
-                )
+                check_reset(reset, f"{worker_location}.reset", problems)
 
     claude = config.get("claude")
     if isinstance(claude, dict):
@@ -68,12 +119,14 @@ def check_workers(config, location, problems):
 
 
 def check_exclusions(config, location, problems):
-    # The guardrails roadmap calls for absolute prefixes and process patterns.
-    fields = {"path_prefixes": list, "process_patterns": list}
-    if not check_object(config, location, problems, required=fields):
+    if not check_object(
+        config, location, problems,
+        required={"paths": list, "processes": list},
+        optional={"placeholders": list, "note": str},
+    ):
         return
 
-    for key in fields:
+    for key in ("paths", "processes"):
         entries = config.get(key)
         if not isinstance(entries, list):
             continue
@@ -81,23 +134,29 @@ def check_exclusions(config, location, problems):
             entry_location = f"{location}.{key}[{index}]"
             if not isinstance(entry, str):
                 problems.append(f"{entry_location}: expected a string")
-            elif key == "path_prefixes" and not posixpath.isabs(entry):
-                problems.append(f"{entry_location}: expected an absolute path")
+            elif key == "paths" and not (posixpath.isabs(entry) or entry.startswith("~/")):
+                problems.append(f"{entry_location}: expected an absolute path or a path starting with ~/")
+
+    placeholders = config.get("placeholders")
+    if isinstance(placeholders, list):
+        for index, placeholder in enumerate(placeholders):
+            check_object(
+                placeholder, f"{location}.placeholders[{index}]", problems,
+                required={"label": str, "path": str, "note": str},
+            )
 
 
 def reject_constant(value):
     raise ValueError(f"invalid JSON constant {value}")
 
 
-def main():
+def validate(root=None):
+    root = ROOT if root is None else Path(root)
     problems = []
-    checks = (
-        ("config/workers.json", check_workers),
-        ("config/exclusions.json", check_exclusions),
-    )
-    for filename, check in checks:
+    workers_file = "config/workers.json"
+    for filename in (workers_file, "config/exclusions.json"):
         try:
-            source = (ROOT / filename).read_text(encoding="utf-8")
+            source = (root / filename).read_text(encoding="utf-8")
             config = json.loads(source, parse_constant=reject_constant)
         except FileNotFoundError:
             problems.append(f"{filename}: file is missing")
@@ -106,8 +165,15 @@ def main():
         except (OSError, ValueError, RecursionError) as error:
             problems.append(f"{filename}: {error}")
         else:
-            check(config, filename, problems)
+            if filename == workers_file:
+                check_workers(config, filename, problems, root)
+            else:
+                check_exclusions(config, filename, problems)
+    return problems
 
+
+def main(root=None):
+    problems = validate(root)
     for problem in problems:
         print(problem, file=sys.stderr)
     return 1 if problems else 0

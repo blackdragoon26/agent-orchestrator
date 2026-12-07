@@ -1,7 +1,8 @@
 """Behavioral acceptance test for gc.py hardening: escalated tasks keep their
-newest patch, and stale fleet worktrees are pruned.
+newest patch, and stale worktrees THIS fleet created (per its own receipts) are pruned.
 Run from the repo root: python3 -m unittest -v test_gc
 """
+import json
 import os
 import sqlite3
 import subprocess
@@ -97,10 +98,23 @@ class GcTest(unittest.TestCase):
         self.assertIn("worker_live_new", left)
         self.assertIn("worker_live_launching", left)     # launching attempt
 
-    def worktree(self, name, days_old):
+    def worktree(self, name, days_old, owned=True):
+        """A linked worktree; owned ones have a receipt in this fleet naming it as checkout."""
         p = self.t / name
         self.git("worktree", "add", "-q", "--detach", str(p), self.base)
         age(p, days_old * DAY)
+        if owned:
+            aid = f"worker_wt_{name.replace('-', '_')}"
+            d = self.home / "attempts" / aid
+            d.mkdir(parents=True)
+            (d / "start.json").write_text(json.dumps(
+                {"attempt": aid, "task": "rej", "kind": "worker", "checkout": str(p)}))
+            (d / "exit.json").write_text(json.dumps({"attempt": aid, "code": 0}))
+            old = time.time() - 30 * DAY
+            with closing(sqlite3.connect(self.home / "fleet.db")) as c, c:
+                c.execute("INSERT INTO attempts (id,task_id,kind,status,started,ended) VALUES (?,?,?,?,?,?)",
+                          (aid, "rej", "worker", "done", old, old + 1))
+            age(d, 30 * DAY)
         return p
 
     def listed(self):
@@ -123,6 +137,33 @@ class GcTest(unittest.TestCase):
         self.assertTrue(other.exists())                  # not a fleet worktree
         self.assertIn("mine-old", self.listed())
         self.assertTrue((self.repo / "f").exists())      # main worktree untouched
+
+    def test_foreign_fleet_worktree_never_touched(self):
+        # Another fleet sharing this repo's .git makes fleet-wt-* worktrees this fleet has no receipt for.
+        foreign = self.worktree("fleet-wt-foreign", 30, owned=False)
+        out = self.gc("1", "--worktrees", "--apply")
+        self.assertTrue(foreign.exists(), out)
+        self.assertIn("fleet-wt-foreign", self.listed())
+
+    def test_task_repo_given_as_subdirectory(self):
+        sub = self.repo / "sub"
+        sub.mkdir()
+        with closing(sqlite3.connect(self.home / "fleet.db")) as c, c:
+            c.execute("UPDATE tasks SET repo=?", (str(sub),))
+        stale = self.worktree("fleet-wt-subrepo", 30)
+        self.gc("1", "--worktrees", "--apply")
+        self.assertFalse(stale.exists())
+        self.assertNotIn("fleet-wt-subrepo", self.listed())
+
+    def test_receipt_kept_while_its_worktree_exists(self):
+        wt = self.worktree("fleet-wt-held", 30)
+        self.gc("1", "--apply")                          # attempt mode only
+        self.assertIn("worker_wt_fleet_wt_held", self.left())
+        self.assertTrue(wt.exists())
+        self.gc("1", "--worktrees", "--apply")           # worktree goes
+        self.assertFalse(wt.exists())
+        self.gc("1", "--apply")                          # now its receipt can go
+        self.assertNotIn("worker_wt_fleet_wt_held", self.left())
 
     def test_worktrees_flag_leaves_attempts_alone(self):
         before = self.left()
