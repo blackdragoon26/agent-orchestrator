@@ -30,6 +30,8 @@
 
 - gc_v3 (2026-12-07): round-1 reviewer rejected behavior the canonical test requires (keeping receipted non-fleet-wt- worktrees); the round-2 "fix" then failed the test. When a spec choice looks odd to a reviewer, state the reason in the spec. Always test every escalated candidate, not just the last one.
 
+- Codex window 2026-12-07 16:31 to 18:28 hit the limit after 60 calls (31 worker incl. 2 limit hits, 29 review), about 2h of continuous pool-4 use; resets 21:31. est_calls 40 is low, but test_status_budget pins 40 (remaining=37), so let budget_calibrate learn it instead of editing workers.json.
+
 ## Friction
 - Open: 7 orchestrator modules escalated on real edge cases (budget, memory, guardrails, events, metrics, gc, preflight). Reviewer reasons are in `fleet.py status`.
 - Open: reviewer flagged that a gc that prunes attempt dirs can delete patches that `export` still needs, and that an inherited GIT_DIR can override `git -C`. Both apply to fleet.py itself.

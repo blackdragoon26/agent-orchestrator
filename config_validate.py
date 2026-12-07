@@ -91,10 +91,14 @@ def check_workers(config, location, problems, root):
                 worker, worker_location, problems,
                 required={"name": str, "worker": str, "reset": dict},
                 optional={"enabled": bool, "weight": NUMBER, "drain": bool,
+                          "fallback": bool,
                           "review": str, "bin": str, "cmd": str, "note": str},
                 allow_extra=False,
             ):
                 continue
+
+            if worker.get("drain") is True and worker.get("fallback") is True:
+                problems.append(f"{worker_location}.fallback: cannot be true when drain is true")
 
             name = worker.get("name")
             if isinstance(name, str):
