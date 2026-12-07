@@ -19,11 +19,17 @@
 - Proof: the batch-1 `memory` and `guardrails` patches (both 'ready') failed 16 of 19 behavioral tests; guardrails failed open on a missing config. `events` passed review but one crashed write poisons read_since forever.
 - Pattern that works: keep the canonical test in `acceptance/`, embed it verbatim in the task, forbid editing it, and rerun the canonical copy on the exported patch.
 - A task spec must not cite a DESIGN.md section that does not exist; the worker invents the spec.
+- memory2 escalated after one revision on edge cases the spec never stated (backslash names, lessons.md without a trailing newline). Spell out edge cases up front; resubmitted as memory3.
+- Canonical tests must not depend on uncommitted working-tree changes (the worker's base is HEAD). Stub instead.
+- gc verified on a copy of ~/.fleet (2026-12-07): 136 -> 27 dirs, no export patch or live attempt lost. Escalated tasks lose all their patches.
 
 ## Friction
 - Open: 7 orchestrator modules escalated on real edge cases (budget, memory, guardrails, events, metrics, gc, preflight). Reviewer reasons are in `fleet.py status`.
 - Open: reviewer flagged that a gc that prunes attempt dirs can delete patches that `export` still needs, and that an inherited GIT_DIR can override `git -C`. Both apply to fleet.py itself.
-- Open: `test_fleet.py` fails 2 tests because reconcile() now requeues interrupted work, while the test and DESIGN.md say escalate. Needs Sankalp's call on the policy.
+- Decided: reconcile keeps requeueing, escalates after 2 interrupted attempts (task reconcile_policy).
 - Open: fleet.py never runs the acceptance command; 'ready' only means a reviewer said pass. Fix: run acceptance in the review worktree and auto-reject on nonzero exit (fold into the phase-2 wiring task).
-- Open: preflight looks for a binary named after the worker; antigravity's CLI is `agy`. Fix: add "bin": "agy" to its workers.json entry.
+- Fixed: "bin": "agy" added to workers.json (uncommitted until Sankalp commits).
+- Open: config_validate.py requires an `adapter` key but workers.json uses `worker`/`review`; it fails on HEAD.
+- Open: guardrails.is_excluded_process fails open on a broken config. Fold into step 5.
+- Friction: chained commands containing rm -rf or copies of ~/.fleet get denied by the permission prompt. Run them as single, simple commands.
 - Open: 3 stale fleet worktrees in /tmp at 6c61fc1 (fleet-wt-*). gc or drop_worktree is not cleaning them.

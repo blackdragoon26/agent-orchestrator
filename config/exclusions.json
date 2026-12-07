@@ -1,0 +1,16 @@
+{
+  "paths": ["/mnt/backup", "/etc", "/boot", "~/.ssh", "~/.config/gh", "~/Job"],
+  "processes": [],
+  "placeholders": [
+    {
+      "label": "Mac alternate-account Claude work",
+      "path": "REPLACE_ME/mac-alternate-account-claude-work",
+      "note": "Fill in the Claude work directory for the alternate account on the Mac."
+    },
+    {
+      "label": "Mac UTM VM running the facebook/bpfilter + HAMi pipeline",
+      "path": "REPLACE_ME/mac-utm-vm.utm",
+      "note": "Fill in the UTM VM bundle path on the Mac."
+    }
+  ]
+}

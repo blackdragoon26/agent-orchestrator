@@ -11,7 +11,7 @@
       "reset": { "type": "credits", "note": "Mistral API credits via the Vibe CLI (pay per token)." }
     },
     {
-      "name": "antigravity", "enabled": false, "weight": 1.0,
+      "name": "antigravity", "enabled": false, "bin": "agy", "weight": 1.0,
       "worker": "workers/antigravity.sh", "review": "workers/antigravity_review.sh",
       "reset": { "type": "plan", "note": "Google Antigravity (agy, Gemini), headless -p. Signed in." }
     }
