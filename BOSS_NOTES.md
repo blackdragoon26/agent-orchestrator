@@ -28,6 +28,8 @@
 - Canonical tests must not depend on uncommitted working-tree changes (the worker's base is HEAD). Stub instead.
 - gc verified on a copy of ~/.fleet (2026-12-07): 136 -> 27 dirs, no export patch or live attempt lost. Escalated tasks lose all their patches.
 
+- gc_v3 (2026-12-07): round-1 reviewer rejected behavior the canonical test requires (keeping receipted non-fleet-wt- worktrees); the round-2 "fix" then failed the test. When a spec choice looks odd to a reviewer, state the reason in the spec. Always test every escalated candidate, not just the last one.
+
 ## Friction
 - Open: 7 orchestrator modules escalated on real edge cases (budget, memory, guardrails, events, metrics, gc, preflight). Reviewer reasons are in `fleet.py status`.
 - Open: reviewer flagged that a gc that prunes attempt dirs can delete patches that `export` still needs, and that an inherited GIT_DIR can override `git -C`. Both apply to fleet.py itself.
@@ -47,7 +49,11 @@
 - Friction: chained commands containing rm -rf or copies of ~/.fleet get denied by the permission prompt. Run them as single, simple commands.
 - Stale fleet worktrees: cause is drop_worktree running only in `finally`, which SIGTERM/SIGKILL on burner restart skips. Pruning queued as gc_v2 --worktrees; the SIGTERM handler (raise SystemExit so finally runs) goes in step 5.
 
-## Pending: step 5 (fleet.py wiring), queue after memory3, reconcile_policy are applied
+## Step 5 (fleet.py wiring): split into 3 serial tasks, each queued after the previous is applied
+- QUEUED 2026-12-07: step5a (guardrails 3 checks, provider receipts, budget.record, SIGTERM unwind), plus parallel guardrails_proc and config_fallback.
+- NEXT step5b: memory context + append_lesson, run acceptance in review worktree, requeue resets interrupted count.
+- THEN step5c: fallback mode in pick/_do_review, FLEET_WORKERS override for tests, workers.json vibe/antigravity enabled+fallback, DESIGN.md. Needs config_fallback applied and 5a's provider receipts.
+Original item list:
 - guardrails: assert_allowed on repo at submit, worktree before launch, every patch path before ready. is_excluded_process fails closed.
 - budget: record(worker, seconds, kind) after every worker and review run. Review start.json records `cmd` and provider.
 - memory: prepend memory.context_for(project) to worker prompts; append_lesson on reject/escalate.

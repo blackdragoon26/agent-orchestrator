@@ -9,6 +9,9 @@ import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+import time
+
+import budget
 
 
 PAGE_START = """<!doctype html>
@@ -30,7 +33,7 @@ PAGE_START = """<!doctype html>
     .status[data-status="ready"] { background: #24543f; }
     .status[data-status="escalated"], .status[data-status="rejected"] { background: #6a3542; }
     .description, .verdict { white-space: pre-wrap; }
-    .attempts { overflow-x: auto; }
+    .attempts, #budget { overflow-x: auto; }
     table { width: 100%; min-width: 40rem; border-collapse: collapse; }
     caption, th, td { padding: .4rem .6rem; text-align: left; vertical-align: top; }
     caption { padding-left: 0; font-weight: bold; }
@@ -82,8 +85,66 @@ def render_attempts(attempts):
     )
 
 
-def render_page(tasks, attempts_by_task):
-    parts = [PAGE_START]
+def render_budget(db_path, snapshot_path):
+    start = '<section id="budget"><h2>Budget</h2>'
+    end = "</section>"
+    try:
+        config = budget.load_config()
+    except (OSError, ValueError) as exc:
+        message = escape(" ".join(str(exc).splitlines()))
+        return f"{start}<p>Could not load worker configuration. {message}</p>{end}"
+
+    rows = []
+    try:
+        try:
+            db_path.stat()
+        except FileNotFoundError:
+            has_ledger = False
+        else:
+            has_ledger = True
+            # window_usage can initialize its database, so give it a private copy.
+            with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                db.execute("VACUUM INTO ?", (str(snapshot_path),))
+
+        now = time.time()
+        for worker in config.get("workers", []):
+            name = worker["name"]
+            if has_ledger:
+                usage = budget.window_usage(name, now=now, config=config, db_path=snapshot_path)
+            else:
+                usage = {"calls": 0, "seconds": 0}
+            estimate = budget.would_waste(name, now=now, config=config, db_path=snapshot_path)
+
+            label = escape(name)
+            enabled = escape(str(bool(worker.get("enabled", True))).lower())
+            calls = escape(str(usage["calls"]))
+            seconds = escape(str(usage["seconds"]))
+            remaining = escape(str(estimate["remaining_calls"])) if estimate is not None else ""
+            hours_left = estimate["hours_left"] if estimate is not None else None
+            resets_in = escape(f"{hours_left:.1f}") if hours_left is not None else "-"
+            wasting = escape(str(estimate is not None and estimate["wasting"]).lower())
+            rows.append(
+                f'<tr data-worker="{label}" data-enabled="{enabled}" data-calls="{calls}"'
+                f' data-remaining="{remaining}" data-wasting="{wasting}">'
+                f"<td>{label}</td><td>{enabled}</td><td>{calls}</td><td>{seconds}</td>"
+                f"<td>{remaining or '-'}</td><td>{resets_in}</td><td>{wasting}</td></tr>"
+            )
+    except (OSError, sqlite3.Error) as exc:
+        message = escape(" ".join(str(exc).splitlines()))
+        return f"{start}<p>Could not read budget ledger. {message}</p>{end}"
+
+    return (
+        f"{start}<table>"
+        '<thead><tr><th scope="col">Worker</th><th scope="col">Enabled</th>'
+        '<th scope="col">Calls</th><th scope="col">Seconds</th><th scope="col">Remaining</th>'
+        '<th scope="col">Resets in (hours)</th><th scope="col">Wasting</th></tr></thead><tbody>\n'
+        + "\n".join(rows)
+        + f"\n</tbody></table>{end}"
+    )
+
+
+def render_page(tasks, attempts_by_task, budget_panel):
+    parts = [PAGE_START, budget_panel]
     if not tasks:
         parts.append("<p>No tasks yet.</p>")
     for task in tasks:
@@ -104,16 +165,35 @@ def main():
     parser.add_argument("output", nargs="?", default="fleet_status.html", type=Path,
                         help="output HTML path (default: ./fleet_status.html)")
     output = parser.parse_args().output.expanduser()
-    db_path = Path(os.environ.get("FLEET_HOME", Path.home() / ".fleet")).expanduser() / "fleet.db"
+    fleet_home = Path(os.environ.get("FLEET_HOME", Path.home() / ".fleet")).expanduser()
     try:
-        output, db_path = output.resolve(), db_path.resolve()
-        db_files = {db_path.with_name(db_path.name + suffix) for suffix in ("", "-wal", "-shm", "-journal")}
+        output, fleet_home = output.resolve(), fleet_home.resolve()
+        db_path = (fleet_home / "fleet.db").resolve()
+        sidecar_suffixes = ("", "-wal", "-shm", "-journal")
+        db_files = {db_path.with_name(db_path.name + suffix) for suffix in sidecar_suffixes}
         if output in db_files:
             parser.error("output path points to the fleet database or a SQLite sidecar")
+
+        budget_link = fleet_home / "budget.db"
+        try:
+            budget_path = budget_link.resolve()
+        except (OSError, RuntimeError):
+            # Let render_budget report the ledger read error inside the page.
+            budget_path = budget_link
+        budget_files = {
+            path.with_name(path.name + suffix)
+            for path in (budget_link, budget_path)
+            for suffix in sidecar_suffixes
+        }
+        if output in budget_files:
+            parser.error("output path points to the budget database or a SQLite sidecar")
+
         tasks, attempts_by_task = read_snapshot(db_path)
         with TemporaryDirectory(dir=output.parent, prefix=".fleet-status-") as temp_dir:
-            temp_output = Path(temp_dir) / "fleet_status.html"
-            temp_output.write_text(render_page(tasks, attempts_by_task), encoding="utf-8")
+            work_dir = Path(temp_dir)
+            budget_panel = render_budget(budget_path, work_dir / "budget.db")
+            temp_output = work_dir / "fleet_status.html"
+            temp_output.write_text(render_page(tasks, attempts_by_task, budget_panel), encoding="utf-8")
             temp_output.replace(output)
     except (OSError, sqlite3.Error) as exc:
         parser.exit(1, f"{parser.prog}: {exc}\n")
