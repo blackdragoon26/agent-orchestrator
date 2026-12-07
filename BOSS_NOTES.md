@@ -52,8 +52,8 @@
 - Stale fleet worktrees: cause is drop_worktree running only in `finally`, which SIGTERM/SIGKILL on burner restart skips. Pruning queued as gc_v2 --worktrees; the SIGTERM handler (raise SystemExit so finally runs) goes in step 5.
 
 ## Step 5 (fleet.py wiring): split into 3 serial tasks, each queued after the previous is applied
-- QUEUED 2026-12-07: step5a (guardrails 3 checks, provider receipts, budget.record, SIGTERM unwind), plus parallel guardrails_proc and config_fallback.
-- NEXT step5b: memory context + append_lesson, run acceptance in review worktree, requeue resets interrupted count.
+- 2026-12-07: step5a APPLIED (f51154e, round-1 candidate; Sankalp accepted the slow-hook shutdown case). config_fallback applied. guardrails_proc revising (catch Exception, not BaseException).
+- NEXT step5b (jobs/phase2-k.jsonl, written): memory context + lessons, acceptance before review, requeue reset, budget.record_limit. Queue once budget_calibrate is applied.
 - THEN step5c: fallback mode in pick/_do_review, FLEET_WORKERS override for tests, workers.json vibe/antigravity enabled+fallback, DESIGN.md. Needs config_fallback applied and 5a's provider receipts.
 Original item list:
 - guardrails: assert_allowed on repo at submit, worktree before launch, every patch path before ready. is_excluded_process fails closed.

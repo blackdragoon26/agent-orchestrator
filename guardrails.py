@@ -62,10 +62,17 @@ def assert_allowed(path) -> None:
 
 
 def is_excluded_process(name) -> bool:
+    """Match name against the configured 'processes' patterns.
+
+    Fails closed: if load_exclusions raises for any reason (missing file,
+    unreadable, invalid JSON, wrong shape), every process name is treated
+    as excluded. Only Exception is caught, so KeyboardInterrupt/SystemExit
+    still propagate.
+    """
     try:
         config = load_exclusions()
-    except _CONFIG_ERRORS:
-        return False
+    except Exception:
+        return True
     return any(fnmatch(name, pattern) for pattern in config["processes"])
 
 
