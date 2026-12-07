@@ -10,6 +10,8 @@ import time
 import unittest
 from pathlib import Path
 
+import fleet_testenv
+
 ROOT = Path(os.getcwd())
 CLEAN = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 CLEAN.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
@@ -22,7 +24,8 @@ class StatusBudgetTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.t = Path(tmp.name)
         self.home = self.t / "home"
-        self.env = {**CLEAN, "FLEET_HOME": str(self.home)}
+        self.env = fleet_testenv.guard(self.t, {**CLEAN, "FLEET_HOME": str(self.home)})
+        self.addCleanup(lambda: self.assertFalse(fleet_testenv.real_cli_called(self.t), "a real model CLI was invoked"))
         repo = self.t / "repo"
         repo.mkdir()
         for a in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "c"]):

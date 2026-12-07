@@ -54,7 +54,7 @@
 ## Step 5 (fleet.py wiring): split into 3 serial tasks, each queued after the previous is applied
 - 2026-12-07: step5a APPLIED (f51154e, round-1 candidate; Sankalp accepted the slow-hook shutdown case). config_fallback applied. guardrails_proc revising (catch Exception, not BaseException).
 - NEXT step5b (jobs/phase2-k.jsonl, written): memory context + lessons, acceptance before review, requeue reset, budget.record_limit. Queue once budget_calibrate is applied.
-- THEN step5c: fallback mode in pick/_do_review, FLEET_WORKERS override for tests, workers.json vibe/antigravity enabled+fallback, DESIGN.md. Needs config_fallback applied and 5a's provider receipts.
+- THEN step5c (jobs/phase2-l.jsonl, written): fallback tiers in pick, no self-review for non-drain workers, no-spin on review_pending, persisted fallback mode + burn.log lines, FLEET_CONFIG (Sankalp 2026-12-07: every fleet.py test sets it via fleet_testenv.py, PATH shims kept as second net), docs. Queue after step5b AND usage_doc_v2 are applied (it edits USAGE.md). Does NOT edit workers.json: Boss adds "fallback": true to vibe/antigravity at apply time (Sankalp has an uncommitted workers.json). After 5b is verified, switch test_step5b (root + acceptance) to fleet_testenv.guard too.
 Original item list:
 - guardrails: assert_allowed on repo at submit, worktree before launch, every patch path before ready. is_excluded_process fails closed.
 - budget: record(worker, seconds, kind) after every worker and review run. Review start.json records `cmd` and provider.

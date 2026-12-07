@@ -12,6 +12,8 @@ import tempfile
 import time
 import unittest
 
+import fleet_testenv
+
 
 ROOT = Path(__file__).resolve().parent
 
@@ -39,6 +41,8 @@ class FleetTest(unittest.TestCase):
             GIT_COMMITTER_NAME="Fleet Test",
             GIT_COMMITTER_EMAIL="fleet@example.invalid",
         )
+        self.env = fleet_testenv.guard(self.root, self.env)
+        self.addCleanup(lambda: self.assertFalse(fleet_testenv.real_cli_called(self.root), "a real model CLI was invoked"))
         self.run_command("git", "init", "--quiet", "--template=", str(self.repo))
         (self.repo / "base.txt").write_text("base content\n", encoding="utf-8")
         self.git("add", "base.txt")

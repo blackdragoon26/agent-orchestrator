@@ -13,6 +13,8 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
+import fleet_testenv
+
 ROOT = Path(os.getcwd())
 DAY = 86400.0
 CLEAN = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -39,7 +41,8 @@ class GcTest(unittest.TestCase):
         self.git("add", "f")
         self.git("commit", "-q", "-m", "c")
         self.base = self.git("rev-parse", "HEAD").strip()
-        self.env = {**CLEAN, "FLEET_HOME": str(self.home)}
+        self.env = fleet_testenv.guard(self.t, {**CLEAN, "FLEET_HOME": str(self.home)})
+        self.addCleanup(lambda: self.assertFalse(fleet_testenv.real_cli_called(self.t), "a real model CLI was invoked"))
         for tid in ("ready", "esc", "rej", "live"):
             subprocess.run([sys.executable, str(ROOT / "fleet.py"), "submit", "--repo", str(self.repo),
                             "--base", self.base, "--task", "x", "--work-limit", "10", "--id", tid],

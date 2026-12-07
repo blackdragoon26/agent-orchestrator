@@ -12,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import fleet_testenv
+
 
 ROOT = Path(__file__).resolve().parent
 
@@ -22,7 +24,10 @@ class FleetConcurrencyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT, prefix=".fleet-test-") as temp_dir:
             sandbox = Path(temp_dir)
             repo = sandbox / "repo"
+            guarded = fleet_testenv.guard(sandbox)
             with patch.dict(os.environ, {
+                "FLEET_CONFIG": guarded["FLEET_CONFIG"],
+                "PATH": guarded["PATH"],
                 "FLEET_HOME": str(sandbox / "state"),
                 "ORCH_WORKER_CMD": str(ROOT / "workers" / "stub_worker.sh"),
                 "ORCH_REVIEW_CMD": str(ROOT / "workers" / "stub_review.sh"),
@@ -86,6 +91,7 @@ class FleetConcurrencyTest(unittest.TestCase):
                     self.assertCountEqual(claimed_ids, task_ids)
                     statuses = dict(fleet.db().execute("SELECT id, status FROM tasks"))
                     self.assertEqual(statuses, dict.fromkeys(task_ids, "ready"))
+                self.assertFalse(fleet_testenv.real_cli_called(sandbox), "a real model CLI was invoked")
 
 
 if __name__ == "__main__":
