@@ -41,6 +41,7 @@ from pathlib import Path
 
 import budget
 import guardrails
+import memory
 
 PKG = Path(__file__).resolve().parent
 HOME = Path(os.environ.get("FLEET_HOME", Path.home() / ".fleet"))
@@ -60,6 +61,33 @@ _LIMIT_RE = re.compile(
 
 def _is_limit(text):
     return bool(text and _LIMIT_RE.search(text))
+
+
+# ---------- per-project memory (DESIGN.md 'Per-project memory') ----------
+def _project_of(repo):
+    """The project name is the basename of the task's repo path."""
+    return os.path.basename(os.path.normpath(str(repo)))
+
+
+def _memory_context(repo):
+    """context_for(project) to prepend to worker prompts. Any memory failure is
+    one printed warning; memory must never change a task's outcome."""
+    project = _project_of(repo)
+    try:
+        return memory.context_for(project)
+    except Exception as error:
+        print(f"warning: project memory for {project!r} unavailable: {error}", file=sys.stderr)
+        return ""
+
+
+def _lesson(repo, task_id, reason):
+    """Append '<task_id>: <reason>' to the project's lessons. A memory failure is
+    printed, never raised."""
+    project = _project_of(repo)
+    try:
+        memory.append_lesson(project, f"{task_id}: {reason}")
+    except Exception as error:
+        print(f"warning: could not record a lesson for {project!r}: {error}", file=sys.stderr)
 
 
 # ---------- live view: every attempt streams to ~/.fleet/live/<provider>/ ----------
@@ -163,6 +191,50 @@ def _stream_run(argv, timeout, live, provider, kind):
     return code, "".join(out_buf), "".join(err_buf)
 
 
+def _run_acceptance(wt, acceptance, work_limit):
+    """Run the task's acceptance command in the review worktree: 'bash -c
+    <acceptance>' with cwd=wt, stdin from /dev/null, every GIT_* variable
+    removed from the environment, its own process group registered in
+    _CHILD_PGIDS, and timeout=work_limit (the whole group is killed on
+    timeout). Returns (timed_out, exit_code, combined_output). This is not a
+    worker/review run, so nothing is recorded in the budget ledger."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    proc = subprocess.Popen(["bash", "-c", acceptance], cwd=str(wt),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors="replace",
+                            bufsize=1, env=env, start_new_session=True)
+    _CHILD_PGIDS.add(proc.pid)
+    buf = []
+
+    def pump():
+        with proc.stdout:
+            for line in proc.stdout:
+                buf.append(line)
+
+    thread = threading.Thread(target=pump, daemon=True)
+    thread.start()
+    timed_out = False
+    try:
+        deadline = time.monotonic() + work_limit
+        while True:
+            _check_shutdown()
+            remaining = deadline - time.monotonic()
+            try:
+                proc.wait(timeout=min(0.25, max(0.0, remaining)))
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+    finally:
+        if proc.poll() is None:
+            _signal_group(proc.pid, signal.SIGKILL)  # timeout or shutdown: kill the group
+        code = proc.wait()
+        thread.join(timeout=5)
+        _CHILD_PGIDS.discard(proc.pid)
+    return timed_out, code, "".join(buf)
+
+
 def _kill_children_and_exit(signum, _frame):
     # Check shutdown at safe points so a signal cannot interrupt setup or cleanup.
     global _SHUTDOWN_CODE
@@ -212,6 +284,11 @@ def _limited(name):
 def _set_limited(name):
     HOME.mkdir(parents=True, exist_ok=True)
     _limit_flag(name).write_text(str(time.time()))
+    try:
+        budget.record_limit(name)
+    except Exception as error:
+        print(f"   [{name}] could not record the usage limit in the budget ledger: {error}",
+              file=sys.stderr)
     print(f"   [{name} benched for ~{LIMIT_COOLDOWN // 60}m after a usage limit]")
 
 
@@ -362,13 +439,14 @@ def _submission_repo(path):
     return repo
 
 
-def _escalate_excluded(conn, task_id, paths):
+def _escalate_excluded(conn, task_id, repo, paths):
     for path in paths:
         reason = _exclusion(path)
         if reason is not None:
             conn.execute("UPDATE tasks SET status='escalated', last_feedback=? WHERE id=?",
                          (reason, task_id))
             print(f"{task_id}: {reason} -> escalated", file=sys.stderr)
+            _lesson(repo, task_id, reason)
             return True
     return False
 
@@ -501,7 +579,8 @@ def _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=None):
     except SystemExit:
         conn.execute("UPDATE tasks SET status='running' WHERE id=?", (task["id"],))
         raise
-    record_use(rev["name"])
+    if not verdict.get("acceptance_failed"):
+        record_use(rev["name"])  # no reviewer adapter ran on an acceptance failure
     v = verdict.get("verdict")
     if v == "limit":
         _set_limited(rev["name"])
@@ -511,8 +590,10 @@ def _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=None):
         n = conn.execute("SELECT COUNT(*) c FROM attempts WHERE task_id=? AND kind='review'",
                          (task["id"],)).fetchone()["c"]
         if n >= 3:
+            reason = f"review unusable {n}x ({rev['name']})"
             conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (task["id"],))
-            print(f"{task['id']}: review unusable {n}x ({rev['name']}) -> escalated")
+            print(f"{task['id']}: {reason} -> escalated")
+            _lesson(task["repo"], task["id"], reason)
         else:
             conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
             print(f"{task['id']}: review unusable ({rev['name']}) -> re-review (patch kept)")
@@ -520,12 +601,16 @@ def _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=None):
         conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (task["id"],))
         print(f"{task['id']}: PASS (reviewed by {rev['name']}) -> ready")
     elif task["revisions"] >= 1:
+        reason = verdict.get("reason", "")
         conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (task["id"],))
-        print(f"{task['id']}: rejected twice -> escalated. reason: {verdict.get('reason')}")
+        print(f"{task['id']}: rejected twice -> escalated. reason: {reason}")
+        _lesson(task["repo"], task["id"], reason)
     else:
+        reason = verdict.get("reason", "")
         conn.execute("UPDATE tasks SET status='queued', revisions=revisions+1, last_feedback=? WHERE id=?",
-                     (verdict.get("reason", ""), task["id"]))
-        print(f"{task['id']}: rejected (1st) -> revision. reason: {verdict.get('reason')}")
+                     (reason, task["id"]))
+        print(f"{task['id']}: rejected (1st) -> revision. reason: {reason}")
+        _lesson(task["repo"], task["id"], reason)
     return True
 
 
@@ -552,12 +637,15 @@ def process_claimed(task, conn):
     repo, base_sha = task["repo"], task["base_sha"]
     wt = add_worktree(repo, base_sha)
     try:
-        if _escalate_excluded(conn, task["id"], (repo, wt)):
+        if _escalate_excluded(conn, task["id"], repo, (repo, wt)):
             return
         prompt = (f"Task: {task['task']}\n"
                   f"Only edit files under: {task['paths'] or '(repo)'}\n"
                   f"Acceptance: {task['acceptance'] or '(none given)'}\n"
                   "Edit files in this working directory only. Do not commit or push.")
+        ctx = _memory_context(repo)
+        if ctx:
+            prompt = ctx + "\n" + prompt
         fb = task["last_feedback"] if "last_feedback" in task.keys() else None
         if task["revisions"] and fb:
             cand = latest_candidate(conn, task["id"])
@@ -577,17 +665,20 @@ def process_claimed(task, conn):
         changed = git(wt, "diff", "--cached", "--name-only", "-z", "--no-renames",
                       base_sha, "--", text=False).stdout
         paths = (os.path.join(wt, os.fsdecode(path)) for path in changed.split(b"\0") if path)
-        if _escalate_excluded(conn, task["id"], paths):
+        if _escalate_excluded(conn, task["id"], repo, paths):
             return
         if not patch_bytes.strip():
             conn.execute("UPDATE tasks SET status='rejected' WHERE id=?", (task["id"],))
             print(f"{task['id']}: worker produced no changes -> rejected")
+            _lesson(repo, task["id"], "worker produced no changes")
             return
         digest = hashlib.sha256(patch_bytes).hexdigest()
         ok, got = verify_patch(repo, base_sha, patch_bytes, tree_id)
         if not ok:
+            reason = f"patch does not reproduce its tree ({got})"
             conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (task["id"],))
-            print(f"{task['id']}: patch does not reproduce its tree ({got}) -> escalated")
+            print(f"{task['id']}: {reason} -> escalated")
+            _lesson(repo, task["id"], reason)
             return
         patch_path = attempt_dir(att_id) / "candidate.patch"
         patch_path.write_bytes(patch_bytes)
@@ -617,6 +708,7 @@ def _worker_loop(once):
         except Exception as e:
             conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (task["id"],))
             print(f"{task['id']}: error {e} -> escalated")
+            _lesson(task["repo"], task["id"], f"error {e}")
         if once:
             return
 
@@ -705,25 +797,43 @@ def _review(conn, task, patch_bytes, tree_id, review_cmd, provider):
                        "provider": provider, "checkout": str(wt)})
         (d / "candidate.patch").write_bytes(patch_bytes)
         spec = d / "review_input.json"
-        spec.write_text(json.dumps({"task": task["task"], "acceptance": task["acceptance"],
-                                    "paths": task["paths"], "base": task["base_sha"]}))
+        spec_data = {"task": task["task"], "acceptance": task["acceptance"],
+                     "paths": task["paths"], "base": task["base_sha"]}
+        spec.write_text(json.dumps(spec_data))
         ap = subprocess.run(["git", "-C", str(wt), "apply", "--index", "--whitespace=nowarn", "-"],
                             input=patch_bytes, capture_output=True)
         if ap.returncode != 0:
             verdict = {"verdict": "reject", "reason": "candidate patch did not apply for review"}
         else:
-            rcode, rout, rerr = _stream_run(
-                ["bash", review_cmd, str(wt), str(spec)], task["work_limit"],
-                _live_path(review_cmd, task["id"], "review"), provider, "review")
-            _check_shutdown()
-            if rcode != 0 and _is_limit(rout + rerr):
-                verdict = {"verdict": "limit"}
-            else:
-                raw = rout.strip()
-                try:
-                    verdict = json.loads(raw[raw.rfind("{"):raw.rfind("}") + 1])
-                except Exception:
-                    verdict = {"verdict": "retry", "reason": f"unparseable review output: {raw[-200:]}"}
+            acceptance = (task["acceptance"] or "").strip()
+            if acceptance:
+                # Acceptance check: run in the review worktree with the candidate
+                # applied, before any reviewer adapter is launched. A failure is a
+                # reject verdict, but no review run happened (no ledger/usage record).
+                work_limit = task["work_limit"] or DEFAULT_WORK_LIMIT
+                timed_out, acode, aout = _run_acceptance(wt, acceptance, work_limit)
+                if timed_out:
+                    verdict = {"verdict": "reject", "acceptance_failed": True,
+                               "reason": f"acceptance timed out after {work_limit}s"}
+                elif acode != 0:
+                    verdict = {"verdict": "reject", "acceptance_failed": True,
+                               "reason": f"acceptance failed (exit {acode}): {aout[-1500:]}"}
+                else:
+                    spec_data["acceptance_result"] = {"code": 0, "output_tail": aout[-1500:]}
+                    spec.write_text(json.dumps(spec_data))
+            if verdict is None:
+                rcode, rout, rerr = _stream_run(
+                    ["bash", review_cmd, str(wt), str(spec)], task["work_limit"],
+                    _live_path(review_cmd, task["id"], "review"), provider, "review")
+                _check_shutdown()
+                if rcode != 0 and _is_limit(rout + rerr):
+                    verdict = {"verdict": "limit"}
+                else:
+                    raw = rout.strip()
+                    try:
+                        verdict = json.loads(raw[raw.rfind("{"):raw.rfind("}") + 1])
+                    except Exception:
+                        verdict = {"verdict": "retry", "reason": f"unparseable review output: {raw[-200:]}"}
     except subprocess.TimeoutExpired:
         verdict = {"verdict": "retry", "reason": "review timeout"}
     finally:
@@ -750,10 +860,12 @@ def reconcile(conn=None):
             (t["id"],),
         ).fetchone()[0]
         if interrupted >= MAX_INTERRUPTED:
+            reason = f"interrupted {interrupted} times, escalated by reconcile"
             conn.execute(
                 "UPDATE tasks SET status='escalated', last_feedback=? WHERE id=?",
-                (f"interrupted {interrupted} times, escalated by reconcile", t["id"]),
+                (reason, t["id"]),
             )
+            _lesson(t["repo"], t["id"], reason)
             continue
         nxt = "review_pending" if latest_candidate(conn, t["id"]) else "queued"
         conn.execute("UPDATE tasks SET status=? WHERE id=?", (nxt, t["id"]))
@@ -771,6 +883,10 @@ def cmd_requeue(a):
            [r["id"] for r in conn.execute("SELECT id FROM tasks WHERE status=?", (status,))])
     for tid in ids:
         conn.execute("UPDATE tasks SET status='queued', revisions=0 WHERE id=?", (tid,))
+        # ambiguous attempts from before the requeue no longer count toward
+        # MAX_INTERRUPTED in reconcile
+        conn.execute("UPDATE attempts SET status='ambiguous_cleared' WHERE task_id=? AND status='ambiguous'",
+                     (tid,))
         print(f"requeued {tid}")
     print(f"{len(ids)} task(s) requeued")
 

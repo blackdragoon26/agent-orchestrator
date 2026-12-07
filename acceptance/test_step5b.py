@@ -14,6 +14,8 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
+import fleet_testenv
+
 ROOT = Path(os.getcwd())
 
 
@@ -40,6 +42,8 @@ class Step5bTest(unittest.TestCase):
             GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
             GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
         )
+        self.env = fleet_testenv.guard(self.t, self.env)
+        self.addCleanup(lambda: self.assertFalse(fleet_testenv.real_cli_called(self.t), "a real model CLI was invoked"))
         self.repo.mkdir()
         for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "seed"]):
             subprocess.run(["git", *args], cwd=self.repo, env=self.env, check=True, capture_output=True)
