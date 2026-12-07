@@ -100,8 +100,8 @@ class ShippedConfigTest(unittest.TestCase):
 
     def test_mac_placeholders_labelled(self):
         blob = json.dumps(self.cfg["placeholders"]).lower()
-        self.assertIn("utm", blob)
-        self.assertIn("alternate", blob)
+        self.assertIn("protected mac work folder", blob)
+        self.assertIn("protected mac vm", blob)
 
     def test_default_config_enforced(self):
         self.assertTrue(self.g.is_excluded_path("/etc/passwd"))

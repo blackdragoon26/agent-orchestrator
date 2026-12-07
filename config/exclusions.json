@@ -3,14 +3,14 @@
   "processes": [],
   "placeholders": [
     {
-      "label": "Mac alternate-account Claude work",
-      "path": "REPLACE_ME/mac-alternate-account-claude-work",
-      "note": "Fill in the Claude work directory for the alternate account on the Mac."
+      "label": "protected Mac work folder",
+      "path": "REPLACE_ME/protected-mac-work-folder",
+      "note": "Fill in the protected work folder path on the Mac."
     },
     {
-      "label": "Mac UTM VM running the facebook/bpfilter + HAMi pipeline",
-      "path": "REPLACE_ME/mac-utm-vm.utm",
-      "note": "Fill in the UTM VM bundle path on the Mac."
+      "label": "protected Mac VM",
+      "path": "REPLACE_ME/protected-mac-vm",
+      "note": "Fill in the protected VM path on the Mac."
     }
   ]
 }

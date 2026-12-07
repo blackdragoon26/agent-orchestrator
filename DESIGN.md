@@ -135,8 +135,8 @@ launch.
 - **Runners (always-on):** vivobook (amd64), oracle-main, oracle-worker-1
   (arm64).
 - **Mac (arm64, on-demand only).** Opportunistic runner when in use; never
-  always-on. Hard exclusions: the alternate-account Claude work, and the UTM
-  VM running the facebook/bpfilter + HAMi pipeline. Never touched.
+  always-on. Hard exclusions: the protected Mac work folder and the protected Mac
+  VM. Never touched.
 - **Phone:** out of scope.
 
 ## Loose coupling (hard requirement)
@@ -177,8 +177,8 @@ Things the fleet must never touch, enforced in code, not by prompt.
   Paths may start with `~`, which expands to the current user's home.
 - Seed paths (vivobook): `/mnt/backup`, `/etc`, `/boot`, `~/.ssh`,
   `~/.config/gh`, `~/Job`. Mac entries stay as clearly labelled
-  placeholders (alternate-account Claude work, the UTM VM running the
-  facebook/bpfilter + HAMi pipeline) until their real paths are filled in.
+  placeholders (the protected Mac work folder and the protected Mac VM)
+  until their real paths are filled in.
 - Matching is by path component on the fully resolved path
   (`os.path.realpath`: `~` expanded, `..` and symlinks followed). `/etc`
   excludes `/etc` and `/etc/x`, but not `/etcetera`. A symlink inside a repo
