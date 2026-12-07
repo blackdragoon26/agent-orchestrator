@@ -27,14 +27,20 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
+
+import budget
+import guardrails
 
 PKG = Path(__file__).resolve().parent
 HOME = Path(os.environ.get("FLEET_HOME", Path.home() / ".fleet"))
@@ -44,7 +50,6 @@ DEFAULT_WORK_LIMIT = 1800
 MAX_INTERRUPTED = 2
 USAGE_PATH = HOME / "usage.json"
 LIMIT_COOLDOWN = int(os.environ.get("FLEET_COOLDOWN", "1200"))
-import re
 _LIMIT_RE = re.compile(
     r"usage limit reached|hit your (?:usage|weekly|5-?hour|rate) limit|"
     r"rate limit exceeded|rate.?limited|429 too many requests|too many requests|"
@@ -61,8 +66,8 @@ def _is_limit(text):
 LIVE_DIR = HOME / "live"
 LIVE_KEEP = 2 * 86400            # live logs are a view, not a record; receipts are the record
 _CHILD_PGIDS = set()             # process groups of running attempts, killed on shutdown
-import signal
-import threading
+_SHUTDOWN = threading.Event()
+_SHUTDOWN_CODE = None
 
 
 def _live_path(cmd, task_id, kind):
@@ -79,13 +84,39 @@ def _live_path(cmd, task_id, kind):
     return d / f"{time.strftime('%m%d-%H%M%S')}.{task_id}.{kind}.log"
 
 
-def _stream_run(argv, timeout, live):
+def _check_shutdown():
+    if _SHUTDOWN.is_set():
+        raise SystemExit(_SHUTDOWN_CODE)
+
+
+def _signal_group(pid, signum):
+    try:
+        os.killpg(pid, signum)
+    except ProcessLookupError:
+        pass
+
+
+def _wait_for_adapter(proc, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        _check_shutdown()
+        remaining = deadline - time.monotonic()
+        try:
+            return proc.wait(timeout=min(0.25, max(0, remaining)))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(proc.args, timeout) from None
+
+
+def _stream_run(argv, timeout, live, provider, kind):
     """Run argv, teeing stdout and stderr line by line into the live log while
     keeping both captured. Returns (code, stdout, stderr); raises
     subprocess.TimeoutExpired after killing the whole process group."""
     out_buf, err_buf = [], []
     with open(live, "a", buffering=1, errors="replace") as lf:
         lf.write(f"=== {' '.join(argv[:2])} start {time.strftime('%H:%M:%S')} ===\n")
+        _check_shutdown()
+        started = time.monotonic()
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, errors="replace",
                                 bufsize=1, start_new_session=True)
@@ -93,42 +124,53 @@ def _stream_run(argv, timeout, live):
         lock = threading.Lock()
 
         def pump(stream, buf):
-            for line in stream:
-                buf.append(line)
-                with lock:
-                    lf.write(line)
+            with stream:
+                for line in stream:
+                    buf.append(line)
+                    with lock:
+                        lf.write(line)
 
-        ts = [threading.Thread(target=pump, args=(proc.stdout, out_buf), daemon=True),
-              threading.Thread(target=pump, args=(proc.stderr, err_buf), daemon=True)]
-        for t in ts:
-            t.start()
+        pumps = []
         try:
-            code = proc.wait(timeout=timeout)
+            for stream, buf in ((proc.stdout, out_buf), (proc.stderr, err_buf)):
+                thread = threading.Thread(target=pump, args=(stream, buf), daemon=True)
+                thread.start()
+                pumps.append(thread)
+            code = _wait_for_adapter(proc, timeout)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            _signal_group(proc.pid, signal.SIGKILL)
             proc.wait()
             with lock:
                 lf.write(f"=== killed after {timeout}s timeout ===\n")
             raise
         finally:
-            _CHILD_PGIDS.discard(proc.pid)
-            for t in ts:
-                t.join(timeout=5)
+            try:
+                if _SHUTDOWN.is_set() or proc.poll() is None:
+                    _signal_group(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                for thread in pumps:
+                    thread.join(timeout=5)
+                if _SHUTDOWN.is_set():
+                    _signal_group(proc.pid, signal.SIGKILL)
+            finally:
+                _CHILD_PGIDS.discard(proc.pid)
+                try:
+                    budget.record(provider, time.monotonic() - started, kind=kind)
+                except Exception as error:
+                    print(f"{provider}: could not record {kind} budget usage: {error}", file=sys.stderr)
         with lock:
             lf.write(f"=== exit {code} at {time.strftime('%H:%M:%S')} ===\n")
     return code, "".join(out_buf), "".join(err_buf)
 
 
 def _kill_children_and_exit(signum, _frame):
-    for pg in list(_CHILD_PGIDS):
-        try:
-            os.killpg(pg, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    os._exit(128 + signum)
+    # Check shutdown at safe points so a signal cannot interrupt setup or cleanup.
+    global _SHUTDOWN_CODE
+    if _SHUTDOWN_CODE is None:
+        _SHUTDOWN_CODE = 128 + signum
+        _SHUTDOWN.set()
+        for pg in list(_CHILD_PGIDS):
+            _signal_group(pg, signal.SIGTERM)
 
 
 # ---------- worker pool (multi-provider, fair-use) ----------
@@ -303,8 +345,36 @@ def has_receipt(attempt_id, name):
 
 
 # ---------- commands ----------
+def _exclusion(path):
+    try:
+        guardrails.assert_allowed(path)
+    except Exception as error:
+        return f"excluded {os.fspath(path)!r}: {error}"
+    return None
+
+
+def _submission_repo(path):
+    repo = str(Path(path).expanduser().resolve())
+    reason = _exclusion(repo)
+    if reason is not None:
+        print(reason, file=sys.stderr)
+        raise SystemExit(1)
+    return repo
+
+
+def _escalate_excluded(conn, task_id, paths):
+    for path in paths:
+        reason = _exclusion(path)
+        if reason is not None:
+            conn.execute("UPDATE tasks SET status='escalated', last_feedback=? WHERE id=?",
+                         (reason, task_id))
+            print(f"{task_id}: {reason} -> escalated", file=sys.stderr)
+            return True
+    return False
+
+
 def cmd_submit(a):
-    repo = str(Path(a.repo).expanduser().resolve())
+    repo = _submission_repo(a.repo)
     base_sha = rev_parse(repo, a.base)
     payload = json.dumps({"repo": repo, "base_sha": base_sha, "task": a.task,
                           "paths": a.paths or "", "acceptance": a.acceptance or ""},
@@ -324,7 +394,7 @@ def cmd_submit(a):
 
 
 def cmd_submit_batch(a):
-    repo = str(Path(a.repo).expanduser().resolve())
+    repo = _submission_repo(a.repo)
     base_sha = rev_parse(repo, a.base)
     conn = db()
     n = 0
@@ -354,7 +424,7 @@ def _claim(conn):
         row = conn.execute(
             "SELECT * FROM tasks WHERE status IN ('queued','review_pending') ORDER BY created LIMIT 1"
         ).fetchone()
-        if not row:
+        if _SHUTDOWN.is_set() or not row:
             conn.execute("COMMIT;")
             return None
         conn.execute("UPDATE tasks SET status='running' WHERE id=?", (row["id"],))
@@ -365,25 +435,29 @@ def _claim(conn):
         raise
 
 
-def _run_attempt(conn, task, kind, cmd, checkout, prompt):
+def _run_attempt(conn, task, kind, cmd, checkout, prompt, provider):
     """Launch one external attempt with crash-safe receipts. Returns attempt_id."""
+    _check_shutdown()
     attempt_id = f"{kind}_{uuid.uuid4().hex[:12]}"
     # persist launch INTENT before doing anything external
     conn.execute("INSERT INTO attempts (id,task_id,kind,status,started) VALUES (?,?,?,?,?)",
                  (attempt_id, task["id"], kind, "launching", time.time()))
     write_receipt(attempt_id, "start.json",
                   {"attempt": attempt_id, "task": task["id"], "kind": kind,
-                   "cmd": cmd, "checkout": str(checkout), "t": time.time()})
+                   "cmd": cmd, "checkout": str(checkout), "t": time.time(), "provider": provider})
     pf = Path(checkout) / ".fleet_prompt.txt"
     pf.write_text(prompt)
     try:
-        code, out, err = _stream_run(["bash", cmd, str(checkout), str(pf)], task["work_limit"],
-                                     _live_path(cmd, task["id"], kind))
+        code, out, err = _stream_run(
+            ["bash", cmd, str(checkout), str(pf)], task["work_limit"],
+            _live_path(cmd, task["id"], kind), provider, kind)
+        _check_shutdown()
         out, err = out[-6000:], err[-6000:]
     except subprocess.TimeoutExpired:
         code, out, err = 124, "", "timeout"
     finally:
         pf.unlink(missing_ok=True)
+    _check_shutdown()
     write_receipt(attempt_id, "exit.json",
                   {"attempt": attempt_id, "code": code, "t": time.time(),
                    "stdout_tail": out, "stderr_tail": err})
@@ -411,6 +485,7 @@ def _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=None):
     """Pick a reviewer (preferring a different provider than the worker), run
     it, record usage, and apply the verdict. Returns False if no reviewer is
     available right now (task parked as review_pending)."""
+    _check_shutdown()
     worker = next((w for w in pool if w["name"] == worker_name), None)
     if worker and worker.get("drain"):
         rev = pick(pool)  # a drain provider reviews its own work (cheapest way to drain it)
@@ -421,7 +496,11 @@ def _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=None):
         print(f"{task['id']}: no reviewer available -> review_pending (patch kept)")
         return False
     conn.execute("UPDATE tasks SET status='reviewing' WHERE id=?", (task["id"],))
-    verdict = _review(conn, task, patch_bytes, tree_id, rev["review"])
+    try:
+        verdict = _review(conn, task, patch_bytes, tree_id, rev["review"], rev["name"])
+    except SystemExit:
+        conn.execute("UPDATE tasks SET status='running' WHERE id=?", (task["id"],))
+        raise
     record_use(rev["name"])
     v = verdict.get("verdict")
     if v == "limit":
@@ -451,6 +530,7 @@ def _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=None):
 
 
 def process_claimed(task, conn):
+    _check_shutdown()
     pool = worker_pool()
     # review-only path: worker already produced a candidate, just re-review it
     if task["status"] == "review_pending":
@@ -472,6 +552,8 @@ def process_claimed(task, conn):
     repo, base_sha = task["repo"], task["base_sha"]
     wt = add_worktree(repo, base_sha)
     try:
+        if _escalate_excluded(conn, task["id"], (repo, wt)):
+            return
         prompt = (f"Task: {task['task']}\n"
                   f"Only edit files under: {task['paths'] or '(repo)'}\n"
                   f"Acceptance: {task['acceptance'] or '(none given)'}\n"
@@ -483,7 +565,7 @@ def process_claimed(task, conn):
             prompt += (f"\n\nThis is a REVISION. A previous attempt was rejected.\n"
                        f"Reviewer feedback: {fb}\n"
                        f"Fix specifically that problem; keep the rest. Previous attempt's diff:\n{prior}")
-        att_id, code, wout = _run_attempt(conn, task, "worker", w["worker"], wt, prompt)
+        att_id, code, wout = _run_attempt(conn, task, "worker", w["worker"], wt, prompt, w["name"])
         record_use(w["name"])
         if code != 0 and _is_limit(wout):  # only a FAILED run can be a usage limit
             _set_limited(w["name"])
@@ -491,6 +573,12 @@ def process_claimed(task, conn):
             print(f"{task['id']}: {w['name']} usage limit (worker) -> requeued")
             return
         patch_bytes, tree_id = capture_patch(wt, base_sha)
+        # Include both paths of a rename and preserve Git's raw filenames.
+        changed = git(wt, "diff", "--cached", "--name-only", "-z", "--no-renames",
+                      base_sha, "--", text=False).stdout
+        paths = (os.path.join(wt, os.fsdecode(path)) for path in changed.split(b"\0") if path)
+        if _escalate_excluded(conn, task["id"], paths):
+            return
         if not patch_bytes.strip():
             conn.execute("UPDATE tasks SET status='rejected' WHERE id=?", (task["id"],))
             print(f"{task['id']}: worker produced no changes -> rejected")
@@ -518,7 +606,7 @@ def _worker_loop(once):
     provider is benched on a usage limit."""
     conn = db()
     pool = worker_pool()
-    while True:
+    while not _SHUTDOWN.is_set():
         if all_limited(pool):  # every provider exhausted; let the supervisor wait
             return
         task = _claim(conn)
@@ -544,13 +632,22 @@ def drain_pool(pool):
     pool = max(1, pool or 1)
     if pool == 1:
         _worker_loop(once=False)
+        _check_shutdown()
         return
-    import threading
     threads = [threading.Thread(target=_worker_loop, args=(False,), daemon=True) for _ in range(pool)]
     for t in threads:
+        if _SHUTDOWN.is_set():
+            break
         t.start()
-    for t in threads:
-        t.join()
+    deadline = None
+    while any(t.is_alive() for t in threads):
+        if _SHUTDOWN.is_set():
+            if deadline is None:
+                deadline = time.monotonic() + 20
+            if time.monotonic() >= deadline:
+                break
+        time.sleep(0.1)
+    _check_shutdown()
 
 
 def cmd_run(a):
@@ -582,32 +679,43 @@ def cmd_burn(a):
             return
         print(f"{time.strftime('%H:%M:%S')} {q} task(s) still queued (limit/backoff); "
               f"sleeping {cooldown}s then resuming (this is what carries it across the window reset)")
-        time.sleep(cooldown)
+        remaining = cooldown
+        deadline = time.monotonic() + remaining
+        while remaining > 0.25:
+            time.sleep(0.25)
+            _check_shutdown()
+            remaining = max(0, deadline - time.monotonic())
+        time.sleep(remaining)
+        _check_shutdown()
 
 
-def _review(conn, task, patch_bytes, tree_id, review_cmd):
+def _review(conn, task, patch_bytes, tree_id, review_cmd, provider):
+    _check_shutdown()
     attempt_id = f"review_{uuid.uuid4().hex[:12]}"
     conn.execute("INSERT INTO attempts (id,task_id,kind,status,started,tree_id) VALUES (?,?,?,?,?,?)",
                  (attempt_id, task["id"], "review", "launching", time.time(), tree_id))
-    d = attempt_dir(attempt_id)
-    write_receipt(attempt_id, "start.json", {"attempt": attempt_id, "task": task["id"], "t": time.time()})
-    (d / "candidate.patch").write_bytes(patch_bytes)
-    spec = d / "review_input.json"
-    spec.write_text(json.dumps({"task": task["task"], "acceptance": task["acceptance"],
-                                "paths": task["paths"], "base": task["base_sha"]}))
     # Review the INTEGRATED result: apply the candidate into a fresh worktree so
     # the reviewer can read the whole repo (DESIGN.md, config, etc.) in context.
     wt = add_worktree(task["repo"], task["base_sha"])
     verdict = None
     try:
+        d = attempt_dir(attempt_id)
+        write_receipt(attempt_id, "start.json",
+                      {"attempt": attempt_id, "task": task["id"], "t": time.time(),
+                       "provider": provider, "checkout": str(wt)})
+        (d / "candidate.patch").write_bytes(patch_bytes)
+        spec = d / "review_input.json"
+        spec.write_text(json.dumps({"task": task["task"], "acceptance": task["acceptance"],
+                                    "paths": task["paths"], "base": task["base_sha"]}))
         ap = subprocess.run(["git", "-C", str(wt), "apply", "--index", "--whitespace=nowarn", "-"],
                             input=patch_bytes, capture_output=True)
         if ap.returncode != 0:
             verdict = {"verdict": "reject", "reason": "candidate patch did not apply for review"}
         else:
-            rcode, rout, rerr = _stream_run(["bash", review_cmd, str(wt), str(spec)],
-                                            task["work_limit"],
-                                            _live_path(review_cmd, task["id"], "review"))
+            rcode, rout, rerr = _stream_run(
+                ["bash", review_cmd, str(wt), str(spec)], task["work_limit"],
+                _live_path(review_cmd, task["id"], "review"), provider, "review")
+            _check_shutdown()
             if rcode != 0 and _is_limit(rout + rerr):
                 verdict = {"verdict": "limit"}
             else:
@@ -620,6 +728,7 @@ def _review(conn, task, patch_bytes, tree_id, review_cmd):
         verdict = {"verdict": "retry", "reason": "review timeout"}
     finally:
         drop_worktree(task["repo"], wt)
+    _check_shutdown()
     write_receipt(attempt_id, "exit.json", {"attempt": attempt_id, "verdict": verdict, "t": time.time()})
     conn.execute("UPDATE attempts SET status='done', ended=?, verdict=? WHERE id=?",
                  (time.time(), json.dumps(verdict), attempt_id))
@@ -781,6 +890,7 @@ def main():
         signal.signal(signal.SIGTERM, _kill_children_and_exit)
         signal.signal(signal.SIGINT, _kill_children_and_exit)
     a.fn(a)
+    _check_shutdown()
 
 
 if __name__ == "__main__":
