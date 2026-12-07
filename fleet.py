@@ -40,12 +40,10 @@ PKG = Path(__file__).resolve().parent
 HOME = Path(os.environ.get("FLEET_HOME", Path.home() / ".fleet"))
 DB_PATH = HOME / "fleet.db"
 ATTEMPTS_DIR = HOME / "attempts"
-WORKER_CMD = os.environ.get("ORCH_WORKER_CMD", str(PKG / "workers" / "codex.sh"))
-REVIEW_CMD = os.environ.get("ORCH_REVIEW_CMD", str(PKG / "workers" / "codex_review.sh"))
 DEFAULT_WORK_LIMIT = 1800
-import re
-LIMIT_FLAG = HOME / "limit.flag"
+USAGE_PATH = HOME / "usage.json"
 LIMIT_COOLDOWN = int(os.environ.get("FLEET_COOLDOWN", "1200"))
+import re
 _LIMIT_RE = re.compile(
     r"usage limit reached|hit your (?:usage|weekly|5-?hour|rate) limit|"
     r"rate limit exceeded|rate.?limited|429 too many requests|too many requests|"
@@ -58,16 +56,153 @@ def _is_limit(text):
     return bool(text and _LIMIT_RE.search(text))
 
 
-def _set_limit_flag():
-    HOME.mkdir(parents=True, exist_ok=True)
-    LIMIT_FLAG.write_text(str(time.time()))
+# ---------- live view: every attempt streams to ~/.fleet/live/<provider>/ ----------
+LIVE_DIR = HOME / "live"
+LIVE_KEEP = 2 * 86400            # live logs are a view, not a record; receipts are the record
+_CHILD_PGIDS = set()             # process groups of running attempts, killed on shutdown
+import signal
+import threading
 
 
-def _limit_active():
+def _live_path(cmd, task_id, kind):
+    provider = Path(cmd).stem.split("_")[0]          # workers/codex_review.sh -> codex
+    d = LIVE_DIR / provider
+    d.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    for old in d.glob("*.log"):
+        try:
+            if now - old.stat().st_mtime > LIVE_KEEP:
+                old.unlink()
+        except OSError:
+            pass
+    return d / f"{time.strftime('%m%d-%H%M%S')}.{task_id}.{kind}.log"
+
+
+def _stream_run(argv, timeout, live):
+    """Run argv, teeing stdout and stderr line by line into the live log while
+    keeping both captured. Returns (code, stdout, stderr); raises
+    subprocess.TimeoutExpired after killing the whole process group."""
+    out_buf, err_buf = [], []
+    with open(live, "a", buffering=1, errors="replace") as lf:
+        lf.write(f"=== {' '.join(argv[:2])} start {time.strftime('%H:%M:%S')} ===\n")
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, errors="replace",
+                                bufsize=1, start_new_session=True)
+        _CHILD_PGIDS.add(proc.pid)
+        lock = threading.Lock()
+
+        def pump(stream, buf):
+            for line in stream:
+                buf.append(line)
+                with lock:
+                    lf.write(line)
+
+        ts = [threading.Thread(target=pump, args=(proc.stdout, out_buf), daemon=True),
+              threading.Thread(target=pump, args=(proc.stderr, err_buf), daemon=True)]
+        for t in ts:
+            t.start()
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            with lock:
+                lf.write(f"=== killed after {timeout}s timeout ===\n")
+            raise
+        finally:
+            _CHILD_PGIDS.discard(proc.pid)
+            for t in ts:
+                t.join(timeout=5)
+        with lock:
+            lf.write(f"=== exit {code} at {time.strftime('%H:%M:%S')} ===\n")
+    return code, "".join(out_buf), "".join(err_buf)
+
+
+def _kill_children_and_exit(signum, _frame):
+    for pg in list(_CHILD_PGIDS):
+        try:
+            os.killpg(pg, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    os._exit(128 + signum)
+
+
+# ---------- worker pool (multi-provider, fair-use) ----------
+# A single-adapter override keeps the old env-based tests working.
+_SINGLE_WORKER = os.environ.get("ORCH_WORKER_CMD")
+_SINGLE_REVIEW = os.environ.get("ORCH_REVIEW_CMD")
+
+
+def worker_pool():
+    """Enabled workers as {name, weight, worker, review} adapter paths."""
+    if _SINGLE_WORKER:
+        return [{"name": "single", "weight": 1.0,
+                 "worker": _SINGLE_WORKER, "review": _SINGLE_REVIEW or _SINGLE_WORKER}]
+    cfg = json.loads((PKG / "config" / "workers.json").read_text())
+    pool = []
+    for w in cfg.get("workers", []):
+        if not w.get("enabled", True):
+            continue
+        pool.append({
+            "name": w["name"], "weight": float(w.get("weight", 1.0)) or 1.0,
+            "drain": bool(w.get("drain", False)),
+            "worker": str(PKG / w["worker"]),
+            "review": str(PKG / w.get("review", w["worker"])),
+        })
+    return pool
+
+
+def _limit_flag(name):
+    return HOME / f"limit.{name}.flag"
+
+
+def _limited(name):
     try:
-        return (time.time() - LIMIT_FLAG.stat().st_mtime) < LIMIT_COOLDOWN
+        return (time.time() - _limit_flag(name).stat().st_mtime) < LIMIT_COOLDOWN
     except FileNotFoundError:
         return False
+
+
+def _set_limited(name):
+    HOME.mkdir(parents=True, exist_ok=True)
+    _limit_flag(name).write_text(str(time.time()))
+    print(f"   [{name} benched for ~{LIMIT_COOLDOWN // 60}m after a usage limit]")
+
+
+def all_limited(pool):
+    return bool(pool) and all(_limited(w["name"]) for w in pool)
+
+
+def load_usage():
+    try:
+        return json.loads(USAGE_PATH.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def record_use(name):
+    HOME.mkdir(parents=True, exist_ok=True)
+    u = load_usage()
+    u.setdefault(name, {"calls": 0})
+    u[name]["calls"] += 1
+    USAGE_PATH.write_text(json.dumps(u, indent=2))
+
+
+def pick(pool, exclude=()):
+    """Fair use: the available (not benched, not excluded) worker with the
+    lowest calls-per-weight, so every provider's quota drains evenly."""
+    usage = load_usage()
+    cands = [w for w in pool if w["name"] not in exclude and not _limited(w["name"])]
+    if not cands:
+        return None
+    # drain-flagged providers (the expiring seat) are spent first; others only
+    # run when every drain provider is benched.
+    drains = [w for w in cands if w.get("drain")]
+    pref = drains or cands
+    return min(pref, key=lambda w: usage.get(w["name"], {"calls": 0})["calls"] / w["weight"])
 
 
 # ---------- git helpers ----------
@@ -144,6 +279,10 @@ def db():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.executescript(SCHEMA)
+    try:
+        conn.execute("ALTER TABLE tasks ADD COLUMN last_feedback TEXT")
+    except sqlite3.OperationalError:
+        pass  # column already exists
     return conn
 
 
@@ -237,11 +376,9 @@ def _run_attempt(conn, task, kind, cmd, checkout, prompt):
     pf = Path(checkout) / ".fleet_prompt.txt"
     pf.write_text(prompt)
     try:
-        proc = subprocess.run(["bash", cmd, str(checkout), str(pf)],
-                              capture_output=True, text=True, timeout=task["work_limit"])
-        code = proc.returncode
-        out = (proc.stdout or "")[-6000:]
-        err = (proc.stderr or "")[-6000:]
+        code, out, err = _stream_run(["bash", cmd, str(checkout), str(pf)], task["work_limit"],
+                                     _live_path(cmd, task["id"], kind))
+        out, err = out[-6000:], err[-6000:]
     except subprocess.TimeoutExpired:
         code, out, err = 124, "", "timeout"
     finally:
@@ -269,26 +406,51 @@ def latest_candidate(conn, task_id):
     return pb, r["tree_id"]
 
 
-def _handle_verdict(conn, task, verdict, patch_bytes, tree_id):
+def _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=None):
+    """Pick a reviewer (preferring a different provider than the worker), run
+    it, record usage, and apply the verdict. Returns False if no reviewer is
+    available right now (task parked as review_pending)."""
+    worker = next((w for w in pool if w["name"] == worker_name), None)
+    if worker and worker.get("drain"):
+        rev = pick(pool)  # a drain provider reviews its own work (cheapest way to drain it)
+    else:
+        rev = pick(pool, exclude=[worker_name] if worker_name else []) or pick(pool)
+    if not rev:
+        conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
+        print(f"{task['id']}: no reviewer available -> review_pending (patch kept)")
+        return False
+    conn.execute("UPDATE tasks SET status='reviewing' WHERE id=?", (task["id"],))
+    verdict = _review(conn, task, patch_bytes, tree_id, rev["review"])
+    record_use(rev["name"])
     v = verdict.get("verdict")
     if v == "limit":
-        # worker patch is already stored; retry ONLY the review after backoff
+        _set_limited(rev["name"])
         conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
-        _set_limit_flag()
-        print(f"{task['id']}: review hit usage limit -> review_pending (worker patch kept)")
+        print(f"{task['id']}: {rev['name']} usage limit (review) -> review_pending (patch kept)")
+    elif v == "retry":
+        n = conn.execute("SELECT COUNT(*) c FROM attempts WHERE task_id=? AND kind='review'",
+                         (task["id"],)).fetchone()["c"]
+        if n >= 3:
+            conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (task["id"],))
+            print(f"{task['id']}: review unusable {n}x ({rev['name']}) -> escalated")
+        else:
+            conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
+            print(f"{task['id']}: review unusable ({rev['name']}) -> re-review (patch kept)")
     elif v == "pass":
         conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (task["id"],))
-        print(f"{task['id']}: PASS -> ready. export with: fleet.py export --id {task['id']}")
+        print(f"{task['id']}: PASS (reviewed by {rev['name']}) -> ready")
     elif task["revisions"] >= 1:
         conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (task["id"],))
         print(f"{task['id']}: rejected twice -> escalated. reason: {verdict.get('reason')}")
     else:
-        conn.execute("UPDATE tasks SET status='queued', revisions=revisions+1 WHERE id=?",
-                     (task["id"],))
+        conn.execute("UPDATE tasks SET status='queued', revisions=revisions+1, last_feedback=? WHERE id=?",
+                     (verdict.get("reason", ""), task["id"]))
         print(f"{task['id']}: rejected (1st) -> revision. reason: {verdict.get('reason')}")
+    return True
 
 
 def process_claimed(task, conn):
+    pool = worker_pool()
     # review-only path: worker already produced a candidate, just re-review it
     if task["status"] == "review_pending":
         cand = latest_candidate(conn, task["id"])
@@ -297,13 +459,15 @@ def process_claimed(task, conn):
             print(f"{task['id']}: no stored candidate -> requeued for worker")
             return
         patch_bytes, tree_id = cand
-        print(f"claimed {task['id']} (re-review only)")
-        conn.execute("UPDATE tasks SET status='reviewing' WHERE id=?", (task["id"],))
-        verdict = _review(conn, task, patch_bytes, tree_id)
-        _handle_verdict(conn, task, verdict, patch_bytes, tree_id)
+        print(f"claimed {task['id']} (re-review)")
+        _do_review(conn, task, patch_bytes, tree_id, pool)
         return
 
-    print(f"claimed {task['id']}")
+    w = pick(pool)
+    if not w:
+        conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
+        return
+    print(f"claimed {task['id']} -> worker={w['name']}")
     repo, base_sha = task["repo"], task["base_sha"]
     wt = add_worktree(repo, base_sha)
     try:
@@ -311,11 +475,19 @@ def process_claimed(task, conn):
                   f"Only edit files under: {task['paths'] or '(repo)'}\n"
                   f"Acceptance: {task['acceptance'] or '(none given)'}\n"
                   "Edit files in this working directory only. Do not commit or push.")
-        att_id, code, wout = _run_attempt(conn, task, "worker", WORKER_CMD, wt, prompt)
+        fb = task["last_feedback"] if "last_feedback" in task.keys() else None
+        if task["revisions"] and fb:
+            cand = latest_candidate(conn, task["id"])
+            prior = cand[0].decode("utf-8", "replace")[:3000] if cand else ""
+            prompt += (f"\n\nThis is a REVISION. A previous attempt was rejected.\n"
+                       f"Reviewer feedback: {fb}\n"
+                       f"Fix specifically that problem; keep the rest. Previous attempt's diff:\n{prior}")
+        att_id, code, wout = _run_attempt(conn, task, "worker", w["worker"], wt, prompt)
+        record_use(w["name"])
         if code != 0 and _is_limit(wout):  # only a FAILED run can be a usage limit
+            _set_limited(w["name"])
             conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
-            _set_limit_flag()
-            print(f"{task['id']}: usage limit hit (worker) -> requeued, backing off")
+            print(f"{task['id']}: {w['name']} usage limit (worker) -> requeued")
             return
         patch_bytes, tree_id = capture_patch(wt, base_sha)
         if not patch_bytes.strip():
@@ -336,17 +508,17 @@ def process_claimed(task, conn):
                      (tree_id, digest, att_id))
     finally:
         drop_worktree(repo, wt)
-    # review as a separate step so a review-time limit never redoes the worker
-    conn.execute("UPDATE tasks SET status='reviewing' WHERE id=?", (task["id"],))
-    verdict = _review(conn, task, patch_bytes, tree_id)
-    _handle_verdict(conn, task, verdict, patch_bytes, tree_id)
+    # review as a separate step, by a different provider when possible
+    _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=w["name"])
 
 
 def _worker_loop(once):
-    """One consumer: claim and process tasks until the queue is empty."""
+    """One consumer: claim and process tasks until the queue is empty or every
+    provider is benched on a usage limit."""
     conn = db()
+    pool = worker_pool()
     while True:
-        if _limit_active():  # window exhausted; stop claiming, let the supervisor wait
+        if all_limited(pool):  # every provider exhausted; let the supervisor wait
             return
         task = _claim(conn)
         if not task:
@@ -400,8 +572,8 @@ def cmd_burn(a):
     pool = max(1, a.pool or 1)
     cooldown = a.cooldown or LIMIT_COOLDOWN
     while True:
-        if LIMIT_FLAG.exists():
-            LIMIT_FLAG.unlink()  # let this pass try the (possibly reset) window
+        # per-worker benches expire by age (LIMIT_COOLDOWN), so each pass simply
+        # retries whichever providers are available again.
         drain_pool(pool)
         q = _queued_count()
         if q == 0 and not a.forever:
@@ -412,7 +584,7 @@ def cmd_burn(a):
         time.sleep(cooldown)
 
 
-def _review(conn, task, patch_bytes, tree_id):
+def _review(conn, task, patch_bytes, tree_id, review_cmd):
     attempt_id = f"review_{uuid.uuid4().hex[:12]}"
     conn.execute("INSERT INTO attempts (id,task_id,kind,status,started,tree_id) VALUES (?,?,?,?,?,?)",
                  (attempt_id, task["id"], "review", "launching", time.time(), tree_id))
@@ -432,18 +604,19 @@ def _review(conn, task, patch_bytes, tree_id):
         if ap.returncode != 0:
             verdict = {"verdict": "reject", "reason": "candidate patch did not apply for review"}
         else:
-            proc = subprocess.run(["bash", REVIEW_CMD, str(wt), str(spec)],
-                                  capture_output=True, text=True, timeout=task["work_limit"])
-            if proc.returncode != 0 and _is_limit((proc.stdout or "") + (proc.stderr or "")):
+            rcode, rout, rerr = _stream_run(["bash", review_cmd, str(wt), str(spec)],
+                                            task["work_limit"],
+                                            _live_path(review_cmd, task["id"], "review"))
+            if rcode != 0 and _is_limit(rout + rerr):
                 verdict = {"verdict": "limit"}
             else:
-                raw = (proc.stdout or "").strip()
+                raw = rout.strip()
                 try:
                     verdict = json.loads(raw[raw.rfind("{"):raw.rfind("}") + 1])
                 except Exception:
-                    verdict = {"verdict": "reject", "reason": f"unparseable review output: {raw[-300:]}"}
+                    verdict = {"verdict": "retry", "reason": f"unparseable review output: {raw[-200:]}"}
     except subprocess.TimeoutExpired:
-        verdict = {"verdict": "reject", "reason": "review timeout"}
+        verdict = {"verdict": "retry", "reason": "review timeout"}
     finally:
         drop_worktree(task["repo"], wt)
     write_receipt(attempt_id, "exit.json", {"attempt": attempt_id, "verdict": verdict, "t": time.time()})
@@ -524,6 +697,49 @@ def cmd_export(a):
     print(f"next: read {out / 'APPLY.md'} and apply it yourself")
 
 
+_COLORS = {"codex": "36", "vibe": "33", "antigravity": "35"}
+
+
+def cmd_watch(a):
+    """Follow what the workers are doing right now. Tails every live log under
+    ~/.fleet/live (or one provider with --only), printing new lines as they land."""
+    root = LIVE_DIR / a.only if a.only else LIVE_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    offsets, last = {}, None
+    start = time.time()
+    print(f"watching {root} (Ctrl-C to stop)", flush=True)
+    while True:
+        for f in sorted(root.rglob("*.log"), key=lambda x: x.stat().st_mtime):
+            try:
+                size = f.stat().st_size
+                mtime = f.stat().st_mtime
+            except OSError:
+                continue
+            if f not in offsets:
+                # on first sight, replay the tail of logs touched recently, skip old ones
+                if mtime < start - a.since:
+                    offsets[f] = size
+                    continue
+                offsets[f] = max(0, size - a.backlog)
+            if size <= offsets[f]:
+                continue
+            with open(f, "r", errors="replace") as fh:
+                fh.seek(offsets[f])
+                chunk = fh.read()
+                offsets[f] = fh.tell()
+            provider = f.parent.name
+            _, task_id, kind = (f.stem.split(".") + ["", ""])[:3]
+            tag = f"[{provider} {kind} {task_id}]"
+            if sys.stdout.isatty() and provider in _COLORS:
+                tag = f"\033[{_COLORS[provider]}m{tag}\033[0m"
+            if last != f:
+                print(f"\n{tag}" if a.only else "", flush=True)
+                last = f
+            for line in chunk.splitlines():
+                print(f"  {line}" if a.only else f"{tag} {line}", flush=True)
+        time.sleep(1)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="fleet.py")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -546,7 +762,14 @@ def main():
     e = sub.add_parser("export"); e.add_argument("--id", required=True); e.add_argument("--out")
     e.set_defaults(fn=cmd_export)
     rc = sub.add_parser("reconcile"); rc.set_defaults(fn=cmd_reconcile)
+    w = sub.add_parser("watch"); w.add_argument("--only", help="codex | vibe | antigravity")
+    w.add_argument("--since", type=int, default=600, help="replay logs touched in the last N seconds")
+    w.add_argument("--backlog", type=int, default=4000, help="bytes of each recent log to replay")
+    w.set_defaults(fn=cmd_watch)
     a = ap.parse_args()
+    if a.cmd in ("run", "burn"):
+        signal.signal(signal.SIGTERM, _kill_children_and_exit)
+        signal.signal(signal.SIGINT, _kill_children_and_exit)
     a.fn(a)
 
 

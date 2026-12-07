@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Worker adapter: Mistral Vibe (headless). $1=workdir (git repo), $2=prompt file.
+# Edits files in the workdir only. Never commits or pushes; the orchestrator
+# captures the patch. --auto-approve runs tools without prompting, --trust
+# allows edits in this dir, --time-limit bounds the run.
+set -u
+WORKDIR="$1"; PROMPTFILE="$2"
+LIMIT="${ORCH_VIBE_TIMELIMIT:-1400}"
+EXTRA=()
+[ -n "${ORCH_VIBE_MAXPRICE:-}" ] && EXTRA+=(--max-price "$ORCH_VIBE_MAXPRICE")
+[ -n "${ORCH_VIBE_MODEL:-}" ] && EXTRA+=(--model "$ORCH_VIBE_MODEL")
+vibe --workdir "$WORKDIR" --trust --auto-approve --thinking high \
+     --time-limit "$LIMIT" --output text --prompt-file "$PROMPTFILE" "${EXTRA[@]}"
+exit $?

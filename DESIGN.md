@@ -105,6 +105,56 @@ Add a worker = one adapter + one registry entry + a working CLI on an
 eligible runner. Zero changes to the Controller lifecycle or the review
 path. Same for runners: join by passing preflight.
 
+## Per-project memory
+Decided: a short human-editable brief plus lessons, as plain files in this
+repo. Not agent-playbooks, not a DB.
+- Layout: `memory/<project>/brief.md` and `memory/<project>/lessons.md`.
+  `<project>` is the basename of the target repo's top-level directory. A
+  project name must be a single path component (no `/`, no `..`, not empty);
+  anything else is a `ValueError`, so a name can never escape `memory/`.
+- `brief.md` is written by Sankalp: goals, conventions, things never to do.
+  If missing, it is created from a fixed template with empty sections
+  (`## Goals`, `## Conventions`, `## Never`). An existing brief is never
+  overwritten by code.
+- `lessons.md` is append-only, one line per lesson:
+  `- <UTC ISO-8601 timestamp> <text>`. Newlines in the text are collapsed to
+  spaces so one lesson is always one line. The Controller appends a lesson
+  when a task is rejected or escalated (the reviewer's reason, prefixed by
+  the task id).
+- API (`memory.py`): `get_brief(project) -> str`,
+  `append_lesson(project, text) -> None`, `read_all(project) -> str` (brief
+  followed by lessons), `context_for(project, max_bytes=4000) -> str` (the
+  brief plus the most recent lessons that fit, newest kept, for injection
+  into worker prompts). Root defaults to `memory/` next to `fleet.py`,
+  overridable with `FLEET_MEMORY_DIR`.
+- Workers get `context_for(project)` prepended to their task. Reviewers do
+  not; they judge the patch against the task alone.
+
+## Guardrails / exclusions
+Things the fleet must never touch, enforced in code, not by prompt.
+- `config/exclusions.json`:
+  `{"paths": [<path prefixes>], "processes": [<name patterns>],
+  "placeholders": [<labelled entries not yet filled in>]}`.
+  Paths may start with `~`, which expands to the current user's home.
+- Seed paths (vivobook): `/mnt/backup`, `/etc`, `/boot`, `~/.ssh`,
+  `~/.config/gh`, `~/Job`. Mac entries stay as clearly labelled
+  placeholders (alternate-account Claude work, the UTM VM running the
+  facebook/bpfilter + HAMi pipeline) until their real paths are filled in.
+- Matching is by path component on the fully resolved path
+  (`os.path.realpath`: `~` expanded, `..` and symlinks followed). `/etc`
+  excludes `/etc` and `/etc/x`, but not `/etcetera`. A symlink inside a repo
+  pointing into an excluded tree is excluded.
+- Fail closed: if `exclusions.json` is missing, unreadable or invalid JSON,
+  every path is treated as excluded and `assert_allowed` raises.
+- API (`guardrails.py`): `load_exclusions(path=None) -> dict`,
+  `is_excluded_path(path) -> bool`, `assert_allowed(path) -> None` (raises
+  `PermissionError` naming the matching rule), `is_excluded_process(name)
+  -> bool` (`fnmatch` patterns). Config path overridable with
+  `FLEET_EXCLUSIONS`.
+- The Controller checks: the target repo at submit, the worktree before
+  launching a worker, and every file path in a produced patch (resolved
+  against the worktree) before it can become `ready`.
+
 ## Phase 1 (minimal, proves the loop end to end on one machine)
 Adapted to the real assets: use vivobook + Codex first, because Codex is
 authed there and expiring, so it is the asset to drain.
@@ -166,7 +216,5 @@ Critic, durable model transcripts, the live graph.
 
 ## Open questions
 - Critic: keep as an optional quota-sink, or drop entirely.
-- Per-project memory home: agent-playbooks vs Controller job records + a
-  short human-editable project brief (Codex argues for the latter).
 - Efficiency harness: which tool, is it worth the coupling.
 - Cloud overseer (parked): observe + queue only, or a full cloud runner.
