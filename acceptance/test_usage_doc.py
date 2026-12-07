@@ -52,12 +52,12 @@ class UsageDocTest(unittest.TestCase):
     def test_phase2_pieces_mentioned(self):
         for name in ("budget.py", "config_validate.py", "preflight.py", "guardrails.py", "memory.py",
                      "events.py", "config/workers.json", "config/exclusions.json", "drain", "est_calls",
-                     "window_hours", "burn.log"):
+                     "window_hours", "burn.log", "fallback", "budget.py calibrate", "lessons.md", "brief.md"):
             with self.subTest(name=name):
                 self.assertIn(name, self.doc)
 
     def test_env_vars_documented(self):
-        for var in ("FLEET_HOME", "ORCH_WORKER_CMD", "ORCH_REVIEW_CMD", "FLEET_COOLDOWN",
+        for var in ("FLEET_HOME", "FLEET_CONFIG", "ORCH_WORKER_CMD", "ORCH_REVIEW_CMD", "FLEET_COOLDOWN",
                     "FLEET_EXCLUSIONS", "FLEET_MEMORY_DIR"):
             with self.subTest(var=var):
                 self.assertIn(var, self.doc)

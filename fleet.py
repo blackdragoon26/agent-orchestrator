@@ -20,6 +20,7 @@ Commands:
 
 Env:
   FLEET_HOME         state dir (default ~/.fleet)
+  FLEET_CONFIG       workers.json to read instead of config/workers.json beside fleet.py
   ORCH_WORKER_CMD    worker adapter (default: <pkg>/workers/codex.sh)
   ORCH_REVIEW_CMD    review adapter (default: <pkg>/workers/codex_review.sh)
 """
@@ -251,12 +252,23 @@ _SINGLE_WORKER = os.environ.get("ORCH_WORKER_CMD")
 _SINGLE_REVIEW = os.environ.get("ORCH_REVIEW_CMD")
 
 
+def _workers_config_path():
+    """FLEET_CONFIG points worker_pool at another workers.json; unset, the
+    default is config/workers.json beside fleet.py."""
+    env = os.environ.get("FLEET_CONFIG")
+    return Path(env) if env else PKG / "config" / "workers.json"
+
+
 def worker_pool():
-    """Enabled workers as {name, weight, worker, review} adapter paths."""
+    """Enabled workers as {name, weight, drain, fallback, worker, review} dicts.
+    Adapter paths resolve relative to fleet.py's folder unless absolute."""
     if _SINGLE_WORKER:
-        return [{"name": "single", "weight": 1.0,
+        # A single-adapter override keeps the old env-based tests working. With
+        # exactly one provider there is nobody else to review, so it is treated
+        # as a drain provider and may review its own work.
+        return [{"name": "single", "weight": 1.0, "drain": True,
                  "worker": _SINGLE_WORKER, "review": _SINGLE_REVIEW or _SINGLE_WORKER}]
-    cfg = json.loads((PKG / "config" / "workers.json").read_text())
+    cfg = json.loads(_workers_config_path().read_text())
     pool = []
     for w in cfg.get("workers", []):
         if not w.get("enabled", True):
@@ -264,6 +276,7 @@ def worker_pool():
         pool.append({
             "name": w["name"], "weight": float(w.get("weight", 1.0)) or 1.0,
             "drain": bool(w.get("drain", False)),
+            "fallback": bool(w.get("fallback", False)),
             "worker": str(PKG / w["worker"]),
             "review": str(PKG / w.get("review", w["worker"])),
         })
@@ -313,16 +326,65 @@ def record_use(name):
 
 def pick(pool, exclude=()):
     """Fair use: the available (not benched, not excluded) worker with the
-    lowest calls-per-weight, so every provider's quota drains evenly."""
+    lowest calls-per-weight, chosen by tier -- drain providers first (the
+    expiring seat is spent first), then providers that are neither drain nor
+    fallback, then fallback providers, but only when every drain provider in
+    the pool is benched (a disabled one is not in the pool; an available but
+    excluded drain provider still blocks the fallback tier)."""
     usage = load_usage()
-    cands = [w for w in pool if w["name"] not in exclude and not _limited(w["name"])]
-    if not cands:
+    avail = [w for w in pool if w["name"] not in exclude and not _limited(w["name"])]
+    if not avail:
         return None
-    # drain-flagged providers (the expiring seat) are spent first; others only
-    # run when every drain provider is benched.
-    drains = [w for w in cands if w.get("drain")]
-    pref = drains or cands
-    return min(pref, key=lambda w: usage.get(w["name"], {"calls": 0})["calls"] / w["weight"])
+    drains = [w for w in avail if w.get("drain")]
+    if drains:
+        tier = drains
+    else:
+        plain = [w for w in avail if not w.get("fallback")]
+        if plain:
+            tier = plain
+        elif all(_limited(w["name"]) for w in pool if w.get("drain")):
+            tier = [w for w in avail if w.get("fallback")]
+            if not tier:
+                return None
+        else:
+            return None
+    return min(tier, key=lambda w: usage.get(w["name"], {"calls": 0})["calls"] / w["weight"])
+
+
+# ---------- fallback mode (persisted in FLEET_HOME; one log line per switch) ----------
+FALLBACK_MODE_PATH = HOME / "fallback_mode"
+_MODE_LOCK = threading.Lock()
+
+
+def _fallback_mode():
+    try:
+        return FALLBACK_MODE_PATH.read_text().strip() == "1"
+    except OSError:
+        return False
+
+
+def _set_fallback_mode(on):
+    HOME.mkdir(parents=True, exist_ok=True)
+    if on:
+        FALLBACK_MODE_PATH.write_text("1\n")
+    else:
+        FALLBACK_MODE_PATH.unlink(missing_ok=True)
+
+
+def _note_worker_pick(pool, w):
+    """Track fallback mode across picks, restarts and separate run invocations.
+    A worker pick that lands on a fallback provider enters fallback mode; a
+    worker pick that lands on a drain provider leaves it. Each switch is
+    printed exactly once, guarded by a lock for pool mode."""
+    with _MODE_LOCK:
+        mode = _fallback_mode()
+        if w.get("fallback") and not mode:
+            _set_fallback_mode(True)
+            drains = ",".join(p["name"] for p in pool if p.get("drain"))
+            print(f"{drains} benched, falling back to {w['name']}")
+        elif w.get("drain") and mode:
+            _set_fallback_mode(False)
+            print(f"{w['name']} back, resuming")
 
 
 # ---------- git helpers ----------
@@ -495,13 +557,27 @@ def cmd_submit_batch(a):
     print(f"{n} tasks queued")
 
 
+_CLAIM_SKIP = threading.local()   # per-pass task ids parked as review_pending (no reviewer)
+
+
 def _claim(conn):
-    """Atomically move one queued task to running. Returns the row or None."""
+    """Atomically move one queued task to running. Returns the row or None.
+    Tasks in this pass's _CLAIM_SKIP set (parked as review_pending for lack of
+    a reviewer) are not claimed again within the same pass."""
+    skip = getattr(_CLAIM_SKIP, "ids", ())
     conn.execute("BEGIN IMMEDIATE;")
     try:
-        row = conn.execute(
-            "SELECT * FROM tasks WHERE status IN ('queued','review_pending') ORDER BY created LIMIT 1"
-        ).fetchone()
+        if skip:
+            marks = ",".join("?" * len(skip))
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE status IN ('queued','review_pending') "
+                f"AND id NOT IN ({marks}) ORDER BY created LIMIT 1",
+                tuple(skip),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE status IN ('queued','review_pending') ORDER BY created LIMIT 1"
+            ).fetchone()
         if _SHUTDOWN.is_set() or not row:
             conn.execute("COMMIT;")
             return None
@@ -559,16 +635,32 @@ def latest_candidate(conn, task_id):
     return pb, r["tree_id"]
 
 
+def _candidate_provider(conn, task_id):
+    """The 'provider' recorded in start.json of the attempt that produced the
+    task's latest stored candidate, or None when it cannot be determined."""
+    r = conn.execute("SELECT attempt_id FROM patches WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+                     (task_id,)).fetchone()
+    if not r:
+        return None
+    try:
+        start = json.loads((ATTEMPTS_DIR / r["attempt_id"] / "start.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return start.get("provider")
+
+
 def _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=None):
-    """Pick a reviewer (preferring a different provider than the worker), run
-    it, record usage, and apply the verdict. Returns False if no reviewer is
-    available right now (task parked as review_pending)."""
+    """Pick a reviewer (a drain worker's output may be reviewed by pick(pool),
+    self-review allowed; any other worker's output only by
+    pick(pool, exclude=[worker]), never by the same provider), run it, record
+    usage, and apply the verdict. Returns False if no reviewer is available
+    right now (task parked as review_pending, candidate kept)."""
     _check_shutdown()
     worker = next((w for w in pool if w["name"] == worker_name), None)
     if worker and worker.get("drain"):
         rev = pick(pool)  # a drain provider reviews its own work (cheapest way to drain it)
     else:
-        rev = pick(pool, exclude=[worker_name] if worker_name else []) or pick(pool)
+        rev = pick(pool, exclude=[worker_name] if worker_name else [])
     if not rev:
         conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
         print(f"{task['id']}: no reviewer available -> review_pending (patch kept)")
@@ -626,13 +718,16 @@ def process_claimed(task, conn):
             return
         patch_bytes, tree_id = cand
         print(f"claimed {task['id']} (re-review)")
-        _do_review(conn, task, patch_bytes, tree_id, pool)
-        return
+        # the worker is the provider of the attempt that produced the candidate;
+        # if that is missing, any reviewer is allowed
+        return _do_review(conn, task, patch_bytes, tree_id, pool,
+                          worker_name=_candidate_provider(conn, task["id"]))
 
     w = pick(pool)
     if not w:
         conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
         return
+    _note_worker_pick(pool, w)
     print(f"claimed {task['id']} -> worker={w['name']}")
     repo, base_sha = task["repo"], task["base_sha"]
     wt = add_worktree(repo, base_sha)
@@ -689,28 +784,38 @@ def process_claimed(task, conn):
     finally:
         drop_worktree(repo, wt)
     # review as a separate step, by a different provider when possible
-    _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=w["name"])
+    return _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=w["name"])
 
 
 def _worker_loop(once):
     """One consumer: claim and process tasks until the queue is empty or every
-    provider is benched on a usage limit."""
+    provider is benched on a usage limit. A task parked as review_pending for
+    lack of a reviewer is not reclaimed within the same pass, so the pass ends
+    when nothing else is claimable."""
     conn = db()
     pool = worker_pool()
-    while not _SHUTDOWN.is_set():
-        if all_limited(pool):  # every provider exhausted; let the supervisor wait
-            return
-        task = _claim(conn)
-        if not task:
-            return
-        try:
-            process_claimed(task, conn)
-        except Exception as e:
-            conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (task["id"],))
-            print(f"{task['id']}: error {e} -> escalated")
-            _lesson(task["repo"], task["id"], f"error {e}")
-        if once:
-            return
+    _CLAIM_SKIP.ids = set()
+    try:
+        while not _SHUTDOWN.is_set():
+            if all_limited(pool):  # every provider exhausted; let the supervisor wait
+                return
+            task = _claim(conn)
+            if not task:
+                return
+            try:
+                no_reviewer = process_claimed(task, conn)
+            except Exception as e:
+                conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (task["id"],))
+                print(f"{task['id']}: error {e} -> escalated")
+                _lesson(task["repo"], task["id"], f"error {e}")
+                no_reviewer = False
+            if no_reviewer is False:
+                # parked as review_pending for lack of a reviewer: not claimable again this pass
+                _CLAIM_SKIP.ids.add(task["id"])
+            if once:
+                return
+    finally:
+        _CLAIM_SKIP.ids = ()
 
 
 def _queued_count():

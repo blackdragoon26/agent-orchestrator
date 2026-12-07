@@ -1,20 +1,47 @@
 {
   "workers": [
     {
-      "name": "codex", "enabled": true, "weight": 1.0, "drain": true,
-      "worker": "workers/codex.sh", "review": "workers/codex_review.sh",
-      "reset": { "type": "rolling", "window_hours": 5, "est_calls": 40, "note": "ChatGPT Plus 5h rolling + weekly. Expiring soon, drain hard." }
+      "name": "codex",
+      "enabled": true,
+      "weight": 1.0,
+      "drain": true,
+      "worker": "workers/codex.sh",
+      "review": "workers/codex_review.sh",
+      "reset": {
+        "type": "rolling",
+        "window_hours": 5,
+        "est_calls": 40,
+        "note": "ChatGPT Plus 5h rolling + weekly. Expiring soon, drain hard."
+      }
     },
     {
-      "name": "vibe", "enabled": false, "weight": 1.0,
-      "worker": "workers/vibe.sh", "review": "workers/vibe_review.sh",
-      "reset": { "type": "credits", "note": "Mistral API credits via the Vibe CLI (pay per token)." }
+      "name": "vibe",
+      "enabled": true,
+      "fallback": true,
+      "weight": 1.0,
+      "worker": "workers/vibe.sh",
+      "review": "workers/vibe_review.sh",
+      "reset": {
+        "type": "credits",
+        "note": "Mistral API credits via the Vibe CLI (pay per token)."
+      }
     },
     {
-      "name": "antigravity", "enabled": false, "bin": "agy", "weight": 1.0,
-      "worker": "workers/antigravity.sh", "review": "workers/antigravity_review.sh",
-      "reset": { "type": "plan", "note": "Google Antigravity (agy, Gemini), headless -p. Signed in." }
+      "name": "antigravity",
+      "enabled": true,
+      "fallback": true,
+      "bin": "agy",
+      "weight": 1.0,
+      "worker": "workers/antigravity.sh",
+      "review": "workers/antigravity_review.sh",
+      "reset": {
+        "type": "plan",
+        "note": "Google Antigravity (agy, Gemini), headless -p. Signed in."
+      }
     }
   ],
-  "claude": { "cmd": "claude", "note": "The boss/judge; not a worker." }
+  "claude": {
+    "cmd": "claude",
+    "note": "The boss/judge; not a worker."
+  }
 }

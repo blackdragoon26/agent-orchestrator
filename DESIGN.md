@@ -95,6 +95,39 @@ launch.
 - Ping Sankalp instead of auto-spending when Claude's own reset is at stake
   or a large amount is about to be wasted.
 
+## Fallback providers
+- A worker entry in `config/workers.json` may set `"fallback": true` (never
+  together with `"drain": true`; `config_validate.py` rejects that combo).
+  Fallback providers are the last resort: they run only when every drain
+  provider in the pool is benched on a usage limit. A disabled provider is
+  not in the pool at all, so it never blocks (or unblocks) the fallback tier.
+- `pick(pool, exclude=())` tiers the available (not benched, not excluded)
+  providers: drain first, then providers that are neither drain nor fallback,
+  then fallback providers — but only when no drain provider in the pool is
+  available. An available drain provider that is merely excluded from a pick
+  still blocks the fallback tier (so a review never falls back to the worker
+  it must not use). Within a tier the lowest calls-per-weight wins, as before.
+- Review is cross-model except for drain workers: a drain worker's output may
+  be reviewed by `pick(pool)` (self-review allowed); any other worker's output
+  is reviewed only by `pick(pool, exclude=[worker])`, never by the same
+  provider. If no other provider is available, the task is parked as
+  `review_pending` with its candidate kept. On the re-review path the worker
+  is the `provider` recorded in the `start.json` of the attempt that produced
+  the latest candidate; if that is missing, any reviewer is allowed. A pass
+  never reclaims a task it parked that way, so `fleet.py run` returns instead
+  of spinning on `review_pending`.
+- Fallback mode is persisted in `FLEET_HOME/fallback_mode`, so it survives
+  restarts and separate `run --once` invocations. A worker pick that lands on
+  a fallback provider prints `<drain names> benched, falling back to <name>`
+  once and enters fallback mode; a worker pick that lands on a drain provider
+  while in fallback mode prints `<name> back, resuming` once and leaves it.
+  The transition is guarded by a lock (pool mode) and each line is printed once
+  per switch, never on every pick.
+- `FLEET_CONFIG` points `worker_pool()` at another workers.json (the tests use
+  it to point at a fake registry; unset, it reads `config/workers.json` beside
+  `fleet.py`). Adapter paths still resolve relative to `fleet.py`'s folder
+  unless absolute, and `ORCH_WORKER_CMD` still overrides everything.
+
 ## Machines (4, plus a future phone)
 - **Control plane: oracle-main (arm64, always-on).** Controller, durable
   state (SQLite), artifact storage, status UI via control.sankalpjha.dev
