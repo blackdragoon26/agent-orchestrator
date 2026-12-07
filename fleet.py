@@ -43,6 +43,31 @@ ATTEMPTS_DIR = HOME / "attempts"
 WORKER_CMD = os.environ.get("ORCH_WORKER_CMD", str(PKG / "workers" / "codex.sh"))
 REVIEW_CMD = os.environ.get("ORCH_REVIEW_CMD", str(PKG / "workers" / "codex_review.sh"))
 DEFAULT_WORK_LIMIT = 1800
+import re
+LIMIT_FLAG = HOME / "limit.flag"
+LIMIT_COOLDOWN = int(os.environ.get("FLEET_COOLDOWN", "1200"))
+_LIMIT_RE = re.compile(
+    r"usage limit reached|hit your (?:usage|weekly|5-?hour|rate) limit|"
+    r"rate limit exceeded|rate.?limited|429 too many requests|too many requests|"
+    r"quota exceeded|you'?ve reached your (?:usage|rate|plan) limit|"
+    r"limit will reset|please try again in \d",
+    re.I)
+
+
+def _is_limit(text):
+    return bool(text and _LIMIT_RE.search(text))
+
+
+def _set_limit_flag():
+    HOME.mkdir(parents=True, exist_ok=True)
+    LIMIT_FLAG.write_text(str(time.time()))
+
+
+def _limit_active():
+    try:
+        return (time.time() - LIMIT_FLAG.stat().st_mtime) < LIMIT_COOLDOWN
+    except FileNotFoundError:
+        return False
 
 
 # ---------- git helpers ----------
@@ -186,7 +211,9 @@ def _claim(conn):
     """Atomically move one queued task to running. Returns the row or None."""
     conn.execute("BEGIN IMMEDIATE;")
     try:
-        row = conn.execute("SELECT * FROM tasks WHERE status='queued' ORDER BY created LIMIT 1").fetchone()
+        row = conn.execute(
+            "SELECT * FROM tasks WHERE status IN ('queued','review_pending') ORDER BY created LIMIT 1"
+        ).fetchone()
         if not row:
             conn.execute("COMMIT;")
             return None
@@ -224,20 +251,72 @@ def _run_attempt(conn, task, kind, cmd, checkout, prompt):
                    "stdout_tail": out, "stderr_tail": err})
     conn.execute("UPDATE attempts SET status='done', ended=? WHERE id=?",
                  (time.time(), attempt_id))
-    return attempt_id, code
+    return attempt_id, code, (out or "") + "\n" + (err or "")
+
+
+def latest_candidate(conn, task_id):
+    """The most recent stored, intact candidate patch for a task, or None."""
+    r = conn.execute("SELECT * FROM patches WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
+                     (task_id,)).fetchone()
+    if not r:
+        return None
+    try:
+        pb = Path(r["path"]).read_bytes()
+    except FileNotFoundError:
+        return None
+    if hashlib.sha256(pb).hexdigest() != r["digest"]:
+        return None
+    return pb, r["tree_id"]
+
+
+def _handle_verdict(conn, task, verdict, patch_bytes, tree_id):
+    v = verdict.get("verdict")
+    if v == "limit":
+        # worker patch is already stored; retry ONLY the review after backoff
+        conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
+        _set_limit_flag()
+        print(f"{task['id']}: review hit usage limit -> review_pending (worker patch kept)")
+    elif v == "pass":
+        conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (task["id"],))
+        print(f"{task['id']}: PASS -> ready. export with: fleet.py export --id {task['id']}")
+    elif task["revisions"] >= 1:
+        conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (task["id"],))
+        print(f"{task['id']}: rejected twice -> escalated. reason: {verdict.get('reason')}")
+    else:
+        conn.execute("UPDATE tasks SET status='queued', revisions=revisions+1 WHERE id=?",
+                     (task["id"],))
+        print(f"{task['id']}: rejected (1st) -> revision. reason: {verdict.get('reason')}")
 
 
 def process_claimed(task, conn):
+    # review-only path: worker already produced a candidate, just re-review it
+    if task["status"] == "review_pending":
+        cand = latest_candidate(conn, task["id"])
+        if not cand:
+            conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
+            print(f"{task['id']}: no stored candidate -> requeued for worker")
+            return
+        patch_bytes, tree_id = cand
+        print(f"claimed {task['id']} (re-review only)")
+        conn.execute("UPDATE tasks SET status='reviewing' WHERE id=?", (task["id"],))
+        verdict = _review(conn, task, patch_bytes, tree_id)
+        _handle_verdict(conn, task, verdict, patch_bytes, tree_id)
+        return
+
     print(f"claimed {task['id']}")
     repo, base_sha = task["repo"], task["base_sha"]
     wt = add_worktree(repo, base_sha)
     try:
-        # 1) worker edits the disposable checkout
         prompt = (f"Task: {task['task']}\n"
                   f"Only edit files under: {task['paths'] or '(repo)'}\n"
                   f"Acceptance: {task['acceptance'] or '(none given)'}\n"
                   "Edit files in this working directory only. Do not commit or push.")
-        att_id, code = _run_attempt(conn, task, "worker", WORKER_CMD, wt, prompt)
+        att_id, code, wout = _run_attempt(conn, task, "worker", WORKER_CMD, wt, prompt)
+        if code != 0 and _is_limit(wout):  # only a FAILED run can be a usage limit
+            conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
+            _set_limit_flag()
+            print(f"{task['id']}: usage limit hit (worker) -> requeued, backing off")
+            return
         patch_bytes, tree_id = capture_patch(wt, base_sha)
         if not patch_bytes.strip():
             conn.execute("UPDATE tasks SET status='rejected' WHERE id=?", (task["id"],))
@@ -255,30 +334,20 @@ def process_claimed(task, conn):
                      (att_id, task["id"], base_sha, tree_id, digest, str(patch_path)))
         conn.execute("UPDATE attempts SET tree_id=?, digest=? WHERE id=?",
                      (tree_id, digest, att_id))
-        # 2) fresh-context review of the exact patch
-        conn.execute("UPDATE tasks SET status='reviewing' WHERE id=?", (task["id"],))
-        verdict = _review(conn, task, patch_bytes, tree_id)
-        if verdict.get("verdict") == "pass":
-            conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (task["id"],))
-            print(f"{task['id']}: PASS -> ready. export with: fleet.py export --id {task['id']}")
-        else:
-            rev = task["revisions"]
-            if rev >= 1:
-                conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (task["id"],))
-                print(f"{task['id']}: rejected twice -> escalated. reason: {verdict.get('reason')}")
-            else:
-                conn.execute("UPDATE tasks SET status='queued', revisions=revisions+1 WHERE id=?",
-                             (task["id"],))
-                print(f"{task['id']}: rejected (1st) -> requeued for one revision. "
-                      f"reason: {verdict.get('reason')}")
     finally:
         drop_worktree(repo, wt)
+    # review as a separate step so a review-time limit never redoes the worker
+    conn.execute("UPDATE tasks SET status='reviewing' WHERE id=?", (task["id"],))
+    verdict = _review(conn, task, patch_bytes, tree_id)
+    _handle_verdict(conn, task, verdict, patch_bytes, tree_id)
 
 
 def _worker_loop(once):
     """One consumer: claim and process tasks until the queue is empty."""
     conn = db()
     while True:
+        if _limit_active():  # window exhausted; stop claiming, let the supervisor wait
+            return
         task = _claim(conn)
         if not task:
             return
@@ -291,23 +360,56 @@ def _worker_loop(once):
             return
 
 
-def cmd_run(a):
+def _queued_count():
+    return db().execute(
+        "SELECT COUNT(*) c FROM tasks WHERE status IN ('queued','review_pending','running','reviewing')"
+    ).fetchone()["c"]
+
+
+def drain_pool(pool):
     reconcile(db())  # resolve any crash before starting new work
-    pool = max(1, a.pool or 1)
-    if a.once or pool == 1:
-        if not db().execute("SELECT 1 FROM tasks WHERE status='queued' LIMIT 1").fetchone():
-            print("no queued tasks")
-            return
-        _worker_loop(once=a.once)
+    pool = max(1, pool or 1)
+    if pool == 1:
+        _worker_loop(once=False)
         return
     import threading
-    print(f"draining queue with {pool} concurrent workers...")
     threads = [threading.Thread(target=_worker_loop, args=(False,), daemon=True) for _ in range(pool)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+
+
+def cmd_run(a):
+    reconcile(db())
+    if not _queued_count():
+        print("no queued tasks")
+        return
+    if a.once:
+        _worker_loop(once=True)
+        return
+    pool = max(1, a.pool or 1)
+    print(f"draining queue with {pool} concurrent workers...")
+    drain_pool(pool)
     print("pool drained")
+
+
+def cmd_burn(a):
+    """Keep draining the queue, backing off on usage limits and resuming
+    after the window resets, until nothing is left queued (or forever)."""
+    pool = max(1, a.pool or 1)
+    cooldown = a.cooldown or LIMIT_COOLDOWN
+    while True:
+        if LIMIT_FLAG.exists():
+            LIMIT_FLAG.unlink()  # let this pass try the (possibly reset) window
+        drain_pool(pool)
+        q = _queued_count()
+        if q == 0 and not a.forever:
+            print(f"{time.strftime('%H:%M:%S')} burn complete: nothing left queued")
+            return
+        print(f"{time.strftime('%H:%M:%S')} {q} task(s) still queued (limit/backoff); "
+              f"sleeping {cooldown}s then resuming (this is what carries it across the window reset)")
+        time.sleep(cooldown)
 
 
 def _review(conn, task, patch_bytes, tree_id):
@@ -319,17 +421,31 @@ def _review(conn, task, patch_bytes, tree_id):
     (d / "candidate.patch").write_bytes(patch_bytes)
     spec = d / "review_input.json"
     spec.write_text(json.dumps({"task": task["task"], "acceptance": task["acceptance"],
-                                "paths": task["paths"], "patch_file": str(d / "candidate.patch")}))
+                                "paths": task["paths"], "base": task["base_sha"]}))
+    # Review the INTEGRATED result: apply the candidate into a fresh worktree so
+    # the reviewer can read the whole repo (DESIGN.md, config, etc.) in context.
+    wt = add_worktree(task["repo"], task["base_sha"])
+    verdict = None
     try:
-        proc = subprocess.run(["bash", REVIEW_CMD, str(spec)],
-                              capture_output=True, text=True, timeout=task["work_limit"])
-        raw = proc.stdout.strip()
-        try:
-            verdict = json.loads(raw[raw.rfind("{"):raw.rfind("}") + 1])
-        except Exception:
-            verdict = {"verdict": "reject", "reason": f"unparseable review output: {raw[-300:]}"}
+        ap = subprocess.run(["git", "-C", str(wt), "apply", "--index", "--whitespace=nowarn", "-"],
+                            input=patch_bytes, capture_output=True)
+        if ap.returncode != 0:
+            verdict = {"verdict": "reject", "reason": "candidate patch did not apply for review"}
+        else:
+            proc = subprocess.run(["bash", REVIEW_CMD, str(wt), str(spec)],
+                                  capture_output=True, text=True, timeout=task["work_limit"])
+            if proc.returncode != 0 and _is_limit((proc.stdout or "") + (proc.stderr or "")):
+                verdict = {"verdict": "limit"}
+            else:
+                raw = (proc.stdout or "").strip()
+                try:
+                    verdict = json.loads(raw[raw.rfind("{"):raw.rfind("}") + 1])
+                except Exception:
+                    verdict = {"verdict": "reject", "reason": f"unparseable review output: {raw[-300:]}"}
     except subprocess.TimeoutExpired:
         verdict = {"verdict": "reject", "reason": "review timeout"}
+    finally:
+        drop_worktree(task["repo"], wt)
     write_receipt(attempt_id, "exit.json", {"attempt": attempt_id, "verdict": verdict, "t": time.time()})
     conn.execute("UPDATE attempts SET status='done', ended=?, verdict=? WHERE id=?",
                  (time.time(), json.dumps(verdict), attempt_id))
@@ -337,23 +453,34 @@ def _review(conn, task, patch_bytes, tree_id):
 
 
 def reconcile(conn=None):
+    """Runs at supervisor start / between burn passes, when no worker is live.
+    Single supervisor, so in-flight work left by a killed run is safe to retry:
+    a task with a stored candidate goes to review_pending (keep the patch), the
+    rest go back to queued."""
     conn = conn or db()
-    # any attempt with a start receipt but no exit receipt crashed mid-flight
-    rows = conn.execute("SELECT * FROM attempts WHERE status='launching'").fetchall()
-    for r in rows:
-        if has_receipt(r["id"], "exit.json"):
-            conn.execute("UPDATE attempts SET status='done' WHERE id=?", (r["id"],))
-            continue
-        # ambiguous: do NOT relaunch. Escalate the task, hold the slot.
-        conn.execute("UPDATE attempts SET status='ambiguous', ended=? WHERE id=?",
-                     (time.time(), r["id"]))
-        conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (r["task_id"],))
-        print(f"reconcile: attempt {r['id']} ambiguous -> task {r['task_id']} escalated")
+    for r in conn.execute("SELECT * FROM attempts WHERE status='launching'").fetchall():
+        conn.execute("UPDATE attempts SET status=?, ended=? WHERE id=?",
+                     ("done" if has_receipt(r["id"], "exit.json") else "ambiguous",
+                      time.time(), r["id"]))
+    for t in conn.execute("SELECT * FROM tasks WHERE status IN ('running','reviewing')").fetchall():
+        nxt = "review_pending" if latest_candidate(conn, t["id"]) else "queued"
+        conn.execute("UPDATE tasks SET status=? WHERE id=?", (nxt, t["id"]))
 
 
 def cmd_reconcile(a):
     reconcile()
     print("reconcile done")
+
+
+def cmd_requeue(a):
+    conn = db()
+    status = a.status or "escalated"
+    ids = ([a.id] if a.id else
+           [r["id"] for r in conn.execute("SELECT id FROM tasks WHERE status=?", (status,))])
+    for tid in ids:
+        conn.execute("UPDATE tasks SET status='queued', revisions=0 WHERE id=?", (tid,))
+        print(f"requeued {tid}")
+    print(f"{len(ids)} task(s) requeued")
 
 
 def cmd_status(a):
@@ -410,6 +537,11 @@ def main():
     sb = sub.add_parser("submit-batch"); sb.add_argument("--repo", required=True)
     sb.add_argument("--base", default="HEAD"); sb.add_argument("--file", required=True)
     sb.set_defaults(fn=cmd_submit_batch)
+    bn = sub.add_parser("burn"); bn.add_argument("--pool", type=int, default=5)
+    bn.add_argument("--cooldown", type=int); bn.add_argument("--forever", action="store_true")
+    bn.set_defaults(fn=cmd_burn)
+    rq = sub.add_parser("requeue"); rq.add_argument("--status", default="escalated")
+    rq.add_argument("--id"); rq.set_defaults(fn=cmd_requeue)
     st = sub.add_parser("status"); st.add_argument("--id"); st.set_defaults(fn=cmd_status)
     e = sub.add_parser("export"); e.add_argument("--id", required=True); e.add_argument("--out")
     e.set_defaults(fn=cmd_export)
