@@ -19,6 +19,7 @@ The controller maintains the relationships between tables and assigns state valu
 | `status` | `TEXT` | Current task state |
 | `revisions` | `INTEGER DEFAULT 0` | Number of times the task has been requeued after a review failed to pass |
 | `created` | `REAL` | Submission time used to order the queue |
+| `last_feedback` | `TEXT` | Most recent review feedback or reconciliation escalation reason. Can be `NULL` |
 
 ## `attempts`
 
@@ -52,14 +53,17 @@ The controller records a patch after verifying that applying it to a fresh check
 | From | To | Condition |
 | --- | --- | --- |
 | Submission | `queued` | `submit` or `submit-batch` inserts a new task |
-| `queued` | `running` | A worker atomically claims the oldest queued task by `created` |
+| `queued` or `review_pending` | `running` | A worker atomically claims the oldest eligible task by `created` |
 | `running` | `reviewing` | The controller stores a nonempty patch that reproduces its captured tree |
 | `running` | `rejected` | The worker produces an empty patch |
 | `running` | `escalated` | The patch fails verification |
 | `reviewing` | `ready` | The reviewer returns `"verdict": "pass"` |
 | `reviewing` | `queued` | A review fails to pass with `revisions = 0`. The controller increments `revisions` and keeps the original `created` timestamp |
 | `reviewing` | `escalated` | A review fails to pass again after the one allowed revision |
-| Any state during claimed-task processing or reconciliation | `escalated` | An exception escapes claimed-task processing, or reconciliation finds a `launching` attempt with no `exit.json` |
+| Any state during claimed-task processing | `escalated` | An exception escapes claimed-task processing |
+| `running` or `reviewing` | `escalated` | Reconciliation counts at least two `ambiguous` worker or review attempts for the task, including attempts marked in the same pass, and records the reason in `last_feedback` |
+| `running` or `reviewing` | `review_pending` | Reconciliation counts fewer than two ambiguous attempts and finds an intact candidate patch |
+| `running` or `reviewing` | `queued` | Reconciliation counts fewer than two ambiguous attempts and finds no intact candidate patch |
 
 `export` requires `ready`. It selects the task's latest patch row by `rowid`, checks the on-disk bytes against `digest`, and leaves the task state as `ready`.
 
@@ -72,6 +76,6 @@ The controller records a patch after verifying that applying it to a fresh check
 | --- | --- |
 | `launching` | The controller recorded the intent to launch before invoking the adapter |
 | `done` | The controller wrote an `exit.json` receipt or found one during reconciliation. This includes timeouts and unsuccessful results |
-| `ambiguous` | Reconciliation found a `launching` row without an `exit.json`. It sets `ended`, escalates the task, and skips relaunching the attempt |
+| `ambiguous` | Reconciliation found a `launching` row without an `exit.json` and set `ended`. The attempt stays without an exit receipt and counts toward the task's interruption limit |
 
-`run` invokes reconciliation before claiming new work. The `reconcile` command also runs it directly. When reconciliation finds an `exit.json` for a `launching` attempt, it updates only the attempt status to `done`. The attempt's other fields and the task status retain their previous values.
+`run` invokes reconciliation before claiming new work. The `reconcile` command also runs it directly. When reconciliation finds an `exit.json` for a `launching` attempt, it marks the attempt `done` and sets `ended`. Any automatic retry creates a new attempt, and dispatch skips escalated tasks.

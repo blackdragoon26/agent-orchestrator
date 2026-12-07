@@ -84,6 +84,55 @@ class MemoryTest(unittest.TestCase):
         self.assertIn("lesson-number-199", ctx)
         self.assertNotIn("lesson-number-000", ctx)
 
+    def test_backslash_name_allowed(self):
+        self.m.append_lesson("a\\b", "ok")
+        self.assertTrue((self.root / "a\\b" / "lessons.md").is_file())
+
+    def test_lessons_without_trailing_newline(self):
+        d = self.root / "proj"
+        d.mkdir(parents=True)
+        (d / "lessons.md").write_text("- 2026-01-01T00:00:00Z hand edited")
+        self.m.append_lesson("proj", "new one")
+        lines = (d / "lessons.md").read_text().splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertTrue(lines[1].endswith("new one"))
+
+    def test_symlinked_project_dir_refused(self):
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "evil").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.m.append_lesson("evil", "x")
+        with self.assertRaises(ValueError):
+            self.m.get_brief("evil")
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_symlinked_files_refused(self):
+        outside = Path(self.tmp.name) / "outside.md"
+        outside.write_text("keep\n")
+        d = self.root / "proj"
+        d.mkdir(parents=True)
+        (d / "lessons.md").symlink_to(outside)
+        (d / "brief.md").symlink_to(outside)
+        with self.assertRaises(ValueError):
+            self.m.append_lesson("proj", "x")
+        with self.assertRaises(ValueError):
+            self.m.get_brief("proj")
+        self.assertEqual(outside.read_text(), "keep\n")
+
+    def test_context_for_skips_oversized_lesson(self):
+        self.m.get_brief("proj")
+        self.m.append_lesson("proj", "old-small-lesson")
+        self.m.append_lesson("proj", "mid-small-lesson")
+        self.m.append_lesson("proj", "huge " + "y" * 5000)
+        ctx = self.m.context_for("proj", max_bytes=1500)
+        self.assertLessEqual(len(ctx.encode("utf-8")), 1500)
+        self.assertNotIn("yyyy", ctx)
+        self.assertIn("old-small-lesson", ctx)
+        self.assertIn("mid-small-lesson", ctx)
+        self.assertLess(ctx.index("old-small-lesson"), ctx.index("mid-small-lesson"))
+
     def test_projects_are_isolated(self):
         self.m.append_lesson("one", "only in one")
         self.assertNotIn("only in one", self.m.read_all("two"))

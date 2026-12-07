@@ -6,6 +6,8 @@
 - Wants to see and steer the work, not approve blind yes/no prompts.
 - 2026-12-07: Codex only (vibe/antigravity disabled in workers.json). Codex reviews its own work; the Boss is the cross-check before export.
 - No task is ever accepted on py_compile alone. Every task needs a behavioral test.
+- A second Boss runs on the Myprod repo with its own fleet. This Boss stays on agent-orchestrator and never touches ~/Myprod.
+- Until step 5 lands: if Codex runs dry, tell Sankalp and flip workers.json by hand (enable vibe + antigravity).
 - Blunt, honest feedback. No em dashes. Always say which machine a command runs on.
 - Prefers loose coupling: adding or removing a worker should be one adapter file plus one config line.
 - Avoid context-switching waste: keep tasks independent; a coherent multi-step job should stay with one provider.
@@ -30,7 +32,19 @@
 - Open: fleet.py never runs the acceptance command; 'ready' only means a reviewer said pass. Fix: run acceptance in the review worktree and auto-reject on nonzero exit (fold into the phase-2 wiring task).
 - Fixed: "bin": "agy" added to workers.json (uncommitted until Sankalp commits).
 - config_validate.py stale vs current schema: queued as config_validate_v2.
-- budget_waste needs a per-worker `est_calls` in workers.json before it says anything about codex. Sankalp's estimate.
+- est_calls for codex set to 40 (2026-12-07): the one window that ran dry (about 11:00 to the 14:17 limit) had 40 attributable Codex worker runs plus up to 38 reviews whose provider is not recorded. Review receipts lack `cmd`; fix in step 5 so calibration works. Nothing auto-corrects est_calls yet.
+- My 2b spec took the window start as the first call in the last 5h, which is wrong under continuous use (always claims an imminent reset). Fix test: acceptance/test_budget_window.py, queue after budget_waste is applied.
+- Reviewers flip-flop: preflight_v2 was rejected once for allowing lazy fetch, then for the --no-lazy-fetch flag (Git 2.44+). When escalating, merge both reasons into one spec.
+- Reviewers reject for stale docs outside the task's paths (reconcile_policy: README.md, SCHEMA.md). Include the docs that describe the behavior in paths.
+- Friction: with a second fleet on this machine, `pgrep -af "fleet.py burn"` and ~/burn.log are ambiguous. Identify our burner by /proc/<pid>/cwd == ~/agent-orchestrator. The second fleet must use its own FLEET_HOME and log, or it shares fleet.db, limit flags and usage.json with us.
 - Open: guardrails.is_excluded_process fails open on a broken config. Fold into step 5.
 - Friction: chained commands containing rm -rf or copies of ~/.fleet get denied by the permission prompt. Run them as single, simple commands.
 - Stale fleet worktrees: cause is drop_worktree running only in `finally`, which SIGTERM/SIGKILL on burner restart skips. Pruning queued as gc_v2 --worktrees; the SIGTERM handler (raise SystemExit so finally runs) goes in step 5.
+
+## Pending: step 5 (fleet.py wiring), queue after memory3, reconcile_policy are applied
+- guardrails: assert_allowed on repo at submit, worktree before launch, every patch path before ready. is_excluded_process fails closed.
+- budget: record(worker, seconds, kind) after every worker and review run. Review start.json records `cmd` and provider.
+- memory: prepend memory.context_for(project) to worker prompts; append_lesson on reject/escalate.
+- acceptance: run the task's acceptance command in the review worktree; nonzero exit rejects without spending a review.
+- SIGTERM handler raising SystemExit so drop_worktree runs.
+- fallback mode: workers.json `"fallback": true` means picked only when every drain provider is benched or disabled. Set vibe and antigravity enabled + fallback. Fallback work keeps cross-model review (vibe writes, antigravity reviews, or reverse). Log `codex benched, falling back` to burn.log once per switch, and `codex back, resuming` when it returns; codex first again as soon as it is off the bench. config_validate allows `fallback` (bool).

@@ -41,6 +41,7 @@ HOME = Path(os.environ.get("FLEET_HOME", Path.home() / ".fleet"))
 DB_PATH = HOME / "fleet.db"
 ATTEMPTS_DIR = HOME / "attempts"
 DEFAULT_WORK_LIMIT = 1800
+MAX_INTERRUPTED = 2
 USAGE_PATH = HOME / "usage.json"
 LIMIT_COOLDOWN = int(os.environ.get("FLEET_COOLDOWN", "1200"))
 import re
@@ -627,15 +628,24 @@ def _review(conn, task, patch_bytes, tree_id, review_cmd):
 
 def reconcile(conn=None):
     """Runs at supervisor start / between burn passes, when no worker is live.
-    Single supervisor, so in-flight work left by a killed run is safe to retry:
-    a task with a stored candidate goes to review_pending (keep the patch), the
-    rest go back to queued."""
+    Retry interrupted work up to the per-task escalation threshold, resuming
+    review when an intact candidate is available."""
     conn = conn or db()
     for r in conn.execute("SELECT * FROM attempts WHERE status='launching'").fetchall():
         conn.execute("UPDATE attempts SET status=?, ended=? WHERE id=?",
                      ("done" if has_receipt(r["id"], "exit.json") else "ambiguous",
                       time.time(), r["id"]))
     for t in conn.execute("SELECT * FROM tasks WHERE status IN ('running','reviewing')").fetchall():
+        interrupted = conn.execute(
+            "SELECT COUNT(*) FROM attempts WHERE task_id=? AND status='ambiguous'",
+            (t["id"],),
+        ).fetchone()[0]
+        if interrupted >= MAX_INTERRUPTED:
+            conn.execute(
+                "UPDATE tasks SET status='escalated', last_feedback=? WHERE id=?",
+                (f"interrupted {interrupted} times, escalated by reconcile", t["id"]),
+            )
+            continue
         nxt = "review_pending" if latest_candidate(conn, t["id"]) else "queued"
         conn.execute("UPDATE tasks SET status=? WHERE id=?", (nxt, t["id"]))
 

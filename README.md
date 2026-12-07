@@ -15,7 +15,7 @@ Fleet is a personal coding-agent orchestrator. Its local Python controller queue
 
 1. Submit a small task. The controller resolves the base ref to a commit and records each attempt before launch.
 2. The time-limited worker edits a detached worktree. The controller captures the full patch, including new files, hashes it, and verifies that applying it to the pinned base reproduces the expected tree.
-3. The reviewer gets the exact patch and acceptance criteria. A pass makes the task `ready`. A review failure requeues it once, then a second failure escalates it. `run` reconciles unfinished attempts before dispatch and escalates ambiguous launches without automatically rerunning them.
+3. The reviewer gets the exact patch and acceptance criteria. A pass makes the task `ready`. A review failure requeues it once, then a second failure escalates it. Before dispatch, `run` marks interrupted worker and review launches without an exit receipt `ambiguous` and counts them per task. After one interruption, the task returns to `review_pending` with an intact candidate patch or to `queued` otherwise. At two or more interruptions, reconciliation records a reason and escalates the task, ending automatic retries.
 4. Export the approved patch. The human follows `APPLY.md` in a trusted checkout, verifies the tree, and runs the acceptance check. The current controller passes the check to the adapters as text.
 
 ## Submit, run, and export

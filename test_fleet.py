@@ -1,6 +1,7 @@
 """Offline integration tests for the fleet CLI."""
 
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -106,16 +107,14 @@ class FleetTest(unittest.TestCase):
             (replay / "FLEET_STUB.txt").read_text(encoding="utf-8"), "stub worker edit\n"
         )
 
-    def test_reconcile_escalates_started_attempt_without_relaunching(self):
-        task_id = "interrupted"
-        attempt_id = "worker_interrupted"
+    def seed_launch(self, task_id, attempt_id, kind, task_status):
         self.submit(task_id)
         started = time.time()
         with closing(sqlite3.connect(self.home / "fleet.db")) as conn, conn:
-            conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task_id,))
+            conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (task_status, task_id))
             conn.execute(
                 "INSERT INTO attempts (id, task_id, kind, status, started) VALUES (?, ?, ?, ?, ?)",
-                (attempt_id, task_id, "worker", "launching", started),
+                (attempt_id, task_id, kind, "launching", started),
             )
         attempt_dir = self.home / "attempts" / attempt_id
         attempt_dir.mkdir()
@@ -123,24 +122,84 @@ class FleetTest(unittest.TestCase):
             json.dumps({
                 "attempt": attempt_id,
                 "task": task_id,
-                "kind": "worker",
-                "cmd": self.env["ORCH_WORKER_CMD"],
-                "checkout": str(self.repo),
+                "kind": kind,
                 "t": started,
             }),
             encoding="utf-8",
         )
+        return attempt_dir
 
-        for args in [("reconcile",), ("run", "--once")]:
-            with self.subTest(command=args):
-                output = self.fleet(*args)
-                self.assertEqual(
-                    self.query("SELECT id, status FROM tasks"), [(task_id, "escalated")], output
-                )
-                self.assertEqual(
-                    self.query("SELECT id, status FROM attempts"), [(attempt_id, "ambiguous")], output
-                )
-                self.assertFalse((attempt_dir / "exit.json").exists())
+    def test_reconcile_requeues_one_interrupted_worker(self):
+        task_id = "interrupted"
+        attempt_id = "worker_interrupted"
+        attempt_dir = self.seed_launch(task_id, attempt_id, "worker", "running")
+
+        self.fleet("reconcile")
+
+        self.assertEqual(self.query("SELECT id, status FROM tasks"), [(task_id, "queued")])
+        self.assertEqual(
+            self.query("SELECT id, status FROM attempts"), [(attempt_id, "ambiguous")]
+        )
+        self.assertFalse((attempt_dir / "exit.json").exists())
+
+    def test_reconcile_escalates_two_interruptions_without_relaunching(self):
+        task_id = "interrupted"
+        review_id = "review_interrupted"
+        attempt_dir = self.seed_launch(task_id, review_id, "review", "reviewing")
+        with closing(sqlite3.connect(self.home / "fleet.db")) as conn, conn:
+            conn.execute(
+                "INSERT INTO attempts (id, task_id, kind, status, started, ended) "
+                "VALUES (?, ?, 'worker', 'ambiguous', ?, ?)",
+                ("worker_interrupted", task_id, time.time() - 2, time.time() - 1),
+            )
+
+        self.fleet("reconcile")
+
+        self.assertEqual(
+            self.query("SELECT id, status, last_feedback FROM tasks"),
+            [(task_id, "escalated", "interrupted 2 times, escalated by reconcile")],
+        )
+        attempts = [("worker_interrupted", "ambiguous"), (review_id, "ambiguous")]
+        attempt_query = "SELECT id, status FROM attempts WHERE task_id = ?"
+        self.assertCountEqual(self.query(attempt_query, (task_id,)), attempts)
+        output = self.fleet("run", "--once")
+        self.assertCountEqual(self.query(attempt_query, (task_id,)), attempts, output)
+        self.assertFalse((attempt_dir / "exit.json").exists())
+
+    def test_reconcile_resumes_review_with_stored_candidate(self):
+        task_id = "interrupted"
+        review_id = "review_interrupted"
+        attempt_dir = self.seed_launch(task_id, review_id, "review", "reviewing")
+        worker_id = "worker_candidate"
+        worker_dir = self.home / "attempts" / worker_id
+        worker_dir.mkdir()
+        patch_path = worker_dir / "candidate.patch"
+        (self.repo / "base.txt").write_text("candidate content\n", encoding="utf-8")
+        self.git("add", "base.txt")
+        tree_id = self.git("write-tree").strip()
+        patch = self.git("diff", "--cached").encode("utf-8")
+        patch_path.write_bytes(patch)
+        digest = hashlib.sha256(patch).hexdigest()
+        candidate = (worker_id, task_id, self.base_sha, tree_id, digest, str(patch_path))
+        with closing(sqlite3.connect(self.home / "fleet.db")) as conn, conn:
+            conn.execute(
+                "INSERT INTO attempts (id, task_id, kind, status) VALUES (?, ?, 'worker', 'done')",
+                (worker_id, task_id),
+            )
+            conn.execute("INSERT INTO patches VALUES (?, ?, ?, ?, ?, ?)", candidate)
+
+        self.fleet("reconcile")
+
+        self.assertEqual(
+            self.query("SELECT id, status FROM tasks"), [(task_id, "review_pending")]
+        )
+        self.assertCountEqual(
+            self.query("SELECT id, status FROM attempts"),
+            [(worker_id, "done"), (review_id, "ambiguous")],
+        )
+        self.assertEqual(self.query("SELECT * FROM patches"), [candidate])
+        self.assertEqual(patch_path.read_bytes(), patch)
+        self.assertFalse((attempt_dir / "exit.json").exists())
 
 
 if __name__ == "__main__":

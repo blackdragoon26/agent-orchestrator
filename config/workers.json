@@ -3,7 +3,7 @@
     {
       "name": "codex", "enabled": true, "weight": 1.0, "drain": true,
       "worker": "workers/codex.sh", "review": "workers/codex_review.sh",
-      "reset": { "type": "rolling", "window_hours": 5, "note": "ChatGPT Plus 5h rolling + weekly. Expiring soon, drain hard." }
+      "reset": { "type": "rolling", "window_hours": 5, "est_calls": 40, "note": "ChatGPT Plus 5h rolling + weekly. Expiring soon, drain hard." }
     },
     {
       "name": "vibe", "enabled": false, "weight": 1.0,

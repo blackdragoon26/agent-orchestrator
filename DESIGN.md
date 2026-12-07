@@ -65,6 +65,12 @@ base in a trusted checkout, verify the tree, commit, push, open the PR.
 - Reconcile uncertain outcomes through poolctl before retrying; accept
   results only from the current attempt; a blind retry must not spend quota
   twice or merge a stale patch.
+- Reconciliation marks worker and review launches without an exit receipt
+  `ambiguous` and counts them per task, including attempts marked in the same
+  pass. Below two interruptions, the task returns to `review_pending` with an
+  intact candidate patch or to `queued` otherwise. At two or more interruptions,
+  reconciliation records the reason, escalates the task, and stops automatic
+  retries.
 - A lease can expire while the process still runs; record cancellation as
   confirmed only when the runner verifies exit.
 
@@ -171,9 +177,12 @@ authed there and expiring, so it is the asset to drain.
    the artifact. On pass, hand you base + patch + expected tree ID + verdict.
 4. You apply the patch on the pinned base, verify the tree, commit, push,
    open the PR.
-5. Exercise a reject, and restart the Controller mid-flight: a rejection
-   must stay out of the ready state, an uncertain launch must stay visible
-   without a duplicate run.
+5. Exercise a reject and verify the task stays out of the ready state. Restart
+   the Controller mid-flight and verify that it marks a launch without an exit
+   receipt `ambiguous` and returns the task to `queued` or, with an intact
+   candidate patch, to `review_pending`. After a second interrupted worker or
+   review attempt for the same task, verify that reconciliation escalates it
+   with a reason and that the next run skips it.
 
 Defer: remote poolctl dispatch, more worker adapters (Gemini, Vibe),
 Mac scheduling, automated fair-use routing, concurrent jobs, the standing
