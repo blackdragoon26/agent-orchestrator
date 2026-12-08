@@ -1,0 +1,885 @@
+"""Durable SQLite state for the shared fleet queue."""
+
+import hashlib
+import json
+import math
+import os
+import re
+import secrets
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+
+
+_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_PROJECT = re.compile(r"[A-Za-z0-9._-]+")
+_SHA = re.compile(r"[0-9a-f]{40}")
+_ATTEMPT_ID = re.compile(r"(?:worker|review)_[0-9a-f]{12}")
+_VERDICTS = ("pass", "reject", "escalate", "retry")
+_TIMEOUT = 30.0
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY NOT NULL,
+    project TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    task TEXT NOT NULL,
+    paths TEXT NOT NULL,
+    acceptance TEXT NOT NULL,
+    work_limit INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    revisions INTEGER NOT NULL DEFAULT 0,
+    priority BLOB NOT NULL,
+    created REAL NOT NULL,
+    last_feedback TEXT NOT NULL DEFAULT '',
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    interruptions INTEGER NOT NULL DEFAULT 0,
+    cancel_confirmed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS attempts (
+    id TEXT PRIMARY KEY NOT NULL,
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    kind TEXT NOT NULL,
+    runner TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started REAL NOT NULL,
+    ended REAL,
+    lease_expires REAL NOT NULL,
+    exit_code INTEGER,
+    tree_id TEXT,
+    digest TEXT,
+    verdict TEXT,
+    self_review INTEGER
+);
+CREATE TABLE IF NOT EXISTS patches (
+    attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES attempts(id),
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    base_sha TEXT NOT NULL,
+    tree_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    patch BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_benches (
+    provider TEXT PRIMARY KEY NOT NULL,
+    bench_until REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS paused_runners (
+    runner TEXT PRIMARY KEY NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runners (
+    runner TEXT PRIMARY KEY NOT NULL,
+    last_seen REAL
+);
+CREATE TABLE IF NOT EXISTS placement_failures (
+    task_id TEXT NOT NULL REFERENCES tasks(id),
+    runner TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    PRIMARY KEY (task_id, runner)
+);
+CREATE INDEX IF NOT EXISTS queue_order
+    ON tasks(priority DESC, created, id)
+    WHERE status = 'queued' AND cancel_requested = 0;
+CREATE INDEX IF NOT EXISTS attempts_by_task ON attempts(task_id, started, id);
+CREATE INDEX IF NOT EXISTS launching_expiry ON attempts(lease_expires)
+    WHERE status = 'launching';
+CREATE INDEX IF NOT EXISTS patches_by_task ON patches(task_id)
+"""
+
+_TASK_FIELDS = """
+    id, project, base_sha, task, paths, acceptance, work_limit,
+    status, revisions, priority, created, last_feedback, cancel_requested,
+    cancel_confirmed
+"""
+
+
+class StaleAttempt(Exception):
+    """The attempt no longer belongs to the reporting runner."""
+
+
+class UnknownTask(KeyError):
+    """The task does not exist."""
+
+
+def _matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _validate_name(value, field):
+    if not _matches(_NAME, value):
+        raise ValueError(f"invalid {field}")
+
+
+def _finite_number(value, field):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            number = float(value)
+        except OverflowError:
+            pass
+        else:
+            if math.isfinite(number):
+                return number
+    raise ValueError(f"{field} must be a finite number")
+
+
+def _safe_text(value):
+    """A str SQLite can always bind: lone surrogates are escaped, not raised."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return value.encode("utf-8", "backslashreplace").decode("utf-8")
+    return value
+
+
+def _parse_verdict(raw):
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _encode_priority(priority):
+    if not isinstance(priority, int) or isinstance(priority, bool):
+        raise ValueError("priority must be an int")
+
+    # A signed width prefix makes SQLite's byte ordering match Python int ordering.
+    # Within one width, signed values of the same sign sort by their bytes.
+    width = (priority.bit_length() + 8) // 8
+    ordered_width = (1 << 63) + (width if priority >= 0 else -width)
+    return ordered_width.to_bytes(8, "big") + priority.to_bytes(width, "big", signed=True)
+
+
+def _task_dict(row):
+    task = dict(row)
+    task["priority"] = int.from_bytes(task["priority"][8:], "big", signed=True)
+    task["cancel_requested"] = bool(task["cancel_requested"])
+    task["cancel_confirmed"] = bool(task["cancel_confirmed"])
+    task["attempts"] = []
+    return task
+
+
+def _attempt_dict(row):
+    attempt = dict(row)
+    if isinstance(attempt["exit_code"], bytes):
+        attempt["exit_code"] = int.from_bytes(attempt["exit_code"], "big", signed=True)
+    attempt["verdict"] = _parse_verdict(attempt.get("verdict"))
+    self_review = attempt.get("self_review")
+    # 1 = the review's provider produced the reviewed patch, 0 = cross-model,
+    # NULL (worker attempts) stays None.
+    attempt["self_review"] = None if self_review is None else bool(self_review)
+    return attempt
+
+
+def _find_task(db, task_id, fields):
+    if _matches(_NAME, task_id):
+        task = db.execute(f"SELECT {fields} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if task is not None:
+            return task
+    raise UnknownTask(task_id)
+
+
+def _current_attempt(db, attempt_id, runner, now):
+    if _matches(_ATTEMPT_ID, attempt_id) and _matches(_NAME, runner):
+        attempt = db.execute(
+            """
+            SELECT a.task_id, a.kind, a.provider, t.base_sha, t.cancel_requested
+            FROM attempts AS a JOIN tasks AS t ON t.id = a.task_id
+            WHERE a.id = ? AND a.runner = ? AND a.status = 'launching'
+              AND a.lease_expires >= ?
+            """,
+            (attempt_id, runner, now),
+        ).fetchone()
+        if attempt is not None:
+            return attempt
+    raise StaleAttempt(attempt_id)
+
+
+def _release_attempt(db, attempt, attempt_id, now, status):
+    db.execute(
+        "UPDATE attempts SET status = ?, ended = ? WHERE id = ?",
+        (status, now, attempt_id),
+    )
+    if attempt["cancel_requested"]:
+        # A cancel released without the runner's confirmed result is not confirmed.
+        task_status = "cancelled"
+        db.execute(
+            "UPDATE tasks SET status = ?, cancel_confirmed = 0 WHERE id = ?",
+            (task_status, attempt["task_id"]),
+        )
+    else:
+        if attempt["kind"] == "review":
+            # A review that never reached a verdict goes back to the review queue.
+            task_status = "review_pending"
+        else:
+            task_status = "queued"
+        db.execute("UPDATE tasks SET status = ? WHERE id = ?", (task_status, attempt["task_id"]))
+
+
+def _benched(db, provider, now):
+    return db.execute(
+        "SELECT 1 FROM provider_benches WHERE provider = ? AND bench_until > ?",
+        (provider, now),
+    ).fetchone() is not None
+
+
+def _touch_runner(db, runner, now):
+    """Record that this runner was seen now (even when its lease came back empty)."""
+    db.execute(
+        """
+        INSERT INTO runners (runner, last_seen) VALUES (?, ?)
+        ON CONFLICT(runner) DO UPDATE SET last_seen = excluded.last_seen
+        """,
+        (runner, now),
+    )
+
+
+class QueueStore:
+    """Store queue state in a SQLite database shared by runner processes."""
+
+    def __init__(self, path, clock=time.time, self_review=()):
+        # Resolve symlinks before interpreting a following ".." component.
+        self._path = os.path.realpath(path)
+        self._clock = clock
+        self._self_review = frozenset(self_review)
+        for name in self._self_review:
+            _validate_name(name, "self_review provider")
+        with closing(self._connect()) as db:
+            deadline = time.monotonic() + _TIMEOUT
+            while True:
+                try:
+                    mode = db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+                    break
+                except sqlite3.OperationalError as error:
+                    # The first WAL switch can fail without using the busy timeout.
+                    if "locked" not in str(error) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            if mode != "wal":
+                raise sqlite3.OperationalError("could not enable WAL mode")
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                for statement in _SCHEMA.split(";"):
+                    db.execute(statement)
+                columns = {row[1] for row in db.execute("PRAGMA table_info(attempts)")}
+                if "verdict" not in columns:
+                    db.execute("ALTER TABLE attempts ADD COLUMN verdict TEXT")
+                if "self_review" not in columns:
+                    db.execute("ALTER TABLE attempts ADD COLUMN self_review INTEGER")
+                task_columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
+                if "cancel_confirmed" not in task_columns:
+                    db.execute(
+                        "ALTER TABLE tasks ADD COLUMN cancel_confirmed INTEGER NOT NULL DEFAULT 0"
+                    )
+
+    def _connect(self):
+        db = sqlite3.connect(self._path, timeout=_TIMEOUT, isolation_level=None)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
+            db.execute("PRAGMA synchronous = FULL")
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    @contextmanager
+    def _transaction(self, *, write=True):
+        # Connections are local to each operation and can never be shared after a fork.
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+
+    def submit(self, project, base_sha, task, paths="", acceptance="", work_limit=1800,
+               task_id=None, priority=0):
+        if not _matches(_PROJECT, project) or project in (".", ".."):
+            raise ValueError("invalid project")
+        if not _matches(_SHA, base_sha):
+            raise ValueError("invalid base_sha")
+        if not isinstance(task, str) or not task:
+            raise ValueError("task must be a non-empty string")
+        if not isinstance(paths, str) or not isinstance(acceptance, str):
+            raise ValueError("paths and acceptance must be strings")
+        if (not isinstance(work_limit, int) or isinstance(work_limit, bool)
+                or not 1 <= work_limit <= 86400):
+            raise ValueError("work_limit must be an int in 1..86400")
+        if task_id is not None:
+            _validate_name(task_id, "task_id")
+        priority = _encode_priority(priority)
+
+        with self._transaction() as db:
+            if task_id is not None:
+                if db.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone():
+                    return task_id
+            else:
+                while True:
+                    task_id = "t_" + secrets.token_hex(6)
+                    if not db.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone():
+                        break
+            db.execute(
+                """
+                INSERT INTO tasks (id, project, base_sha, task, paths, acceptance,
+                                   work_limit, priority, created)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (task_id, project, base_sha, task, paths, acceptance,
+                 work_limit, priority, self._clock()),
+            )
+        return task_id
+
+    def _validate_lease_args(self, runner, providers, lease_seconds):
+        _validate_name(runner, "runner")
+        if not isinstance(providers, list) or not providers:
+            raise ValueError("providers must be a non-empty list")
+        providers = tuple(providers)
+        for provider in providers:
+            _validate_name(provider, "provider")
+        lease_seconds = _finite_number(lease_seconds, "lease_seconds")
+        return providers, lease_seconds
+
+    def lease_work(self, runner, providers, lease_seconds=120):
+        providers, lease_seconds = self._validate_lease_args(runner, providers, lease_seconds)
+
+        self.expire_leases()
+        with self._transaction() as db:
+            now = self._clock()
+            _touch_runner(db, runner, now)
+            if db.execute("SELECT 1 FROM paused_runners WHERE runner = ?", (runner,)).fetchone():
+                return None
+            provider = next((name for name in providers if not _benched(db, name, now)), None)
+            if provider is None:
+                return None
+            task = db.execute(
+                """
+                SELECT id AS task_id, project, base_sha, task, paths, acceptance,
+                       work_limit, revisions, last_feedback
+                FROM tasks AS t
+                WHERE status = 'queued' AND cancel_requested = 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM placement_failures AS p
+                      WHERE p.task_id = t.id AND p.runner = ?
+                  )
+                ORDER BY priority DESC, created, id
+                LIMIT 1
+                """,
+                (runner,),
+            ).fetchone()
+            if task is None:
+                return None
+            lease_expires = _finite_number(now + lease_seconds, "lease expiry")
+            while True:
+                attempt_id = "worker_" + secrets.token_hex(6)
+                inserted = db.execute(
+                    """
+                    INSERT INTO attempts (id, task_id, kind, runner, provider,
+                                          status, started, lease_expires)
+                    VALUES (?, ?, 'worker', ?, ?, 'launching', ?, ?)
+                    ON CONFLICT(id) DO NOTHING
+                    """,
+                    (attempt_id, task["task_id"], runner, provider, now, lease_expires),
+                )
+                if inserted.rowcount:
+                    break
+            db.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task["task_id"],))
+            return dict(task, attempt_id=attempt_id, kind="worker", provider=provider,
+                        lease_expires=lease_expires)
+
+    def lease_review(self, runner, providers, lease_seconds=120):
+        """Lease the next reviewable candidate: a task in review_pending whose
+        latest stored patch was produced by a worker attempt of a provider
+        other than the reviewer (unless the provider is in self_review)."""
+        providers, lease_seconds = self._validate_lease_args(runner, providers, lease_seconds)
+
+        self.expire_leases()
+        with self._transaction() as db:
+            now = self._clock()
+            _touch_runner(db, runner, now)
+            if db.execute("SELECT 1 FROM paused_runners WHERE runner = ?", (runner,)).fetchone():
+                return None
+            candidates = db.execute(
+                """
+                SELECT t.id AS task_id, t.project, t.base_sha, t.task, t.paths,
+                       t.acceptance, t.work_limit, t.revisions, t.last_feedback,
+                       p.tree_id, p.digest, p.patch, a.provider AS worker_provider
+                FROM tasks AS t
+                JOIN patches AS p ON p.task_id = t.id
+                LEFT JOIN attempts AS a ON a.id = p.attempt_id
+                WHERE t.status = 'review_pending' AND t.cancel_requested = 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM placement_failures AS pf
+                      WHERE pf.task_id = t.id AND pf.runner = ?
+                  )
+                  AND p.rowid = (SELECT MAX(rowid) FROM patches AS p2 WHERE p2.task_id = t.id)
+                ORDER BY t.priority DESC, t.created, t.id
+                """,
+                (runner,),
+            ).fetchall()
+            for candidate in candidates:
+                worker_provider = candidate["worker_provider"]
+                reviewer = next(
+                    (name for name in providers
+                     if not _benched(db, name, now)
+                     and (name != worker_provider or name in self._self_review)),
+                    None,
+                )
+                if reviewer is None:
+                    continue
+                self_review = 1 if reviewer == worker_provider else 0
+                lease_expires = _finite_number(now + lease_seconds, "lease expiry")
+                while True:
+                    attempt_id = "review_" + secrets.token_hex(6)
+                    inserted = db.execute(
+                        """
+                        INSERT INTO attempts (id, task_id, kind, runner, provider,
+                                              status, started, lease_expires, self_review)
+                        VALUES (?, ?, 'review', ?, ?, 'launching', ?, ?, ?)
+                        ON CONFLICT(id) DO NOTHING
+                        """,
+                        (attempt_id, candidate["task_id"], runner, reviewer, now,
+                         lease_expires, self_review),
+                    )
+                    if inserted.rowcount:
+                        break
+                db.execute(
+                    "UPDATE tasks SET status = 'reviewing' WHERE id = ?", (candidate["task_id"],)
+                )
+                return {
+                    "attempt_id": attempt_id,
+                    "task_id": candidate["task_id"],
+                    "kind": "review",
+                    "provider": reviewer,
+                    "project": candidate["project"],
+                    "base_sha": candidate["base_sha"],
+                    "task": candidate["task"],
+                    "paths": candidate["paths"],
+                    "acceptance": candidate["acceptance"],
+                    "work_limit": candidate["work_limit"],
+                    "revisions": candidate["revisions"],
+                    "last_feedback": candidate["last_feedback"],
+                    "patch": candidate["patch"],
+                    "digest": candidate["digest"],
+                    "tree_id": candidate["tree_id"],
+                    "worker_provider": worker_provider,
+                    "self_review": bool(self_review),
+                    "lease_expires": lease_expires,
+                }
+            return None
+
+    def heartbeat(self, attempt_id, runner, lease_seconds=120):
+        now = self._clock()
+        if _matches(_NAME, runner):
+            # The runner was seen now even when its attempt turns out to be stale,
+            # so the last_seen write commits in its own transaction first.
+            with self._transaction() as db:
+                _touch_runner(db, runner, now)
+        with self._transaction() as db:
+            attempt = _current_attempt(db, attempt_id, runner, now)
+            _touch_runner(db, runner, now)
+            lease_seconds = _finite_number(lease_seconds, "lease_seconds")
+            lease_expires = _finite_number(now + lease_seconds, "lease expiry")
+            db.execute(
+                "UPDATE attempts SET lease_expires = ? WHERE id = ?", (lease_expires, attempt_id)
+            )
+            return {"cancel": bool(attempt["cancel_requested"])}
+
+    def complete_work(self, attempt_id, runner, exit_code, patch=b"", tree_id="", refused=None,
+                      *, cancel_confirmed=False):
+        if not isinstance(cancel_confirmed, bool):
+            raise ValueError("cancel_confirmed must be a bool")
+        if not isinstance(exit_code, int):
+            raise ValueError("exit_code must be an int")
+        if not isinstance(patch, bytes):
+            raise ValueError("patch must be bytes")
+        if refused is not None and not isinstance(refused, str):
+            raise ValueError("refused must be a string or None")
+        if refused is not None:
+            refused = _safe_text(refused)
+        has_patch = refused is None and bool(patch.strip())
+        if has_patch and not _matches(_SHA, tree_id):
+            raise ValueError("invalid tree_id")
+
+        if not -(1 << 63) <= exit_code < (1 << 63):
+            # SQLite INTEGER is signed 64-bit. Preserve larger Python ints as bytes.
+            exit_code = exit_code.to_bytes((exit_code.bit_length() + 8) // 8, "big", signed=True)
+        with self._transaction() as db:
+            now = self._clock()
+            attempt = _current_attempt(db, attempt_id, runner, now)
+            if attempt["kind"] != "worker":
+                raise StaleAttempt(attempt_id)
+            task_id = attempt["task_id"]
+            cancelled = bool(attempt["cancel_requested"])
+            saved_tree = digest = feedback = None
+            if cancelled:
+                status = "cancelled"
+            elif refused is not None:
+                status, feedback = "escalated", refused
+            elif not has_patch:
+                status, feedback = "rejected", "worker produced no changes"
+            else:
+                status = "review_pending"
+                saved_tree = tree_id
+                digest = hashlib.sha256(patch).hexdigest()
+                db.execute(
+                    """
+                    INSERT INTO patches (attempt_id, task_id, base_sha, tree_id, digest, patch)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (attempt_id, task_id, attempt["base_sha"], tree_id, digest, patch),
+                )
+            db.execute(
+                """
+                UPDATE attempts
+                SET status = ?, exit_code = ?, ended = ?, tree_id = ?, digest = ?
+                WHERE id = ?
+                """,
+                ("cancelled" if cancelled else "done", exit_code, now, saved_tree, digest,
+                 attempt_id),
+            )
+            if cancelled:
+                db.execute(
+                    """
+                    UPDATE tasks SET status = ?, cancel_confirmed = ?,
+                                     last_feedback = COALESCE(?, last_feedback)
+                    WHERE id = ?
+                    """,
+                    (status, 1 if cancel_confirmed else 0, feedback, task_id),
+                )
+            else:
+                db.execute(
+                    """
+                    UPDATE tasks SET status = ?, last_feedback = COALESCE(?, last_feedback)
+                    WHERE id = ?
+                    """,
+                    (status, feedback, task_id),
+                )
+            return status
+
+    def complete_review(self, attempt_id, runner, verdict, reason, tree_id, digest,
+                        *, cancel_confirmed=False):
+        """Record a review verdict bound to the exact artifact that was leased."""
+        if not isinstance(cancel_confirmed, bool):
+            raise ValueError("cancel_confirmed must be a bool")
+        if verdict not in _VERDICTS:
+            raise ValueError("verdict must be one of pass, reject, escalate, retry")
+        if not isinstance(reason, str):
+            raise ValueError("reason must be a string")
+        reason = _safe_text(reason)
+        with self._transaction() as db:
+            now = self._clock()
+            attempt = _current_attempt(db, attempt_id, runner, now)
+            if attempt["kind"] != "review":
+                raise StaleAttempt(attempt_id)
+            task_id = attempt["task_id"]
+            cancelled = bool(attempt["cancel_requested"])
+            patch = db.execute(
+                """
+                SELECT tree_id, digest FROM patches WHERE task_id = ?
+                ORDER BY rowid DESC LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+            if patch is None or patch["tree_id"] != tree_id or patch["digest"] != digest:
+                raise ValueError("tree_id and digest must name the reviewed patch")
+            db.execute(
+                """
+                UPDATE attempts
+                SET status = ?, ended = ?, tree_id = ?, digest = ?, verdict = ?
+                WHERE id = ?
+                """,
+                ("cancelled" if cancelled else "done", now, tree_id, digest,
+                 json.dumps({"verdict": verdict, "reason": reason}), attempt_id),
+            )
+            feedback = None
+            if cancelled:
+                status = "cancelled"
+            elif verdict == "pass":
+                status = "ready"
+            elif verdict == "escalate":
+                status, feedback = "escalated", reason
+            elif verdict == "retry":
+                retries = 0
+                for row in db.execute(
+                    "SELECT verdict FROM attempts WHERE task_id = ? AND kind = 'review'",
+                    (task_id,),
+                ):
+                    parsed = _parse_verdict(row["verdict"])
+                    if parsed is not None and parsed.get("verdict") == "retry":
+                        retries += 1
+                if retries >= 3:
+                    status = "escalated"
+                    feedback = f"review unusable {retries}x ({attempt['provider']})"
+                else:
+                    status = "review_pending"
+            else:  # reject
+                revisions = db.execute(
+                    "SELECT revisions FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()["revisions"]
+                if revisions == 0:
+                    status, feedback = "queued", reason
+                    db.execute(
+                        "UPDATE tasks SET revisions = revisions + 1 WHERE id = ?", (task_id,)
+                    )
+                else:
+                    status, feedback = "escalated", reason
+            if cancelled:
+                db.execute(
+                    """
+                    UPDATE tasks SET status = ?, cancel_confirmed = ?,
+                                     last_feedback = COALESCE(?, last_feedback)
+                    WHERE id = ?
+                    """,
+                    (status, 1 if cancel_confirmed else 0, feedback, task_id),
+                )
+            else:
+                db.execute(
+                    """
+                    UPDATE tasks SET status = ?, last_feedback = COALESCE(?, last_feedback)
+                    WHERE id = ?
+                    """,
+                    (status, feedback, task_id),
+                )
+            return status
+
+    def report_limit(self, attempt_id, runner, until):
+        with self._transaction() as db:
+            now = self._clock()
+            attempt = _current_attempt(db, attempt_id, runner, now)
+            until = _finite_number(until, "until")
+            db.execute(
+                """
+                INSERT INTO provider_benches (provider, bench_until) VALUES (?, ?)
+                ON CONFLICT(provider) DO UPDATE
+                SET bench_until = MAX(provider_benches.bench_until, excluded.bench_until)
+                """,
+                (attempt["provider"], until),
+            )
+            _release_attempt(db, attempt, attempt_id, now, "limited")
+
+    def report_placement_failure(self, attempt_id, runner, reason):
+        with self._transaction() as db:
+            now = self._clock()
+            attempt = _current_attempt(db, attempt_id, runner, now)
+            if not isinstance(reason, str):
+                raise ValueError("reason must be a string")
+            db.execute(
+                "INSERT INTO placement_failures (task_id, runner, reason) VALUES (?, ?, ?)",
+                (attempt["task_id"], runner, reason),
+            )
+            _release_attempt(db, attempt, attempt_id, now, "placement_failed")
+
+    def expire_leases(self):
+        with self._transaction() as db:
+            now = self._clock()
+            affected = db.execute(
+                """
+                SELECT task_id, COUNT(*) AS expired
+                FROM attempts WHERE status = 'launching' AND lease_expires < ?
+                GROUP BY task_id ORDER BY task_id
+                """,
+                (now,),
+            ).fetchall()
+            if not affected:
+                return []
+            db.execute(
+                """
+                UPDATE attempts SET status = 'ambiguous', ended = ?
+                WHERE status = 'launching' AND lease_expires < ?
+                """,
+                (now, now),
+            )
+            for task_id, expired in affected:
+                task = db.execute(
+                    """
+                    SELECT status, cancel_requested, interruptions,
+                           EXISTS (SELECT 1 FROM patches WHERE task_id = tasks.id) AS has_patch
+                    FROM tasks WHERE id = ?
+                    """,
+                    (task_id,),
+                ).fetchone()
+                interruptions = task["interruptions"] + expired
+                status, feedback = task["status"], None
+                cancelled_now = False
+                if status in ("running", "reviewing"):
+                    if interruptions >= 2:
+                        status = "escalated"
+                        feedback = f"{interruptions} ambiguous attempts"
+                    elif task["cancel_requested"]:
+                        status = "cancelled"
+                        # Lease expiry cancels without the runner's confirmed result.
+                        cancelled_now = True
+                    elif task["has_patch"]:
+                        status = "review_pending"
+                    else:
+                        status = "queued"
+                db.execute(
+                    """
+                    UPDATE tasks SET interruptions = ?, status = ?,
+                                     cancel_confirmed = CASE WHEN ? THEN 0 ELSE cancel_confirmed END,
+                                     last_feedback = COALESCE(?, last_feedback)
+                    WHERE id = ?
+                    """,
+                    (interruptions, status, cancelled_now, feedback, task_id),
+                )
+            return [task_id for task_id, _ in affected]
+
+    def get_task(self, task_id):
+        with self._transaction(write=False) as db:
+            task = _task_dict(_find_task(db, task_id, _TASK_FIELDS))
+            task["attempts"] = [
+                _attempt_dict(row) for row in db.execute(
+                    # Insertion order breaks timestamp ties.
+                    "SELECT * FROM attempts WHERE task_id = ? ORDER BY started, rowid",
+                    (task_id,),
+                )
+            ]
+            return task
+
+    def list_tasks(self):
+        with self._transaction(write=False) as db:
+            tasks = {
+                row["id"]: _task_dict(row)
+                for row in db.execute(f"SELECT {_TASK_FIELDS} FROM tasks ORDER BY created, id")
+            }
+            for row in db.execute("SELECT * FROM attempts ORDER BY task_id, started, rowid"):
+                tasks[row["task_id"]]["attempts"].append(_attempt_dict(row))
+            return list(tasks.values())
+
+    def export(self, task_id):
+        """The reviewed artifact of a ready task: its patch and the verdict
+        that accepted it, bound together."""
+        with self._transaction(write=False) as db:
+            task = _find_task(db, task_id, "project, base_sha, status")
+            if task["status"] != "ready":
+                raise ValueError("task is not ready")
+            review = None
+            for row in db.execute(
+                """
+                SELECT id, provider, tree_id, digest, verdict, self_review FROM attempts
+                WHERE task_id = ? AND kind = 'review' ORDER BY started DESC, rowid DESC
+                """,
+                (task_id,),
+            ):
+                parsed = _parse_verdict(row["verdict"])
+                if parsed is not None and parsed.get("verdict") == "pass":
+                    review = (row, parsed)
+                    break
+            if review is None:
+                raise ValueError("task is not ready")
+            row, verdict = review
+            # The verdict is bound to one artifact: tree_id AND digest together.
+            # If that patch row is not stored, there is nothing to export.
+            patch = db.execute(
+                """
+                SELECT attempt_id, tree_id, digest, patch FROM patches
+                WHERE task_id = ? AND tree_id = ? AND digest = ?
+                ORDER BY rowid DESC LIMIT 1
+                """,
+                (task_id, row["tree_id"], row["digest"]),
+            ).fetchone()
+            if patch is None:
+                raise ValueError("the reviewed patch is not stored")
+            worker = db.execute(
+                "SELECT provider FROM attempts WHERE id = ?", (patch["attempt_id"],)
+            ).fetchone()
+            return {
+                "task_id": task_id,
+                "project": task["project"],
+                "base_sha": task["base_sha"],
+                "tree_id": patch["tree_id"],
+                "digest": patch["digest"],
+                "patch": patch["patch"],
+                "verdict": verdict,
+                "self_review": (None if row["self_review"] is None
+                                else bool(row["self_review"])),
+                "worker_provider": worker["provider"] if worker is not None else None,
+                "reviewer_provider": row["provider"],
+            }
+
+    def get_patch(self, task_id):
+        if not _matches(_NAME, task_id):
+            return None
+        with self._transaction(write=False) as db:
+            # Patches are retained in insertion order even when timestamps tie.
+            row = db.execute(
+                "SELECT patch FROM patches WHERE task_id = ? ORDER BY rowid DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            return row["patch"] if row is not None else None
+
+    def benched(self, provider):
+        _validate_name(provider, "provider")
+        with self._transaction(write=False) as db:
+            return _benched(db, provider, self._clock())
+
+    def pause_runner(self, runner):
+        _validate_name(runner, "runner")
+        with self._transaction() as db:
+            db.execute("INSERT OR IGNORE INTO paused_runners (runner) VALUES (?)", (runner,))
+
+    def resume_runner(self, runner):
+        _validate_name(runner, "runner")
+        with self._transaction() as db:
+            db.execute("DELETE FROM paused_runners WHERE runner = ?", (runner,))
+
+    def list_runners(self):
+        """Every runner this queue has ever seen or that was ever paused,
+        ordered by name, with its last heartbeat/lease time and the attempt
+        it is currently launching (if any)."""
+        with self._transaction(write=False) as db:
+            seen = {row["runner"]: row["last_seen"]
+                    for row in db.execute("SELECT runner, last_seen FROM runners")}
+            paused = {row["runner"] for row in db.execute("SELECT runner FROM paused_runners")}
+            runners = []
+            for name in sorted(set(seen) | paused):
+                attempt = db.execute(
+                    """
+                    SELECT id, task_id FROM attempts
+                    WHERE runner = ? AND status = 'launching'
+                    ORDER BY started DESC, rowid DESC LIMIT 1
+                    """,
+                    (name,),
+                ).fetchone()
+                runners.append({
+                    "runner": name,
+                    "last_seen": seen.get(name),
+                    "paused": name in paused,
+                    "attempt_id": attempt["id"] if attempt is not None else None,
+                    "task_id": attempt["task_id"] if attempt is not None else None,
+                })
+            return runners
+
+    def cancel(self, task_id):
+        with self._transaction() as db:
+            status = _find_task(db, task_id, "status")["status"]
+            if status in ("running", "reviewing"):
+                db.execute("UPDATE tasks SET cancel_requested = 1 WHERE id = ?", (task_id,))
+            elif status != "cancelled":
+                # Nothing is running, so nothing can contradict the cancel:
+                # it is confirmed immediately.
+                db.execute(
+                    "UPDATE tasks SET status = 'cancelled', cancel_confirmed = 1 WHERE id = ?",
+                    (task_id,),
+                )
+
+    def requeue(self, task_id):
+        with self._transaction() as db:
+            status = _find_task(db, task_id, "status")["status"]
+            if status not in ("escalated", "rejected", "cancelled"):
+                raise ValueError(f"cannot requeue a {status} task")
+            db.execute(
+                """
+                UPDATE tasks SET status = 'queued', interruptions = 0, cancel_requested = 0,
+                                 cancel_confirmed = 0
+                WHERE id = ?
+                """,
+                (task_id,),
+            )
+            db.execute("DELETE FROM placement_failures WHERE task_id = ?", (task_id,))
+
+    def set_priority(self, task_id, priority):
+        with self._transaction() as db:
+            _find_task(db, task_id, "id")
+            priority = _encode_priority(priority)
+            db.execute("UPDATE tasks SET priority = ? WHERE id = ?", (priority, task_id))

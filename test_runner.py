@@ -1,0 +1,908 @@
+"""Behavioral acceptance test: runner.py, the pull-based fleet runner.
+Run from the repo root: python3 -m unittest -v test_runner
+"""
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import fleet_testenv
+from queue_store import QueueStore
+
+ROOT = Path(os.getcwd())
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def h(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def git(cwd, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:  # a zombie is dead for our purposes
+        return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
+    except OSError:
+        return False
+
+
+class Base(unittest.TestCase):
+    LEASE = 60
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(os.path.realpath(tmp.name))
+        self.home = self.tmp / "runner-home"
+        self.mark = self.tmp / "adapter-ran"
+        # the sandbox project
+        self.repo = self.tmp / "sandbox"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "README.md").write_text("sandbox\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "init")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        # a project inside an excluded tree
+        self.forbidden = self.tmp / "forbidden"
+        secret = self.forbidden / "secret"
+        secret.mkdir(parents=True)
+        git(secret, "init", "-q", "-b", "main")
+        (secret / "a.txt").write_text("x\n")
+        git(secret, "add", "-A")
+        git(secret, "commit", "-qm", "init")
+        self.secret_base = git(secret, "rev-parse", "HEAD")
+        (self.tmp / "excl.json").write_text(json.dumps({"paths": [str(self.forbidden)], "processes": []}))
+        (self.tmp / "projects.json").write_text(json.dumps({"projects": [
+            {"name": "sandbox", "path": str(self.repo)},
+            {"name": "secret", "path": str(secret)},
+        ]}))
+        self.adapter = self.tmp / "adapter.sh"
+        self.set_adapter("touch EDITED.txt")
+        self.env = fleet_testenv.guard(self.tmp, workers=[
+            {"name": "codex", "enabled": True, "drain": True, "worker": str(self.adapter)},
+            {"name": "vibe", "enabled": True, "fallback": True, "worker": str(self.adapter)},
+        ])
+        self.env["FLEET_EXCLUSIONS"] = str(self.tmp / "excl.json")
+        self.env["FLEET_COOLDOWN"] = "600"
+        for k in list(self.env):
+            if k.lower().endswith("_proxy"):
+                del self.env[k]
+        self.token = "tok-vm-" + secrets.token_hex(16)
+        self.token_file = self.tmp / "runner.token"
+        self.token_file.write_text(self.token + "\n")
+        os.chmod(self.token_file, 0o600)
+
+    def set_adapter(self, body):
+        self.adapter.write_text(
+            "#!/usr/bin/env bash\nset -u\n"
+            f'echo "$1" >> "{self.mark}"\ncd "$1"\n' + body + "\n")
+        self.adapter.chmod(0o755)
+
+    def runner_argv(self, url, providers="codex", extra=()):
+        return [sys.executable, str(ROOT / "runner.py"), "--queue", url,
+                "--token-file", str(self.token_file), "--providers", providers,
+                "--projects", str(self.tmp / "projects.json"), "--home", str(self.home), *extra]
+
+    def run_once(self, url, providers="codex", extra=(), timeout=120):
+        return subprocess.run(self.runner_argv(url, providers, ["--once", *extra]), env=self.env,
+                              capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+
+    def adapter_runs(self):
+        return self.mark.read_text().split() if self.mark.exists() else []
+
+
+class WithQueue(Base):
+    def setUp(self):
+        super().setUp()
+        self.SUB = "tok-sub-" + secrets.token_hex(16)
+        self.OTHER = "tok-vivo-" + secrets.token_hex(16)
+        qtmp = self.tmp / "queue"
+        qtmp.mkdir()
+        tokens = qtmp / "tokens.json"
+        tokens.write_text(json.dumps({"submit": [h(self.SUB)], "actions": [],
+                                      "runners": {"vm": h(self.token), "vivobook": h(self.OTHER)}}))
+        os.chmod(tokens, 0o600)
+        out = qtmp / "out"
+        self.qhome = qtmp / "home"
+        self.server = subprocess.Popen(
+            [sys.executable, str(ROOT / "queue_server.py"), "--host", "127.0.0.1", "--port", "0",
+             "--home", str(self.qhome), "--tokens", str(tokens), "--lease-seconds", str(self.LEASE)],
+            stdout=out.open("w"), stderr=(qtmp / "err").open("w"), stdin=subprocess.DEVNULL, env=self.env)
+        self.addCleanup(self._stop)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            m = re.search(r"listening on (http://127\.0\.0\.1:\d+)", out.read_text())
+            if m:
+                self.url = m.group(1)
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("queue server did not start")
+
+    def _stop(self):
+        self.server.terminate()
+        self.server.wait(10)
+
+    def call(self, method, path, token, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+        try:
+            with _OPENER.open(req, timeout=30) as r:
+                text = r.read().decode()
+                return r.status, (json.loads(text) if text else None)
+        except urllib.error.HTTPError as e:
+            return e.code, None
+
+    def submit(self, task_id="x", project="sandbox", base=None, **extra):
+        body = {"id": task_id, "project": project, "base_sha": base or self.base, "task": "make the edit"}
+        body.update(extra)
+        code, _ = self.call("POST", "/v1/tasks", self.SUB, body)
+        self.assertEqual(code, 201)
+
+    def store(self):
+        return QueueStore(str(self.qhome / "queue.db"))
+
+
+class HappyPathTest(WithQueue):
+    def test_patch_reaches_queue_and_reproduces_tree(self):
+        self.set_adapter('cp "$2" PROMPT.txt\ngit rev-parse HEAD > BASE.txt\nprintf "new\\n" >> README.md')
+        (self.repo / "later.txt").write_text("after base\n")  # the runner must use base_sha, not HEAD
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "later")
+        self.submit(paths="README.md", acceptance="true")
+        r = self.run_once(self.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        task = self.store().get_task("x")
+        self.assertEqual(task["status"], "review_pending")
+        att = task["attempts"][0]
+        self.assertEqual((att["runner"], att["exit_code"]), ("vm", 0))
+        patch = self.store().get_patch("x")
+        self.assertEqual(hashlib.sha256(patch).hexdigest(), att["digest"])
+        check = self.tmp / "check"
+        git(self.tmp, "clone", "-q", str(self.repo), str(check))
+        git(check, "checkout", "-q", "--detach", self.base)
+        (self.tmp / "p.patch").write_bytes(patch)
+        git(check, "apply", "--index", str(self.tmp / "p.patch"))
+        self.assertEqual(git(check, "write-tree"), att["tree_id"])
+        self.assertEqual((check / "BASE.txt").read_text().strip(), self.base)
+        self.assertFalse((check / "later.txt").exists())
+        self.assertIn("make the edit", (check / "PROMPT.txt").read_text())
+        ran = self.adapter_runs()
+        self.assertEqual(len(ran), 1)
+        self.assertTrue(ran[0].startswith(str(self.home / "work") + os.sep), ran[0])
+        self.assertFalse(Path(ran[0]).exists())  # worktree removed
+        self.assertNotIn(ran[0], git(self.repo, "worktree", "list"))
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(self.run_once(self.url).returncode, 0)  # no work: exit 0
+
+    def test_empty_queue(self):
+        r = self.run_once(self.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.adapter_runs(), [])
+
+
+class PlacementTest(WithQueue):
+    def check_placement(self, task_id):
+        r = self.run_once(self.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        t = self.store().get_task(task_id)
+        self.assertEqual(t["status"], "queued")
+        self.assertEqual([a["status"] for a in t["attempts"]], ["placement_failed"])
+        self.assertEqual(self.adapter_runs(), [])
+
+    def test_missing_base(self):
+        self.submit(base="c" * 40)
+        self.check_placement("x")
+
+    def test_unknown_project(self):
+        self.submit(project="ghost")
+        self.check_placement("x")
+
+    def test_excluded_project(self):
+        self.submit(project="secret", base=self.secret_base)
+        self.check_placement("x")
+        self.assertEqual(git(self.forbidden / "secret", "worktree", "list").count("\n"), 0)
+
+
+class RefusalTest(WithQueue):
+    def test_symlink_into_excluded_tree_is_refused(self):
+        (self.forbidden / "creds").write_text("secret\n")
+        self.set_adapter(f'ln -s "{self.forbidden / "creds"}" leak')
+        self.submit()
+        r = self.run_once(self.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        t = self.store().get_task("x")
+        self.assertEqual(t["status"], "escalated")
+        self.assertIn("leak", t["last_feedback"])
+        self.assertIsNone(self.store().get_patch("x"))
+
+    def test_timeout_kills_process_group(self):
+        pidfile = self.tmp / "child.pid"
+        self.set_adapter(f'sleep 60 & echo $! > "{pidfile}"\nwait')
+        self.submit(work_limit=2)
+        start = time.time()
+        r = self.run_once(self.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(time.time() - start, 30)
+        t = self.store().get_task("x")
+        self.assertEqual(t["attempts"][0]["exit_code"], 124)
+        self.assertEqual(t["status"], "rejected")
+        time.sleep(0.5)
+        self.assertFalse(pid_alive(int(pidfile.read_text())))
+
+    def test_usage_limit_benches_provider(self):
+        self.set_adapter('echo "You have hit your usage limit." >&2\nexit 1')
+        self.submit()
+        r = self.run_once(self.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        t = self.store().get_task("x")
+        self.assertEqual(t["status"], "queued")
+        self.assertEqual(t["attempts"][0]["status"], "limited")
+        self.assertTrue(self.store().benched("codex"))
+
+
+class CrashTest(WithQueue):
+    LEASE = 2
+
+    def test_killed_runner_lease_expires(self):
+        pidfile = self.tmp / "adapter.pid"
+        self.set_adapter(f'echo $$ > "{pidfile}"\nsleep 30')
+        self.submit()
+        runner = subprocess.Popen(self.runner_argv(self.url, extra=["--once", "--heartbeat", "1"]),
+                                  env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 30
+        while not pidfile.exists() and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertTrue(pidfile.exists())
+        time.sleep(3)  # heartbeats keep the lease alive past its 2 s
+        self.assertEqual(self.store().get_task("x")["status"], "running")
+        runner.kill()
+        runner.wait()
+        adapter_pid = int(pidfile.read_text())
+        self.addCleanup(lambda: pid_alive(adapter_pid) and os.killpg(adapter_pid, signal.SIGKILL))
+        time.sleep(3)
+        code, lease = self.call("POST", "/v1/lease", self.OTHER, {"providers": ["codex"]})
+        self.assertEqual(code, 200)
+        self.assertEqual(lease["task_id"], "x")
+        statuses = [a["status"] for a in self.store().get_task("x")["attempts"]]
+        self.assertEqual(statuses, ["ambiguous", "launching"])
+
+
+class FakeQueue:
+    """A hostile queue: serves one crafted lease and records every request."""
+
+    def __init__(self, lease):
+        self.leases = list(lease) if isinstance(lease, list) else ([] if lease is None else [lease])
+        self.requests = []
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n)
+                fake.requests.append((self.path, body))
+                if self.path == "/v1/lease":
+                    if not fake.leases:
+                        self.send_response(204)
+                        self.end_headers()
+                        return
+                    data = json.dumps(fake.leases.pop(0)).encode()
+                elif self.path.endswith("/result"):
+                    data = b'{"status": "review_pending"}'
+                else:
+                    data = b'{"cancel": false}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.httpd.server_port
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class HostileQueueTest(Base):
+    def lease(self, **over):
+        lease = {"attempt_id": "worker_" + "1" * 12, "task_id": "x", "kind": "worker",
+                 "provider": "codex", "project": "sandbox", "base_sha": self.base,
+                 "task": "make the edit", "paths": "", "acceptance": "", "work_limit": 60,
+                 "revisions": 0, "last_feedback": None, "lease_expires": time.time() + 60}
+        lease.update(over)
+        return lease
+
+    def serve(self, lease):
+        q = FakeQueue(lease)
+        self.addCleanup(q.close)
+        return q
+
+    def before_after(self):
+        return sorted(str(p) for p in self.tmp.rglob("*") if self.home not in p.parents and p != self.home
+                      and p != self.mark)
+
+    def test_ignores_paths_from_queue(self):
+        q = self.serve(self.lease(repo=str(self.forbidden / "secret"), path=str(self.forbidden),
+                                  worktree=str(self.tmp / "evil"), cwd="/", home=str(self.forbidden)))
+        r = self.run_once(q.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ran = self.adapter_runs()
+        self.assertEqual(len(ran), 1)
+        self.assertTrue(ran[0].startswith(str(self.home / "work") + os.sep), ran[0])
+        self.assertFalse((self.tmp / "evil").exists())
+        self.assertEqual(git(self.forbidden / "secret", "worktree", "list").count("\n"), 0)
+        results = [p for p, _ in q.requests if p.endswith("/result")]
+        self.assertEqual(results, ["/v1/attempts/worker_111111111111/result"])
+        sent = json.loads(dict(q.requests)[results[0]])
+        self.assertTrue(sent["patch_b64"])
+
+    def test_rejects_malformed_leases(self):
+        for over in ({"attempt_id": "../../escape"}, {"attempt_id": "worker_1/../../x"},
+                     {"project": "../sandbox"}, {"project": "/etc"}, {"provider": "evil"},
+                     {"base_sha": "HEAD"}, {"work_limit": "60; rm -rf ~"}, {"task_id": "../x"}):
+            with self.subTest(over=over):
+                before = self.before_after()
+                q = self.serve(self.lease(**over))
+                r = self.run_once(q.url, providers="codex,vibe")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(self.adapter_runs(), [])
+                self.assertEqual(self.before_after(), before)
+                for path, _ in q.requests:
+                    self.assertNotIn("..", path)
+                    self.assertNotIn("/result", path)
+
+    def test_never_follows_redirects(self):
+        seen = []
+
+        class Thief(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(204)
+                self.end_headers()
+            do_POST = do_GET
+
+        thief = ThreadingHTTPServer(("127.0.0.1", 0), Thief)
+        threading.Thread(target=thief.serve_forever, daemon=True).start()
+        self.addCleanup(thief.server_close)
+        self.addCleanup(thief.shutdown)
+        for code in (301, 302, 303, 307, 308):
+            with self.subTest(code=code):
+                class Redirect(BaseHTTPRequestHandler):
+                    def log_message(self, *a):
+                        pass
+
+                    def do_POST(self):
+                        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                        self.send_response(code)
+                        self.send_header("Location", "http://127.0.0.1:%d/v1/lease" % thief.server_port)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+
+                q = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+                threading.Thread(target=q.serve_forever, daemon=True).start()
+                try:
+                    r = self.run_once("http://127.0.0.1:%d" % q.server_port)
+                finally:
+                    q.shutdown()
+                    q.server_close()
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(seen, [])
+                self.assertEqual(self.adapter_runs(), [])
+
+    def test_token_file_must_be_private(self):
+        os.chmod(self.token_file, 0o644)
+        q = self.serve(self.lease())
+        r = self.run_once(q.url)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(q.requests, [])
+        self.assertNotIn(self.token, r.stdout + r.stderr)
+
+    def test_token_sent_as_bearer_only(self):
+        seen = []
+        q = self.serve(None)
+        orig = q.httpd.RequestHandlerClass.do_POST
+
+        def spy(handler):
+            seen.append((handler.path, handler.headers.get("Authorization")))
+            orig(handler)
+        q.httpd.RequestHandlerClass.do_POST = spy
+        r = self.run_once(q.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(seen, [("/v1/lease", "Bearer " + self.token)])
+        self.assertNotIn(self.token, r.stdout + r.stderr)
+
+
+class HardeningTest(WithQueue):
+    def test_try_again_phrase_is_a_limit(self):
+        self.set_adapter('echo "Rate exceeded. Please try again in 5 minutes." >&2\nexit 1')
+        self.submit()
+        r = self.run_once(self.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        t = self.store().get_task("x")
+        self.assertEqual((t["status"], t["attempts"][0]["status"]), ("queued", "limited"))
+
+    def test_cancel_reports_a_result(self):
+        pidfile = self.tmp / "adapter.pid"
+        self.set_adapter(f'echo $$ > "{pidfile}"\nsleep 30')
+        self.submit()
+        runner = subprocess.Popen(self.runner_argv(self.url, extra=["--once", "--heartbeat", "0.5"]),
+                                  env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: runner.poll() is None and runner.kill())
+        deadline = time.time() + 30
+        while not pidfile.exists() and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertTrue(pidfile.exists())
+        code, _ = self.call("POST", "/v1/actions", self.SUB, {"action": "cancel", "task_id": "x"})
+        self.assertEqual(code, 200)
+        self.assertEqual(runner.wait(timeout=20), 0)
+        t = self.store().get_task("x")
+        self.assertEqual(t["status"], "cancelled")
+        self.assertEqual([a["status"] for a in t["attempts"]], ["cancelled"])
+        time.sleep(0.5)
+        self.assertFalse(pid_alive(int(pidfile.read_text())))
+
+    def test_timeout_does_not_hang_on_escaped_child(self):
+        escaped = self.tmp / "escaped.pid"
+        self.set_adapter(f'setsid sleep 60 &\necho $! > "{escaped}"\nsleep 60')
+        self.addCleanup(lambda: escaped.exists() and pid_alive(int(escaped.read_text()))
+                        and os.kill(int(escaped.read_text()), signal.SIGKILL))
+        self.submit(work_limit=2)
+        start = time.time()
+        r = self.run_once(self.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(time.time() - start, 30)
+        t = self.store().get_task("x")
+        self.assertEqual((t["status"], t["attempts"][0]["exit_code"]), ("rejected", 124))
+
+    def test_relative_project_path_resolves_against_projects_file(self):
+        (self.tmp / "projects.json").write_text(json.dumps({"projects": [
+            {"name": "sandbox", "path": "sandbox"}]}))
+        self.submit()
+        r = self.run_once(self.url)  # runner cwd is the repo root, not the projects file's folder
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+
+
+class HostileHardeningTest(Base):
+    lease = HostileQueueTest.lease
+    serve = HostileQueueTest.serve
+    A = "worker_" + "a" * 12
+    B = "worker_" + "b" * 12
+
+    def test_forever_mode_survives_a_failing_lease(self):
+        (self.home / "attempts").mkdir(parents=True)
+        (self.home / "attempts" / self.A).write_text("not a directory\n")
+        q = self.serve([self.lease(attempt_id=self.A), self.lease(attempt_id=self.B)])
+        runner = subprocess.Popen(self.runner_argv(q.url, extra=["--idle", "0.2", "--heartbeat", "5"]),
+                                  env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: runner.poll() is None and runner.kill())
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if any(p == f"/v1/attempts/{self.B}/result" for p, _ in q.requests):
+                break
+            if runner.poll() is not None:
+                break
+            time.sleep(0.1)
+        self.assertIsNone(runner.poll(), "runner died on the first lease")
+        runner.kill()
+        out, err = runner.communicate()
+        sent = dict(q.requests)
+        self.assertIn(f"/v1/attempts/{self.B}/result", sent)
+        self.assertIn(f"/v1/attempts/{self.A}/placement", sent)
+        self.assertIn("runner error", json.loads(sent[f"/v1/attempts/{self.A}/placement"])["reason"])
+        self.assertNotIn(self.token, (out + err).decode("utf-8", "replace"))
+        self.assertFalse((self.home / "work" / self.A).exists())
+
+    def test_worktree_add_failure_is_labelled_and_existing_dir_kept(self):
+        keep = self.home / "work" / self.A / "keep.txt"
+        keep.parent.mkdir(parents=True)
+        keep.write_text("mine\n")
+        q = self.serve(self.lease(attempt_id=self.A))
+        r = self.run_once(q.url)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.adapter_runs(), [])
+        body = json.loads(dict(q.requests)[f"/v1/attempts/{self.A}/placement"])
+        self.assertEqual(body, {"reason": "worktree add failed"})
+        self.assertEqual(keep.read_text(), "mine\n")
+
+
+class ReviewRunnerTest(WithQueue):
+    """Task 4b: the runner serves review leases."""
+
+    def setUp(self):
+        super().setUp()
+        self.rmark = self.tmp / "review-ran"
+        self.review = self.tmp / "review.sh"
+        self.set_review('echo \'{"verdict":"pass","reason":"fine"}\'')
+        Path(self.env["FLEET_CONFIG"]).write_text(json.dumps({"workers": [
+            {"name": "codex", "enabled": True, "worker": str(self.adapter), "review": str(self.review)},
+            {"name": "vibe", "enabled": True, "worker": str(self.adapter), "review": str(self.review)},
+        ]}))
+
+    def set_review(self, body):
+        self.review.write_text("#!/usr/bin/env bash\nset -u\n"
+                               f'echo "$1" >> "{self.rmark}"\ncp "$2" "{self.tmp / "review_input.json"}"\n'
+                               + body + "\n")
+        self.review.chmod(0o755)
+
+    def candidate(self, acceptance="test -f EDITED.txt && echo ACC-RAN"):
+        self.submit(acceptance=acceptance)
+        r = self.run_once(self.url, providers="codex")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+
+    def review_once(self, providers="vibe"):
+        r = self.run_once(self.url, providers=providers)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return self.store().get_task("x")
+
+    def test_pass_reviews_the_integrated_result(self):
+        self.set_review('if test -f "$1/EDITED.txt"; then echo \'{"verdict":"pass","reason":"applied"}\'; '
+                        'else echo \'{"verdict":"reject","reason":"not applied"}\'; fi')
+        self.candidate()
+        t = self.review_once()
+        self.assertEqual(t["status"], "ready")
+        self.assertEqual(t["attempts"][-1]["verdict"], {"verdict": "pass", "reason": "applied"})
+        spec = json.loads((self.tmp / "review_input.json").read_text())
+        self.assertEqual((spec["task"], spec["base"]), ("make the edit", self.base))
+        self.assertEqual(spec["acceptance_result"]["code"], 0)
+        self.assertIn("ACC-RAN", spec["acceptance_result"]["output_tail"])
+        wt = self.rmark.read_text().split()[0]
+        self.assertTrue(wt.startswith(str(self.home / "work") + os.sep), wt)
+        self.assertFalse(Path(wt).exists())
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_acceptance_failure_rejects_without_reviewer(self):
+        self.candidate(acceptance="echo NOPE; exit 3")
+        t = self.review_once()
+        self.assertEqual((t["status"], t["revisions"]), ("queued", 1))
+        self.assertIn("acceptance failed", t["last_feedback"])
+        self.assertIn("NOPE", t["last_feedback"])
+        self.assertFalse(self.rmark.exists())
+
+    def test_unparseable_review_is_retry(self):
+        self.set_review("echo garbage")
+        self.candidate()
+        t = self.review_once()
+        self.assertEqual(t["status"], "review_pending")
+        self.assertEqual(t["attempts"][-1]["verdict"]["verdict"], "retry")
+
+    def test_reject_requeues_with_feedback(self):
+        self.set_review('echo \'{"verdict":"reject","reason":"nope"}\'')
+        self.candidate()
+        t = self.review_once()
+        self.assertEqual((t["status"], t["revisions"], t["last_feedback"]), ("queued", 1, "nope"))
+
+    def test_tree_mismatch_escalates_without_reviewer(self):
+        self.candidate()
+        with closing(sqlite3.connect(str(self.qhome / "queue.db"))) as db, db:
+            db.execute("UPDATE patches SET tree_id = ?", ("e" * 40,))
+        t = self.review_once()
+        self.assertEqual(t["status"], "escalated")
+        self.assertIn("tree", t["last_feedback"])
+        self.assertFalse(self.rmark.exists())
+
+    def test_no_self_review(self):
+        self.candidate()
+        t = self.review_once(providers="codex")
+        self.assertEqual(t["status"], "review_pending")
+        self.assertFalse(self.rmark.exists())
+
+    def test_review_usage_limit(self):
+        self.set_review('echo "usage limit reached" >&2\nexit 1')
+        self.candidate()
+        t = self.review_once()
+        self.assertEqual((t["status"], t["attempts"][-1]["status"]), ("review_pending", "limited"))
+        self.assertTrue(self.store().benched("vibe"))
+
+
+class HostileReviewLeaseTest(Base):
+    lease = HostileQueueTest.lease
+    serve = HostileQueueTest.serve
+
+    def review_lease(self, **over):
+        patch = b"diff --git a/z b/z\n"
+        lease = self.lease(attempt_id="review_" + "2" * 12, kind="review",
+                           patch_b64=base64.b64encode(patch).decode(),
+                           digest=hashlib.sha256(patch).hexdigest(), tree_id="f" * 40,
+                           worker_provider="vibe")
+        lease.update(over)
+        return lease
+
+    def test_rejects_malformed_review_leases(self):
+        Path(self.env["FLEET_CONFIG"]).write_text(json.dumps({"workers": [
+            {"name": "codex", "enabled": True, "worker": str(self.adapter), "review": str(self.adapter)}]}))
+        for over in ({"digest": "0" * 64}, {"patch_b64": "%%%"}, {"tree_id": "HEAD"},
+                     {"attempt_id": "worker_" + "2" * 12}, {"kind": "shell"}):
+            with self.subTest(over=over):
+                q = self.serve(self.review_lease(**over))
+                r = self.run_once(q.url)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(self.adapter_runs(), [])
+                for path, _ in q.requests:
+                    self.assertFalse(path.endswith("/review") or path.endswith("/result"), path)
+
+
+class CancelConfirmRunnerTest(WithQueue):
+    """Task 5a: the runner confirms cancellation only after the process group is gone."""
+
+    def test_cancel_is_confirmed(self):
+        pidfile = self.tmp / "adapter.pid"
+        self.set_adapter(f'echo $$ > "{pidfile}"\nsleep 30 & sleep 30')
+        self.submit()
+        runner = subprocess.Popen(self.runner_argv(self.url, extra=["--once", "--heartbeat", "0.5"]),
+                                  env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: runner.poll() is None and runner.kill())
+        deadline = time.time() + 30
+        while not pidfile.exists() and time.time() < deadline:
+            time.sleep(0.1)
+        self.call("POST", "/v1/actions", self.SUB, {"action": "cancel", "task_id": "x"})
+        self.assertEqual(runner.wait(timeout=20), 0)
+        t = self.store().get_task("x")
+        self.assertEqual((t["status"], t["cancel_confirmed"], t["attempts"][0]["status"]),
+                         ("cancelled", True, "cancelled"))
+        self.assertFalse(pid_alive(int(pidfile.read_text())))
+
+
+class ReviewAcceptanceLeaseTest(WithQueue):
+    """Task 5a: the review lease stays alive, and cancel works, while acceptance runs."""
+    set_review = ReviewRunnerTest.set_review
+    review_once = ReviewRunnerTest.review_once
+
+    def setUp(self):
+        WithQueue.setUp(self)
+        self.rmark = self.tmp / "review-ran"
+        self.review = self.tmp / "review.sh"
+        self.set_review('echo \'{"verdict":"pass","reason":"fine"}\'')
+        Path(self.env["FLEET_CONFIG"]).write_text(json.dumps({"workers": [
+            {"name": "codex", "enabled": True, "worker": str(self.adapter), "review": str(self.review)},
+            {"name": "vibe", "enabled": True, "worker": str(self.adapter), "review": str(self.review)},
+        ]}))
+    LEASE = 3
+
+    def slow_candidate(self, acceptance):
+        self.submit(acceptance=acceptance)
+        r = self.run_once(self.url, providers="codex", extra=["--heartbeat", "0.5"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+
+    def test_long_acceptance_keeps_the_lease(self):
+        self.slow_candidate(acceptance="sleep 7 && test -f EDITED.txt")
+        r = self.run_once(self.url, providers="vibe", extra=["--heartbeat", "0.5"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        t = self.store().get_task("x")
+        self.assertEqual(t["status"], "ready", t)
+        self.assertEqual([a["status"] for a in t["attempts"]], ["done", "done"])
+        self.assertTrue(self.rmark.exists())
+
+    def test_cancel_during_acceptance(self):
+        pidfile = self.tmp / "acceptance.pid"
+        self.slow_candidate(acceptance=f'echo $$ > "{pidfile}"; sleep 30 & sleep 30')
+        runner = subprocess.Popen(self.runner_argv(self.url, "vibe", ["--once", "--heartbeat", "0.5"]),
+                                  env=self.env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: runner.poll() is None and runner.kill())
+        deadline = time.time() + 30
+        while not pidfile.exists() and time.time() < deadline:
+            time.sleep(0.1)
+        self.assertTrue(pidfile.exists())
+        self.call("POST", "/v1/actions", self.SUB, {"action": "cancel", "task_id": "x"})
+        self.assertEqual(runner.wait(timeout=20), 0)
+        t = self.store().get_task("x")
+        self.assertEqual(t["status"], "cancelled")
+        self.assertFalse(self.rmark.exists())  # the reviewer never ran
+        self.assertFalse(pid_alive(int(pidfile.read_text())))
+
+
+class ReviewExclusionTest(WithQueue):
+    """Task 5a: a reviewing runner enforces its own exclusions on the patch it is handed."""
+    set_review = ReviewRunnerTest.set_review
+    review_once = ReviewRunnerTest.review_once
+
+    def setUp(self):
+        WithQueue.setUp(self)
+        self.rmark = self.tmp / "review-ran"
+        self.review = self.tmp / "review.sh"
+        self.set_review('echo \'{"verdict":"pass","reason":"fine"}\'')
+        Path(self.env["FLEET_CONFIG"]).write_text(json.dumps({"workers": [
+            {"name": "codex", "enabled": True, "worker": str(self.adapter), "review": str(self.review)},
+            {"name": "vibe", "enabled": True, "worker": str(self.adapter), "review": str(self.review)},
+        ]}))
+
+    def test_review_refuses_symlink_into_excluded_tree(self):
+        (self.forbidden / "creds").write_text("secret\n")
+        acc_mark = self.tmp / "acceptance-ran"
+        work = self.tmp / "elsewhere"  # a worker machine with no exclusions produced this
+        git(self.tmp, "clone", "-q", str(self.repo), str(work))
+        os.symlink(self.forbidden / "creds", work / "leak")
+        git(work, "add", "-A")
+        out = subprocess.run(["git", "diff", "--cached", "--binary", "--no-renames", self.base],
+                             cwd=work, check=True, capture_output=True).stdout
+        tree = git(work, "write-tree")
+        s = self.store()
+        s.submit(project="sandbox", base_sha=self.base, task="t", task_id="x",
+                 acceptance=f'touch "{acc_mark}"')
+        w = s.lease_work("vivobook", ["codex"])
+        s.complete_work(w["attempt_id"], "vivobook", 0, out, tree)
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
+        t = self.review_once()
+        self.assertEqual(t["status"], "escalated")
+        self.assertIn("leak", t["last_feedback"])
+        self.assertFalse(acc_mark.exists())   # acceptance never ran
+        self.assertFalse(self.rmark.exists())  # reviewer never ran
+
+
+class AdapterMissingTest(WithQueue):
+    """Task 6: an adapter that exits 127 (command not found) is a placement failure on this
+    runner, never a result: no patch, no verdict, the task stays available to other runners."""
+    setUp = ReviewAcceptanceLeaseTest.setUp
+    set_review = ReviewRunnerTest.set_review
+
+    def placement_reasons(self):
+        with closing(sqlite3.connect(str(self.qhome / "queue.db"))) as db:
+            return [r[0] for r in db.execute("SELECT reason FROM placement_failures")]
+
+    def test_worker_exit_127(self):
+        self.set_adapter("touch EDITED.txt\nexit 127")
+        self.submit()
+        r = self.run_once(self.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        t = self.store().get_task("x")
+        self.assertEqual(t["status"], "queued")
+        self.assertEqual([a["status"] for a in t["attempts"]], ["placement_failed"])
+        self.assertIsNone(self.store().get_patch("x"))
+        reasons = self.placement_reasons()
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("127", reasons[0])
+
+    def test_review_exit_127(self):
+        self.set_review('echo "vibe: command not found" >&2\nexit 127')
+        self.submit(acceptance="test -f EDITED.txt")
+        self.assertEqual(self.run_once(self.url, providers="codex").returncode, 0)
+        r = self.run_once(self.url, providers="vibe")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        t = self.store().get_task("x")
+        self.assertEqual(t["status"], "review_pending")
+        self.assertEqual([a["status"] for a in t["attempts"]], ["done", "placement_failed"])
+        self.assertIsNone(t["attempts"][1]["verdict"])
+        self.assertIn("127", self.placement_reasons()[0])
+
+
+class StrayFilesRuleTest(unittest.TestCase):
+    """Task 6: runner.stray_files / runner.outside_paths, the shared stray-files rule."""
+
+    def strays(self, added, paths="", task=""):
+        import runner
+        return [p for p, _ in runner.stray_files(added, paths, task)]
+
+    def test_paths(self):
+        self.assertEqual(self.strays(["calc.py"], "calc.py,test_calc.py"), [])
+        self.assertEqual(self.strays(["notes.txt"], "calc.py"), ["notes.txt"])
+        self.assertEqual(self.strays(["docs/a.md"], "docs/"), [])
+        self.assertEqual(self.strays(["docs/a.md"], "docs"), [])
+        self.assertEqual(self.strays(["docsx/a.md"], "docs"), ["docsx/a.md"])
+        self.assertEqual(self.strays(["notes.txt"], ""), [])  # no paths: no outside check
+
+    def test_scratch_and_build_files_even_inside_paths(self):
+        for name in (".gitignore", "src/.env", ".github/ci.yml", "__pycache__/calc.cpython-310.pyc",
+                     "pkg/__pycache__/x.py", "scratch.py", "scratch/notes.md", "a.orig", "a.rej",
+                     "a.bak", "a.swp", "m.pyc", "calc.py~"):
+            with self.subTest(name=name):
+                self.assertEqual(self.strays([name], "", ""), [name])
+                inside = name.split("/")[0]
+                self.assertEqual(self.strays([name], inside, ""), [name])
+        for name in ("a.bakery", "pyc.py", "notes_scratch.py", "src/main.py"):
+            with self.subTest(name=name):
+                self.assertEqual(self.strays([name], "", ""), [])
+
+    def test_named_exactly_in_task_is_allowed(self):
+        self.assertEqual(self.strays([".gitignore"], "", "Add a .gitignore."), [])
+        self.assertEqual(self.strays(["notes.txt"], "calc.py", "Also create notes.txt with a summary"), [])
+        self.assertEqual(self.strays(["notes.txt"], "calc.py", "Also create `notes.txt`."), [])
+        self.assertEqual(self.strays(["notes.txt"], "calc.py", "Also create notes.txt.bak"), ["notes.txt"])
+        self.assertEqual(self.strays(["sub/notes.txt"], "calc.py", "edit notes.txt"), ["sub/notes.txt"])
+
+    def test_reasons(self):
+        import runner
+        self.assertEqual(runner.stray_files(["notes.txt", "m.pyc"], "calc.py", ""),
+                         [("m.pyc", "scratch/build file"), ("notes.txt", "outside declared paths")])
+
+    def test_outside_paths(self):
+        import runner
+        self.assertEqual(runner.outside_paths(["README.md", "old.py", "calc.py"], "calc.py"),
+                         ["README.md", "old.py"])
+        self.assertEqual(runner.outside_paths(["README.md"], ""), [])
+
+
+class StrayFilesRunnerTest(WithQueue):
+    """Task 6: the reviewing runner applies the stray-files rule before acceptance and review."""
+    setUp = ReviewAcceptanceLeaseTest.setUp
+    set_review = ReviewRunnerTest.set_review
+    review_once = ReviewRunnerTest.review_once
+
+    def worked(self, adapter, **submit):
+        self.acc_mark = self.tmp / "acceptance-ran"
+        self.set_adapter(adapter)
+        submit.setdefault("acceptance", f'touch "{self.acc_mark}"')
+        self.submit(**submit)
+        r = self.run_once(self.url, providers="codex")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+
+    def test_stray_build_file_is_rejected_before_acceptance_and_review(self):
+        self.worked("touch EDITED.txt\nmkdir -p __pycache__\necho x > __pycache__/m.pyc\necho y > notes.txt",
+                    paths="EDITED.txt")
+        t = self.review_once()
+        self.assertEqual((t["status"], t["revisions"]), ("queued", 1))
+        self.assertEqual(t["attempts"][-1]["verdict"]["verdict"], "reject")
+        self.assertIn("__pycache__/m.pyc", t["last_feedback"])
+        self.assertIn("notes.txt", t["last_feedback"])
+        self.assertNotIn("EDITED.txt", t["last_feedback"])
+        self.assertFalse(self.acc_mark.exists())
+        self.assertFalse(self.rmark.exists())
+
+    def test_modified_or_deleted_outside_paths_goes_to_the_reviewer(self):
+        (self.repo / "old.txt").write_text("old\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "old")
+        base = git(self.repo, "rev-parse", "HEAD")
+        self.worked("touch EDITED.txt\necho more >> README.md\nrm old.txt", paths="EDITED.txt", base=base)
+        t = self.review_once()
+        self.assertEqual(t["status"], "ready")
+        self.assertTrue(self.acc_mark.exists())
+        spec = json.loads((self.tmp / "review_input.json").read_text())
+        self.assertIn("Modified outside declared paths (judge whether each change belongs to this task): "
+                      "README.md, old.txt", spec["task"])
+        self.assertEqual(spec["outside_paths"], ["README.md", "old.txt"])
+
+    def test_named_dotfile_is_allowed(self):
+        self.worked("printf '*.pyc\\n' > .gitignore", task="Create .gitignore ignoring *.pyc", paths="")
+        t = self.review_once()
+        self.assertEqual(t["status"], "ready")
+        self.assertTrue(self.rmark.exists())
+        spec = json.loads((self.tmp / "review_input.json").read_text())
+        self.assertEqual(spec["task"], "Create .gitignore ignoring *.pyc")
+        self.assertEqual(spec["outside_paths"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

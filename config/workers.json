@@ -2,7 +2,7 @@
   "workers": [
     {
       "name": "codex",
-      "enabled": true,
+      "enabled": false,
       "weight": 1.0,
       "drain": true,
       "worker": "workers/codex.sh",
@@ -18,7 +18,7 @@
       "name": "vibe",
       "enabled": true,
       "fallback": true,
-      "weight": 1.0,
+      "weight": 10.0,
       "worker": "workers/vibe.sh",
       "review": "workers/vibe_review.sh",
       "reset": {
@@ -31,6 +31,7 @@
       "enabled": true,
       "fallback": true,
       "bin": "agy",
+      "auth_check": ["agy", "usage", "--json"],
       "weight": 1.0,
       "worker": "workers/antigravity.sh",
       "review": "workers/antigravity_review.sh",

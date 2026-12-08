@@ -27,6 +27,7 @@ class FleetConcurrencyTest(unittest.TestCase):
             guarded = fleet_testenv.guard(sandbox)
             with patch.dict(os.environ, {
                 "FLEET_CONFIG": guarded["FLEET_CONFIG"],
+                "FLEET_MEMORY_DIR": guarded["FLEET_MEMORY_DIR"],
                 "PATH": guarded["PATH"],
                 "FLEET_HOME": str(sandbox / "state"),
                 "ORCH_WORKER_CMD": str(ROOT / "workers" / "stub_worker.sh"),

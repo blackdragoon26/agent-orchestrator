@@ -61,6 +61,14 @@ class ParseResetTest(unittest.TestCase):
             "try again at 12:05 AM": at(8, 0, 5),
             "try again at 12:30 PM": at(8, 12, 30),
             "limit reached, resets at 18:28": at(8, 18, 28),
+            "try again at 9:31 PM: quota renews then": at(7, 21, 31),
+            "(try again at 9:31 pm)": at(7, 21, 31),
+            "try again at 9:31PM, thanks": at(7, 21, 31),
+            "ERROR: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 8th, 2026 2:46 AM.": at(8, 2, 46),
+            "try again at December 8, 2026 2:46 AM": at(8, 2, 46),
+            "try again at Dec 9th 9:05 PM.": at(9, 21, 5),
+            "try again at Dec 13th, 2026 10:00 AM": at(13, 10, 0),
+            "You've hit your weekly usage limit. Try again at Dec 14th 6:00 PM.": at(14, 18, 0),
         }
         for text, want in cases.items():
             with self.subTest(text=text):
@@ -72,6 +80,10 @@ class ParseResetTest(unittest.TestCase):
             "please try again in 45 minutes": NOW + 45 * M,
             "429 too many requests, try again in 20s": NOW + 20,
             "try again in 1h 30m": NOW + 90 * M,
+            "weekly limit reached, try again in 5 days 12 hours": NOW + 5 * 24 * H + 12 * H,
+            "try again in 5d 12h": NOW + 5 * 24 * H + 12 * H,
+            "Your weekly limit resets in 6 days.": NOW + 6 * 24 * H,
+            "try again in 1 day 2 hours 3 minutes": NOW + 26 * H + 3 * M,
         }
         for text, want in cases.items():
             with self.subTest(text=text):

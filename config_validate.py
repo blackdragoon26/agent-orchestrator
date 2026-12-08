@@ -60,6 +60,16 @@ def check_worker_file(value, location, problems, root):
             problems.append(f"{location}: file does not exist: {value!r}")
 
 
+def check_auth_check(value, location, problems):
+    """auth_check is an argv list: a non-empty list of non-empty strings."""
+    if not isinstance(value, list) or not value:
+        problems.append(f"{location}: expected a non-empty list of non-empty strings")
+        return
+    for index, item in enumerate(value):
+        if not isinstance(item, str) or not item:
+            problems.append(f"{location}[{index}]: expected a non-empty string")
+
+
 def check_reset(reset, location, problems):
     required = {"type": str}
     optional = {"window_hours": NUMBER, "est_calls": int, "note": str}
@@ -92,10 +102,14 @@ def check_workers(config, location, problems, root):
                 required={"name": str, "worker": str, "reset": dict},
                 optional={"enabled": bool, "weight": NUMBER, "drain": bool,
                           "fallback": bool,
-                          "review": str, "bin": str, "cmd": str, "note": str},
+                          "review": str, "bin": str, "cmd": str, "note": str,
+                          "auth_check": list},
                 allow_extra=False,
             ):
                 continue
+
+            if "auth_check" in worker:
+                check_auth_check(worker["auth_check"], f"{worker_location}.auth_check", problems)
 
             if worker.get("drain") is True and worker.get("fallback") is True:
                 problems.append(f"{worker_location}.fallback: cannot be true when drain is true")

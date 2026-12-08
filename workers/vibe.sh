@@ -4,11 +4,13 @@
 # captures the patch. --auto-approve runs tools without prompting, --trust
 # allows edits in this dir, --time-limit bounds the run.
 set -u
+source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
+source "$(dirname -- "${BASH_SOURCE[0]}")/_vibe_model.sh" || exit 3
 WORKDIR="$1"; PROMPTFILE="$2"
+CDPATH= cd -- "$WORKDIR" || exit 3
 LIMIT="${ORCH_VIBE_TIMELIMIT:-1400}"
 EXTRA=()
 [ -n "${ORCH_VIBE_MAXPRICE:-}" ] && EXTRA+=(--max-price "$ORCH_VIBE_MAXPRICE")
 [ -n "${ORCH_VIBE_MODEL:-}" ] && EXTRA+=(--model "$ORCH_VIBE_MODEL")
-vibe --workdir "$WORKDIR" --trust --auto-approve --thinking high \
+run_vibe vibe --workdir "$PWD" --trust --auto-approve --thinking high \
      --time-limit "$LIMIT" --output text --prompt-file "$PROMPTFILE" "${EXTRA[@]}"
-exit $?

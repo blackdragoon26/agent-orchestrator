@@ -1,0 +1,657 @@
+"""Behavioral acceptance test: queue_store.QueueStore, the shared queue's state.
+Run from the repo root: python3 -m unittest -v test_queue_store
+"""
+import hashlib
+import multiprocessing
+import os
+import sqlite3
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+import queue_store
+from queue_store import QueueStore, StaleAttempt, UnknownTask
+
+SHA = "a" * 40
+TREE = "b" * 40
+
+
+class Clock:
+    def __init__(self, t=1_000_000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def _race_lease(path, barrier, out):
+    store = QueueStore(path)
+    barrier.wait()
+    got = store.lease_work("r%d" % os.getpid(), ["codex"])
+    out.put(got["task_id"] if got else None)
+
+
+def _drain(path, barrier, out):
+    store = QueueStore(path)
+    barrier.wait()
+    while True:
+        got = store.lease_work("r%d" % os.getpid(), ["codex"])
+        if not got:
+            break
+        out.put(got["task_id"])
+        store.complete_work(got["attempt_id"], "r%d" % os.getpid(), 0, b"diff\n", TREE)
+    out.put("DONE")
+
+
+class QueueStoreTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = str(Path(tmp.name) / "queue.db")
+        self.clock = Clock()
+        self.s = QueueStore(self.path, clock=self.clock)
+
+    def submit(self, **kw):
+        args = dict(project="sandbox", base_sha=SHA, task="do it")
+        args.update(kw)
+        return self.s.submit(**args)
+
+    # ---- submit ----
+    def test_submit_validates_and_is_idempotent(self):
+        for bad in ("", ".", "..", "a/b", "../x", "/abs", "a b", "x\0y"):
+            with self.assertRaises(ValueError, msg=bad):
+                self.submit(project=bad)
+        for bad in ("abc", "A" * 40, "a" * 39, "g" * 40):
+            with self.assertRaises(ValueError, msg=bad):
+                self.submit(base_sha=bad)
+        with self.assertRaises(ValueError):
+            self.submit(task="")
+        with self.assertRaises(ValueError):
+            self.submit(work_limit=0)
+        with self.assertRaises(ValueError):
+            self.submit(task_id="../x")
+        tid = self.submit()
+        self.assertRegex(tid, r"^t_[0-9a-f]{12}$")
+        self.assertEqual(self.submit(task_id="one", task="first"), "one")
+        self.assertEqual(self.submit(task_id="one", task="changed"), "one")
+        t = self.s.get_task("one")
+        self.assertEqual(t["task"], "first")
+        self.assertEqual(t["status"], "queued")
+        with self.assertRaises(UnknownTask):
+            self.s.get_task("nope")
+
+    # ---- leasing ----
+    def test_lease_order_and_fields(self):
+        self.submit(task_id="old")
+        self.clock.t += 1
+        self.submit(task_id="new")
+        self.clock.t += 1
+        self.submit(task_id="urgent", priority=5)
+        order = []
+        for _ in range(3):
+            got = self.s.lease_work("vivobook", ["codex"])
+            order.append(got["task_id"])
+        self.assertEqual(order, ["urgent", "old", "new"])
+        self.assertIsNone(self.s.lease_work("vivobook", ["codex"]))
+        t = self.s.get_task("old")
+        self.assertEqual(t["status"], "running")
+        att = t["attempts"][0]
+        self.assertEqual(att["runner"], "vivobook")
+        self.assertEqual(att["provider"], "codex")
+        self.assertEqual(att["status"], "launching")
+        self.assertRegex(att["id"], r"^worker_[0-9a-f]{12}$")
+
+    def test_lease_returns_task_fields(self):
+        self.submit(task_id="x", paths="a.py", acceptance="true", work_limit=60)
+        got = self.s.lease_work("vm", ["codex"], lease_seconds=30)
+        for key, value in (("task_id", "x"), ("kind", "worker"), ("provider", "codex"),
+                           ("project", "sandbox"), ("base_sha", SHA), ("task", "do it"),
+                           ("paths", "a.py"), ("acceptance", "true"), ("work_limit", 60)):
+            self.assertEqual(got[key], value, key)
+        self.assertEqual(got["lease_expires"], self.clock.t + 30)
+
+    def test_race_exactly_one_winner(self):
+        self.submit(task_id="only")
+        ctx = multiprocessing.get_context("fork")
+        barrier, out = ctx.Barrier(8), ctx.Queue()
+        procs = [ctx.Process(target=_race_lease, args=(self.path, barrier, out)) for _ in range(8)]
+        for p in procs:
+            p.start()
+        results = [out.get(timeout=60) for _ in procs]
+        for p in procs:
+            p.join(60)
+        self.assertEqual(sorted(r for r in results if r), ["only"])
+
+    def test_race_each_task_leased_once(self):
+        for i in range(12):
+            self.submit(task_id="t%02d" % i)
+        ctx = multiprocessing.get_context("fork")
+        barrier, out = ctx.Barrier(6), ctx.Queue()
+        procs = [ctx.Process(target=_drain, args=(self.path, barrier, out)) for _ in range(6)]
+        for p in procs:
+            p.start()
+        seen, done = [], 0
+        while done < 6:
+            item = out.get(timeout=120)
+            if item == "DONE":
+                done += 1
+            else:
+                seen.append(item)
+        for p in procs:
+            p.join(60)
+        self.assertEqual(sorted(seen), ["t%02d" % i for i in range(12)])
+
+    # ---- leases, expiry, stale results ----
+    def test_expiry_requeues_then_escalates(self):
+        self.submit(task_id="x")
+        a1 = self.s.lease_work("vm", ["codex"], lease_seconds=10)
+        self.clock.t += 11
+        self.assertEqual(self.s.expire_leases(), ["x"])
+        t = self.s.get_task("x")
+        self.assertEqual(t["status"], "queued")
+        self.assertEqual(t["attempts"][0]["status"], "ambiguous")
+        a2 = self.s.lease_work("vm", ["codex"], lease_seconds=10)
+        self.assertEqual(a2["task_id"], "x")
+        self.assertNotEqual(a2["attempt_id"], a1["attempt_id"])
+        self.clock.t += 11
+        self.assertIsNone(self.s.lease_work("vm", ["codex"]))  # lease_work expires first
+        t = self.s.get_task("x")
+        self.assertEqual(t["status"], "escalated")
+        self.assertIn("ambiguous", t["last_feedback"])
+
+    def test_stale_and_foreign_results_rejected(self):
+        self.submit(task_id="x")
+        a = self.s.lease_work("vm", ["codex"], lease_seconds=10)
+        with self.assertRaises(StaleAttempt):
+            self.s.complete_work(a["attempt_id"], "vivobook", 0, b"diff\n", TREE)
+        with self.assertRaises(StaleAttempt):
+            self.s.heartbeat(a["attempt_id"], "vivobook")
+        with self.assertRaises(StaleAttempt):
+            self.s.complete_work("worker_000000000000", "vm", 0, b"diff\n", TREE)
+        self.clock.t += 11
+        with self.assertRaises(StaleAttempt):  # expired but not yet swept
+            self.s.complete_work(a["attempt_id"], "vm", 0, b"diff\n", TREE)
+        with self.assertRaises(StaleAttempt):
+            self.s.heartbeat(a["attempt_id"], "vm")
+        self.s.expire_leases()
+        with self.assertRaises(StaleAttempt):
+            self.s.complete_work(a["attempt_id"], "vm", 0, b"diff\n", TREE)
+        self.assertEqual(self.s.get_task("x")["status"], "queued")
+        self.assertIsNone(self.s.get_patch("x"))
+
+    def test_heartbeat_extends_lease(self):
+        self.submit(task_id="x")
+        a = self.s.lease_work("vm", ["codex"], lease_seconds=10)
+        self.clock.t += 8
+        self.assertEqual(self.s.heartbeat(a["attempt_id"], "vm", lease_seconds=10), {"cancel": False})
+        self.clock.t += 7
+        self.assertEqual(self.s.expire_leases(), [])
+        self.assertEqual(self.s.get_task("x")["status"], "running")
+
+    # ---- results ----
+    def test_complete_with_patch(self):
+        self.submit(task_id="x")
+        a = self.s.lease_work("vm", ["codex"])
+        with self.assertRaises(ValueError):
+            self.s.complete_work(a["attempt_id"], "vm", 0, b"diff\n", "not-a-tree")
+        self.assertEqual(self.s.get_task("x")["status"], "running")
+        status = self.s.complete_work(a["attempt_id"], "vm", 0, b"diff --git a b\n", TREE)
+        self.assertEqual(status, "review_pending")
+        t = self.s.get_task("x")
+        self.assertEqual(t["status"], "review_pending")
+        att = t["attempts"][0]
+        self.assertEqual(att["status"], "done")
+        self.assertEqual(att["exit_code"], 0)
+        self.assertEqual(att["tree_id"], TREE)
+        self.assertEqual(att["digest"], hashlib.sha256(b"diff --git a b\n").hexdigest())
+        self.assertEqual(self.s.get_patch("x"), b"diff --git a b\n")
+        with self.assertRaises(StaleAttempt):  # a result is accepted once
+            self.s.complete_work(a["attempt_id"], "vm", 0, b"other\n", TREE)
+        self.assertIsNone(self.s.lease_work("vm", ["codex"]))  # review is not leased as work
+
+    def test_empty_patch_rejected_and_refusal_escalates(self):
+        self.submit(task_id="empty")
+        a = self.s.lease_work("vm", ["codex"])
+        self.assertEqual(self.s.complete_work(a["attempt_id"], "vm", 0, b"  \n"), "rejected")
+        self.submit(task_id="bad")
+        a = self.s.lease_work("vm", ["codex"])
+        st = self.s.complete_work(a["attempt_id"], "vm", 0, b"diff\n", TREE,
+                                  refused="patch touches excluded path /etc/passwd")
+        self.assertEqual(st, "escalated")
+        t = self.s.get_task("bad")
+        self.assertIn("excluded path", t["last_feedback"])
+        self.assertIsNone(self.s.get_patch("bad"))
+
+    # ---- benches are global per provider ----
+    def test_limit_benches_provider_for_every_runner(self):
+        self.submit(task_id="x")
+        a = self.s.lease_work("vivobook", ["codex", "vibe"])
+        self.s.report_limit(a["attempt_id"], "vivobook", until=self.clock.t + 100)
+        t = self.s.get_task("x")
+        self.assertEqual(t["status"], "queued")
+        self.assertEqual(t["attempts"][0]["status"], "limited")
+        self.assertTrue(self.s.benched("codex"))
+        self.assertIsNone(self.s.lease_work("vm", ["codex"]))
+        b = self.s.lease_work("vm", ["codex", "vibe"])
+        self.assertEqual(b["provider"], "vibe")
+        self.s.report_limit(b["attempt_id"], "vm", until=self.clock.t + 50)
+        self.clock.t += 101
+        self.assertFalse(self.s.benched("codex"))
+        c = self.s.lease_work("vm", ["codex", "vibe"])
+        self.assertEqual(c["provider"], "codex")
+        self.assertEqual(self.s.get_task("x")["status"], "running")  # limits never escalate
+
+    # ---- placement failures ----
+    def test_placement_failure_skips_runner_and_is_not_counted(self):
+        self.submit(task_id="x")
+        for _ in range(3):
+            a = self.s.lease_work("vivobook", ["codex"])
+            if a is None:
+                break
+            self.s.report_placement_failure(a["attempt_id"], "vivobook", "base commit missing")
+        self.assertIsNone(self.s.lease_work("vivobook", ["codex"]))
+        t = self.s.get_task("x")
+        self.assertEqual(t["status"], "queued")
+        self.assertEqual([x["status"] for x in t["attempts"]], ["placement_failed"])
+        other = self.s.lease_work("vm", ["codex"])
+        self.assertEqual(other["task_id"], "x")
+
+    # ---- typed actions ----
+    def test_pause_and_resume_runner_persist(self):
+        self.submit(task_id="x")
+        self.s.pause_runner("vivobook")
+        again = QueueStore(self.path, clock=self.clock)
+        self.assertIsNone(again.lease_work("vivobook", ["codex"]))
+        again.resume_runner("vivobook")
+        self.assertEqual(self.s.lease_work("vivobook", ["codex"])["task_id"], "x")
+
+    def test_cancel(self):
+        self.submit(task_id="q")
+        self.s.cancel("q")
+        self.assertEqual(self.s.get_task("q")["status"], "cancelled")
+        self.assertIsNone(self.s.lease_work("vm", ["codex"]))
+        self.submit(task_id="r")
+        a = self.s.lease_work("vm", ["codex"])
+        self.s.cancel("r")
+        self.assertEqual(self.s.get_task("r")["status"], "running")
+        self.assertEqual(self.s.heartbeat(a["attempt_id"], "vm"), {"cancel": True})
+        self.assertEqual(self.s.complete_work(a["attempt_id"], "vm", 137, b"diff\n", TREE), "cancelled")
+        self.assertEqual(self.s.get_task("r")["status"], "cancelled")
+        self.submit(task_id="e")
+        a = self.s.lease_work("vm", ["codex"], lease_seconds=5)
+        self.s.cancel("e")
+        self.clock.t += 6
+        self.s.expire_leases()
+        self.assertEqual(self.s.get_task("e")["status"], "cancelled")
+        with self.assertRaises(UnknownTask):
+            self.s.cancel("nope")
+
+    def test_requeue_and_priority(self):
+        self.submit(task_id="x")
+        for _ in range(2):
+            self.s.lease_work("vm", ["codex"], lease_seconds=1)
+            self.clock.t += 2
+            self.s.expire_leases()
+        self.assertEqual(self.s.get_task("x")["status"], "escalated")
+        self.s.requeue("x")
+        self.assertEqual(self.s.get_task("x")["status"], "queued")
+        a = self.s.lease_work("vm", ["codex"], lease_seconds=1)
+        self.assertEqual(a["task_id"], "x")
+        with self.assertRaises(ValueError):
+            self.s.requeue("x")  # running
+        self.clock.t += 2
+        self.s.expire_leases()  # first interruption since the requeue
+        self.assertEqual(self.s.get_task("x")["status"], "queued")
+        self.s.set_priority("x", 9)
+        self.assertEqual(self.s.get_task("x")["priority"], 9)
+        with self.assertRaises(ValueError):
+            self.s.set_priority("x", "high")
+        with self.assertRaises(UnknownTask):
+            self.s.requeue("nope")
+
+    def test_no_import_of_fleet(self):
+        src = Path(queue_store.__file__).read_text()
+        self.assertNotRegex(src, r"(?m)^\s*(import|from)\s+fleet\b")
+
+
+PATCH = b"diff --git a/x b/x\n"
+DIGEST = hashlib.sha256(PATCH).hexdigest()
+
+
+class ReviewStoreTest(unittest.TestCase):
+    """Task 4: review leases, the cross-model rule, verdicts bound to the artifact, export."""
+
+    def make(self, self_review=()):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.clock = Clock()
+        self.path = str(Path(tmp.name) / "queue.db")
+        return QueueStore(self.path, clock=self.clock, self_review=self_review)
+
+    def candidate(self, s, task_id="x", worker="codex", runner="vm"):
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id=task_id, acceptance="true")
+        a = s.lease_work(runner, [worker])
+        self.assertEqual(a["task_id"], task_id)
+        self.assertEqual(s.complete_work(a["attempt_id"], runner, 0, PATCH, TREE), "review_pending")
+        return a
+
+    def test_cross_model_rule(self):
+        s = self.make()
+        self.candidate(s)
+        self.assertIsNone(s.lease_review("vm", ["codex"]))   # same provider, no self-review
+        self.assertIsNone(s.lease_work("vm", ["codex"]))     # review_pending is never work
+        r = s.lease_review("vivo", ["codex", "vibe"])
+        self.assertEqual((r["kind"], r["provider"], r["task_id"]), ("review", "vibe", "x"))
+        self.assertRegex(r["attempt_id"], r"^review_[0-9a-f]{12}$")
+        self.assertEqual((r["patch"], r["digest"], r["tree_id"]), (PATCH, DIGEST, TREE))
+        self.assertEqual((r["worker_provider"], r["base_sha"], r["acceptance"]), ("codex", SHA, "true"))
+        self.assertEqual(s.get_task("x")["status"], "reviewing")
+        self.assertIsNone(s.lease_review("other", ["vibe"]))  # already leased
+
+    def test_self_review_only_when_configured(self):
+        s = self.make(self_review=("vibe",))
+        self.candidate(s, worker="vibe")
+        self.assertEqual(s.lease_review("vm", ["vibe"])["provider"], "vibe")
+        s2 = self.make()
+        self.candidate(s2, worker="vibe")
+        self.assertIsNone(s2.lease_review("vm", ["vibe"]))
+
+    def test_skips_candidates_this_runner_may_not_review(self):
+        s = self.make()
+        self.candidate(s, task_id="a", worker="vibe")
+        self.clock.t += 1
+        self.candidate(s, task_id="b", worker="codex")
+        self.assertEqual(s.lease_review("vm", ["vibe"])["task_id"], "b")
+
+    def test_pass_makes_ready_and_export_binds_verdict(self):
+        s = self.make()
+        self.candidate(s)
+        r = s.lease_review("vivo", ["vibe"])
+        with self.assertRaises(ValueError):
+            s.export("x")  # not ready yet
+        self.assertEqual(s.complete_review(r["attempt_id"], "vivo", "pass", "looks right", TREE, DIGEST), "ready")
+        e = s.export("x")
+        self.assertEqual((e["task_id"], e["project"], e["base_sha"]), ("x", "sandbox", SHA))
+        self.assertEqual((e["patch"], e["digest"], e["tree_id"]), (PATCH, DIGEST, TREE))
+        self.assertEqual(e["verdict"], {"verdict": "pass", "reason": "looks right"})
+        self.assertEqual((e["worker_provider"], e["reviewer_provider"]), ("codex", "vibe"))
+        att = s.get_task("x")["attempts"][-1]
+        self.assertEqual((att["kind"], att["status"], att["verdict"]),
+                         ("review", "done", {"verdict": "pass", "reason": "looks right"}))
+        with self.assertRaises(UnknownTask):
+            s.export("nope")
+
+    def test_verdict_must_name_the_reviewed_artifact(self):
+        s = self.make()
+        self.candidate(s)
+        r = s.lease_review("vivo", ["vibe"])
+        with self.assertRaises(ValueError):
+            s.complete_review(r["attempt_id"], "vivo", "pass", "", TREE, "0" * 64)
+        with self.assertRaises(ValueError):
+            s.complete_review(r["attempt_id"], "vivo", "pass", "", "c" * 40, DIGEST)
+        with self.assertRaises(ValueError):
+            s.complete_review(r["attempt_id"], "vivo", "maybe", "", TREE, DIGEST)
+        self.assertEqual(s.get_task("x")["status"], "reviewing")
+
+    def test_reject_revision_then_escalate(self):
+        s = self.make()
+        self.candidate(s)
+        r = s.lease_review("vivo", ["vibe"])
+        self.assertEqual(s.complete_review(r["attempt_id"], "vivo", "reject", "off by one", TREE, DIGEST), "queued")
+        t = s.get_task("x")
+        self.assertEqual((t["revisions"], t["last_feedback"]), (1, "off by one"))
+        w = s.lease_work("vm", ["codex"])
+        self.assertEqual((w["revisions"], w["last_feedback"]), (1, "off by one"))
+        patch2 = b"diff --git a/y b/y\n"
+        s.complete_work(w["attempt_id"], "vm", 0, patch2, "d" * 40)
+        r = s.lease_review("vivo", ["vibe"])
+        self.assertEqual((r["patch"], r["tree_id"]), (patch2, "d" * 40))
+        st = s.complete_review(r["attempt_id"], "vivo", "reject", "still wrong",
+                               "d" * 40, hashlib.sha256(patch2).hexdigest())
+        self.assertEqual(st, "escalated")
+        self.assertEqual(s.get_task("x")["last_feedback"], "still wrong")
+
+    def test_escalate_and_retry_verdicts(self):
+        s = self.make()
+        self.candidate(s, task_id="e")
+        r = s.lease_review("vivo", ["vibe"])
+        self.assertEqual(s.complete_review(r["attempt_id"], "vivo", "escalate", "tree mismatch", TREE, DIGEST),
+                         "escalated")
+        self.candidate(s, task_id="r")
+        for n in range(3):
+            r = s.lease_review("vivo", ["vibe"])
+            st = s.complete_review(r["attempt_id"], "vivo", "retry", "unparseable", TREE, DIGEST)
+            self.assertEqual(st, "review_pending" if n < 2 else "escalated")
+        self.assertEqual(s.get_task("r")["revisions"], 0)
+
+    def test_kind_mismatch_is_stale(self):
+        s = self.make()
+        w = self.candidate(s)
+        r = s.lease_review("vivo", ["vibe"])
+        with self.assertRaises(StaleAttempt):
+            s.complete_work(r["attempt_id"], "vivo", 0, PATCH, TREE)
+        s.submit(project="sandbox", base_sha=SHA, task="t", task_id="y")
+        w2 = s.lease_work("vm", ["codex"])
+        with self.assertRaises(StaleAttempt):
+            s.complete_review(w2["attempt_id"], "vm", "pass", "", TREE, DIGEST)
+
+    def test_review_expiry_keeps_candidate(self):
+        s = self.make()
+        self.candidate(s)
+        s.lease_review("vivo", ["vibe"], lease_seconds=5)
+        self.clock.t += 6
+        self.assertEqual(s.expire_leases(), ["x"])
+        t = s.get_task("x")
+        self.assertEqual(t["status"], "review_pending")
+        self.assertEqual(t["attempts"][-1]["status"], "ambiguous")
+        s.lease_review("vivo", ["vibe"], lease_seconds=5)
+        self.clock.t += 6
+        s.expire_leases()
+        self.assertEqual(s.get_task("x")["status"], "escalated")
+
+    def test_review_limit_and_placement(self):
+        s = self.make()
+        self.candidate(s)
+        r = s.lease_review("vivo", ["vibe", "gemini"])
+        s.report_limit(r["attempt_id"], "vivo", until=self.clock.t + 100)
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
+        self.assertTrue(s.benched("vibe"))
+        r = s.lease_review("vivo", ["vibe", "gemini"])
+        self.assertEqual(r["provider"], "gemini")
+        s.report_placement_failure(r["attempt_id"], "vivo", "base commit missing")
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
+        self.assertIsNone(s.lease_review("vivo", ["gemini"]))
+        self.assertEqual(s.lease_review("mac", ["gemini"])["task_id"], "x")
+
+    def test_cancel_while_reviewing(self):
+        s = self.make()
+        self.candidate(s)
+        r = s.lease_review("vivo", ["vibe"])
+        s.cancel("x")
+        self.assertEqual(s.get_task("x")["status"], "reviewing")
+        self.assertEqual(s.heartbeat(r["attempt_id"], "vivo"), {"cancel": True})
+        self.assertEqual(s.complete_review(r["attempt_id"], "vivo", "pass", "", TREE, DIGEST), "cancelled")
+        with self.assertRaises(ValueError):
+            s.export("x")
+
+
+class SelfReviewRecordTest(unittest.TestCase):
+    """Task 4a2: every verdict records whether it was a self-review."""
+
+    def flow(self, worker, reviewer, self_review=()):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = str(Path(tmp.name) / "queue.db")
+        s = QueueStore(path, clock=Clock(), self_review=self_review)
+        s.submit(project="sandbox", base_sha=SHA, task="t", task_id="x")
+        w = s.lease_work("vm", [worker])
+        s.complete_work(w["attempt_id"], "vm", 0, PATCH, TREE)
+        r = s.lease_review("vivo", [reviewer])
+        s.complete_review(r["attempt_id"], "vivo", "pass", "", TREE, DIGEST)
+        return s, r, path
+
+    def test_self_review_recorded(self):
+        s, r, path = self.flow("vibe", "vibe", self_review=("vibe",))
+        self.assertIs(r["self_review"], True)
+        atts = s.get_task("x")["attempts"]
+        self.assertEqual([a["self_review"] for a in atts], [None, True])
+        self.assertIs(s.export("x")["self_review"], True)
+        with closing(sqlite3.connect(path)) as db:  # the snapshot reads this column directly
+            self.assertEqual(db.execute("SELECT self_review FROM attempts WHERE kind='review'").fetchall(), [(1,)])
+
+    def test_cross_model_recorded(self):
+        s, r, path = self.flow("codex", "vibe")
+        self.assertIs(r["self_review"], False)
+        self.assertEqual([a["self_review"] for a in s.get_task("x")["attempts"]], [None, False])
+        self.assertIs(s.export("x")["self_review"], False)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT self_review FROM attempts WHERE kind='review'").fetchall(), [(0,)])
+
+
+class ExportBindingTest(unittest.TestCase):
+    """Task 4a2: export never hands out a patch the passing verdict was not about."""
+
+    def test_export_refuses_when_reviewed_patch_is_gone(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = str(Path(tmp.name) / "queue.db")
+        s = QueueStore(path, clock=Clock())
+        s.submit(project="sandbox", base_sha=SHA, task="t", task_id="x")
+        w = s.lease_work("vm", ["codex"])
+        s.complete_work(w["attempt_id"], "vm", 0, PATCH, TREE)
+        r = s.lease_review("vivo", ["vibe"])
+        s.complete_review(r["attempt_id"], "vivo", "reject", "no", TREE, DIGEST)
+        patch2 = b"diff --git a/second b/second\n"
+        w = s.lease_work("vm", ["codex"])
+        s.complete_work(w["attempt_id"], "vm", 0, patch2, "d" * 40)
+        r = s.lease_review("vivo", ["vibe"])
+        s.complete_review(r["attempt_id"], "vivo", "pass", "", "d" * 40, hashlib.sha256(patch2).hexdigest())
+        self.assertEqual(s.export("x")["patch"], patch2)
+        with closing(sqlite3.connect(path)) as db, db:  # the reviewed artifact disappears
+            db.execute("UPDATE patches SET digest = ? WHERE tree_id = ?", ("0" * 64, "d" * 40))
+        with self.assertRaises(ValueError):
+            s.export("x")  # must not fall back to the rejected first patch
+
+
+class LegacySelfReviewTest(unittest.TestCase):
+    """Task 5a: a review row with no recorded self_review flag never reads as cross-model."""
+
+    def test_null_flag_exports_none(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = str(Path(tmp.name) / "queue.db")
+        s = QueueStore(path, clock=Clock())
+        s.submit(project="sandbox", base_sha=SHA, task="t", task_id="x")
+        w = s.lease_work("vm", ["codex"])
+        s.complete_work(w["attempt_id"], "vm", 0, PATCH, TREE)
+        r = s.lease_review("vivo", ["vibe"])
+        s.complete_review(r["attempt_id"], "vivo", "pass", "", TREE, DIGEST)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE attempts SET self_review = NULL")
+        self.assertIsNone(s.export("x")["self_review"])
+        self.assertIsNone(s.get_task("x")["attempts"][1]["self_review"])
+
+
+class CancelConfirmRunnersTest(unittest.TestCase):
+    """Task 5a: cancellation is confirmed only by the runner; runners are visible."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.clock = Clock()
+        self.s = QueueStore(str(Path(tmp.name) / "queue.db"), clock=self.clock)
+
+    def test_confirmed_cancel(self):
+        self.s.submit(project="sandbox", base_sha=SHA, task="t", task_id="x")
+        a = self.s.lease_work("vm", ["codex"])
+        self.s.cancel("x")
+        self.assertEqual(self.s.complete_work(a["attempt_id"], "vm", 137, b"", cancel_confirmed=True), "cancelled")
+        t = self.s.get_task("x")
+        self.assertEqual((t["status"], t["cancel_confirmed"], t["attempts"][0]["status"]),
+                         ("cancelled", True, "cancelled"))
+
+    def test_unconfirmed_cancel(self):
+        self.s.submit(project="sandbox", base_sha=SHA, task="t", task_id="x")
+        a = self.s.lease_work("vm", ["codex"])
+        self.s.cancel("x")
+        self.s.complete_work(a["attempt_id"], "vm", 137, b"")
+        self.assertEqual(self.s.get_task("x")["cancel_confirmed"], False)
+        self.s.submit(project="sandbox", base_sha=SHA, task="t", task_id="y")
+        self.s.lease_work("vm", ["codex"], lease_seconds=5)
+        self.s.cancel("y")
+        self.clock.t += 6
+        self.s.expire_leases()
+        t = self.s.get_task("y")
+        self.assertEqual((t["status"], t["cancel_confirmed"]), ("cancelled", False))
+        self.s.submit(project="sandbox", base_sha=SHA, task="t", task_id="z")
+        self.s.cancel("z")  # nothing was running: nothing to confirm
+        self.assertEqual(self.s.get_task("z")["cancel_confirmed"], True)
+
+    def test_list_runners(self):
+        self.assertEqual(self.s.list_runners(), [])
+        self.s.submit(project="sandbox", base_sha=SHA, task="t", task_id="x")
+        a = self.s.lease_work("vm", ["codex"])
+        self.clock.t += 5
+        self.assertIsNone(self.s.lease_work("vivo", ["codex"]))
+        self.clock.t += 5
+        self.s.heartbeat(a["attempt_id"], "vm")
+        self.s.pause_runner("mac")
+        runners = {r["runner"]: r for r in self.s.list_runners()}
+        self.assertEqual(sorted(runners), ["mac", "vivo", "vm"])
+        self.assertEqual((runners["vm"]["last_seen"], runners["vm"]["attempt_id"], runners["vm"]["task_id"],
+                          runners["vm"]["paused"]), (self.clock.t, a["attempt_id"], "x", False))
+        self.assertEqual((runners["vivo"]["last_seen"], runners["vivo"]["attempt_id"]), (self.clock.t - 5, None))
+        self.assertEqual((runners["mac"]["last_seen"], runners["mac"]["paused"]), (None, True))
+
+
+class StaleConfirmationTest(unittest.TestCase):
+    """Task 5a3: cancel_confirmed is never carried over from an earlier cancellation."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.clock = Clock()
+        self.s = QueueStore(str(Path(tmp.name) / "queue.db"), clock=self.clock)
+        self.s.submit(project="sandbox", base_sha=SHA, task="t", task_id="x")
+        self.s.cancel("x")  # idle cancel: confirmed
+        self.assertIs(self.s.get_task("x")["cancel_confirmed"], True)
+        self.s.requeue("x")
+
+    def test_requeue_clears_confirmation(self):
+        self.assertIs(self.s.get_task("x")["cancel_confirmed"], False)
+
+    def test_expiry_after_requeue_is_unconfirmed(self):
+        self.s.lease_work("vm", ["codex"], lease_seconds=10)
+        self.s.cancel("x")
+        self.clock.t += 100
+        self.s.expire_leases()
+        t = self.s.get_task("x")
+        self.assertEqual((t["status"], t["cancel_confirmed"]), ("cancelled", False))
+
+    def test_limit_and_placement_after_requeue_are_unconfirmed(self):
+        for report in (lambda a: self.s.report_limit(a, "vm", self.clock.t + 50),
+                       lambda a: self.s.report_placement_failure(a, "vm", "gone")):
+            a = self.s.lease_work("vm", ["codex"])
+            self.s.cancel("x")
+            report(a["attempt_id"])
+            t = self.s.get_task("x")
+            self.assertEqual((t["status"], t["cancel_confirmed"]), ("cancelled", False))
+            self.s.resume_runner("vm")
+            self.s.requeue("x")
+            self.clock.t += 100  # past any bench
+
+    def test_stale_heartbeat_still_marks_runner_seen(self):
+        a = self.s.lease_work("vm", ["codex"], lease_seconds=10)
+        self.clock.t += 100
+        self.s.expire_leases()
+        self.clock.t += 5
+        with self.assertRaises(StaleAttempt):
+            self.s.heartbeat(a["attempt_id"], "vm")
+        seen = {r["runner"]: r["last_seen"] for r in self.s.list_runners()}
+        self.assertEqual(seen["vm"], self.clock.t)
+
+
+if __name__ == "__main__":
+    unittest.main()

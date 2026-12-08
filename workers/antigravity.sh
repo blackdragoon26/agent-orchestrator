@@ -4,12 +4,12 @@
 # lets it edit files non-interactively (the checkout is disposable; the orchestrator
 # captures the patch). It never commits or pushes.
 set -u
+source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
 WORKDIR="$1"; PROMPTFILE="$2"
-cd "$WORKDIR" || exit 3
+CDPATH= cd -- "$WORKDIR" || exit 3
 EFFORT="${ORCH_AGY_EFFORT:-high}"
 TIMEOUT="${ORCH_AGY_TIMEOUT:-1400s}"
 EXTRA=()
 [ -n "${ORCH_AGY_MODEL:-}" ] && EXTRA+=(--model "$ORCH_AGY_MODEL")
-agy -p "$(cat "$PROMPTFILE")" --dangerously-skip-permissions \
+run_worker agy -p "$(cat "$PROMPTFILE")" --dangerously-skip-permissions \
     --effort "$EFFORT" --print-timeout "$TIMEOUT" "${EXTRA[@]}"
-exit $?

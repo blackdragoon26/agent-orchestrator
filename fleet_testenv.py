@@ -1,7 +1,8 @@
 """Test support: an environment in which fleet.py can never reach a real model CLI.
 
 guard() points FLEET_CONFIG at a fake workers.json whose workers are the stub
-adapters in workers/, and puts shims for every model CLI first on PATH. A shim
+adapters in workers/, points FLEET_MEMORY_DIR at a temp folder unless the test
+set one, and puts shims for every model CLI first on PATH. A shim
 records the call in <tmp>/REAL_CLI_CALLED and fails, so a test that slips past
 FLEET_CONFIG still cannot spend quota; real_cli_called() lets the test fail on it.
 """
@@ -35,6 +36,7 @@ def guard(tmp, env=None, workers=None):
     cfg = tmp / "fake-workers.json"
     cfg.write_text(json.dumps({"workers": workers if workers is not None else [fake_worker()]}))
     env["FLEET_CONFIG"] = str(cfg)
+    env.setdefault("FLEET_MEMORY_DIR", str(tmp / "memory"))  # never the repo's own memory/
     env["PATH"] = f"{shims}{os.pathsep}{env.get('PATH', '')}"
     return env
 

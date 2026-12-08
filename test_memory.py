@@ -125,7 +125,8 @@ class MemoryTest(unittest.TestCase):
         self.m.get_brief("proj")
         self.m.append_lesson("proj", "old-small-lesson")
         self.m.append_lesson("proj", "mid-small-lesson")
-        self.m.append_lesson("proj", "huge " + "y" * 5000)
+        with open(self.root / "proj" / "lessons.md", "a") as f:     # hand-written; append_lesson caps length
+            f.write("- 2026-01-01T00:00:00Z huge " + "y" * 5000 + "\n")
         ctx = self.m.context_for("proj", max_bytes=1500)
         self.assertLessEqual(len(ctx.encode("utf-8")), 1500)
         self.assertNotIn("yyyy", ctx)

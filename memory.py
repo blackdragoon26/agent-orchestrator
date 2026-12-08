@@ -12,6 +12,19 @@ from pathlib import Path
 
 _DEFAULT_ROOT = Path(__file__).resolve().parent / "memory"
 _BRIEF_TEMPLATE = "## Goals\n\n## Conventions\n\n## Never\n"
+_MAX_LESSON_CHARS = 1000
+_ANSI_ESCAPE = re.compile(
+    r"\x1b(?:"
+    r"\[[0-?]*[ -/]*[@-~]"                     # CSI
+    r"|\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"  # OSC
+    r"|[PX^_][^\x1b\x9c]*(?:\x1b\\|\x9c)"       # Other control strings
+    r"|[ -/]*[0-~])"                           # Other ESC sequences
+)
+
+
+def _clean_lesson_text(text):
+    text = re.sub(r"\r\n|[\t\r\n\u2028\u2029]", " ", text)
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", "", text)
 
 
 @contextmanager
@@ -39,7 +52,7 @@ def _project_opener(project):
 
         def opener(name, flags):
             try:
-                return os.open(name, flags | os.O_NOFOLLOW, dir_fd=fd)
+                return os.open(name, flags | os.O_NOFOLLOW, 0o644, dir_fd=fd)
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
                     raise ValueError(f"Unsafe memory path: {directory / name}") from exc
@@ -70,7 +83,9 @@ def append_lesson(project: str, text: str) -> None:
     """Append one timestamped lesson to the project's log."""
     timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     timestamp = timestamp.removesuffix("+00:00") + "Z"
-    message = re.sub(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]", " ", text)
+    message = _clean_lesson_text(_ANSI_ESCAPE.sub("", text))
+    if len(message) > _MAX_LESSON_CHARS:
+        message = message[: _MAX_LESSON_CHARS - 3] + "..."
     line = f"- {timestamp} {message}\n".encode("utf-8")
 
     with _project_opener(project) as opener:
@@ -87,7 +102,9 @@ def _read_project(project):
         # Check lessons through the no-follow opener before creating a brief.
         try:
             with open("lessons.md", encoding="utf-8", opener=opener) as lessons:
-                log = lessons.read()
+                # Strip escapes before splitting because their payloads can span lines.
+                log = _ANSI_ESCAPE.sub("", lessons.read())
+                log = "\n".join(_clean_lesson_text(line) for line in log.split("\n"))
         except FileNotFoundError:
             log = ""
         return _read_brief(opener), log

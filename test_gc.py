@@ -4,6 +4,8 @@ Run from the repo root: python3 -m unittest -v test_gc
 """
 import json
 import os
+import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -172,6 +174,52 @@ class GcTest(unittest.TestCase):
         before = self.left()
         self.gc("1", "--worktrees", "--apply")
         self.assertEqual(self.left(), before)
+
+    def test_worktrees_pruned_without_git_z_flag(self):
+        # Simulate Git < 2.36, where `git worktree list --porcelain -z` exits 129.
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        oldgit = self.t / "oldgit"
+        oldgit.mkdir()
+        rejected = self.t / "z-rejected"
+        shim = oldgit / "git"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'seen_wt=0; seen_list=0; seen_z=0\n'
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            '    worktree) seen_wt=1 ;;\n'
+            '    list) seen_list=1 ;;\n'
+            '    -z) seen_z=1 ;;\n'
+            '  esac\n'
+            'done\n'
+            'if [ "$seen_wt" = 1 ] && [ "$seen_list" = 1 ] && [ "$seen_z" = 1 ]; then\n'
+            f'  : >> {shlex.quote(str(rejected))}\n'
+            "  echo \"error: unknown switch 'z'\" >&2\n"
+            '  exit 129\n'
+            'fi\n'
+            f'exec {shlex.quote(real_git)} "$@"\n'
+        )
+        shim.chmod(0o755)
+        stale = self.worktree("fleet-wt-stale-oldgit", 30)
+        fresh = self.worktree("fleet-wt-fresh-oldgit", 0)
+        other = self.worktree("mine-oldgit", 30)
+        env = {**self.env, "PATH": f"{oldgit}{os.pathsep}{self.env.get('PATH', '')}"}
+        r = subprocess.run([sys.executable, str(ROOT / "gc.py"), "1", "--worktrees", "--home", str(self.home)],
+                           cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(rejected.exists(), "git -z fallback was not exercised")
+        self.assertIn("fleet-wt-stale-oldgit", r.stdout)
+        self.assertTrue(stale.exists())
+        r = subprocess.run([sys.executable, str(ROOT / "gc.py"), "1", "--worktrees", "--apply", "--home", str(self.home)],
+                           cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(stale.exists())
+        self.assertNotIn("fleet-wt-stale-oldgit", self.listed())
+        self.assertTrue(fresh.exists())
+        self.assertIn("fleet-wt-fresh-oldgit", self.listed())
+        self.assertTrue(other.exists())
+        self.assertIn("mine-oldgit", self.listed())
 
 
 if __name__ == "__main__":

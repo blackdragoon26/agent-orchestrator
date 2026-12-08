@@ -350,20 +350,33 @@ def collect(attempts_dir, tasks, attempts, export_sources, cutoff, now):
 
 
 # ---------- worktrees ----------
-def worktree_git(repo, *args):
+def worktree_git(repo, *args, check=True):
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     result = subprocess.run(["git", "-C", repo, "worktree", *args],
                             env=env, capture_output=True)
-    if result.returncode:
+    if check and result.returncode:
         raise OSError(os.fsdecode(result.stderr).strip() or f"git exited {result.returncode}")
     return result
 
 
 def listed_fleet_worktrees(repo):
     """Map canonical checkout paths to the linked fleet paths Git lists."""
-    listing = worktree_git(repo, "list", "--porcelain", "-z")
-    paths = [Path(os.fsdecode(field[len(b"worktree "):]))
-             for field in listing.stdout.split(b"\0") if field.startswith(b"worktree ")]
+    listing = worktree_git(repo, "list", "--porcelain", "-z", check=False)
+    if listing.returncode == 0:
+        sep = b"\0"
+    elif listing.returncode == 129:
+        # Git < 2.36 rejects `worktree list -z`; fall back to LF-delimited porcelain.
+        listing = worktree_git(repo, "list", "--porcelain")
+        sep = b"\n"
+    else:
+        raise OSError(os.fsdecode(listing.stderr).strip() or f"git exited {listing.returncode}")
+    paths = []
+    for stanza in listing.stdout.split(sep + sep):
+        if not stanza:
+            continue
+        first = stanza.split(sep, 1)[0]
+        if first.startswith(b"worktree "):
+            paths.append(Path(os.fsdecode(first[len(b"worktree "):])))
     if not paths:
         return {}
     resolved = [Path(os.path.realpath(path)) for path in paths]

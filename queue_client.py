@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Thin client for the shared fleet queue (queue_server.py, docs/shared-queue.md).
+
+Fleet work is submitted over HTTP with the submit token. The token travels
+only as "Authorization: Bearer" (never in a URL, query string, body or log),
+through a urllib opener that ignores proxy environment variables and never
+follows redirects — any 3xx is an error, so the header is never re-sent to
+whatever host a Location header names. The token file must not be readable or
+writable by group or others. Every request has a timeout, and every non-2xx
+answer raises QueueError(status, message) whose text never contains the token.
+"""
+
+import json
+import os
+import re
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HTTP_TIMEOUT = 30
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+class QueueError(Exception):
+    """A failed queue call: HTTP status (0 when no response arrived) and a
+    one-line message that never holds the token."""
+
+    def __init__(self, status, message):
+        self.status = status
+        self.message = " ".join(str(message).split())
+        super().__init__(self.status, self.message)
+
+    def __str__(self):
+        return "queue error %s: %s" % (self.status, self.message)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: urllib's default handler would re-send the
+    Authorization header to whatever host the Location names."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _load_token(path):
+    """Refuse a token file that group or others can touch, before any HTTP."""
+    try:
+        mode = os.stat(path).st_mode
+    except OSError as error:
+        raise ValueError("cannot stat token file %s: %s" % (path, error.strerror))
+    if mode & 0o077:
+        raise ValueError("token file %s must not be readable or writable by group or others"
+                         % path)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except (OSError, UnicodeDecodeError) as error:
+        raise ValueError("cannot read token file %s: %s" % (path, error))
+    if not token:
+        raise ValueError("token file %s is empty" % path)
+    return token
+
+
+class QueueClient:
+    """Talks to one queue_server.py. url is the base, e.g. http://10.x.y.z:8787;
+    token_file holds the raw submit token and must be mode 0600-ish."""
+
+    def __init__(self, url, token_file, timeout=HTTP_TIMEOUT):
+        self.url = str(url).rstrip("/")
+        self._timeout = timeout
+        self._token = _load_token(token_file)
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect())
+
+    def _clean(self, text):
+        """One line, with the token redacted if anything ever echoes it."""
+        text = " ".join(str(text).split())
+        if self._token and self._token in text:
+            text = text.replace(self._token, "<redacted>")
+        return text
+
+    def _request(self, method, path, body=None):
+        headers = {"Authorization": "Bearer " + self._token}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers=headers)
+        try:
+            with self._opener.open(req, timeout=self._timeout) as resp:
+                status = resp.status
+                raw = resp.read()
+        except urllib.error.HTTPError as error:
+            # Every non-2xx answer, including every 3xx: redirects are never
+            # followed, so a 302 arrives here as an error.
+            status = error.code
+            try:
+                raw = error.read()
+            except Exception:
+                raw = b""
+        except urllib.error.URLError as error:
+            raise QueueError(0, self._clean("cannot reach the queue at %s: %s"
+                                            % (self.url, getattr(error, "reason", error)))) from None
+        except OSError as error:
+            raise QueueError(0, self._clean("cannot reach the queue at %s: %s"
+                                            % (self.url, error))) from None
+        doc = None
+        if raw:
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                doc = None
+        if not 200 <= status < 300:
+            message = None
+            if isinstance(doc, dict) and isinstance(doc.get("error"), str):
+                message = doc["error"]
+            if message is None:
+                # Never echo a raw body back: it could reflect request data.
+                message = "HTTP %d" % status
+            raise QueueError(status, self._clean(message))
+        return doc
+
+    def submit(self, task):
+        """POST /v1/tasks with a queue task dict; returns the task id."""
+        doc = self._request("POST", "/v1/tasks", task)
+        if not isinstance(doc, dict) or not isinstance(doc.get("id"), str):
+            raise QueueError(0, self._clean("malformed answer from POST /v1/tasks"))
+        return doc["id"]
+
+    def submit_batch(self, tasks):
+        """Submit tasks in order and return their ids. Stops at the first
+        error and raises a QueueError naming the failing task id; a duplicate
+        id inside the batch is refused the same way."""
+        ids = []
+        seen = set()
+        for index, task in enumerate(tasks):
+            task_id = task.get("id") if isinstance(task, dict) else None
+            label = task_id if isinstance(task_id, str) and task_id else "task #%d" % (index + 1)
+            if task_id is not None:
+                if task_id in seen:
+                    raise QueueError(0, self._clean("duplicate task id %r in batch (%s)"
+                                                    % (task_id, label)))
+                seen.add(task_id)
+            try:
+                ids.append(self.submit(task))
+            except QueueError as error:
+                raise QueueError(error.status,
+                                 self._clean("%s: %s" % (label, error.message))) from None
+        return ids
+
+    def status(self, task_id=None):
+        """GET /v1/tasks/<id> as a dict, or GET /v1/tasks as a list."""
+        if task_id is None:
+            return self._request("GET", "/v1/tasks")
+        return self._request("GET", "/v1/tasks/" + urllib.parse.quote(str(task_id), safe=""))
+
+    def requeue(self, task_id):
+        """POST /v1/actions {"action": "requeue", "task_id": ...}."""
+        return self._request("POST", "/v1/actions", {"action": "requeue", "task_id": task_id})
+
+    def cancel(self, task_id):
+        """POST /v1/actions {"action": "cancel", "task_id": ...}."""
+        return self._request("POST", "/v1/actions", {"action": "cancel", "task_id": task_id})
+
+
+def _load_projects(projects_file):
+    """The runner's --projects format: {"projects": [{"name", "path"}]}.
+    "~" expands and a relative path resolves against the projects file's
+    folder; values become real paths so a symlinked repo still matches."""
+    file_path = os.path.abspath(os.path.expanduser(str(projects_file)))
+    try:
+        with open(file_path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise ValueError("cannot load projects file %s: %s" % (projects_file, error))
+    base_dir = os.path.dirname(file_path)
+    projects = {}
+    if isinstance(doc, dict):
+        for entry in doc.get("projects") or []:
+            if (isinstance(entry, dict) and isinstance(entry.get("name"), str)
+                    and isinstance(entry.get("path"), str)):
+                path = os.path.expanduser(entry["path"])
+                if not os.path.isabs(path):
+                    path = os.path.join(base_dir, path)
+                projects[entry["name"]] = os.path.realpath(path)
+    return projects
+
+
+def _git_head(repo):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    proc = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                          capture_output=True, env=env)
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", "replace").strip()
+        raise ValueError("cannot resolve HEAD in repo %s: %s" % (repo, detail))
+    sha = proc.stdout.decode("utf-8", "replace").strip()
+    if not _SHA.fullmatch(sha):
+        raise ValueError("git rev-parse HEAD in %s gave %r" % (repo, sha))
+    return sha
+
+
+def task_from_fleet(line, repo, projects_file):
+    """Map one fleet.py jsonl task object to a queue task.
+
+    `line` is a raw jsonl line (or an already-parsed object) with the fields
+    cmd_submit_batch in fleet.py accepts — required `task`, optional `id`,
+    `paths`, `acceptance`, `work_limit` — plus `priority`. `repo` is the task's
+    repository: project is the name whose path in projects_file equals the
+    repo's real path (never guessed; an unknown repo raises ValueError) and
+    base_sha is git rev-parse HEAD of the repo. id, task, acceptance, paths and
+    priority are copied when present.
+    """
+    if isinstance(line, (str, bytes)):
+        try:
+            obj = json.loads(line)
+        except ValueError as error:
+            raise ValueError("task line is not valid JSON: %s" % error)
+    else:
+        obj = line
+    if not isinstance(obj, dict):
+        raise ValueError("a fleet task must be a JSON object")
+    task_text = obj.get("task")
+    if not isinstance(task_text, str) or not task_text:
+        raise ValueError("a fleet task needs a non-empty 'task' string")
+    repo_real = os.path.realpath(os.path.expanduser(str(repo)))
+    project = None
+    for name, path in _load_projects(projects_file).items():
+        if path == repo_real:
+            project = name
+            break
+    if project is None:
+        raise ValueError("unknown repo %s: no project in %s has that path"
+                         % (repo, projects_file))
+    queue_task = {"project": project, "base_sha": _git_head(repo_real), "task": task_text}
+    for key in ("id", "acceptance", "paths", "priority"):
+        if key in obj:
+            queue_task[key] = obj[key]
+    return queue_task

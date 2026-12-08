@@ -1,0 +1,774 @@
+"""HTTP front of the shared fleet queue, on top of queue_store.py.
+
+Threat model: this service is a remote-execution channel. Task creation needs
+the submit token, the dashboard (actions token) can only send typed actions,
+and runner identity comes only from the runner's token. Tokens are never
+logged, never accepted from the query string, and never echoed in responses.
+"""
+
+import argparse
+import base64
+import binascii
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import socket
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from queue_store import QueueStore, StaleAttempt, UnknownTask
+
+MAX_BODY = 8 * 1024 * 1024
+DRAIN_CAP = 16 * 1024 * 1024
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_RUNNER_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_METHODS = {"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"}
+_WILDCARD_HOSTS = ("", "0.0.0.0", "::", "*")
+
+
+def fail(reason):
+    sys.stderr.write("queue_server: %s\n" % reason)
+    sys.stderr.flush()
+    raise SystemExit(2)
+
+
+def check_bind_host(host):
+    """Refuse wildcard and unresolvable hosts before any socket is created."""
+    if host in _WILDCARD_HOSTS:
+        fail("refusing to bind wildcard host %r; give one Tailscale address" % host)
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror as error:
+        fail("cannot resolve --host %r: %s" % (host, error))
+    for info in infos:
+        address = info[4][0]
+        try:
+            parsed = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        if parsed.is_unspecified:
+            fail("refusing to bind %r: it resolves to the unspecified address %s"
+                 % (host, address))
+
+
+def load_tokens(path):
+    """Parse and validate the tokens file; refuse (exit 2) on any problem."""
+    try:
+        mode = os.stat(path).st_mode
+    except OSError as error:
+        fail("cannot stat tokens file: %s" % error.strerror)
+    if mode & 0o077:
+        fail("tokens file must not be readable or writable by group or others")
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError) as error:
+        fail("cannot read tokens file: %s" % error)
+    try:
+        doc = json.loads(text)
+    except ValueError as error:
+        fail("tokens file is not valid JSON: %s" % error)
+    if not isinstance(doc, dict) or set(doc) != {"submit", "actions", "runners"}:
+        fail('tokens file must be {"submit": [...], "actions": [...], "runners": {...}}')
+    for key in ("submit", "actions"):
+        if not isinstance(doc[key], list):
+            fail('"%s" must be a list of sha256 hex digests' % key)
+    if not isinstance(doc["runners"], dict):
+        fail('"runners" must be an object mapping runner name to sha256 hex digest')
+
+    entries = []  # (digest, role, runner name or None)
+    for role in ("submit", "actions"):
+        seen = set()
+        for digest in doc[role]:
+            if not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
+                fail('"%s" entries must be sha256 hex digests' % role)
+            if digest not in seen:
+                seen.add(digest)
+                entries.append((digest, role, None))
+    names = set()
+    for name, digest in doc["runners"].items():
+        if not isinstance(name, str) or not _RUNNER_NAME.fullmatch(name):
+            fail("invalid runner name in tokens file")
+        if not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
+            fail("runner digests must be sha256 hex digests")
+        if name not in names:
+            names.add(name)
+            entries.append((digest, "runner", name))
+
+    roles_by_digest = {}
+    runners_by_digest = {}
+    for digest, role, name in entries:
+        roles_by_digest.setdefault(digest, set()).add(role)
+        if role == "runner":
+            runners_by_digest.setdefault(digest, set()).add(name)
+    for digest, roles in roles_by_digest.items():
+        if len(roles) > 1:
+            fail("a token digest appears in more than one role")
+    for digest, names in runners_by_digest.items():
+        if len(names) > 1:
+            fail("a token digest is used for more than one runner")
+    return entries
+
+
+def lookup_token(entries, digest):
+    """Return (role, runner name) for a presented token's digest, else None."""
+    for known, role, name in entries:
+        if hmac.compare_digest(known, digest):
+            return role, name
+    return None
+
+
+def utf8_safe(value):
+    """True if every string in a parsed JSON body encodes as UTF-8."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return True
+    if isinstance(value, list):
+        return all(utf8_safe(item) for item in value)
+    if isinstance(value, dict):
+        return all(utf8_safe(key) and utf8_safe(item) for key, item in value.items())
+    return True
+
+
+class _DeadlineRFile:
+    """rfile wrapper enforcing a total per-connection read deadline.
+
+    Every underlying read is bounded both by the per-read client timeout and
+    by the time left until the deadline, so a client that trickles bytes past
+    the deadline gets socket.timeout instead of parking the connection. Reads
+    go through read1() one raw call at a time so the deadline is re-checked
+    between bytes a trickling client sends.
+    """
+
+    def __init__(self, rfile, sock, client_timeout, deadline):
+        self._rfile = rfile
+        self._sock = sock
+        self._client_timeout = client_timeout
+        self._deadline = deadline
+        self._pending = b""
+
+    def _chunk(self, want):
+        if self._pending:
+            chunk = self._pending[:want]
+            self._pending = self._pending[want:]
+            return chunk
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("request deadline exceeded")
+        self._sock.settimeout(min(self._client_timeout, remaining))
+        return self._rfile.read1(want)
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            parts = []
+            if self._pending:
+                parts.append(self._pending)
+                self._pending = b""
+            while True:
+                chunk = self._chunk(65536)
+                if not chunk:
+                    break
+                parts.append(chunk)
+            return b"".join(parts)
+        out = bytearray()
+        while len(out) < size:
+            chunk = self._chunk(min(65536, size - len(out)))
+            if not chunk:
+                break
+            out += chunk
+        return bytes(out)
+
+    def read1(self, size=-1):
+        if size is None or size < 0:
+            size = 65536
+        return self._chunk(size)
+
+    def readline(self, size=-1):
+        unlimited = size is None or size < 0
+        out = bytearray()
+        while unlimited or len(out) < size:
+            want = 4096 if unlimited else min(4096, size - len(out))
+            chunk = self._chunk(want)
+            if not chunk:
+                break
+            newline = chunk.find(b"\n")
+            if newline != -1:
+                out += chunk[:newline + 1]
+                self._pending = chunk[newline + 1:] + self._pending
+                break
+            out += chunk
+        return bytes(out)
+
+    def readinto(self, b):
+        data = self.read(len(b))
+        b[:len(data)] = data
+        return len(data)
+
+    def readable(self):
+        return True
+
+
+class QueueHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, handler, store, token_entries, lease_seconds,
+                 client_timeout, request_deadline):
+        self.store = store
+        self.token_entries = token_entries
+        self.lease_seconds = lease_seconds
+        self.client_timeout = client_timeout
+        self.request_deadline = request_deadline
+        super().__init__(address, handler)
+
+    def handle_error(self, request, client_address):
+        # Tracebacks can contain request data (paths, headers); never print them.
+        pass
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "queue_server/1.0"
+    _pattern = "-"
+
+    def setup(self):
+        # Every accepted connection gets the read timeout for the request
+        # line, headers and body; a stalled client is dropped, not parked.
+        # On top of that, the whole request (from accepting the connection to
+        # the end of its body) may take at most --request-deadline seconds.
+        self.timeout = self.server.client_timeout
+        super().setup()
+        self.rfile = _DeadlineRFile(
+            self.rfile, self.connection, self.server.client_timeout,
+            time.monotonic() + self.server.request_deadline,
+        )
+
+    # -- plumbing ---------------------------------------------------------
+
+    def log_message(self, fmt, *args):
+        # Default logging echoes the request line (path + query); never log it.
+        pass
+
+    def _log(self, status):
+        method = self.command if self.command in _METHODS else "-"
+        sys.stderr.write("%s %s %d\n" % (method, self._pattern, status))
+        sys.stderr.flush()
+
+    def send_error(self, code, message=None, explain=None):
+        # Never echo request data back or into the logs.
+        self._pattern = "-"
+        try:
+            body = json.dumps({"error": "bad request"}).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if getattr(self, "command", None) != "HEAD":
+                self.wfile.write(body)
+            self.close_connection = True
+        except Exception:
+            pass
+        self._log(code)
+
+    def _reply(self, status, payload=None, close=False, headers=None):
+        body = b"" if payload is None else json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        if close:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        if headers:
+            for name, value in headers.items():
+                self.send_header(name, value)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
+        self._log(status)
+
+    def _content_length(self):
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            return 0
+        try:
+            return int(raw.strip())
+        except ValueError:
+            return -1
+
+    def _drain(self, amount, cap=DRAIN_CAP):
+        remaining = min(amount, cap)
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+    def _discard_body(self):
+        length = self._content_length()
+        if length > 0:
+            if length > DRAIN_CAP:
+                self.close_connection = True
+            else:
+                self._drain(length)
+
+    # -- request entry points ---------------------------------------------
+
+    def do_GET(self):
+        self._handle()
+
+    def do_POST(self):
+        self._handle()
+
+    def __getattr__(self, name):
+        # Any method other than GET/POST (PUT, DELETE, PATCH, OPTIONS, HEAD,
+        # anything else) lands here instead of the default 501.
+        if name.startswith("do_"):
+            return self._other_method
+        raise AttributeError(name)
+
+    def _other_method(self):
+        try:
+            self._dispatch_other()
+        except socket.timeout:
+            # Stalled client: drop the connection without a response or log.
+            self.close_connection = True
+        except Exception:
+            self._safe_reply(500, {"error": "internal error"})
+
+    def _dispatch_other(self):
+        # Authenticate first: no/unknown token is 401, any valid token is 405.
+        path = self.path.split("?", 1)[0]
+        route = match_route(self.command, path)
+        self._pattern = route[0] if route else "-"
+        role, runner = self._auth()
+        self._discard_body()
+        if role is None:
+            self._reply(401, {"error": "unauthorized"})
+            return
+        self._reply(405, {"error": "method not allowed"}, headers={"Allow": "GET, POST"})
+
+    def _handle(self):
+        try:
+            self._dispatch()
+        except socket.timeout:
+            # Stalled client: drop the connection without a response or log.
+            self.close_connection = True
+        except UnknownTask:
+            self._safe_reply(404, {"error": "unknown task"})
+        except StaleAttempt:
+            self._safe_reply(409, {"error": "stale attempt"})
+        except ValueError as error:
+            self._safe_reply(400, {"error": str(error)})
+        except Exception:
+            self._safe_reply(500, {"error": "internal error"})
+
+    def _safe_reply(self, status, payload):
+        try:
+            self._reply(status, payload)
+        except Exception:
+            pass
+
+    def _dispatch(self):
+        if self.command != "POST":
+            self._discard_body()
+        path = self.path.split("?", 1)[0]
+        route = match_route(self.command, path)
+        self._pattern = route[0] if route else "-"
+
+        role, runner = self._auth()
+        if role is None:
+            self._discard_body()
+            self._reply(401, {"error": "unauthorized"})
+            return
+        if route is None:
+            self._discard_body()
+            self._reply(404, {"error": "not found"})
+            return
+        pattern, roles, fn, groups = route
+        if role not in roles:
+            self._discard_body()
+            self._reply(403, {"error": "forbidden"})
+            return
+
+        body = None
+        if self.command == "POST":
+            length = self._content_length()
+            if length < 0:
+                self._reply(400, {"error": "bad Content-Length"})
+                return
+            if length > MAX_BODY:
+                self._drain(length)
+                self._reply(413, {"error": "payload too large"}, close=True)
+                return
+            data = self.rfile.read(length) if length else b""
+            if len(data) != length:
+                self.close_connection = True
+                self._reply(400, {"error": "truncated body"})
+                return
+            try:
+                body = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                self._reply(400, {"error": "body must be a JSON object"})
+                return
+            if not isinstance(body, dict):
+                self._reply(400, {"error": "body must be a JSON object"})
+                return
+            if not utf8_safe(body):
+                self._reply(400, {"error": "body strings must be UTF-8 encodable"})
+                return
+
+        fn(self, body, runner, groups)
+
+    def _auth(self):
+        header = self.headers.get("Authorization")
+        if header is None:
+            return None, None
+        parts = header.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return None, None
+        token = parts[1].strip()
+        try:
+            digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        except UnicodeEncodeError:
+            return None, None
+        result = lookup_token(self.server.token_entries, digest)
+        if result is None:
+            return None, None
+        return result
+
+
+# -- routes ---------------------------------------------------------------
+
+ROUTES = []
+
+
+def route(method, pattern, regex, roles):
+    def decorator(fn):
+        ROUTES.append((method, pattern, re.compile(regex), roles, fn))
+        return fn
+    return decorator
+
+
+def match_route(method, path):
+    for m, pattern, regex, roles, fn in ROUTES:
+        if m != method:
+            continue
+        found = regex.fullmatch(path)
+        if found:
+            return pattern, roles, fn, found.groups()
+    return None
+
+
+def require_keys(body, allowed, required=()):
+    """Return an error string if body has unknown/missing keys, else None."""
+    unknown = set(body) - allowed
+    if unknown:
+        return "unknown keys"
+    missing = required - set(body)
+    if missing:
+        return "missing keys"
+    return None
+
+
+@route("POST", "/v1/tasks", r"/v1/tasks", {"submit"})
+def create_task(handler, body, runner, groups):
+    error = require_keys(body, {"project", "base_sha", "task", "paths", "acceptance",
+                                "work_limit", "id", "priority"},
+                         {"project", "base_sha", "task"})
+    if error:
+        handler._reply(400, {"error": error})
+        return
+    task_id = body.get("id")
+    if task_id is not None and not isinstance(task_id, str):
+        handler._reply(400, {"error": "id must be a string"})
+        return
+    store = handler.server.store
+    existed = False
+    if task_id is not None:
+        try:
+            store.get_task(task_id)
+            existed = True
+        except UnknownTask:
+            existed = False
+    new_id = store.submit(body["project"], body["base_sha"], body["task"],
+                          paths=body.get("paths", ""),
+                          acceptance=body.get("acceptance", ""),
+                          work_limit=body.get("work_limit", 1800),
+                          task_id=task_id, priority=body.get("priority", 0))
+    handler._reply(200 if existed else 201, {"id": new_id})
+
+
+@route("GET", "/v1/tasks", r"/v1/tasks", {"submit", "actions"})
+def list_tasks(handler, body, runner, groups):
+    handler._reply(200, handler.server.store.list_tasks())
+
+
+@route("GET", "/v1/runners", r"/v1/runners", {"submit", "actions"})
+def list_runners(handler, body, runner, groups):
+    handler._reply(200, handler.server.store.list_runners())
+
+
+@route("GET", "/v1/tasks/{id}", r"/v1/tasks/([^/]+)", {"submit", "actions"})
+def get_task(handler, body, runner, groups):
+    handler._reply(200, handler.server.store.get_task(groups[0]))
+
+
+@route("POST", "/v1/lease", r"/v1/lease", {"runner"})
+def lease(handler, body, runner, groups):
+    error = require_keys(body, {"providers"}, {"providers"})
+    if error:
+        handler._reply(400, {"error": error})
+        return
+    store = handler.server.store
+    lease_seconds = handler.server.lease_seconds
+    lease_dict = store.lease_review(runner, body["providers"], lease_seconds=lease_seconds)
+    if lease_dict is None:
+        lease_dict = store.lease_work(runner, body["providers"], lease_seconds=lease_seconds)
+    if lease_dict is None:
+        handler._reply(204)
+    else:
+        if lease_dict["kind"] == "review":
+            lease_dict = dict(lease_dict)
+            lease_dict["patch_b64"] = base64.b64encode(lease_dict.pop("patch")).decode("ascii")
+        handler._reply(200, lease_dict)
+
+
+@route("POST", "/v1/attempts/{id}/heartbeat", r"/v1/attempts/([^/]+)/heartbeat", {"runner"})
+def heartbeat(handler, body, runner, groups):
+    if body:
+        handler._reply(400, {"error": "unknown keys"})
+        return
+    store = handler.server.store
+    result = store.heartbeat(groups[0], runner,
+                             lease_seconds=handler.server.lease_seconds)
+    handler._reply(200, result)
+
+
+@route("POST", "/v1/attempts/{id}/result", r"/v1/attempts/([^/]+)/result", {"runner"})
+def result(handler, body, runner, groups):
+    error = require_keys(body, {"exit_code", "patch_b64", "digest", "tree_id", "refused",
+                                 "cancel_confirmed"},
+                         {"exit_code", "patch_b64", "digest", "tree_id"})
+    if error:
+        handler._reply(400, {"error": error})
+        return
+    exit_code = body["exit_code"]
+    patch_b64 = body["patch_b64"]
+    digest = body["digest"]
+    tree_id = body["tree_id"]
+    refused = body.get("refused")
+    cancel_confirmed = body.get("cancel_confirmed", False)
+    if not isinstance(cancel_confirmed, bool):
+        handler._reply(400, {"error": "cancel_confirmed must be a JSON boolean"})
+        return
+    if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+        handler._reply(400, {"error": "exit_code must be an int"})
+        return
+    for name, value in (("patch_b64", patch_b64), ("digest", digest),
+                        ("tree_id", tree_id)):
+        if not isinstance(value, str):
+            handler._reply(400, {"error": "%s must be a string" % name})
+            return
+    if refused is not None and not isinstance(refused, str):
+        handler._reply(400, {"error": "refused must be a string"})
+        return
+    try:
+        patch = base64.b64decode(patch_b64, validate=True)
+    except (binascii.Error, ValueError):
+        handler._reply(400, {"error": "invalid base64 patch"})
+        return
+    if base64.b64encode(patch).decode("ascii") != patch_b64:
+        handler._reply(400, {"error": "invalid base64 patch"})
+        return
+    if not _SHA256_HEX.fullmatch(digest):
+        handler._reply(400, {"error": "digest must be sha256 hex"})
+        return
+    if not hmac.compare_digest(digest, hashlib.sha256(patch).hexdigest()):
+        handler._reply(400, {"error": "digest does not match the patch"})
+        return
+    status = handler.server.store.complete_work(groups[0], runner, exit_code,
+                                                patch=patch, tree_id=tree_id,
+                                                refused=refused,
+                                                cancel_confirmed=cancel_confirmed)
+    handler._reply(200, {"status": status})
+
+
+@route("POST", "/v1/attempts/{id}/review", r"/v1/attempts/([^/]+)/review", {"runner"})
+def review(handler, body, runner, groups):
+    error = require_keys(body, {"verdict", "reason", "tree_id", "digest", "cancel_confirmed"},
+                         {"verdict", "reason", "tree_id", "digest"})
+    if error:
+        handler._reply(400, {"error": error})
+        return
+    verdict = body["verdict"]
+    reason = body["reason"]
+    tree_id = body["tree_id"]
+    digest = body["digest"]
+    cancel_confirmed = body.get("cancel_confirmed", False)
+    if not isinstance(cancel_confirmed, bool):
+        handler._reply(400, {"error": "cancel_confirmed must be a JSON boolean"})
+        return
+    for name, value in (("verdict", verdict), ("reason", reason),
+                        ("tree_id", tree_id), ("digest", digest)):
+        if not isinstance(value, str):
+            handler._reply(400, {"error": "%s must be a string" % name})
+            return
+    status = handler.server.store.complete_review(groups[0], runner, verdict,
+                                                  reason, tree_id, digest,
+                                                  cancel_confirmed=cancel_confirmed)
+    handler._reply(200, {"status": status})
+
+
+@route("GET", "/v1/tasks/{id}/export", r"/v1/tasks/([^/]+)/export", {"submit"})
+def export_task(handler, body, runner, groups):
+    try:
+        exported = handler.server.store.export(groups[0])
+    except UnknownTask:
+        handler._reply(404, {"error": "unknown task"})
+        return
+    except ValueError:
+        handler._reply(409, {"error": "task is not ready"})
+        return
+    exported = dict(exported)
+    exported["patch_b64"] = base64.b64encode(exported.pop("patch")).decode("ascii")
+    handler._reply(200, exported)
+
+
+@route("POST", "/v1/attempts/{id}/limit", r"/v1/attempts/([^/]+)/limit", {"runner"})
+def limit(handler, body, runner, groups):
+    error = require_keys(body, {"until"}, {"until"})
+    if error:
+        handler._reply(400, {"error": error})
+        return
+    until = body["until"]
+    if not isinstance(until, (int, float)) or isinstance(until, bool):
+        handler._reply(400, {"error": "until must be a number"})
+        return
+    handler.server.store.report_limit(groups[0], runner, until)
+    handler._reply(200, {"ok": True})
+
+
+@route("POST", "/v1/attempts/{id}/placement", r"/v1/attempts/([^/]+)/placement", {"runner"})
+def placement(handler, body, runner, groups):
+    error = require_keys(body, {"reason"}, {"reason"})
+    if error:
+        handler._reply(400, {"error": error})
+        return
+    if not isinstance(body["reason"], str):
+        handler._reply(400, {"error": "reason must be a string"})
+        return
+    handler.server.store.report_placement_failure(groups[0], runner, body["reason"])
+    handler._reply(200, {"ok": True})
+
+
+_ACTION_SHAPES = {
+    "pause_runner": {"action", "runner"},
+    "resume_runner": {"action", "runner"},
+    "requeue": {"action", "task_id"},
+    "cancel": {"action", "task_id"},
+    "set_priority": {"action", "task_id", "priority"},
+}
+
+
+@route("POST", "/v1/actions", r"/v1/actions", {"submit", "actions"})
+def actions(handler, body, runner, groups):
+    action = body.get("action")
+    if not isinstance(action, str) or action not in _ACTION_SHAPES:
+        handler._reply(400, {"error": "unknown action"})
+        return
+    if set(body) != _ACTION_SHAPES[action]:
+        handler._reply(400, {"error": "unknown keys"})
+        return
+    store = handler.server.store
+    if action in ("pause_runner", "resume_runner"):
+        name = body["runner"]
+        if not isinstance(name, str):
+            handler._reply(400, {"error": "runner must be a string"})
+            return
+        if action == "pause_runner":
+            store.pause_runner(name)
+        else:
+            store.resume_runner(name)
+    elif action in ("requeue", "cancel"):
+        task_id = body["task_id"]
+        if not isinstance(task_id, str):
+            handler._reply(400, {"error": "task_id must be a string"})
+            return
+        if action == "requeue":
+            store.requeue(task_id)
+        else:
+            store.cancel(task_id)
+    else:
+        task_id = body["task_id"]
+        priority = body["priority"]
+        if not isinstance(task_id, str):
+            handler._reply(400, {"error": "task_id must be a string"})
+            return
+        if not isinstance(priority, int) or isinstance(priority, bool):
+            handler._reply(400, {"error": "priority must be an int"})
+            return
+        store.set_priority(task_id, priority)
+    handler._reply(200, {"ok": True})
+
+
+# -- CLI -------------------------------------------------------------------
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="HTTP front of the shared fleet queue")
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--port", required=True, type=int)
+    parser.add_argument("--home", required=True)
+    parser.add_argument("--tokens", required=True)
+    parser.add_argument("--lease-seconds", type=int, default=120)
+    parser.add_argument("--client-timeout", type=float, default=30.0,
+                        help="seconds a client may stall while sending its request")
+    parser.add_argument("--request-deadline", type=float, default=60.0,
+                        help="total seconds from accepting a connection to the end of "
+                             "reading its request, on top of the per-read timeout")
+    parser.add_argument("--self-review", default="", metavar="P1,P2",
+                        help="comma-separated providers allowed to review their own output")
+    args = parser.parse_args(argv)
+
+    if args.client_timeout <= 0:
+        fail("--client-timeout must be positive")
+    if args.request_deadline <= 0:
+        fail("--request-deadline must be positive")
+    self_review = [name.strip() for name in args.self_review.split(",") if name.strip()]
+    for name in self_review:
+        if not _RUNNER_NAME.fullmatch(name):
+            fail("--self-review entries must be provider names")
+    check_bind_host(args.host)
+
+    token_entries = load_tokens(args.tokens)
+
+    os.makedirs(args.home, exist_ok=True)
+    try:
+        store = QueueStore(os.path.join(args.home, "queue.db"), self_review=self_review)
+    except Exception as error:
+        fail("cannot open queue store in %s: %s" % (args.home, error))
+
+    server = QueueHTTPServer((args.host, args.port), Handler, store, token_entries,
+                             args.lease_seconds, args.client_timeout,
+                             args.request_deadline)
+    port = server.server_address[1]
+    sys.stdout.write("listening on http://%s:%d\n" % (args.host, port))
+    sys.stdout.flush()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

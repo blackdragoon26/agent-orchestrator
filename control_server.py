@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from html import escape
 from http import HTTPStatus
@@ -73,13 +74,53 @@ class ControlHandler(BaseHTTPRequestHandler):
 
     def respond(self, status, content_type, body):
         data = body.encode("utf-8")
+        if self.request_version == "HTTP/0.9":
+            self.request_version = "HTTP/1.0"
         self.send_response(status)
         self.send_header("Content-Type", f"{content_type}; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if content_type == "text/html":
+            self.send_header("Content-Security-Policy",
+                             "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def send_error(self, code, message=None, explain=None):
+        # The parser's error details can include credentials from the request line.
+        self.close_connection = True
+        self.respond(code, "text/plain", f"{HTTPStatus(code).phrase}\n")
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        hosts = self.headers.get_all("Host", []) if self.headers else []
+        if len(hosts) == 1 and any(
+            hosts[0] in (host, f"{host}:{self.server.server_port}")
+            for host in ("127.0.0.1", "localhost", "[::1]")
+        ):
+            return True
+        self.send_error(HTTPStatus.MISDIRECTED_REQUEST)
+        return False
+
+    def authorized(self, query):
+        token = self.server.token
+        if not token:
+            return True
+
+        tokens = parse_qs(query, keep_blank_values=True).get("token", [])
+        if tokens and (len(tokens) != 1 or not hmac.compare_digest(tokens[0].encode(), token)):
+            return False
+
+        headers = self.headers.get_all("Authorization", [])
+        if headers:
+            scheme, _, value = headers[0].partition(" ")
+            return (len(headers) == 1 and scheme.lower() == "bearer"
+                    and hmac.compare_digest(value.lstrip(" ").encode("latin-1"), token))
+        return bool(tokens)
 
     def do_GET(self):
         path, _, query = self.path.partition("?")
@@ -87,11 +128,9 @@ class ControlHandler(BaseHTTPRequestHandler):
             self.respond(HTTPStatus.NOT_FOUND, "text/plain", "Not found\n")
             return
 
-        if self.server.token:
-            tokens = parse_qs(query, keep_blank_values=True).get("token", [])
-            if len(tokens) != 1 or not hmac.compare_digest(tokens[0].encode(), self.server.token):
-                self.respond(HTTPStatus.FORBIDDEN, "text/plain", "Forbidden\n")
-                return
+        if not self.authorized(query):
+            self.send_error(HTTPStatus.FORBIDDEN)
+            return
 
         try:
             tasks = read_tasks(self.server.db_uri)
@@ -104,6 +143,8 @@ class ControlHandler(BaseHTTPRequestHandler):
         else:
             self.respond(HTTPStatus.OK, "text/html", render_page(tasks))
 
+    do_HEAD = do_GET
+
 
 def main():
     fleet_home = Path(os.environ.get("FLEET_HOME", Path.home() / ".fleet")).expanduser()
@@ -112,6 +153,9 @@ def main():
     with ThreadingHTTPServer(("127.0.0.1", port), ControlHandler) as server:
         server.db_uri = db_path.as_uri() + "?mode=ro"
         server.token = os.environ.get("FLEET_TOKEN", "").encode()
+        if not server.token:
+            print("Warning: FLEET_TOKEN is unset or empty. Any local process can read task status.",
+                  file=sys.stderr, flush=True)
         print(f"Fleet control server listening on http://127.0.0.1:{server.server_port}", flush=True)
         try:
             server.serve_forever()

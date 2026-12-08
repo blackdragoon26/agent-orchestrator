@@ -14,7 +14,8 @@ Commands:
   fleet.py submit  --repo PATH --base REF --task "..." [--paths p1,p2]
                    [--acceptance "shell cmd"] [--work-limit SECONDS] [--id ID]
   fleet.py run     [--once]        # claim one queued task, run worker+review
-  fleet.py status  [--id ID]
+  fleet.py close   (--id ID | --status STATUS) [--as applied|dropped]
+  fleet.py status  [--id ID] [--all]
   fleet.py export  --id ID [--out DIR]
   fleet.py reconcile               # resolve attempts left ambiguous by a crash
 
@@ -23,6 +24,9 @@ Env:
   FLEET_CONFIG       workers.json to read instead of config/workers.json beside fleet.py
   ORCH_WORKER_CMD    worker adapter (default: <pkg>/workers/codex.sh)
   ORCH_REVIEW_CMD    review adapter (default: <pkg>/workers/codex_review.sh)
+  FLEET_AUTH_TIMEOUT seconds an auth_check command may run before it is killed (default 30)
+  FLEET_AUTH_TTL     seconds a signed-in check is reused per process (default 600; 0 checks every launch)
+  FLEET_AUTH_BENCH   seconds a signed-out provider is benched (default 1800)
 """
 import argparse
 import hashlib
@@ -38,11 +42,14 @@ import tempfile
 import threading
 import time
 import uuid
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import budget
 import guardrails
 import memory
+import preflight
+import redact
 
 PKG = Path(__file__).resolve().parent
 HOME = Path(os.environ.get("FLEET_HOME", Path.home() / ".fleet"))
@@ -52,16 +59,147 @@ DEFAULT_WORK_LIMIT = 1800
 MAX_INTERRUPTED = 2
 USAGE_PATH = HOME / "usage.json"
 LIMIT_COOLDOWN = int(os.environ.get("FLEET_COOLDOWN", "1200"))
+MISMATCH_EXIT = 86                              # an adapter exits 86 when Vibe ran the wrong model
+MISMATCH_BENCH = int(os.environ.get("FLEET_MISMATCH_BENCH", "21600"))
 _LIMIT_RE = re.compile(
     r"usage limit reached|hit your (?:usage|weekly|5-?hour|rate) limit|"
     r"rate limit exceeded|rate.?limited|429 too many requests|too many requests|"
     r"quota exceeded|you'?ve reached your (?:usage|rate|plan) limit|"
     r"limit will reset|please try again in \d",
     re.I)
+_MAX_RESET_DELAY = 8 * 24 * 60 * 60
+_DURATION_PART = (r"([0-9]+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)"
+                  r"(?![^\W\d_])")
+_DURATION_RE = re.compile(_DURATION_PART, re.I)
+_MONTH_NUM = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+              "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+_MONTH_PART = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+               r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?")
+_CLOCK_PART = r"(?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{2})(?![0-9])(?:\s*(?P<period>[ap]m))?"
+# "try again at 9:31 PM", "resets at 07:26", and dated forms like
+# "try again at Dec 8th, 2026 2:46 AM" or "try again at Dec 9th 9:05 PM"
+# (no year: the next such date not in the past).
+_RESET_AT_RE = re.compile(
+    r"\b(?:(?:try\s+again|resets?)\s+at\s+"
+    rf"(?:(?P<mon>{_MONTH_PART})\s+(?P<day>[0-9]{{1,2}})(?:st|nd|rd|th)?\s*,?\s*"
+    rf"(?:(?P<year>[0-9]{{4}})\s*,?\s*)?)?"
+    rf"{_CLOCK_PART})",
+    re.I)
+_RESET_IN_RE = re.compile(
+    rf"\b(?:(?:try\s+again|resets?)\s+in\s+(?P<duration>(?:{_DURATION_PART}\s*)+))",
+    re.I)
 
 
 def _is_limit(text):
     return bool(text and _LIMIT_RE.search(text))
+
+
+def _clock_epoch(clock, now, deadline):
+    """Epoch of the local date-time clock=(y, m, d, H, M, S) when it lies in
+    (now, deadline]. Rejects nonexistent times and picks the first future
+    time when a clock time repeats across a DST fall-back."""
+    candidates = []
+    for fold in (0, 1):
+        try:
+            t = datetime(*clock, fold=fold).timestamp()
+            if now < t <= deadline and time.localtime(t)[:6] == clock:
+                candidates.append(t)
+        except (OverflowError, ValueError, OSError):
+            continue
+    return min(candidates, default=None)
+
+
+def parse_reset(text, now=None) -> float | None:
+    """Return the first printed reset as an epoch in the next eight days."""
+    if now is None:
+        now = time.time()
+    at = _RESET_AT_RE.search(text)
+    rel = _RESET_IN_RE.search(text)
+    if rel is not None and (at is None or rel.start() < at.start()):
+        match = rel
+    else:
+        match = at
+    if match is None:
+        return None
+
+    if match.re is _RESET_IN_RE:
+        duration = match["duration"]
+        unit_seconds = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+        try:
+            delay = sum(int(count) * unit_seconds[unit[0].lower()]
+                        for count, unit in _DURATION_RE.findall(duration))
+        except ValueError:
+            return None
+        return float(now + delay) if 0 < delay <= _MAX_RESET_DELAY else None
+
+    hour, minute = int(match["hour"]), int(match["minute"])
+    period = match["period"]
+    if period and not text[match.end():match.end() + 1].isalpha():
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if period.lower() == "pm" else 0)
+    if hour > 23 or minute > 59:
+        return None
+
+    deadline = now + _MAX_RESET_DELAY
+    mon = match["mon"]
+    if mon is None:
+        day = date(*time.localtime(now)[:3])
+        last_day = date(*time.localtime(deadline)[:3])
+        while day <= last_day:
+            reset = _clock_epoch((day.year, day.month, day.day, hour, minute, 0), now, deadline)
+            if reset is not None:
+                return reset
+            day += timedelta(days=1)
+        return None
+
+    # dated reset: that date and clock time itself, not tomorrow's clock time;
+    # no year printed means the next such date not in the past
+    month = _MONTH_NUM[mon[:3].lower()]
+    day_num = int(match["day"])
+    if match["year"] is not None:
+        years = (int(match["year"]),)
+    else:
+        years = (time.localtime(now).tm_year, time.localtime(now).tm_year + 1)
+    for year in years:
+        reset = _clock_epoch((year, month, day_num, hour, minute, 0), now, deadline)
+        if reset is not None:
+            return reset
+    return None
+
+
+# Verdicts a reviewer may return; anything else is unparseable.
+_REVIEW_VERDICTS = ("pass", "reject")
+# How many '{' candidates to try from the end of the output, so pathological
+# input (tens of thousands of '{') cannot make the scan slow.
+_VERDICT_MAX_CANDIDATES = 4096
+
+
+def parse_verdict(text) -> dict | None:
+    """Return the last JSON object in text whose 'verdict' is pass or reject.
+
+    Reviewers print chatter before or after the JSON (and ``` fences), and a
+    reason may itself contain '{' or '}' (quoted regexes, JSON snippets), so
+    every '{' is a candidate start for json.JSONDecoder.raw_decode, scanned
+    from the end of the text. Objects that decode but carry no valid
+    'verdict' are skipped. Returns None when nothing qualifies.
+    """
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    pos = len(text)
+    for _ in range(_VERDICT_MAX_CANDIDATES):
+        idx = text.rfind("{", 0, pos)
+        if idx < 0:
+            break
+        pos = idx
+        try:
+            obj, _end = decoder.raw_decode(text, idx)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("verdict") in _REVIEW_VERDICTS:
+            return obj
+    return None
 
 
 # ---------- per-project memory (DESIGN.md 'Per-project memory') ----------
@@ -83,10 +221,11 @@ def _memory_context(repo):
 
 def _lesson(repo, task_id, reason):
     """Append '<task_id>: <reason>' to the project's lessons. A memory failure is
-    printed, never raised."""
+    printed, never raised. The lesson text is redacted first: lessons are fed back
+    into future worker prompts, so they must not carry a secret."""
     project = _project_of(repo)
     try:
-        memory.append_lesson(project, f"{task_id}: {reason}")
+        memory.append_lesson(project, redact.redact(f"{task_id}: {reason}"))
     except Exception as error:
         print(f"warning: could not record a lesson for {project!r}: {error}", file=sys.stderr)
 
@@ -140,10 +279,14 @@ def _wait_for_adapter(proc, timeout):
 def _stream_run(argv, timeout, live, provider, kind):
     """Run argv, teeing stdout and stderr line by line into the live log while
     keeping both captured. Returns (code, stdout, stderr); raises
-    subprocess.TimeoutExpired after killing the whole process group."""
+    subprocess.TimeoutExpired after killing the whole process group.
+
+    Every line written to the live log is redacted; the returned stdout/stderr
+    stay RAW in memory, because usage-limit detection, parse_reset and verdict
+    parsing need the original text. Only what is stored or shown is masked."""
     out_buf, err_buf = [], []
     with open(live, "a", buffering=1, errors="replace") as lf:
-        lf.write(f"=== {' '.join(argv[:2])} start {time.strftime('%H:%M:%S')} ===\n")
+        lf.write(redact.redact(f"=== {' '.join(argv[:2])} start {time.strftime('%H:%M:%S')} ===\n"))
         _check_shutdown()
         started = time.monotonic()
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -153,11 +296,24 @@ def _stream_run(argv, timeout, live, provider, kind):
         lock = threading.Lock()
 
         def pump(stream, buf):
+            # A private key spans lines, so redact() on one line cannot see the
+            # block: mask from its BEGIN line through END (or 512 lines).
+            in_key = 0
             with stream:
                 for line in stream:
-                    buf.append(line)
-                    with lock:
-                        lf.write(line)
+                    buf.append(line)          # raw, for limit/reset/verdict parsing
+                    if not in_key and "-----BEGIN " in line and "PRIVATE KEY-----" in line \
+                            and "-----END " not in line:
+                        in_key = 512
+                        shown = "[REDACTED:private-key]\n"
+                    elif in_key:
+                        in_key = 0 if "-----END " in line else in_key - 1
+                        shown = ""
+                    else:
+                        shown = redact.redact(line)
+                    if shown:
+                        with lock:
+                            lf.write(shown)
 
         pumps = []
         try:
@@ -170,7 +326,7 @@ def _stream_run(argv, timeout, live, provider, kind):
             _signal_group(proc.pid, signal.SIGKILL)
             proc.wait()
             with lock:
-                lf.write(f"=== killed after {timeout}s timeout ===\n")
+                lf.write(redact.redact(f"=== killed after {timeout}s timeout ===\n"))
             raise
         finally:
             try:
@@ -188,8 +344,78 @@ def _stream_run(argv, timeout, live, provider, kind):
                 except Exception as error:
                     print(f"{provider}: could not record {kind} budget usage: {error}", file=sys.stderr)
         with lock:
-            lf.write(f"=== exit {code} at {time.strftime('%H:%M:%S')} ===\n")
+            lf.write(redact.redact(f"=== exit {code} at {time.strftime('%H:%M:%S')} ===\n"))
     return code, "".join(out_buf), "".join(err_buf)
+
+
+# ---------- acceptance failure feedback ----------
+# A failed acceptance run must say what failed, not drown it in output noise, so
+# the reject reason leads with the key lines of the run and keeps a raw tail.
+_FAILURE_MAX_LINES = 30        # at most this many key lines
+_FAILURE_LINE_CHARS = 300      # each key line is cut to this length
+_FAILURE_TOTAL_CHARS = 2400    # stop adding key lines once they total this much
+_FAILURE_REASON_CHARS = 4000   # cap on the whole failure reason
+_OUTPUT_TAIL_CHARS = 1500      # raw output tail kept after the key lines
+
+
+def _is_dotted_name(name):
+    """True when name is Python identifiers joined by dots ('a.b.C')."""
+    return all(part.isidentifier() for part in name.split("."))
+
+
+def _key_line(line):
+    """Return line when it is a key failure line, else None. line must already be
+    rstripped. Key lines are column-0 unittest 'FAIL: '/'ERROR: ' headers, pytest
+    short-summary 'FAILED <nodeid>'/'ERROR <nodeid>' lines whose nodeid contains
+    '::', and exception lines whose column-0 dotted name ends in Error or
+    Exception and is followed by ':' or end of line. Indented lines, 'Traceback',
+    'FAILED (failures=1)' and 'Ran N tests' do not qualify. Linear time: only
+    prefix/suffix checks and one partition, never a regex over the line."""
+    if not line or line[0].isspace():
+        return None
+    if line.startswith("FAIL: ") or line.startswith("ERROR: "):
+        return line
+    if line.startswith("FAILED ") or line.startswith("ERROR "):
+        prefix = "FAILED " if line.startswith("FAILED ") else "ERROR "
+        parts = line[len(prefix):].split(None, 1)
+        return line if parts and "::" in parts[0] else None
+    head, colon, _rest = line.partition(":")
+    name = head if colon else line
+    if (name.endswith("Error") or name.endswith("Exception")) and _is_dotted_name(name):
+        return line
+    return None
+
+
+def failure_lines(output):
+    """The key lines of a test run, in order of appearance, exact duplicates
+    dropped, trailing whitespace stripped, each cut to 300 characters, at most 30
+    lines, stopping once the lines total 2400 characters."""
+    lines = []
+    seen = set()
+    total = 0
+    for raw in output.splitlines():
+        key = _key_line(raw.rstrip())
+        if key is None:
+            continue
+        if len(key) > _FAILURE_LINE_CHARS:
+            key = key[:_FAILURE_LINE_CHARS]
+        if key in seen:
+            continue
+        if len(lines) >= _FAILURE_MAX_LINES or total + len(key) > _FAILURE_TOTAL_CHARS:
+            break
+        seen.add(key)
+        lines.append(key)
+        total += len(key)
+    return lines
+
+
+def _failure_reason(header, output):
+    """'<header>:' + newline + the key failure lines + the output tail, capped at
+    4000 characters. This is the reject reason of a failed or timed-out acceptance
+    run, so a revision prompt leads with what actually failed."""
+    reason = (f"{header}:\n" + "\n".join(failure_lines(output))
+              + f"\n--- output tail ---\n" + output[-_OUTPUT_TAIL_CHARS:])
+    return reason[:_FAILURE_REASON_CHARS]
 
 
 def _run_acceptance(wt, acceptance, work_limit):
@@ -279,8 +505,12 @@ def worker_pool():
             "fallback": bool(w.get("fallback", False)),
             "worker": str(PKG / w["worker"]),
             "review": str(PKG / w.get("review", w["worker"])),
+            "auth_check": w.get("auth_check"),
         })
     return pool
+
+
+_LIMIT_LOCK = threading.Lock()   # one bench per provider: keep the longest under concurrent limit reports
 
 
 def _limit_flag(name):
@@ -289,20 +519,261 @@ def _limit_flag(name):
 
 def _limited(name):
     try:
-        return (time.time() - _limit_flag(name).stat().st_mtime) < LIMIT_COOLDOWN
+        with _limit_flag(name).open() as flag_file:
+            try:
+                flag = json.load(flag_file)
+            except ValueError:
+                flag = None
+            if isinstance(flag, dict) and flag.get("source") in ("reset", "cooldown", "model-mismatch",
+                                                                  "outage", "signed-out"):
+                until = flag.get("until")
+                if type(until) in (int, float) and -float("inf") < until < float("inf"):
+                    return time.time() < until
+            return time.time() < os.fstat(flag_file.fileno()).st_mtime + LIMIT_COOLDOWN
     except FileNotFoundError:
         return False
 
 
-def _set_limited(name):
+_BENCH_REASON = {"reset": "provider reset", "cooldown": "cooldown", "model-mismatch": "model mismatch",
+                 "outage": "outage", "signed-out": "signed out"}
+
+
+def _write_limit_flag(name, new_until, new_source):
+    """Write the bench flag under one lock and return the flag kept. A
+    concurrent or later report never shortens an active bench (the longest
+    until wins); an expired or old-format flag is replaced."""
+    now = time.time()
     HOME.mkdir(parents=True, exist_ok=True)
-    _limit_flag(name).write_text(str(time.time()))
+    flag = _limit_flag(name)
+    # Read-compare-write under one lock, so concurrent limit reports keep the
+    # longest bench: a later message without a reset time must not shorten an
+    # active provider-reset bench.
+    with _LIMIT_LOCK:
+        try:
+            with flag.open() as flag_file:
+                existing = json.load(flag_file)
+        except (OSError, ValueError):
+            existing = None
+        keep = (isinstance(existing, dict)
+                and type(existing.get("until")) in (int, float)
+                and -float("inf") < existing["until"] < float("inf")
+                and now < existing["until"] > new_until)
+        if keep:
+            return existing
+        kept = {"until": new_until, "source": new_source}
+        with tempfile.TemporaryDirectory(dir=HOME) as temp_dir:
+            pending = Path(temp_dir) / flag.name
+            pending.write_text(json.dumps(kept))
+            pending.replace(flag)
+        return kept
+
+
+def _set_limited(name, output):
+    now = time.time()
+    reset = parse_reset(output, now)
+    if reset is None:
+        new_until, new_source = now + LIMIT_COOLDOWN, "cooldown"
+    else:
+        new_until, new_source = reset + 60, "reset"
+    kept = _write_limit_flag(name, new_until, new_source)
     try:
         budget.record_limit(name)
     except Exception as error:
         print(f"   [{name}] could not record the usage limit in the budget ledger: {error}",
               file=sys.stderr)
-    print(f"   [{name} benched for ~{LIMIT_COOLDOWN // 60}m after a usage limit]")
+    clock = time.strftime("%H:%M", time.localtime(kept["until"]))
+    reason = _BENCH_REASON.get(kept.get("source"), "cooldown")
+    print(f"   [{name} benched until {clock} ({reason})]")
+
+
+def _mismatch_line(out, err):
+    """The adapter's MODEL MISMATCH line, redacted, stderr first: a stray
+    'MODEL MISMATCH' in stdout must not beat the adapter's own stderr line."""
+    for text in (err, out):
+        if not text:
+            continue
+        for line in redact.redact(text).splitlines():
+            if "MODEL MISMATCH" in line:
+                return line.strip()
+    return None
+
+
+def _bench_mismatch(name, out, err):
+    """Exit 86 means the adapter ran the wrong model: bench the provider with the
+    same flag file and never-shorter rule as a usage limit, but never record it
+    as a usage-limit hit in the budget ledger (it is not one)."""
+    kept = _write_limit_flag(name, time.time() + MISMATCH_BENCH, "model-mismatch")
+    line = _mismatch_line(out, err) or "MODEL MISMATCH"
+    clock = time.strftime("%H:%M", time.localtime(kept["until"]))
+    print(f"   [{name} benched until {clock} (model-mismatch)] {line}")
+
+
+# ---------- sign-in check before a launch ----------
+# A worker entry may carry "auth_check": an argv list that exits 0 when its CLI
+# is signed in. preflight.check_auth runs it; a nonzero exit (or a command that
+# cannot start) benches the provider instead of launching it and failing tasks
+# on it. A timeout is unknown, not signed out: it never blocks a launch.
+_AUTH_LOCK = threading.Lock()   # pool mode runs threads; the ok-cache is per process
+_AUTH_OK = {}                   # provider name -> epoch of the last ok True check
+
+
+def _auth_ttl():
+    """FLEET_AUTH_TTL seconds a signed-in result is reused; 0 checks before every
+    launch; missing, invalid or < 0 means the default 600."""
+    try:
+        value = int(os.environ.get("FLEET_AUTH_TTL", ""))
+    except ValueError:
+        return 600
+    return value if value >= 0 else 600
+
+
+def _provider_auth(provider):
+    """The sign-in state of provider right before a launch, or None when there
+    is nothing to check: no auth_check configured, or this process already saw
+    ok True for it within the last FLEET_AUTH_TTL seconds. Only ok True is
+    cached; a timeout (ok None) is never cached and never blocks."""
+    if not provider.get("auth_check"):
+        return None
+    name = provider["name"]
+    ttl = _auth_ttl()
+    if ttl > 0:
+        with _AUTH_LOCK:
+            seen = _AUTH_OK.get(name)
+        if seen is not None and time.time() - seen <= ttl:
+            return None
+    result = preflight.check_auth(provider)
+    if result.get("ok") is True:
+        with _AUTH_LOCK:
+            _AUTH_OK[name] = time.time()
+    return result
+
+
+def _bench_signed_out(name, reason):
+    """Bench a signed-out provider through the same limit flag and never-shorter
+    rule as a usage limit, with source "signed-out", for FLEET_AUTH_BENCH seconds
+    (default 1800; invalid or < 1 means 1800). A signed-out bench is NOT a usage
+    limit: nothing is recorded in the budget ledger's limits table."""
+    kept = _write_limit_flag(name, time.time() + _env_positive("FLEET_AUTH_BENCH", 1800),
+                             "signed-out")
+    clock = time.strftime("%H:%M", time.localtime(kept["until"]))
+    print(f"{name} benched until {clock} (signed out: {reason})")
+
+
+# ---------- outage breaker: a provider that fails without producing anything ----------
+# A worker or review run that exits nonzero without leaving anything usable (an
+# empty patch, no parseable verdict) is a provider problem, not bad work. Each
+# provider's CONSECUTIVE such failures are counted in breaker.json; at
+# FLEET_BREAKER_THRESHOLD the provider is benched for FLEET_OUTAGE_BENCH seconds.
+BREAKER_PATH = HOME / "breaker.json"
+_BREAKER_LOCK = threading.Lock()   # pool mode runs threads; breaker.json is shared
+PROVIDER_FAILURE_CAP = 3           # a task escalates after its third provider failure
+
+
+def _env_positive(name, default):
+    """The positive integer env var name holds; default when missing, invalid or < 1."""
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value >= 1 else default
+
+
+def _breaker_counts():
+    """The {provider: consecutive provider failures} map stored in breaker.json."""
+    try:
+        data = json.loads(BREAKER_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {name: n for name, n in data.items()
+            if isinstance(name, str) and type(n) is int and n > 0}
+
+
+def _write_breaker(counts):
+    """Write breaker.json atomically, the way the limit flags are written."""
+    HOME.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=HOME) as temp_dir:
+        pending = Path(temp_dir) / BREAKER_PATH.name
+        pending.write_text(json.dumps(counts))
+        pending.replace(BREAKER_PATH)
+
+
+def _breaker_reset(provider):
+    """A good run (worker exit 0, a review verdict that parsed) zeroes the
+    provider's consecutive-failure count."""
+    with _BREAKER_LOCK:
+        counts = _breaker_counts()
+        if provider in counts:
+            del counts[provider]
+            _write_breaker(counts)
+
+
+def _note_provider_failure(provider):
+    """Count one more consecutive provider failure for provider and bench it when
+    the count reaches FLEET_BREAKER_THRESHOLD (default 3). The outage bench is a
+    limit flag with source "outage" lasting FLEET_OUTAGE_BENCH seconds (default
+    1800) under the same never-shorter rule; it is NOT a usage limit, so nothing
+    is recorded in the budget ledger. Returns the new count."""
+    threshold = _env_positive("FLEET_BREAKER_THRESHOLD", 3)
+    with _BREAKER_LOCK:
+        counts = _breaker_counts()
+        n = counts.get(provider, 0) + 1
+        if n >= threshold:
+            counts.pop(provider, None)
+            _write_breaker(counts)
+            kept = _write_limit_flag(
+                provider, time.time() + _env_positive("FLEET_OUTAGE_BENCH", 1800), "outage")
+            clock = time.strftime("%H:%M", time.localtime(kept["until"]))
+            print(f"{provider} benched until {clock} (outage: {n} failures in a row)")
+        else:
+            counts[provider] = n
+            _write_breaker(counts)
+        return n
+
+
+def _last_stderr_line(err, limit=200):
+    """The last non-empty stderr line, redacted, cut to at most limit characters."""
+    line = ""
+    for candidate in (err or "").splitlines():
+        if candidate.strip():
+            line = candidate
+    return redact.redact(line)[:limit]
+
+
+def _mark_provider_failure(conn, attempt_id):
+    conn.execute("UPDATE attempts SET provider_failure=1 WHERE id=?", (attempt_id,))
+
+
+def _provider_failure_count(conn, task_id):
+    """A task's provider failures (worker and review attempts together), counted
+    from the attempts table so the count survives restarts."""
+    return conn.execute(
+        "SELECT COUNT(*) c FROM attempts WHERE task_id=? AND COALESCE(provider_failure,0)=1",
+        (task_id,)).fetchone()["c"]
+
+
+def _escalate_provider_failures(conn, task_id, provider, code):
+    """The per-task cap is reached: escalate the task (revisions unchanged, no
+    lesson) and print the line."""
+    conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (task_id,))
+    print(f"{task_id}: provider failed {PROVIDER_FAILURE_CAP} times without output "
+          f"(last: {provider} exit {code}) -> escalated")
+
+
+def _worker_provider_failure(conn, task, att_id, provider, code):
+    """A worker run that exited nonzero and changed nothing: requeue the task
+    (revisions unchanged, no lesson, no review) or escalate it at the per-task
+    cap, and count the failure for the provider's outage breaker."""
+    _mark_provider_failure(conn, att_id)
+    _note_provider_failure(provider)
+    n = _provider_failure_count(conn, task["id"])
+    if n >= PROVIDER_FAILURE_CAP:
+        _escalate_provider_failures(conn, task["id"], provider, code)
+    else:
+        conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
+        print(f"{task['id']}: {provider} failed (exit {code}, no changes) -> requeued "
+              f"(provider failure {n}/{PROVIDER_FAILURE_CAP})")
 
 
 def all_limited(pool):
@@ -349,6 +820,18 @@ def pick(pool, exclude=()):
         else:
             return None
     return min(tier, key=lambda w: usage.get(w["name"], {"calls": 0})["calls"] / w["weight"])
+
+
+def _pick_any(pool, exclude=()):
+    """Any available (not benched, not excluded) provider, lowest calls/weight
+    first, with no drain/fallback tier gating. Used to review a pinned task:
+    every other enabled provider may review it, fallback providers included
+    even while a drain provider is unbenched."""
+    usage = load_usage()
+    avail = [w for w in pool if w["name"] not in exclude and not _limited(w["name"])]
+    if not avail:
+        return None
+    return min(avail, key=lambda w: usage.get(w["name"], {"calls": 0})["calls"] / w["weight"])
 
 
 # ---------- fallback mode (persisted in FLEET_HOME; one log line per switch) ----------
@@ -443,7 +926,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE TABLE IF NOT EXISTS attempts (
   id TEXT PRIMARY KEY, task_id TEXT, kind TEXT, status TEXT,
-  started REAL, ended REAL, tree_id TEXT, digest TEXT, verdict TEXT
+  started REAL, ended REAL, tree_id TEXT, digest TEXT, verdict TEXT,
+  provider_failure INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS patches (
   attempt_id TEXT PRIMARY KEY, task_id TEXT, base_sha TEXT,
@@ -451,7 +935,10 @@ CREATE TABLE IF NOT EXISTS patches (
 );
 """
 # task.status: queued -> running -> (reviewing) -> ready | rejected | escalated
+# close moves a task to applied or dropped until requeued.
 # attempt.kind: worker | review ; attempt.status: launching | done | ambiguous
+# attempt.provider_failure: 1 when the run failed without anything usable (outage breaker)
+CLOSABLE_STATUSES = ("queued", "review_pending", "ready", "escalated", "rejected")
 
 
 def db():
@@ -465,6 +952,14 @@ def db():
         conn.execute("ALTER TABLE tasks ADD COLUMN last_feedback TEXT")
     except sqlite3.OperationalError:
         pass  # column already exists
+    try:
+        conn.execute("ALTER TABLE attempts ADD COLUMN provider_failure INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass  # column already exists
+    try:
+        conn.execute("ALTER TABLE tasks ADD COLUMN writer TEXT")
+    except sqlite3.OperationalError:
+        pass  # column already exists (NULL or empty = unpinned)
     return conn
 
 
@@ -533,52 +1028,155 @@ def cmd_submit(a):
     print(f"submitted {task_id} base={base_sha[:10]} repo={repo}")
 
 
+def _batch_task_id(t, repo):
+    return t.get("id") or ("t_" + hashlib.sha256((repo + t["task"]).encode()).hexdigest()[:12])
+
+
+def _batch_writer_pin(t, tid, enabled):
+    """The validated writer pin of one batch line, or None when unpinned. A
+    missing key, JSON null or "" means unpinned; anything else must be the name
+    of an enabled provider (one of worker_pool() at submit time), otherwise the
+    whole file is refused."""
+    writer = t.get("writer")
+    if writer is None or writer == "":
+        return None
+    if not isinstance(writer, str) or not writer.strip() or writer not in enabled:
+        print(f"submit-batch: task {tid} has an invalid writer pin {writer!r}: it must be the "
+              f"name of an enabled provider ({', '.join(sorted(enabled))})", file=sys.stderr)
+        raise SystemExit(1)
+    return writer
+
+
 def cmd_submit_batch(a):
     repo = _submission_repo(a.repo)
     base_sha = rev_parse(repo, a.base)
-    conn = db()
-    n = 0
+    entries = []
     for line in Path(a.file).read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        t = json.loads(line)
-        tid = t.get("id") or ("t_" + hashlib.sha256((repo + t["task"]).encode()).hexdigest()[:12])
+        entries.append(json.loads(line))
+    # Validate every writer pin before opening the db: one bad pin refuses the
+    # whole file, so no task from it is queued.
+    enabled = {w["name"] for w in worker_pool()}
+    pins = {}
+    for t in entries:
+        tid = _batch_task_id(t, repo)
+        pins[tid] = _batch_writer_pin(t, tid, enabled)
+    conn = db()
+    n = 0
+    for t in entries:
+        tid = _batch_task_id(t, repo)
         if conn.execute("SELECT 1 FROM tasks WHERE id=?", (tid,)).fetchone():
             print(f"skip {tid} (exists)")
             continue
         conn.execute(
-            "INSERT INTO tasks (id,repo,base,base_sha,task,paths,acceptance,work_limit,status,created)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO tasks (id,repo,base,base_sha,task,paths,acceptance,work_limit,status,created,writer)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (tid, repo, a.base, base_sha, t["task"], t.get("paths", ""), t.get("acceptance", ""),
-             t.get("work_limit", DEFAULT_WORK_LIMIT), "queued", time.time()))
+             t.get("work_limit", DEFAULT_WORK_LIMIT), "queued", time.time(), pins[tid]))
         print(f"queued {tid}: {t['task'][:60]}")
         n += 1
     print(f"{n} tasks queued")
 
 
-_CLAIM_SKIP = threading.local()   # per-pass task ids parked as review_pending (no reviewer)
+_CLAIM_SKIP = threading.local()   # this thread's current drain pass (_Pass)
+
+
+class _Pass:
+    """One drain pass's state, every field guarded by lock. In pool mode every
+    thread of the pass shares one _Pass: busy counts the threads processing a
+    task, and skip holds the task ids parked as review_pending (no reviewer)
+    that no thread of this pass may reclaim."""
+
+    def __init__(self):
+        self.lock = threading.RLock()  # reentrant: claim() holds it while _claim reads the skip set
+        self.busy = 0
+        self.skip = set()
+
+    def claim(self, conn):
+        """Claim one task and count this thread as busy in the same critical
+        section, so a sibling that finds nothing claimable cannot mistake 'no
+        task right now' for 'nobody is processing'. Returns the row or None."""
+        with self.lock:
+            task = _claim(conn)
+            if task is not None:
+                self.busy += 1
+            return task
+
+    def task_done(self):
+        with self.lock:
+            self.busy -= 1
+
+    def is_busy(self):
+        with self.lock:
+            return self.busy > 0
+
+    def skip_ids(self):
+        with self.lock:
+            return tuple(self.skip)
+
+    def park(self, task_id):
+        with self.lock:
+            self.skip.add(task_id)
+
+    def park_review_pending(self, conn, task_id):
+        """Set a task to review_pending for lack of a reviewer and add it to the
+        skip set in one critical section: claim() holds this lock while it reads
+        statuses, so no thread of the pass can claim the task in the window
+        between the status change and the park."""
+        with self.lock:
+            conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task_id,))
+            self.skip.add(task_id)
+
+
+def _runnable_writers():
+    """The names of the providers that may write right now: in the pool and not
+    benched (any limit flag source)."""
+    return {w["name"] for w in worker_pool() if not _limited(w["name"])}
+
+
+def _first_claimable(rows):
+    """The first row a worker may run now, or None. A review_pending row is
+    always claimable (it only needs a review); a queued row needs no writer pin
+    or a runnable writer, so an unrunnable pinned task never uses up a run
+    --once ahead of a runnable task."""
+    runnable = None
+    for row in rows:
+        if row["status"] != "queued":
+            return row
+        writer = row["writer"] if "writer" in row.keys() else None
+        if not writer:
+            return row
+        if runnable is None:
+            runnable = _runnable_writers()
+        if writer in runnable:
+            return row
+    return None
 
 
 def _claim(conn):
-    """Atomically move one queued task to running. Returns the row or None.
-    Tasks in this pass's _CLAIM_SKIP set (parked as review_pending for lack of
-    a reviewer) are not claimed again within the same pass."""
-    skip = getattr(_CLAIM_SKIP, "ids", ())
+    """Atomically move one claimable task to running. Returns the row or None.
+    Tasks in this pass's skip set (parked as review_pending for lack of a
+    reviewer) are not claimed again within the same pass, and a queued task
+    whose writer pin is benched or gone stays queued for a later pass."""
+    pas = getattr(_CLAIM_SKIP, "pas", None)
+    skip = pas.skip_ids() if pas is not None else ()
     conn.execute("BEGIN IMMEDIATE;")
     try:
         if skip:
             marks = ",".join("?" * len(skip))
-            row = conn.execute(
+            rows = conn.execute(
                 "SELECT * FROM tasks WHERE status IN ('queued','review_pending') "
-                f"AND id NOT IN ({marks}) ORDER BY created LIMIT 1",
+                f"AND id NOT IN ({marks}) ORDER BY created",
                 tuple(skip),
-            ).fetchone()
+            ).fetchall()
         else:
-            row = conn.execute(
-                "SELECT * FROM tasks WHERE status IN ('queued','review_pending') ORDER BY created LIMIT 1"
-            ).fetchone()
-        if _SHUTDOWN.is_set() or not row:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE status IN ('queued','review_pending') ORDER BY created"
+            ).fetchall()
+        row = None if _SHUTDOWN.is_set() else _first_claimable(rows)
+        if not row:
             conn.execute("COMMIT;")
             return None
         conn.execute("UPDATE tasks SET status='running' WHERE id=?", (row["id"],))
@@ -589,8 +1187,20 @@ def _claim(conn):
         raise
 
 
+def _capacity_short(cap):
+    """One line naming what a failed preflight.check_capacity() found short."""
+    if cap["disk_free_mb"] < cap["min_disk_mb"]:
+        return (f"low disk: {cap['disk_free_mb']} MiB free in {cap['path']}, "
+                f"need {cap['min_disk_mb']} MiB")
+    return (f"low memory: {cap['mem_available_mb']} MiB available, "
+            f"need {cap['min_mem_mb']} MiB")
+
+
 def _run_attempt(conn, task, kind, cmd, checkout, prompt, provider):
-    """Launch one external attempt with crash-safe receipts. Returns attempt_id."""
+    """Launch an attempt with crash-safe receipts. Return its ID, exit code,
+    stdout, stderr (the streams stay separate so the model-mismatch check can
+    read the adapter's stderr line apart from its stdout) and whether fleet.py
+    itself killed the run at its work limit."""
     _check_shutdown()
     attempt_id = f"{kind}_{uuid.uuid4().hex[:12]}"
     # persist launch INTENT before doing anything external
@@ -601,23 +1211,27 @@ def _run_attempt(conn, task, kind, cmd, checkout, prompt, provider):
                    "cmd": cmd, "checkout": str(checkout), "t": time.time(), "provider": provider})
     pf = Path(checkout) / ".fleet_prompt.txt"
     pf.write_text(prompt)
+    timed_out = False
     try:
         code, out, err = _stream_run(
             ["bash", cmd, str(checkout), str(pf)], task["work_limit"],
             _live_path(cmd, task["id"], kind), provider, kind)
         _check_shutdown()
-        out, err = out[-6000:], err[-6000:]
     except subprocess.TimeoutExpired:
+        timed_out = True
         code, out, err = 124, "", "timeout"
     finally:
         pf.unlink(missing_ok=True)
     _check_shutdown()
+    # The tails are redacted before they are persisted; the returned output
+    # below stays raw for usage-limit detection.
     write_receipt(attempt_id, "exit.json",
                   {"attempt": attempt_id, "code": code, "t": time.time(),
-                   "stdout_tail": out, "stderr_tail": err})
+                   "stdout_tail": redact.redact(out[-6000:]),
+                   "stderr_tail": redact.redact(err[-6000:])})
     conn.execute("UPDATE attempts SET status='done', ended=? WHERE id=?",
                  (time.time(), attempt_id))
-    return attempt_id, code, (out or "") + "\n" + (err or "")
+    return attempt_id, code, out, err, timed_out
 
 
 def latest_candidate(conn, task_id):
@@ -649,38 +1263,117 @@ def _candidate_provider(conn, task_id):
     return start.get("provider")
 
 
+# ---------- shared queue rules (runner.py) ----------
+def stray_files(added, paths, task_text):
+    """Sorted [(path, why)] for the ADDED paths that are stray, why being
+    "scratch/build file" or "outside declared paths", judged by the shared
+    queue's own rule so fleet and the queue agree. runner is imported lazily:
+    fleet.py still imports and runs without runner.py, only this raises."""
+    import runner
+    return runner.stray_files(list(added), paths or '', task_text or '')
+
+
+def outside_paths(changed, paths):
+    """Sorted changed (modified/deleted) paths outside the declared paths, by
+    the shared queue's rule (runner.outside_paths); [] when paths is empty."""
+    import runner
+    return runner.outside_paths(list(changed), paths or '')
+
+
+def _staged_names(wt, base_sha, diff_filter):
+    """Repo-relative names the staged diff against base_sha reports for
+    diff_filter ("A" added, "MD" modified/deleted): raw -z names decoded."""
+    out = git(wt, "diff", "--cached", "--name-only", "--no-renames",
+              f"--diff-filter={diff_filter}", "-z", base_sha, text=False).stdout
+    return [os.fsdecode(name) for name in out.split(b"\0") if name]
+
+
 def _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=None):
     """Pick a reviewer (a drain worker's output may be reviewed by pick(pool),
     self-review allowed; any other worker's output only by
-    pick(pool, exclude=[worker]), never by the same provider), run it, record
-    usage, and apply the verdict. Returns False if no reviewer is available
-    right now (task parked as review_pending, candidate kept)."""
+    pick(pool, exclude=[worker]), never by the same provider -- except that a
+    pinned task is never reviewed by its writer even when that writer is a
+    drain provider: any other enabled, non-limited provider may review it,
+    fallback providers included), run it, record usage, and apply the verdict.
+    Returns False if no reviewer is available right now (task parked as
+    review_pending, candidate kept), or the string "capacity" when disk/memory
+    is too short to launch the review."""
     _check_shutdown()
+    pin = task["writer"] if "writer" in task.keys() else None
     worker = next((w for w in pool if w["name"] == worker_name), None)
-    if worker and worker.get("drain"):
+    if pin:
+        # The pin comes from tasks.writer, so it also holds on a review_pending
+        # re-review where the candidate's provider cannot be determined.
+        exclude = [pin] + ([worker_name] if worker_name and worker_name != pin else [])
+        rev = _pick_any(pool, exclude)
+    elif worker and worker.get("drain"):
         rev = pick(pool)  # a drain provider reviews its own work (cheapest way to drain it)
     else:
         rev = pick(pool, exclude=[worker_name] if worker_name else [])
     if not rev:
-        conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
+        pas = getattr(_CLAIM_SKIP, "pas", None)
+        if pas is not None:
+            pas.park_review_pending(conn, task["id"])
+        else:
+            conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
         print(f"{task['id']}: no reviewer available -> review_pending (patch kept)")
         return False
+    # Capacity gate: before the review attempt creates its worktree. The task
+    # goes back to review_pending (the status it was claimed from), not counted
+    # as a revision or rejection, and this thread's pass ends like a benched
+    # provider, so burn retries after its cooldown.
+    cap = preflight.check_capacity()
+    if not cap["ok"]:
+        line = _capacity_short(cap)
+        conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
+        print(f"{task['id']}: {line} -> review not launched, review_pending")
+        return "capacity"
+    # Sign-in gate: before the task is set to 'reviewing'. A signed-out reviewer
+    # is benched (source "signed-out") and the task goes back to review_pending
+    # with the candidate kept, revisions unchanged and no lesson, like a
+    # review-side usage limit.
+    auth = _provider_auth(rev)
+    if auth is not None and auth.get("ok") is False:
+        _bench_signed_out(rev["name"], auth.get("reason") or "")
+        conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
+        print(f"{task['id']}: {rev['name']} signed out (review) -> review_pending (patch kept)")
+        return True
     conn.execute("UPDATE tasks SET status='reviewing' WHERE id=?", (task["id"],))
     try:
-        verdict = _review(conn, task, patch_bytes, tree_id, rev["review"], rev["name"])
+        verdict, rout, rerr, rcode = _review(conn, task, patch_bytes, tree_id, rev["review"], rev["name"])
     except SystemExit:
         conn.execute("UPDATE tasks SET status='running' WHERE id=?", (task["id"],))
         raise
-    if not verdict.get("acceptance_failed"):
-        record_use(rev["name"])  # no reviewer adapter ran on an acceptance failure
+    review_output = rout + "\n" + rerr
+    if not verdict.get("acceptance_failed") and verdict.get("review_ran") is not False:
+        record_use(rev["name"])  # a gated attempt never launched the reviewer adapter
     v = verdict.get("verdict")
     if v == "limit":
-        _set_limited(rev["name"])
+        _set_limited(rev["name"], review_output)
         conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
         print(f"{task['id']}: {rev['name']} usage limit (review) -> review_pending (patch kept)")
+    elif v == "mismatch":
+        # the reviewer ran the wrong model: the verdict is ignored, the candidate
+        # is kept and the task goes back to review_pending
+        _bench_mismatch(rev["name"], rout, rerr)
+        conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
+        print(f"{task['id']}: {rev['name']} wrong model (review) -> review_pending (patch kept)")
+    elif v == "provider_failure":
+        # the reviewer failed without a parseable verdict: a provider problem, not
+        # bad work. The candidate is kept and the task goes back to review_pending
+        # (or escalates at the per-task cap); these attempts do not count toward
+        # the "review unusable" escalation below.
+        n = _provider_failure_count(conn, task["id"])
+        if n >= PROVIDER_FAILURE_CAP:
+            _escalate_provider_failures(conn, task["id"], rev["name"], rcode)
+        else:
+            conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
+            print(f"{task['id']}: {rev['name']} failed (exit {rcode}, no verdict) -> review_pending "
+                  f"(provider failure {n}/{PROVIDER_FAILURE_CAP}, patch kept)")
     elif v == "retry":
-        n = conn.execute("SELECT COUNT(*) c FROM attempts WHERE task_id=? AND kind='review'",
-                         (task["id"],)).fetchone()["c"]
+        n = conn.execute(
+            "SELECT COUNT(*) c FROM attempts WHERE task_id=? AND kind='review' "
+            "AND COALESCE(provider_failure,0)=0", (task["id"],)).fetchone()["c"]
         if n >= 3:
             reason = f"review unusable {n}x ({rev['name']})"
             conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (task["id"],))
@@ -723,13 +1416,44 @@ def process_claimed(task, conn):
         return _do_review(conn, task, patch_bytes, tree_id, pool,
                           worker_name=_candidate_provider(conn, task["id"]))
 
-    w = pick(pool)
-    if not w:
-        conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
-        return
-    _note_worker_pick(pool, w)
+    pin = task["writer"] if "writer" in task.keys() else None
+    if pin:
+        # A pinned task is only ever leased to its writer: resolve the writer
+        # directly from the pool, bypassing the drain/fallback tier gating, and
+        # never note the pick (a pinned fallback provider must not flip
+        # fallback mode). A benched or missing writer leaves the task queued
+        # with revisions unchanged; it is never handed to another provider.
+        w = next((p for p in pool if p["name"] == pin), None)
+        if w is None or _limited(pin):
+            conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
+            return
+    else:
+        w = pick(pool)
+        if not w:
+            conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
+            return
+        _note_worker_pick(pool, w)
     print(f"claimed {task['id']} -> worker={w['name']}")
     repo, base_sha = task["repo"], task["base_sha"]
+    # Capacity gate: before creating the worker's worktree, so a short disk or
+    # memory never launches anything. The task goes back to queued (not counted
+    # as a revision or rejection) and this thread's pass ends like a benched
+    # provider, so burn retries after its cooldown.
+    cap = preflight.check_capacity()
+    if not cap["ok"]:
+        line = _capacity_short(cap)
+        conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
+        print(f"{task['id']}: {line} -> worker not launched, requeued")
+        return "capacity"
+    # Sign-in gate: before the worker's worktree is created. A signed-out
+    # provider is benched (source "signed-out") and the task goes back to
+    # queued with revisions unchanged and no lesson, like a usage-limit bench.
+    auth = _provider_auth(w)
+    if auth is not None and auth.get("ok") is False:
+        _bench_signed_out(w["name"], auth.get("reason") or "")
+        conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
+        print(f"{task['id']}: {w['name']} signed out (worker) -> requeued")
+        return
     wt = add_worktree(repo, base_sha)
     try:
         if _escalate_excluded(conn, task["id"], repo, (repo, wt)):
@@ -748,13 +1472,24 @@ def process_claimed(task, conn):
             prompt += (f"\n\nThis is a REVISION. A previous attempt was rejected.\n"
                        f"Reviewer feedback: {fb}\n"
                        f"Fix specifically that problem; keep the rest. Previous attempt's diff:\n{prior}")
-        att_id, code, wout = _run_attempt(conn, task, "worker", w["worker"], wt, prompt, w["name"])
+        att_id, code, wout, werr, timed_out = _run_attempt(conn, task, "worker", w["worker"], wt,
+                                                           prompt, w["name"])
         record_use(w["name"])
+        if code == MISMATCH_EXIT:
+            # the adapter ran Vibe with the wrong model: discard the run entirely
+            # (no patch captured, nothing reviewed) and requeue the task
+            _bench_mismatch(w["name"], wout, werr)
+            conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
+            print(f"{task['id']}: {w['name']} wrong model (worker) -> requeued (no patch captured)")
+            return
+        wout = wout + "\n" + werr
         if code != 0 and _is_limit(wout):  # only a FAILED run can be a usage limit
-            _set_limited(w["name"])
+            _set_limited(w["name"], wout)
             conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
             print(f"{task['id']}: {w['name']} usage limit (worker) -> requeued")
             return
+        if code == 0:
+            _breaker_reset(w["name"])  # a clean exit is a good run for the breaker
         patch_bytes, tree_id = capture_patch(wt, base_sha)
         # Include both paths of a rename and preserve Git's raw filenames.
         changed = git(wt, "diff", "--cached", "--name-only", "-z", "--no-renames",
@@ -763,6 +1498,11 @@ def process_claimed(task, conn):
         if _escalate_excluded(conn, task["id"], repo, paths):
             return
         if not patch_bytes.strip():
+            if code != 0 and not timed_out:
+                # nonzero exit, not a usage limit, not a wrong model, not killed at
+                # the work limit, and no changes: the provider failed, not the work
+                _worker_provider_failure(conn, task, att_id, w["name"], code)
+                return
             conn.execute("UPDATE tasks SET status='rejected' WHERE id=?", (task["id"],))
             print(f"{task['id']}: worker produced no changes -> rejected")
             _lesson(repo, task["id"], "worker produced no changes")
@@ -787,35 +1527,56 @@ def process_claimed(task, conn):
     return _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=w["name"])
 
 
-def _worker_loop(once):
+def _worker_loop(once, pas=None):
     """One consumer: claim and process tasks until the queue is empty or every
     provider is benched on a usage limit. A task parked as review_pending for
     lack of a reviewer is not reclaimed within the same pass, so the pass ends
-    when nothing else is claimable."""
+    when nothing else is claimable. In pool mode (a pass shared by several
+    threads) a thread that finds nothing claimable does not exit while a
+    sibling thread of the pass is still processing: it waits about a second
+    and claims again, so a task queued mid-pass starts before the busy
+    thread finishes."""
     conn = db()
     pool = worker_pool()
-    _CLAIM_SKIP.ids = set()
+    shared = pas is not None
+    if pas is None:
+        pas = _Pass()   # single-threaded modes: this thread's own pass
+    _CLAIM_SKIP.pas = pas
     try:
         while not _SHUTDOWN.is_set():
             if all_limited(pool):  # every provider exhausted; let the supervisor wait
                 return
-            task = _claim(conn)
+            task = pas.claim(conn)
             if not task:
-                return
+                if once or not shared:
+                    return
+                # nothing claimable right now; the pass goes on while any
+                # thread of it is still processing a task
+                if not pas.is_busy():
+                    return
+                if _SHUTDOWN.wait(1.0):  # ~1s between claims; SIGTERM unwinds promptly
+                    return
+                continue
             try:
                 no_reviewer = process_claimed(task, conn)
             except Exception as e:
                 conn.execute("UPDATE tasks SET status='escalated' WHERE id=?", (task["id"],))
-                print(f"{task['id']}: error {e} -> escalated")
+                print(f"{task['id']}: error {redact.redact(str(e))} -> escalated")
                 _lesson(task["repo"], task["id"], f"error {e}")
                 no_reviewer = False
+            finally:
+                pas.task_done()
             if no_reviewer is False:
                 # parked as review_pending for lack of a reviewer: not claimable again this pass
-                _CLAIM_SKIP.ids.add(task["id"])
+                pas.park(task["id"])
+            if no_reviewer == "capacity":
+                # disk or memory short: end this thread's pass the way a benched
+                # provider does; burn retries the requeued task after its cooldown
+                return
             if once:
                 return
     finally:
-        _CLAIM_SKIP.ids = ()
+        _CLAIM_SKIP.pas = None
 
 
 def _queued_count():
@@ -831,7 +1592,8 @@ def drain_pool(pool):
         _worker_loop(once=False)
         _check_shutdown()
         return
-    threads = [threading.Thread(target=_worker_loop, args=(False,), daemon=True) for _ in range(pool)]
+    pas = _Pass()   # one pass shared by every thread, so a task queued mid-pass is picked up
+    threads = [threading.Thread(target=_worker_loop, args=(False, pas), daemon=True) for _ in range(pool)]
     for t in threads:
         if _SHUTDOWN.is_set():
             break
@@ -867,8 +1629,7 @@ def cmd_burn(a):
     pool = max(1, a.pool or 1)
     cooldown = a.cooldown or LIMIT_COOLDOWN
     while True:
-        # per-worker benches expire by age (LIMIT_COOLDOWN), so each pass simply
-        # retries whichever providers are available again.
+        # Each pass retries whichever providers are available again.
         drain_pool(pool)
         q = _queued_count()
         if q == 0 and not a.forever:
@@ -895,11 +1656,19 @@ def _review(conn, task, patch_bytes, tree_id, review_cmd, provider):
     # the reviewer can read the whole repo (DESIGN.md, config, etc.) in context.
     wt = add_worktree(task["repo"], task["base_sha"])
     verdict = None
+    review_output = ""
+    rout = rerr = ""
+    rcode = None
     try:
         d = attempt_dir(attempt_id)
-        write_receipt(attempt_id, "start.json",
-                      {"attempt": attempt_id, "task": task["id"], "t": time.time(),
-                       "provider": provider, "checkout": str(wt)})
+        # The reviewer's name goes into start.json only when the reviewer adapter
+        # is about to launch. A gated attempt (the candidate patch did not apply,
+        # added stray files, or the acceptance command failed or timed out) ends
+        # before that, so its start.json keeps "provider": null and no receipt
+        # names a reviewer.
+        start = {"attempt": attempt_id, "task": task["id"], "t": time.time(),
+                 "provider": None, "checkout": str(wt)}
+        write_receipt(attempt_id, "start.json", start)
         (d / "candidate.patch").write_bytes(patch_bytes)
         spec = d / "review_input.json"
         spec_data = {"task": task["task"], "acceptance": task["acceptance"],
@@ -907,8 +1676,20 @@ def _review(conn, task, patch_bytes, tree_id, review_cmd, provider):
         spec.write_text(json.dumps(spec_data))
         ap = subprocess.run(["git", "-C", str(wt), "apply", "--index", "--whitespace=nowarn", "-"],
                             input=patch_bytes, capture_output=True)
+        # Files the patch ADDS are judged against the task's declared paths and
+        # task text before anything else runs: a stray add rejects the candidate
+        # without running acceptance or the reviewer (a gated attempt).
+        strays = (stray_files(_staged_names(wt, task["base_sha"], "A"),
+                              task["paths"], task["task"])
+                  if ap.returncode == 0 else [])
         if ap.returncode != 0:
-            verdict = {"verdict": "reject", "reason": "candidate patch did not apply for review"}
+            verdict = {"verdict": "reject", "review_ran": False,
+                       "reason": "candidate patch did not apply for review"}
+        elif strays:
+            verdict = {"verdict": "reject", "review_ran": False,
+                       "stray_files": [path for path, _ in strays],
+                       "reason": "Stray files added (remove them): "
+                                 + ", ".join(f"{path} ({why})" for path, why in strays)}
         else:
             acceptance = (task["acceptance"] or "").strip()
             if acceptance:
@@ -918,36 +1699,69 @@ def _review(conn, task, patch_bytes, tree_id, review_cmd, provider):
                 work_limit = task["work_limit"] or DEFAULT_WORK_LIMIT
                 timed_out, acode, aout = _run_acceptance(wt, acceptance, work_limit)
                 if timed_out:
-                    verdict = {"verdict": "reject", "acceptance_failed": True,
-                               "reason": f"acceptance timed out after {work_limit}s"}
+                    verdict = {"verdict": "reject", "acceptance_failed": True, "review_ran": False,
+                               "reason": _failure_reason(f"acceptance timed out after {work_limit}s", aout)}
                 elif acode != 0:
-                    verdict = {"verdict": "reject", "acceptance_failed": True,
-                               "reason": f"acceptance failed (exit {acode}): {aout[-1500:]}"}
+                    verdict = {"verdict": "reject", "acceptance_failed": True, "review_ran": False,
+                               "reason": _failure_reason(f"acceptance failed (exit {acode})", aout)}
                 else:
-                    spec_data["acceptance_result"] = {"code": 0, "output_tail": aout[-1500:]}
+                    spec_data["acceptance_result"] = {"code": 0,
+                                                      "output_tail": redact.redact(aout[-1500:])}
                     spec.write_text(json.dumps(spec_data))
             if verdict is None:
+                # Modified or deleted files outside the declared paths are not
+                # rejected; the reviewer judges them, so name them in the input.
+                outside = outside_paths(_staged_names(wt, task["base_sha"], "MD"), task["paths"])
+                if outside:
+                    spec_data["modified_outside_paths"] = outside
+                    spec_data["task"] += ("\n\nModified outside declared paths "
+                                          "(judge whether each change belongs to this task): "
+                                          + ", ".join(outside))
+                    spec.write_text(json.dumps(spec_data))
+                # The reviewer adapter is about to launch: only now does the
+                # receipt name its provider (other fields unchanged).
+                start["provider"] = provider
+                write_receipt(attempt_id, "start.json", start)
                 rcode, rout, rerr = _stream_run(
                     ["bash", review_cmd, str(wt), str(spec)], task["work_limit"],
                     _live_path(review_cmd, task["id"], "review"), provider, "review")
                 _check_shutdown()
-                if rcode != 0 and _is_limit(rout + rerr):
+                review_output = rout + "\n" + rerr
+                if rcode == MISMATCH_EXIT:
+                    # wrong model: the verdict is ignored upstream, the candidate kept
+                    verdict = {"verdict": "mismatch"}
+                elif rcode != 0 and _is_limit(review_output):
                     verdict = {"verdict": "limit"}
                 else:
                     raw = rout.strip()
-                    try:
-                        verdict = json.loads(raw[raw.rfind("{"):raw.rfind("}") + 1])
-                    except Exception:
+                    verdict = parse_verdict(rout)
+                    if verdict is not None:
+                        _breaker_reset(provider)  # the provider answered with a verdict
+                    elif rcode != 0:
+                        # nonzero exit without a parseable verdict: the reviewer
+                        # itself failed, which is a provider problem, not a retry
+                        verdict = {"verdict": "provider_failure",
+                                   "reason": f"{provider} exit {rcode}: "
+                                             f"{_last_stderr_line(rerr)}"}
+                        _note_provider_failure(provider)
+                    else:
                         verdict = {"verdict": "retry", "reason": f"unparseable review output: {raw[-200:]}"}
     except subprocess.TimeoutExpired:
         verdict = {"verdict": "retry", "reason": "review timeout"}
     finally:
         drop_worktree(task["repo"], wt)
     _check_shutdown()
+    # The verdict's reason can quote worker/reviewer output; redact it before it
+    # is persisted (exit.json receipt, attempts.verdict) or shown (burn output,
+    # last_feedback, lessons via _do_review). The raw streams returned to the
+    # caller stay unredacted for usage-limit detection and parse_reset.
+    if isinstance(verdict, dict) and verdict.get("reason"):
+        verdict["reason"] = redact.redact(verdict["reason"])
     write_receipt(attempt_id, "exit.json", {"attempt": attempt_id, "verdict": verdict, "t": time.time()})
-    conn.execute("UPDATE attempts SET status='done', ended=?, verdict=? WHERE id=?",
-                 (time.time(), json.dumps(verdict), attempt_id))
-    return verdict
+    pf = 1 if isinstance(verdict, dict) and verdict.get("verdict") == "provider_failure" else 0
+    conn.execute("UPDATE attempts SET status='done', ended=?, verdict=?, provider_failure=? WHERE id=?",
+                 (time.time(), json.dumps(verdict), pf, attempt_id))
+    return verdict, rout, rerr, rcode
 
 
 def reconcile(conn=None):
@@ -955,7 +1769,10 @@ def reconcile(conn=None):
     Retry interrupted work up to the per-task escalation threshold, resuming
     review when an intact candidate is available."""
     conn = conn or db()
-    for r in conn.execute("SELECT * FROM attempts WHERE status='launching'").fetchall():
+    for r in conn.execute(
+        "SELECT * FROM attempts WHERE status='launching' AND NOT EXISTS ("
+        "SELECT 1 FROM tasks WHERE id=attempts.task_id AND status IN ('applied','dropped'))"
+    ).fetchall():
         conn.execute("UPDATE attempts SET status=?, ended=? WHERE id=?",
                      ("done" if has_receipt(r["id"], "exit.json") else "ambiguous",
                       time.time(), r["id"]))
@@ -966,14 +1783,17 @@ def reconcile(conn=None):
         ).fetchone()[0]
         if interrupted >= MAX_INTERRUPTED:
             reason = f"interrupted {interrupted} times, escalated by reconcile"
-            conn.execute(
-                "UPDATE tasks SET status='escalated', last_feedback=? WHERE id=?",
+            updated = conn.execute(
+                "UPDATE tasks SET status='escalated', last_feedback=? "
+                "WHERE id=? AND status IN ('running','reviewing')",
                 (reason, t["id"]),
             )
-            _lesson(t["repo"], t["id"], reason)
+            if updated.rowcount:
+                _lesson(t["repo"], t["id"], reason)
             continue
         nxt = "review_pending" if latest_candidate(conn, t["id"]) else "queued"
-        conn.execute("UPDATE tasks SET status=? WHERE id=?", (nxt, t["id"]))
+        conn.execute("UPDATE tasks SET status=? WHERE id=? AND status IN ('running','reviewing')",
+                     (nxt, t["id"]))
 
 
 def cmd_reconcile(a):
@@ -996,12 +1816,43 @@ def cmd_requeue(a):
     print(f"{len(ids)} task(s) requeued")
 
 
+def cmd_close(a):
+    conn = db()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if a.id is not None:
+            task = conn.execute("SELECT id, status FROM tasks WHERE id=?", (a.id,)).fetchone()
+            if task is None:
+                sys.exit(f"no such task {a.id}")
+            if task["status"] not in CLOSABLE_STATUSES:
+                sys.exit(f"{a.id} is {task['status']} and cannot be closed")
+            ids = [a.id]
+        else:
+            ids = [row["id"] for row in conn.execute(
+                "SELECT id FROM tasks WHERE status=? ORDER BY created", (a.status,)
+            )]
+        conn.executemany("UPDATE tasks SET status=? WHERE id=?", ((a.outcome, tid) for tid in ids))
+    for tid in ids:
+        print(f"closed {tid} as {a.outcome}")
+    print(f"{len(ids)} task(s) closed")
+
+
 def cmd_status(a):
     conn = db()
-    q = "SELECT * FROM tasks" + (" WHERE id=?" if a.id else "") + " ORDER BY created"
-    rows = conn.execute(q, (a.id,) if a.id else ()).fetchall()
+    q, params = "SELECT * FROM tasks", ()
+    if a.id is not None:
+        q += " WHERE id=?"
+        params = (a.id,)
+    elif not a.include_closed:
+        q += " WHERE status IS NOT 'applied' AND status IS NOT 'dropped'"
+    rows = conn.execute(q + " ORDER BY created", params).fetchall()
     for t in rows:
-        print(f"{t['id']}  {t['status']:10} rev={t['revisions']} base={t['base_sha'][:10]}  {t['task'][:60]}")
+        line = (f"{t['id']}  {t['status']:10} rev={t['revisions']} base={t['base_sha'][:10]}"
+                f"  {t['task'][:60]}")
+        writer = t["writer"] if "writer" in t.keys() else None
+        if writer:
+            line += f" writer={writer}"
+        print(line)
         for at in conn.execute("SELECT * FROM attempts WHERE task_id=? ORDER BY started", (t["id"],)):
             extra = at["verdict"] or at["digest"] or ""
             print(f"    - {at['kind']:6} {at['status']:9} {str(extra)[:70]}")
@@ -1020,8 +1871,8 @@ def cmd_export(a):
         sys.exit("DIGEST MISMATCH: stored patch changed on disk, refusing to export")
     out = Path(a.out or (HOME / "export" / a.id)).expanduser()
     out.mkdir(parents=True, exist_ok=True)
-    (out / "change.patch").write_bytes(patch_bytes)
-    (out / "APPLY.md").write_text(
+    (out / "change.patch").write_bytes(patch_bytes)   # code: byte for byte, never redacted
+    (out / "APPLY.md").write_text(redact.redact(
         f"# Apply {a.id}\n\n"
         f"Reviewed and approved. Base `{p['base_sha']}`, expected tree `{p['tree_id']}`.\n\n"
         f"```\n"
@@ -1032,7 +1883,7 @@ def cmd_export(a):
         f"# run the acceptance check: {t['acceptance'] or '(none)'}\n"
         f"git commit -s -m \"<your message>\"\n"
         f"# then push from your own account\n"
-        f"```\n")
+        f"```\n"))
     print(f"exported to {out} (base {p['base_sha'][:10]}, tree {p['tree_id'][:10]})")
     print(f"next: read {out / 'APPLY.md'} and apply it yourself")
 
@@ -1080,6 +1931,29 @@ def cmd_watch(a):
         time.sleep(1)
 
 
+# With FLEET_QUEUE_URL set, these commands go to the shared queue through
+# fleet_queue_cli.py; the ones that would run work on this machine are refused
+# so the same task cannot run twice.
+_QUEUE_FORWARD_CMDS = ("submit", "submit-batch", "status", "requeue")
+_QUEUE_REFUSED_CMDS = {"burn": "", "run": "", "export": "; use queue_export.py instead"}
+
+
+def _shared_queue_hook(cmd, argv):
+    """When FLEET_QUEUE_URL is set, handle cmd via the shared queue: forward
+    queue commands to fleet_queue_cli.main(argv) and refuse burn/run/export.
+    Returns an exit status when the hook handled the command, else None."""
+    if not os.environ.get("FLEET_QUEUE_URL"):
+        return None
+    if cmd in _QUEUE_FORWARD_CMDS:
+        import fleet_queue_cli  # lazy: fleet.py must import even without it
+        return fleet_queue_cli.main(argv)
+    if cmd in _QUEUE_REFUSED_CMDS:
+        sys.stderr.write(f"fleet.py: {cmd} is disabled while FLEET_QUEUE_URL is set"
+                         f"{_QUEUE_REFUSED_CMDS[cmd]}\n")
+        return 2
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(prog="fleet.py")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1098,7 +1972,15 @@ def main():
     bn.set_defaults(fn=cmd_burn)
     rq = sub.add_parser("requeue"); rq.add_argument("--status", default="escalated")
     rq.add_argument("--id"); rq.set_defaults(fn=cmd_requeue)
-    st = sub.add_parser("status"); st.add_argument("--id"); st.set_defaults(fn=cmd_status)
+    cl = sub.add_parser("close", help="retire tasks from the queue")
+    target = cl.add_mutually_exclusive_group(required=True)
+    target.add_argument("--id")
+    target.add_argument("--status", choices=CLOSABLE_STATUSES)
+    cl.add_argument("--as", dest="outcome", choices=("applied", "dropped"), default="dropped")
+    cl.set_defaults(fn=cmd_close)
+    st = sub.add_parser("status"); st.add_argument("--id")
+    st.add_argument("--all", dest="include_closed", action="store_true", help="include closed tasks")
+    st.set_defaults(fn=cmd_status)
     e = sub.add_parser("export"); e.add_argument("--id", required=True); e.add_argument("--out")
     e.set_defaults(fn=cmd_export)
     rc = sub.add_parser("reconcile"); rc.set_defaults(fn=cmd_reconcile)
@@ -1107,6 +1989,9 @@ def main():
     w.add_argument("--backlog", type=int, default=4000, help="bytes of each recent log to replay")
     w.set_defaults(fn=cmd_watch)
     a = ap.parse_args()
+    hook_status = _shared_queue_hook(a.cmd, sys.argv[1:])
+    if hook_status is not None:
+        sys.exit(hook_status)
     if a.cmd in ("run", "burn"):
         signal.signal(signal.SIGTERM, _kill_children_and_exit)
         signal.signal(signal.SIGINT, _kill_children_and_exit)

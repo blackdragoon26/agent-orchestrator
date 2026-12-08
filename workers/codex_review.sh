@@ -5,8 +5,9 @@
 # Prints one JSON object on the last line: {"verdict":"pass"} or
 # {"verdict":"reject","reason":"..."}.
 set -u
+source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
 WT="$1"; SPEC="$2"
-cd "$WT" || exit 3
+CDPATH= cd -- "$WT" || exit 3
 get() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get(sys.argv[2]) or "")' "$SPEC" "$1"; }
 TASK="$(get task)"; ACC="$(get acceptance)"; BASE="$(get base)"
 PROMPT="You are a strict, skeptical code reviewer. Do not edit anything.
@@ -19,4 +20,4 @@ You may read any file in this repo (DESIGN.md, fleet.py, config/, etc.) to judge
 Pass only if the change correctly and minimally does the task with no obvious bug, scope creep, or slop. Reject otherwise, with a short concrete reason.
 Output ONLY one JSON object as the final line, nothing after it:
 {\"verdict\":\"pass\"}  or  {\"verdict\":\"reject\",\"reason\":\"<short reason>\"}"
-codex exec -c model_reasoning_effort=high -c approval_policy="never" --sandbox read-only "$PROMPT" </dev/null
+run_worker codex exec -c model_reasoning_effort=high -c approval_policy="never" --sandbox read-only "$PROMPT"

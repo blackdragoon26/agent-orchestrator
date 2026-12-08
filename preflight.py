@@ -6,17 +6,17 @@ recent preflight says the launch can actually happen. A missing or unauthed
 CLI is a placement failure, not a worker-quality signal, so it is cheap to
 answer before any quota is spent.
 
-Three checks a runner can answer locally:
+Four checks a runner can answer locally:
 
   cli   the worker's CLI binary resolves on PATH (shutil.which)
   arch  this host's architecture (platform.machine) is one the fleet runs on:
         amd64 runners plus the arm64 control plane and runners
   base  the pinned git base commit exists in the target repo
         (git cat-file -e), so the attempt can be bound to an artifact
+  capacity  free disk space where worktrees are created and available memory
 
-CLI version, noninteractive auth, workspace capacity and availability are the
-remaining preflight inputs and are deliberately not answered here - they need
-to run the CLI, which is the thing we are deciding whether to do.
+CLI version and workspace availability are deferred; noninteractive sign-in is
+answered by check_auth(entry) from the worker's "auth_check" argv.
 
 Read-only and offline: no network, no writes anywhere. The worker binary comes
 from the config/workers.json registry entry (its "bin"/"cmd", else its name),
@@ -31,8 +31,10 @@ import json
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 PKG = Path(__file__).resolve().parent
@@ -144,6 +146,110 @@ def check_base(repo, base):
     return info
 
 
+def _worktree_tempdir():
+    # Follow tempfile's candidate order on fleet hosts without a write probe.
+    if tempfile.tempdir is not None:
+        return os.fsdecode(tempfile.tempdir)
+    candidates = [os.getenv(name) for name in ("TMPDIR", "TEMP", "TMP")]
+    candidates.extend(("/tmp", "/var/tmp", "/usr/tmp", "."))
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = os.path.abspath(candidate)
+        if os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK):
+            return path
+    raise FileNotFoundError("no usable temporary directory for worktrees")
+
+
+def _capacity_threshold(name, default):
+    try:
+        value = int(os.getenv(name, default))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _available_memory_mb(meminfo_path):
+    try:
+        with open(meminfo_path, encoding="ascii") as meminfo:
+            for line in meminfo:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def check_capacity(path=None, meminfo_path="/proc/meminfo"):
+    """Check worktree disk space and available memory in MiB."""
+    path = _worktree_tempdir() if path is None else os.fsdecode(path)
+    disk_free_mb = shutil.disk_usage(path).free // (1024 ** 2)
+    mem_available_mb = _available_memory_mb(meminfo_path)
+    min_disk_mb = _capacity_threshold("FLEET_MIN_DISK_MB", 1024)
+    min_mem_mb = _capacity_threshold("FLEET_MIN_MEM_MB", 512)
+    return {
+        "ok": (disk_free_mb >= min_disk_mb
+               and (mem_available_mb is None or mem_available_mb >= min_mem_mb)),
+        "path": path,
+        "disk_free_mb": disk_free_mb,
+        "mem_available_mb": mem_available_mb,
+        "min_disk_mb": min_disk_mb,
+        "min_mem_mb": min_mem_mb,
+    }
+
+
+def _auth_timeout():
+    """FLEET_AUTH_TIMEOUT seconds; default 30 when missing, invalid or < 1."""
+    try:
+        value = int(os.getenv("FLEET_AUTH_TIMEOUT", ""))
+    except ValueError:
+        return 30
+    return value if value >= 1 else 30
+
+
+def check_auth(entry):
+    """Run the entry's "auth_check" argv and report whether the CLI is signed in.
+
+    Returns {"ok", "checked", "reason"}: no auth_check means nothing to run
+    (ok True, checked False); exit 0 is signed in (ok True, checked True); a
+    nonzero exit is signed out (ok False, checked True); a command that cannot
+    be started is also signed out (ok False); a run past FLEET_AUTH_TIMEOUT
+    seconds is killed with its whole process group and reported as unknown
+    (ok None, checked True), never as signed out.
+
+    The command runs with stdin from /dev/null, no terminal, its own process
+    group, cwd a temporary directory, and stdout/stderr discarded: its output
+    can name the signed-in account, so it must never reach the result, a log
+    or a print.
+    """
+    argv = entry.get("auth_check") if isinstance(entry, dict) else None
+    if not (isinstance(argv, list) and argv
+            and all(isinstance(part, str) and part for part in argv)):
+        return {"ok": True, "checked": False, "reason": "no auth_check"}
+    timeout = _auth_timeout()
+    with tempfile.TemporaryDirectory(prefix="fleet-auth-") as cwd:
+        try:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    cwd=cwd, start_new_session=True)
+        except OSError:
+            return {"ok": False, "checked": True,
+                    "reason": f"auth check could not be started: {argv[0]}"}
+        try:
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+            return {"ok": None, "checked": True,
+                    "reason": f"auth check timed out after {timeout}s"}
+    if code == 0:
+        return {"ok": True, "checked": True, "reason": "signed in"}
+    return {"ok": False, "checked": True, "reason": f"auth check exited {code}"}
+
+
 def preflight(worker_name, repo, base):
     """Run every check and report all failures, not just the first.
 
@@ -154,6 +260,7 @@ def preflight(worker_name, repo, base):
         "cli": check_cli(worker_name),
         "arch": check_arch(),
         "base": check_base(repo, base),
+        "capacity": check_capacity(),
     }
     reasons = []
     if not checks["cli"]["ok"]:
@@ -167,6 +274,13 @@ def preflight(worker_name, repo, base):
         base_info = checks["base"]
         reasons.append(f"base '{base}' unavailable in {base_info['repo']}: "
                        f"{base_info['detail']}")
+    capacity = checks["capacity"]
+    if capacity["disk_free_mb"] < capacity["min_disk_mb"]:
+        reasons.append(f"low disk space in {capacity['path']} "
+                       f"({capacity['disk_free_mb']} MiB free, need {capacity['min_disk_mb']} MiB)")
+    memory = capacity["mem_available_mb"]
+    if memory is not None and memory < capacity["min_mem_mb"]:
+        reasons.append(f"low memory ({memory} MiB available, need {capacity['min_mem_mb']} MiB)")
     return {
         "ok": not reasons,
         "worker": worker_name,
