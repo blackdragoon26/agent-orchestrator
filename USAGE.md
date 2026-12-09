@@ -18,6 +18,8 @@ fleet project list
 fleet submit --repo /path/to/repo --task 'Describe the change' --paths 'src' --acceptance 'python3 -m unittest'
 fleet submit-batch --repo /path/to/repo --file tasks.jsonl
 fleet status
+fleet runners
+fleet tui
 fleet watch --id TASK_ID
 fleet export --id TASK_ID
 fleet apply TASK_ID

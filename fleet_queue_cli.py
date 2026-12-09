@@ -12,6 +12,7 @@
     python3 fleet_queue_cli.py apply         ID [--repo PATH] [--onto-head] [--commit] [-m MSG] [--test-timeout N]
     python3 fleet_queue_cli.py project add   SOURCE [--name N] [--clone-to DIR] [--force] [--wait SECONDS] [--no-wait]
     python3 fleet_queue_cli.py project list
+    python3 fleet_queue_cli.py tui           [--project NAME] [--refresh SECONDS] [--ascii]
 
 Commands and flags mirror the matching fleet.py commands. The queue URL, the
 token file and the projects file each resolve per value from the environment
@@ -696,6 +697,25 @@ def _cmd_apply(args, client, projects_file, settings):
         return exc.code if isinstance(exc.code, int) else 1
 
 
+def _cmd_tui(args, client, projects_file, settings):
+    try:
+        import fleet_tui
+    except ImportError:
+        sys.stderr.write(
+            "fleet_queue_cli: fleet tui requires textual "
+            "(install into ~/.local/share/fleet-tui-venv or pip install textual)\n"
+        )
+        return 1
+    return fleet_tui.run_tui(
+        client=client,
+        projects_file=projects_file,
+        settings=settings,
+        project=args.project,
+        refresh=args.refresh,
+        ascii_only=args.ascii,
+    )
+
+
 def _non_negative_seconds(value):
     number = _seconds(value)
     if not math.isfinite(number) or number < 0:
@@ -805,6 +825,14 @@ def build_parser():
 
     p_list = proj_sub.add_parser("list", help="list registered projects and runner readiness")
     p_list.set_defaults(fn=_cmd_project_list)
+
+    tui = sub.add_parser("tui", help="launch interactive Textual TUI for the fleet queue")
+    tui.add_argument("--project", default="all", help="initial project tab (default: all)")
+    tui.add_argument("--refresh", type=_interval, default=2.0,
+                     help="seconds between queue polls (default 2.0, minimum 1)")
+    tui.add_argument("--ascii", action="store_true",
+                     help="use plain-text icons instead of Nerd Font glyphs")
+    tui.set_defaults(fn=_cmd_tui, needs_client=True)
 
     return ap
 
