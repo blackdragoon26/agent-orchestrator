@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+cli=$(python3 -c 'import os, sys; print(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))), "fleet_queue_cli.py"))' "$0")
+exec python3 "$cli" "$@"

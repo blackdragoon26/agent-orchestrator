@@ -100,6 +100,11 @@ class QueueClient:
                 raw = error.read()
             except Exception:
                 raw = b""
+            finally:
+                try:
+                    error.close()
+                except Exception:
+                    pass
         except urllib.error.URLError as error:
             raise QueueError(0, self._clean("cannot reach the queue at %s: %s"
                                             % (self.url, getattr(error, "reason", error)))) from None
@@ -163,6 +168,28 @@ class QueueClient:
     def cancel(self, task_id):
         """POST /v1/actions {"action": "cancel", "task_id": ...}."""
         return self._request("POST", "/v1/actions", {"action": "cancel", "task_id": task_id})
+
+    def add_project(self, name, url):
+        """POST /v1/projects {"name", "url"} -> {"name", "url"}."""
+        doc = self._request("POST", "/v1/projects", {"name": name, "url": url})
+        if (not isinstance(doc, dict) or not isinstance(doc.get("name"), str)
+                or not isinstance(doc.get("url"), str)):
+            raise QueueError(0, self._clean("malformed answer from POST /v1/projects"))
+        return doc
+
+    def list_projects(self):
+        """GET /v1/projects -> list of {"name", "url"} dicts."""
+        doc = self._request("GET", "/v1/projects")
+        if not isinstance(doc, dict) or not isinstance(doc.get("projects"), list):
+            raise QueueError(0, self._clean("malformed answer from GET /v1/projects"))
+        return doc["projects"]
+
+    def list_runners(self):
+        """GET /v1/runners -> list of runner status dicts."""
+        doc = self._request("GET", "/v1/runners")
+        if not isinstance(doc, list):
+            raise QueueError(0, self._clean("malformed answer from GET /v1/runners"))
+        return doc
 
 
 def _load_projects(projects_file):

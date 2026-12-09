@@ -8,6 +8,9 @@
     python3 fleet_queue_cli.py cancel        (--id ID | --status STATUS) [--as applied|dropped]
     python3 fleet_queue_cli.py watch         --id ID [--interval SECONDS] [--timeout SECONDS]
     python3 fleet_queue_cli.py export        --id ID [--repo PATH] [--out DIR]
+    python3 fleet_queue_cli.py apply         ID [--repo PATH] [--onto-head] [--commit] [-m MSG] [--test-timeout N]
+    python3 fleet_queue_cli.py project add   SOURCE [--name N] [--clone-to DIR] [--force] [--wait SECONDS] [--no-wait]
+    python3 fleet_queue_cli.py project list
 
 Commands and flags mirror the matching fleet.py commands. The queue URL, the
 token file and the projects file each resolve per value from the environment
@@ -25,13 +28,17 @@ exit code. A QueueError or ValueError exits nonzero with a one-line error.
 import argparse
 import datetime
 import json
+import math
 import os
+import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import queue_apply
 import queue_export
 import queue_watch
 from queue_client import QueueClient, QueueError, _load_projects, task_from_fleet
@@ -41,6 +48,22 @@ DEFAULT_PROJECTS_FILE = "~/.fleet-client/projects.json"
 DEFAULT_CONFIG_FILE = "~/.fleet-client/config.json"
 CONFIG_KEYS = ("url", "token_file", "projects_file")
 CLOSABLE_STATUSES = ("queued", "review_pending", "ready", "escalated", "rejected")
+WAIT_POLL_INTERVAL = 10
+WAIT_DEFAULT_TIMEOUT = 600
+RUNNER_ACTIVE_WINDOW = 120
+_PROJECT_HOST = re.compile(r"[a-z0-9.-]{1,253}")
+_PROJECT_PATH = re.compile(r"[A-Za-z0-9._/-]+")
+_GIT_REPO_OVERRIDE_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_SUPER_PREFIX",
+)
+_wait_sleep = time.sleep
+_wait_clock = time.time
 
 
 def _expand(path):
@@ -122,6 +145,22 @@ def _queue_task(line, repo, projects_file, base):
     return task
 
 
+def _warn_unpushed_base(repo, base_sha):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.pop("FLEET_QUEUE_TOKEN", None)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", _expand(repo), "branch", "-r", "--contains", base_sha],
+            capture_output=True, stdin=subprocess.DEVNULL, env=env)
+    except OSError:
+        return
+    if proc.returncode == 0 and not proc.stdout.decode("utf-8", "replace").strip():
+        sys.stderr.write(
+            "warning: base %s is on no remote branch; runners fetch from origin and may not find it\n"
+            % base_sha
+        )
+
+
 def _cmd_submit(args, client, projects_file, settings):
     line = {"task": args.task}
     for key in ("id", "paths", "acceptance"):
@@ -131,6 +170,7 @@ def _cmd_submit(args, client, projects_file, settings):
     task = _queue_task(line, args.repo, projects_file, args.base)
     if args.work_limit is not None:
         task["work_limit"] = args.work_limit
+    _warn_unpushed_base(args.repo, task["base_sha"])
     task_id = client.submit(task)
     print("submitted %s base=%s project=%s" % (task_id, task["base_sha"][:10], task["project"]))
     return 0
@@ -138,11 +178,24 @@ def _cmd_submit(args, client, projects_file, settings):
 
 def _cmd_submit_batch(args, client, projects_file, settings):
     tasks = []
+    seen_ids = set()
     for raw in Path(_expand(args.file)).read_text(encoding="utf-8").splitlines():
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        tasks.append(_queue_task(stripped, args.repo, projects_file, args.base))
+        task = _queue_task(stripped, args.repo, projects_file, args.base)
+        task_id = task.get("id")
+        if task_id is not None:
+            if task_id in seen_ids:
+                raise ValueError("duplicate task id %r in batch (%s)" % (task_id, task_id))
+            seen_ids.add(task_id)
+        tasks.append(task)
+    warned = set()
+    for task in tasks:
+        sha = task["base_sha"]
+        if sha not in warned:
+            warned.add(sha)
+            _warn_unpushed_base(args.repo, sha)
     ids = client.submit_batch(tasks)
     for task_id, task in zip(ids, tasks):
         print("queued %s: %s" % (task_id, task["task"][:60]))
@@ -237,6 +290,347 @@ def _cmd_export(args, client, projects_file, settings):
     return queue_export.main(argv)
 
 
+def _emit_line(stream, text):
+    stream.write(" ".join(str(text).split()) + "\n")
+    flush = getattr(stream, "flush", None)
+    if callable(flush):
+        flush()
+
+
+def _validate_project_url(url):
+    """Exact mirror of queue_store._validate_project_url."""
+    if not isinstance(url, str) or not url or len(url) > 300 or url.startswith("-"):
+        raise ValueError("invalid project url")
+    if not url.startswith("https://"):
+        raise ValueError("invalid project url")
+    rest = url[len("https://"):]
+    slash = rest.find("/")
+    if slash <= 0:
+        raise ValueError("invalid project url")
+    host = rest[:slash]
+    full_path = rest[slash:]
+    path = rest[slash + 1:]
+    if _PROJECT_HOST.fullmatch(host) is None:
+        raise ValueError("invalid project url")
+    if _PROJECT_PATH.fullmatch(path) is None:
+        raise ValueError("invalid project url")
+    if ".." in path or "//" in full_path:
+        raise ValueError("invalid project url")
+
+
+def _normalize_remote_url(raw):
+    if raw.startswith("https://"):
+        url = raw
+    elif raw.startswith("git@") and ":" in raw[4:]:
+        host, _, path = raw[4:].partition(":")
+        url = "https://%s/%s" % (host, path)
+    else:
+        raise ValueError("invalid project url")
+    _validate_project_url(url)
+    return url
+
+
+def _resolve_project_source(source):
+    """Return (https_url, local_real_path_or_None) for `project add SOURCE`."""
+    if source.startswith("https://") or (source.startswith("git@") and ":" in source[4:]):
+        return _normalize_remote_url(source), None
+    expanded = _expand(source)
+    if "://" in source and not os.path.exists(expanded):
+        raise ValueError("invalid project url")
+    if not os.path.isdir(expanded):
+        raise ValueError("not a git work tree: %s" % source)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.pop("FLEET_QUEUE_TOKEN", None)
+    check = subprocess.run(
+        ["git", "-C", expanded, "rev-parse", "--is-inside-work-tree"],
+        capture_output=True, stdin=subprocess.DEVNULL, env=env)
+    if check.returncode != 0 or check.stdout.decode("utf-8", "replace").strip() != "true":
+        raise ValueError("not a git work tree: %s" % source)
+    real_path = os.path.realpath(expanded)
+    remote = subprocess.run(
+        ["git", "-C", real_path, "remote", "get-url", "origin"],
+        capture_output=True, stdin=subprocess.DEVNULL, env=env)
+    if remote.returncode != 0:
+        raise ValueError("no origin remote in %s" % source)
+    raw_url = remote.stdout.decode("utf-8", "replace").strip()
+    if not raw_url:
+        raise ValueError("no origin remote in %s" % source)
+    return _normalize_remote_url(raw_url), real_path
+
+
+def _default_project_name(url):
+    rest = url[len("https://"):]
+    slash = rest.find("/")
+    path = rest[slash + 1:] if slash >= 0 else ""
+    component = path.rstrip("/").rsplit("/", 1)[-1]
+    if component.endswith(".git"):
+        component = component[:-4]
+    name = component.lower()
+    name = re.sub(r"[^a-z0-9._-]", "-", name)
+    name = re.sub(r"^[^a-z0-9]+", "", name)
+    if not name:
+        raise ValueError("cannot derive default project name from URL; pass --name")
+    return name
+
+
+def _read_projects_doc(projects_file):
+    file_path = os.path.abspath(_expand(projects_file))
+    if not os.path.exists(file_path):
+        return file_path, {"projects": []}
+    try:
+        with open(file_path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except (OSError, ValueError) as error:
+        raise ValueError("cannot load projects file %s: %s" % (projects_file, error))
+    if not isinstance(doc, dict):
+        raise ValueError("projects file %s must be a JSON object" % projects_file)
+    entries = doc.get("projects")
+    if entries is not None and not isinstance(entries, list):
+        raise ValueError("projects file %s: 'projects' must be a list" % projects_file)
+    return file_path, doc
+
+
+def _resolve_entry_path(raw_path, base_dir):
+    expanded = os.path.expanduser(raw_path)
+    if not os.path.isabs(expanded):
+        expanded = os.path.join(base_dir, expanded)
+    return os.path.realpath(expanded)
+
+
+def _check_projects_conflict(projects_file, name, target_real, force):
+    file_path, doc = _read_projects_doc(projects_file)
+    base_dir = os.path.dirname(file_path)
+    for entry in doc.get("projects") or []:
+        if isinstance(entry, dict) and entry.get("name") == name:
+            raw = entry.get("path")
+            existing_real = _resolve_entry_path(raw, base_dir) if isinstance(raw, str) else None
+            if existing_real != target_real and not force:
+                raise ValueError("project %s is already mapped to %s (use --force to replace)"
+                                 % (name, raw))
+
+
+def _update_projects_file(projects_file, name, target_real, force):
+    file_path, doc = _read_projects_doc(projects_file)
+    base_dir = os.path.dirname(file_path)
+    new_doc = dict(doc)
+    old_entries = list(doc.get("projects") or [])
+    new_entries = []
+    replaced = False
+    for entry in old_entries:
+        if isinstance(entry, dict) and entry.get("name") == name:
+            raw = entry.get("path")
+            existing_real = _resolve_entry_path(raw, base_dir) if isinstance(raw, str) else None
+            if existing_real == target_real:
+                if not replaced:
+                    new_entries.append(entry)
+                    replaced = True
+                continue
+            if not force:
+                raise ValueError("project %s is already mapped to %s (use --force to replace)"
+                                 % (name, raw))
+            if not replaced:
+                new_entries.append({"name": name, "path": target_real})
+                replaced = True
+            continue
+        new_entries.append(entry)
+    if not replaced:
+        new_entries.append({"name": name, "path": target_real})
+    new_doc["projects"] = new_entries
+
+    parent = os.path.dirname(file_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".projects.", suffix=".tmp", dir=parent or ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            json.dump(new_doc, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, file_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _clone_project(url, clone_dir):
+    expanded = os.path.abspath(_expand(clone_dir))
+    if os.path.lexists(expanded):
+        raise ValueError("clone destination already exists: %s" % clone_dir)
+    env = dict(os.environ)
+    for key in _GIT_REPO_OVERRIDE_VARS:
+        env.pop(key, None)
+    env.pop("FLEET_QUEUE_TOKEN", None)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    proc = subprocess.run(
+        ["git", "clone", "--quiet", "--", url, expanded],
+        capture_output=True, stdin=subprocess.DEVNULL, env=env)
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", "replace").strip() or ("exit %d" % proc.returncode)
+        raise ValueError("git clone failed: %s" % detail)
+    return os.path.realpath(expanded)
+
+
+def wait_for_project(list_runners, project, timeout=WAIT_DEFAULT_TIMEOUT,
+                     interval=WAIT_POLL_INTERVAL, out=None,
+                     sleep=time.sleep, clock=time.time):
+    """Poll list_runners() every `interval` seconds until every active,
+    unpaused runner reporting a projects dict includes `project`.
+    Returns 0 when all waited-for runners are ready, 3 on timeout."""
+    stream = sys.stdout if out is None else out
+    start = None
+    seen_state = {}
+    while True:
+        runners = list_runners()
+        now = clock()
+        if start is None:
+            start = now
+        missing = []
+        for entry in runners:
+            if not isinstance(entry, dict):
+                continue
+            rname = entry.get("runner")
+            if not isinstance(rname, str) or not rname:
+                continue
+            last_seen = entry.get("last_seen")
+            paused = bool(entry.get("paused"))
+            if last_seen is not None and (now - last_seen) > RUNNER_ACTIVE_WINDOW:
+                continue
+            if not paused and last_seen is None:
+                continue
+            if paused:
+                state = "paused"
+            else:
+                projects = entry.get("projects")
+                if projects is None:
+                    state = "old runner, cannot tell"
+                elif isinstance(projects, dict) and project in projects:
+                    roles = projects[project]
+                    roles_str = "+".join(roles) if roles else "-"
+                    state = "ready %s" % roles_str
+                else:
+                    state = "not yet"
+                    missing.append(rname)
+            if seen_state.get(rname) != state:
+                _emit_line(stream, "%s %s" % (rname, state))
+                seen_state[rname] = state
+        if not missing:
+            return 0
+        if (now - start) >= timeout:
+            _emit_line(stream, "timeout waiting for runners: %s" % ", ".join(missing))
+            return 3
+        sleep(interval)
+
+
+def _cmd_project_add(args, client, projects_file, settings):
+    url, local_real = _resolve_project_source(args.source)
+    if local_real is not None and args.clone_to is not None:
+        raise ValueError("--clone-to cannot be used with a local repository path")
+    name = args.name if args.name is not None else _default_project_name(url)
+    if client is None:
+        client = QueueClient(settings.url, settings.token_file)
+    try:
+        registered = client.add_project(name, url)
+    except QueueError as error:
+        if error.status == 409:
+            raise ValueError("project %s is registered with another url" % name) from None
+        if error.status == 400:
+            raise ValueError(error.message) from None
+        raise
+    reg_name = registered["name"]
+    reg_url = registered["url"]
+    _emit_line(sys.stdout, "registered %s %s" % (reg_name, reg_url))
+
+    if local_real is not None:
+        _update_projects_file(projects_file, reg_name, local_real, force=args.force)
+    elif args.clone_to is not None:
+        clone_abs = os.path.abspath(_expand(args.clone_to))
+        if os.path.lexists(clone_abs):
+            raise ValueError("clone destination already exists: %s" % args.clone_to)
+        _check_projects_conflict(projects_file, reg_name, os.path.realpath(clone_abs),
+                                 force=args.force)
+        cloned_real = _clone_project(reg_url, args.clone_to)
+        _update_projects_file(projects_file, reg_name, cloned_real, force=args.force)
+    else:
+        _emit_line(
+            sys.stdout,
+            "hint: no local mapping added; use --clone-to DIR or add from a local clone",
+        )
+
+    if args.no_wait:
+        return 0
+    return wait_for_project(
+        client.list_runners,
+        reg_name,
+        timeout=args.wait,
+        interval=WAIT_POLL_INTERVAL,
+        out=sys.stdout,
+        sleep=_wait_sleep,
+        clock=_wait_clock,
+    )
+
+
+def _cmd_project_list(args, client, projects_file, settings):
+    projects = client.list_projects()
+    runners = client.list_runners()
+    for proj in projects:
+        if not isinstance(proj, dict):
+            continue
+        pname = proj.get("name", "")
+        purl = proj.get("url", "")
+        parts = [str(pname), str(purl)]
+        for runner in runners:
+            if not isinstance(runner, dict):
+                continue
+            rname = runner.get("runner")
+            if not isinstance(rname, str) or not rname:
+                continue
+            rprojs = runner.get("projects")
+            if rprojs is None:
+                parts.append("%s=?" % rname)
+            elif isinstance(rprojs, dict) and pname in rprojs:
+                roles = rprojs[pname]
+                parts.append("%s=%s" % (rname, "+".join(roles) if roles else "-"))
+            else:
+                parts.append("%s=-" % rname)
+        _emit_line(sys.stdout, " ".join(parts))
+    return 0
+
+
+def _cmd_apply(args, client, projects_file, settings):
+    argv = [
+        "--id", args.id,
+        "--queue", settings.url,
+        "--token-file", settings.token_file,
+        "--projects", settings.projects_file,
+    ]
+    if args.repo is not None:
+        argv += ["--repo", args.repo]
+    if args.onto_head:
+        argv.append("--onto-head")
+    if args.commit:
+        argv.append("--commit")
+    if args.message is not None:
+        argv += ["-m", args.message]
+    if args.test_timeout is not None:
+        argv += ["--test-timeout", str(args.test_timeout)]
+    try:
+        return queue_apply.main(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 1
+
+
+def _non_negative_seconds(value):
+    number = _seconds(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("seconds must be non-negative")
+    return number
+
+
 def _seconds(value):
     try:
         return float(value)
@@ -306,6 +700,32 @@ def build_parser():
     ex.add_argument("--out", help="default: ~/fleet-out/ID")
     ex.set_defaults(fn=_cmd_export)
 
+    ap_apply = sub.add_parser("apply", help="apply a ready task's reviewed patch via queue_apply")
+    ap_apply.add_argument("id")
+    ap_apply.add_argument("--repo")
+    ap_apply.add_argument("--onto-head", action="store_true", dest="onto_head")
+    ap_apply.add_argument("--commit", action="store_true")
+    ap_apply.add_argument("-m", "--message", dest="message")
+    ap_apply.add_argument("--test-timeout", type=float, dest="test_timeout")
+    ap_apply.set_defaults(fn=_cmd_apply, needs_client=False)
+
+    proj = sub.add_parser("project", help="register or list projects on the queue")
+    proj_sub = proj.add_subparsers(dest="project_cmd", required=True)
+
+    p_add = proj_sub.add_parser("add", help="register a project and update the local mapping")
+    p_add.add_argument("source", metavar="SOURCE")
+    p_add.add_argument("--name")
+    p_add.add_argument("--clone-to", dest="clone_to", metavar="DIR")
+    p_add.add_argument("--force", action="store_true")
+    p_add.add_argument("--wait", type=_non_negative_seconds, default=WAIT_DEFAULT_TIMEOUT,
+                       metavar="SECONDS",
+                       help="seconds to wait for runners (default %d)" % WAIT_DEFAULT_TIMEOUT)
+    p_add.add_argument("--no-wait", action="store_true", dest="no_wait")
+    p_add.set_defaults(fn=_cmd_project_add, needs_client=False)
+
+    p_list = proj_sub.add_parser("list", help="list registered projects and runner readiness")
+    p_list.set_defaults(fn=_cmd_project_list)
+
     return ap
 
 
@@ -313,7 +733,9 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         settings = _resolve_settings()
-        client = QueueClient(settings.url, settings.token_file)
+        client = None
+        if getattr(args, "needs_client", True):
+            client = QueueClient(settings.url, settings.token_file)
         return args.fn(args, client, settings.projects_file, settings)
     except QueueError as error:
         sys.stderr.write("fleet_queue_cli: %s\n" % " ".join(str(error).split()))
