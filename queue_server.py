@@ -220,12 +220,16 @@ class QueueHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address, handler, store, token_entries, lease_seconds,
-                 client_timeout, request_deadline):
+                 client_timeout, request_deadline, require_known_project=None):
         self.store = store
         self.token_entries = token_entries
         self.lease_seconds = lease_seconds
         self.client_timeout = client_timeout
         self.request_deadline = request_deadline
+        if require_known_project is None:
+            self.require_known_project = bool(getattr(store, "_require_known_project", False))
+        else:
+            self.require_known_project = bool(require_known_project)
         super().__init__(address, handler)
 
     def handle_error(self, request, client_address):
@@ -500,11 +504,14 @@ def create_task(handler, body, runner, groups):
             existed = True
         except UnknownTask:
             existed = False
-    new_id = store.submit(body["project"], body["base_sha"], body["task"],
-                          paths=body.get("paths", ""),
-                          acceptance=body.get("acceptance", ""),
-                          work_limit=body.get("work_limit", 1800),
-                          task_id=task_id, priority=body.get("priority", 0))
+    new_id = store.submit(
+        body["project"], body["base_sha"], body["task"],
+        paths=body.get("paths", ""),
+        acceptance=body.get("acceptance", ""),
+        work_limit=body.get("work_limit", 1800),
+        task_id=task_id, priority=body.get("priority", 0),
+        require_known_project=handler.server.require_known_project,
+    )
     handler._reply(200 if existed else 201, {"id": new_id})
 
 
@@ -761,6 +768,8 @@ def main(argv=None):
                              "reading its request, on top of the per-read timeout")
     parser.add_argument("--self-review", default="", metavar="P1,P2",
                         help="comma-separated providers allowed to review their own output")
+    parser.add_argument("--require-known-project", action="store_true",
+                        help="refuse tasks for projects neither registered nor served by any runner")
     args = parser.parse_args(argv)
 
     if args.client_timeout <= 0:
@@ -777,13 +786,18 @@ def main(argv=None):
 
     os.makedirs(args.home, exist_ok=True)
     try:
-        store = QueueStore(os.path.join(args.home, "queue.db"), self_review=self_review)
+        store = QueueStore(
+            os.path.join(args.home, "queue.db"),
+            self_review=self_review,
+            require_known_project=args.require_known_project,
+        )
     except Exception as error:
         fail("cannot open queue store in %s: %s" % (args.home, error))
 
     server = QueueHTTPServer((args.host, args.port), Handler, store, token_entries,
                              args.lease_seconds, args.client_timeout,
-                             args.request_deadline)
+                             args.request_deadline,
+                             require_known_project=args.require_known_project)
     port = server.server_address[1]
     sys.stdout.write("listening on http://%s:%d\n" % (args.host, port))
     sys.stdout.flush()

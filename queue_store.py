@@ -321,14 +321,25 @@ def _touch_runner(db, runner, now, projects=_UNSET):
         )
 
 
+def _is_known_project(db, project):
+    if db.execute("SELECT 1 FROM projects WHERE name = ?", (project,)).fetchone():
+        return True
+    for row in db.execute("SELECT projects FROM runners WHERE projects IS NOT NULL"):
+        parsed = _parse_projects(row["projects"])
+        if parsed is not None and project in parsed:
+            return True
+    return False
+
+
 class QueueStore:
     """Store queue state in a SQLite database shared by runner processes."""
 
-    def __init__(self, path, clock=time.time, self_review=()):
+    def __init__(self, path, clock=time.time, self_review=(), require_known_project=False):
         # Resolve symlinks before interpreting a following ".." component.
         self._path = os.path.realpath(path)
         self._clock = clock
         self._self_review = frozenset(self_review)
+        self._require_known_project = bool(require_known_project)
         for name in self._self_review:
             _validate_name(name, "self_review provider")
         with closing(self._connect()) as db:
@@ -381,7 +392,7 @@ class QueueStore:
             yield db
 
     def submit(self, project, base_sha, task, paths="", acceptance="", work_limit=1800,
-               task_id=None, priority=0):
+               task_id=None, priority=0, require_known_project=None):
         if not _matches(_PROJECT, project) or project in (".", ".."):
             raise ValueError("invalid project")
         if not _matches(_SHA, base_sha):
@@ -396,12 +407,19 @@ class QueueStore:
         if task_id is not None:
             _validate_name(task_id, "task_id")
         priority = _encode_priority(priority)
+        enforce_known = (self._require_known_project if require_known_project is None
+                         else bool(require_known_project))
 
         with self._transaction() as db:
             if task_id is not None:
                 if db.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone():
                     return task_id
-            else:
+            if enforce_known and not _is_known_project(db, project):
+                raise ValueError(
+                    "unknown project %s: not registered and served by no runner (fleet project add)"
+                    % project
+                )
+            if task_id is None:
                 while True:
                     task_id = "t_" + secrets.token_hex(6)
                     if not db.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone():
@@ -440,6 +458,13 @@ class QueueStore:
                 {"name": row["name"], "url": row["url"]}
                 for row in db.execute("SELECT name, url FROM projects ORDER BY name")
             ]
+
+    def is_known_project(self, project):
+        """True if project is registered or listed in any runner's latest projects."""
+        if not _matches(_PROJECT, project) or project in (".", ".."):
+            return False
+        with self._transaction(write=False) as db:
+            return _is_known_project(db, project)
 
     def _validate_lease_args(self, runner, providers, lease_seconds, projects=None):
         _validate_name(runner, "runner")
