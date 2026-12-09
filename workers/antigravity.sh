@@ -8,7 +8,13 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
 WORKDIR="$1"; PROMPTFILE="$2"
 CDPATH= cd -- "$WORKDIR" || exit 3
 EFFORT="${ORCH_AGY_EFFORT:-high}"
-TIMEOUT="${ORCH_AGY_TIMEOUT:-1400s}"
+if [ -n "${ORCH_AGY_TIMEOUT:-}" ]; then
+    TIMEOUT="$ORCH_AGY_TIMEOUT"
+elif [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
+    TIMEOUT="${ORCH_WORK_LIMIT}s"
+else
+    TIMEOUT="1400s"
+fi
 EXTRA=()
 [ -n "${ORCH_AGY_MODEL:-}" ] && EXTRA+=(--model "$ORCH_AGY_MODEL")
 run_worker agy -p "$(cat "$PROMPTFILE")" --dangerously-skip-permissions \

@@ -51,8 +51,15 @@ The runner runs acceptance tests itself and gives you the result, do not try to 
 Pass only if the change correctly and minimally does the task with no obvious bug, scope creep, or slop. Reject otherwise with a short concrete reason.
 Output ONLY one JSON object as the final line, nothing after it:
 {\"verdict\":\"pass\"}  or  {\"verdict\":\"reject\",\"reason\":\"<short reason>\"}"
+if [ -n "${ORCH_VIBE_TIMELIMIT:-}" ]; then
+    LIMIT="$ORCH_VIBE_TIMELIMIT"
+elif [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
+    LIMIT="$ORCH_WORK_LIMIT"
+else
+    LIMIT="1200"
+fi
 EXTRA=()
 [ -n "${ORCH_VIBE_MAXPRICE:-}" ] && EXTRA+=(--max-price "$ORCH_VIBE_MAXPRICE")
 [ -n "${ORCH_VIBE_MODEL:-}" ] && EXTRA+=(--model "$ORCH_VIBE_MODEL")
 run_vibe vibe --workdir "$PWD" --trust --auto-approve --thinking high \
-     --time-limit "${ORCH_VIBE_TIMELIMIT:-1200}" --output text -p "$PROMPT" "${EXTRA[@]}"
+     --time-limit "$LIMIT" --output text -p "$PROMPT" "${EXTRA[@]}"

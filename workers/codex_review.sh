@@ -7,8 +7,9 @@
 set -u
 source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
 WT="$1"; SPEC="$2"
+[[ "$SPEC" = /* ]] || SPEC="$PWD/$SPEC"
 CDPATH= cd -- "$WT" || exit 3
-get() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get(sys.argv[2]) or "")' "$SPEC" "$1"; }
+get() { python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get(sys.argv[2]) or "")' "$SPEC" "$1"; }
 TASK="$(get task)"; ACC="$(get acceptance)"; BASE="$(get base)"
 PROMPT="You are a strict, skeptical code reviewer. Do not edit anything.
 You are inside the project working tree with the candidate change already applied.

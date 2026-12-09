@@ -1,0 +1,163 @@
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(os.getcwd())
+
+
+def _make_stub_cli(bin_dir, name, dump_file, stdout_line='{"verdict":"pass"}'):
+    script = Path(bin_dir) / name
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"open({str(dump_file)!r}, 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n"
+        f"print({stdout_line!r})\n",
+        encoding="utf-8",
+    )
+    os.chmod(script, stat.S_IRWXU)
+    return script
+
+
+class TestAdapterHardening(unittest.TestCase):
+    def _base_env(self, bin_dir, extra=None):
+        env = {
+            "PATH": str(bin_dir) + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def test_antigravity_review_ignores_worktree_json_py_handles_rel_spec_and_acceptance_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            wt = tmp_path / "wt"
+            wt.mkdir()
+            # Poisoned json.py inside untrusted worktree: must NOT be imported!
+            (wt / "json.py").write_text("raise SystemExit('HIJACKED_JSON_PY')\n", encoding="utf-8")
+
+            caller_dir = tmp_path / "caller"
+            caller_dir.mkdir()
+            spec_rel = "review_input.json"
+            (caller_dir / spec_rel).write_text(json.dumps({
+                "task": "Fix foo widget",
+                "acceptance": "python3 -m unittest test_foo",
+                "paths": "foo.py",
+                "base": "a" * 40,
+                "acceptance_result": {
+                    "code": 0,
+                    "output_tail": "Ran 7 tests in 0.01s\nOK\n",
+                },
+            }), encoding="utf-8")
+
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            dump = tmp_path / "argv.json"
+            _make_stub_cli(bin_dir, "agy", dump)
+
+            proc = subprocess.run(
+                ["bash", str(ROOT / "workers" / "antigravity_review.sh"), str(wt), spec_rel],
+                cwd=str(caller_dir),
+                env=self._base_env(bin_dir, {"ORCH_AGY_MODEL": "gemini-test-model"}),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            argv = json.loads(dump.read_text(encoding="utf-8"))
+            self.assertIn("--model", argv)
+            self.assertEqual(argv[argv.index("--model") + 1], "gemini-test-model")
+            prompt = argv[argv.index("-p") + 1]
+            self.assertIn("Fix foo widget", prompt)
+            self.assertIn("PASSED (exit 0)", prompt)
+            self.assertIn("Ran 7 tests in 0.01s", prompt)
+
+    def test_antigravity_review_omits_model_when_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            wt = tmp_path / "wt"
+            wt.mkdir()
+            spec = tmp_path / "spec.json"
+            spec.write_text(json.dumps({
+                "task": "Check bar",
+                "acceptance": "true",
+                "paths": "bar.py",
+                "base": "b" * 40,
+            }), encoding="utf-8")
+
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            dump = tmp_path / "argv.json"
+            _make_stub_cli(bin_dir, "agy", dump)
+
+            proc = subprocess.run(
+                ["bash", str(ROOT / "workers" / "antigravity_review.sh"), str(wt), str(spec)],
+                env=self._base_env(bin_dir),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            argv = json.loads(dump.read_text(encoding="utf-8"))
+            self.assertNotIn("--model", argv)
+
+    def test_work_limit_propagates_to_all_four_adapters_and_explicit_timeout_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            wt = tmp_path / "wt"
+            wt.mkdir()
+            prompt_file = tmp_path / "prompt.txt"
+            prompt_file.write_text("Edit hello.py\n", encoding="utf-8")
+            spec = tmp_path / "spec.json"
+            spec.write_text(json.dumps({
+                "task": "Edit hello.py",
+                "acceptance": "true",
+                "paths": "hello.py",
+                "base": "c" * 40,
+            }), encoding="utf-8")
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            dump = tmp_path / "argv.json"
+            _make_stub_cli(bin_dir, "agy", dump)
+            _make_stub_cli(bin_dir, "vibe", dump)
+
+            cases = [
+                ("antigravity.sh", [str(wt), str(prompt_file)], {}, "--print-timeout", "1400s"),
+                ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "0"}, "--print-timeout", "1400s"),
+                ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400"}, "--print-timeout", "2400s"),
+                ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400", "ORCH_AGY_TIMEOUT": "900s"}, "--print-timeout", "900s"),
+                ("antigravity_review.sh", [str(wt), str(spec)], {}, "--print-timeout", "1200s"),
+                ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900"}, "--print-timeout", "1900s"),
+                ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900", "ORCH_AGY_TIMEOUT": "800s"}, "--print-timeout", "800s"),
+                ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "0"}, "--time-limit", "1400"),
+                ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400"}, "--time-limit", "2400"),
+                ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400", "ORCH_VIBE_TIMELIMIT": "900"}, "--time-limit", "900"),
+                ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "0"}, "--time-limit", "1200"),
+                ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900"}, "--time-limit", "1900"),
+                ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900", "ORCH_VIBE_TIMELIMIT": "800"}, "--time-limit", "800"),
+            ]
+            for adapter in ("antigravity.sh", "antigravity_review.sh", "vibe.sh", "vibe_review.sh"):
+                self.assertTrue(os.access(ROOT / "workers" / adapter, os.X_OK), msg=f"{adapter} lost +x")
+            for adapter, args, extra_env, flag, expected in cases:
+                with self.subTest(adapter=adapter, extra_env=extra_env):
+                    if dump.exists():
+                        dump.unlink()
+                    proc = subprocess.run(
+                        ["bash", str(ROOT / "workers" / adapter), *args],
+                        env=self._base_env(bin_dir, extra_env),
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=f"{adapter}: {proc.stderr}")
+                    argv = json.loads(dump.read_text(encoding="utf-8"))
+                    self.assertIn(flag, argv, msg=f"{adapter}: {argv}")
+                    self.assertEqual(argv[argv.index(flag) + 1], expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
