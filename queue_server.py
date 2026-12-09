@@ -20,7 +20,7 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from queue_store import QueueStore, StaleAttempt, UnknownTask
+from queue_store import ProjectConflict, QueueStore, StaleAttempt, UnknownTask
 
 MAX_BODY = 8 * 1024 * 1024
 DRAIN_CAP = 16 * 1024 * 1024
@@ -365,6 +365,8 @@ class Handler(BaseHTTPRequestHandler):
             self._safe_reply(404, {"error": "unknown task"})
         except StaleAttempt:
             self._safe_reply(409, {"error": "stale attempt"})
+        except ProjectConflict:
+            self._safe_reply(409, {"error": "project conflict"})
         except ValueError as error:
             self._safe_reply(400, {"error": str(error)})
         except Exception:
@@ -506,6 +508,21 @@ def create_task(handler, body, runner, groups):
     handler._reply(200 if existed else 201, {"id": new_id})
 
 
+@route("POST", "/v1/projects", r"/v1/projects", {"submit"})
+def create_project(handler, body, runner, groups):
+    error = require_keys(body, {"name", "url"}, {"name", "url"})
+    if error:
+        handler._reply(400, {"error": error})
+        return
+    project, created = handler.server.store.register_project(body["name"], body["url"])
+    handler._reply(201 if created else 200, project)
+
+
+@route("GET", "/v1/projects", r"/v1/projects", {"submit", "actions", "runner"})
+def list_projects(handler, body, runner, groups):
+    handler._reply(200, {"projects": handler.server.store.list_projects()})
+
+
 @route("GET", "/v1/tasks", r"/v1/tasks", {"submit", "actions"})
 def list_tasks(handler, body, runner, groups):
     handler._reply(200, handler.server.store.list_tasks())
@@ -523,15 +540,24 @@ def get_task(handler, body, runner, groups):
 
 @route("POST", "/v1/lease", r"/v1/lease", {"runner"})
 def lease(handler, body, runner, groups):
-    error = require_keys(body, {"providers"}, {"providers"})
+    error = require_keys(body, {"providers", "projects"}, {"providers"})
     if error:
         handler._reply(400, {"error": error})
         return
+    if "projects" in body:
+        projects = body["projects"]
+        if not isinstance(projects, dict):
+            handler._reply(400, {"error": "projects must be an object"})
+            return
+    else:
+        projects = None
     store = handler.server.store
     lease_seconds = handler.server.lease_seconds
-    lease_dict = store.lease_review(runner, body["providers"], lease_seconds=lease_seconds)
+    lease_dict = store.lease_review(runner, body["providers"],
+                                    lease_seconds=lease_seconds, projects=projects)
     if lease_dict is None:
-        lease_dict = store.lease_work(runner, body["providers"], lease_seconds=lease_seconds)
+        lease_dict = store.lease_work(runner, body["providers"],
+                                      lease_seconds=lease_seconds, projects=projects)
     if lease_dict is None:
         handler._reply(204)
     else:

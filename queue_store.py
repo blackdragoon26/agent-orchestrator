@@ -13,9 +13,14 @@ from contextlib import closing, contextmanager
 
 _NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _PROJECT = re.compile(r"[A-Za-z0-9._-]+")
+_PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_PROJECT_HOST = re.compile(r"[a-z0-9.-]{1,253}")
+_PROJECT_PATH = re.compile(r"[A-Za-z0-9._/-]+")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _ATTEMPT_ID = re.compile(r"(?:worker|review)_[0-9a-f]{12}")
 _VERDICTS = ("pass", "reject", "escalate", "retry")
+_ROLES = ("work", "review")
+_UNSET = object()
 _TIMEOUT = 30.0
 
 _SCHEMA = """
@@ -69,7 +74,13 @@ CREATE TABLE IF NOT EXISTS paused_runners (
 );
 CREATE TABLE IF NOT EXISTS runners (
     runner TEXT PRIMARY KEY NOT NULL,
-    last_seen REAL
+    last_seen REAL,
+    projects TEXT
+);
+CREATE TABLE IF NOT EXISTS projects (
+    name TEXT PRIMARY KEY NOT NULL,
+    url TEXT NOT NULL,
+    created REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS placement_failures (
     task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -101,6 +112,10 @@ class UnknownTask(KeyError):
     """The task does not exist."""
 
 
+class ProjectConflict(Exception):
+    """The project is already registered with a different URL."""
+
+
 def _matches(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
@@ -108,6 +123,65 @@ def _matches(pattern, value):
 def _validate_name(value, field):
     if not _matches(_NAME, value):
         raise ValueError(f"invalid {field}")
+
+
+def _validate_project_name(name):
+    if not _matches(_PROJECT_NAME, name):
+        raise ValueError("invalid project name")
+
+
+def _validate_project_url(url):
+    if not isinstance(url, str) or not url or len(url) > 300 or url.startswith("-"):
+        raise ValueError("invalid project url")
+    if not url.startswith("https://"):
+        raise ValueError("invalid project url")
+    rest = url[len("https://"):]
+    slash = rest.find("/")
+    if slash <= 0:
+        raise ValueError("invalid project url")
+    host = rest[:slash]
+    full_path = rest[slash:]
+    path = rest[slash + 1:]
+    if not _matches(_PROJECT_HOST, host):
+        raise ValueError("invalid project url")
+    if not _matches(_PROJECT_PATH, path):
+        raise ValueError("invalid project url")
+    if ".." in path or "//" in full_path:
+        raise ValueError("invalid project url")
+
+
+def _validate_projects(projects):
+    if projects is None:
+        return None
+    if not isinstance(projects, dict):
+        raise ValueError("projects must be an object")
+    validated = {}
+    for name, roles in projects.items():
+        if not _matches(_PROJECT, name) or name in (".", ".."):
+            raise ValueError("invalid project name in projects")
+        if not isinstance(roles, list):
+            raise ValueError("project roles must be a list")
+        seen = set()
+        clean_roles = []
+        for role in roles:
+            if not isinstance(role, str) or role not in _ROLES:
+                raise ValueError("project role must be work or review")
+            if role in seen:
+                raise ValueError("duplicate project role")
+            seen.add(role)
+            clean_roles.append(role)
+        validated[name] = clean_roles
+    return validated
+
+
+def _parse_projects(raw):
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
 
 
 def _finite_number(value, field):
@@ -225,15 +299,26 @@ def _benched(db, provider, now):
     ).fetchone() is not None
 
 
-def _touch_runner(db, runner, now):
+def _touch_runner(db, runner, now, projects=_UNSET):
     """Record that this runner was seen now (even when its lease came back empty)."""
-    db.execute(
-        """
-        INSERT INTO runners (runner, last_seen) VALUES (?, ?)
-        ON CONFLICT(runner) DO UPDATE SET last_seen = excluded.last_seen
-        """,
-        (runner, now),
-    )
+    if projects is _UNSET:
+        db.execute(
+            """
+            INSERT INTO runners (runner, last_seen) VALUES (?, ?)
+            ON CONFLICT(runner) DO UPDATE SET last_seen = excluded.last_seen
+            """,
+            (runner, now),
+        )
+    else:
+        encoded = None if projects is None else json.dumps(projects)
+        db.execute(
+            """
+            INSERT INTO runners (runner, last_seen, projects) VALUES (?, ?, ?)
+            ON CONFLICT(runner) DO UPDATE SET last_seen = excluded.last_seen,
+                                              projects = excluded.projects
+            """,
+            (runner, now, encoded),
+        )
 
 
 class QueueStore:
@@ -273,6 +358,9 @@ class QueueStore:
                     db.execute(
                         "ALTER TABLE tasks ADD COLUMN cancel_confirmed INTEGER NOT NULL DEFAULT 0"
                     )
+                runner_columns = {row[1] for row in db.execute("PRAGMA table_info(runners)")}
+                if "projects" not in runner_columns:
+                    db.execute("ALTER TABLE runners ADD COLUMN projects TEXT")
 
     def _connect(self):
         db = sqlite3.connect(self._path, timeout=_TIMEOUT, isolation_level=None)
@@ -329,7 +417,31 @@ class QueueStore:
             )
         return task_id
 
-    def _validate_lease_args(self, runner, providers, lease_seconds):
+    def register_project(self, name, url):
+        """Register a project URL. Returns ({"name", "url"}, created)."""
+        _validate_project_name(name)
+        _validate_project_url(url)
+        with self._transaction() as db:
+            row = db.execute("SELECT url FROM projects WHERE name = ?", (name,)).fetchone()
+            if row is not None:
+                if row["url"] == url:
+                    return {"name": name, "url": url}, False
+                raise ProjectConflict(name)
+            db.execute(
+                "INSERT INTO projects (name, url, created) VALUES (?, ?, ?)",
+                (name, url, self._clock()),
+            )
+            return {"name": name, "url": url}, True
+
+    def list_projects(self):
+        """All registered projects sorted by name."""
+        with self._transaction(write=False) as db:
+            return [
+                {"name": row["name"], "url": row["url"]}
+                for row in db.execute("SELECT name, url FROM projects ORDER BY name")
+            ]
+
+    def _validate_lease_args(self, runner, providers, lease_seconds, projects=None):
         _validate_name(runner, "runner")
         if not isinstance(providers, list) or not providers:
             raise ValueError("providers must be a non-empty list")
@@ -337,21 +449,29 @@ class QueueStore:
         for provider in providers:
             _validate_name(provider, "provider")
         lease_seconds = _finite_number(lease_seconds, "lease_seconds")
-        return providers, lease_seconds
+        projects = _validate_projects(projects)
+        return providers, lease_seconds, projects
 
-    def lease_work(self, runner, providers, lease_seconds=120):
-        providers, lease_seconds = self._validate_lease_args(runner, providers, lease_seconds)
+    def lease_work(self, runner, providers, lease_seconds=120, projects=None):
+        providers, lease_seconds, projects = self._validate_lease_args(
+            runner, providers, lease_seconds, projects
+        )
 
         self.expire_leases()
         with self._transaction() as db:
             now = self._clock()
-            _touch_runner(db, runner, now)
+            _touch_runner(db, runner, now, projects)
             if db.execute("SELECT 1 FROM paused_runners WHERE runner = ?", (runner,)).fetchone():
+                return None
+            allowed = (None if projects is None
+                       else {name for name, roles in projects.items() if "work" in roles})
+            if allowed is not None and not allowed:
                 return None
             provider = next((name for name in providers if not _benched(db, name, now)), None)
             if provider is None:
                 return None
-            task = db.execute(
+            task = None
+            with closing(db.execute(
                 """
                 SELECT id AS task_id, project, base_sha, task, paths, acceptance,
                        work_limit, revisions, last_feedback
@@ -362,10 +482,13 @@ class QueueStore:
                       WHERE p.task_id = t.id AND p.runner = ?
                   )
                 ORDER BY priority DESC, created, id
-                LIMIT 1
                 """,
                 (runner,),
-            ).fetchone()
+            )) as cur:
+                for row in cur:
+                    if allowed is None or row["project"] in allowed:
+                        task = row
+                        break
             if task is None:
                 return None
             lease_expires = _finite_number(now + lease_seconds, "lease expiry")
@@ -386,17 +509,23 @@ class QueueStore:
             return dict(task, attempt_id=attempt_id, kind="worker", provider=provider,
                         lease_expires=lease_expires)
 
-    def lease_review(self, runner, providers, lease_seconds=120):
+    def lease_review(self, runner, providers, lease_seconds=120, projects=None):
         """Lease the next reviewable candidate: a task in review_pending whose
         latest stored patch was produced by a worker attempt of a provider
         other than the reviewer (unless the provider is in self_review)."""
-        providers, lease_seconds = self._validate_lease_args(runner, providers, lease_seconds)
+        providers, lease_seconds, projects = self._validate_lease_args(
+            runner, providers, lease_seconds, projects
+        )
 
         self.expire_leases()
         with self._transaction() as db:
             now = self._clock()
-            _touch_runner(db, runner, now)
+            _touch_runner(db, runner, now, projects)
             if db.execute("SELECT 1 FROM paused_runners WHERE runner = ?", (runner,)).fetchone():
+                return None
+            allowed = (None if projects is None
+                       else {name for name, roles in projects.items() if "review" in roles})
+            if allowed is not None and not allowed:
                 return None
             candidates = db.execute(
                 """
@@ -417,6 +546,8 @@ class QueueStore:
                 (runner,),
             ).fetchall()
             for candidate in candidates:
+                if allowed is not None and candidate["project"] not in allowed:
+                    continue
                 worker_provider = candidate["worker_provider"]
                 reviewer = next(
                     (name for name in providers
@@ -828,8 +959,11 @@ class QueueStore:
         ordered by name, with its last heartbeat/lease time and the attempt
         it is currently launching (if any)."""
         with self._transaction(write=False) as db:
-            seen = {row["runner"]: row["last_seen"]
-                    for row in db.execute("SELECT runner, last_seen FROM runners")}
+            seen = {}
+            runner_projects = {}
+            for row in db.execute("SELECT runner, last_seen, projects FROM runners"):
+                seen[row["runner"]] = row["last_seen"]
+                runner_projects[row["runner"]] = _parse_projects(row["projects"])
             paused = {row["runner"] for row in db.execute("SELECT runner FROM paused_runners")}
             runners = []
             for name in sorted(set(seen) | paused):
@@ -847,6 +981,7 @@ class QueueStore:
                     "paused": name in paused,
                     "attempt_id": attempt["id"] if attempt is not None else None,
                     "task_id": attempt["task_id"] if attempt is not None else None,
+                    "projects": runner_projects.get(name),
                 })
             return runners
 
