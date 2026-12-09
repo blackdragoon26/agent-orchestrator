@@ -1,0 +1,198 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+import fleet_tui_model as model
+
+
+def _sample_data(now=2000.0):
+    runners = [
+        {
+            "runner": "vivobook",
+            "arch": "amd64",
+            "online": True,
+            "paused": False,
+            "providers": ["antigravity"],
+            "roles": ["work", "review"],
+            "health": {"ok": True},
+            "task_id": "t-rev",
+            "attempt_id": "review_111111111111",
+            "projects": {"agent-orchestrator": ["work", "review"], "Myprod": ["work", "review"]},
+        },
+        {
+            "runner": "worker1",
+            "arch": "arm64",
+            "online": True,
+            "paused": False,
+            "providers": ["vibe"],
+            "roles": ["work", "review"],
+            "health": {"ok": True},
+            "task_id": "t-write",
+            "attempt_id": "worker_222222222222",
+            "projects": {"agent-orchestrator": ["work", "review"], "fleet-src": ["work", "review"]},
+        },
+        {
+            "runner": "mac",
+            "arch": "arm64",
+            "online": False,
+            "paused": False,
+            "providers": ["claude"],
+            "roles": ["review"],
+            "health": {"ok": False},
+            "task_id": None,
+            "attempt_id": None,
+            "projects": {"sandbox": ["review"]},
+        },
+    ]
+    tasks = [
+        {
+            "id": "t-write",
+            "project": "agent-orchestrator",
+            "status": "running",
+            "task": "Add runner pool support",
+            "paths": "runner.py",
+            "acceptance": "python3 -m unittest test_runner",
+            "revisions": 0,
+            "last_feedback": "",
+            "attempts": [
+                {
+                    "id": "worker_222222222222",
+                    "kind": "worker",
+                    "runner": "worker1",
+                    "provider": "vibe",
+                    "status": "launching",
+                    "started": now - 45.0,
+                    "ended": None,
+                    "verdict": None,
+                }
+            ],
+        },
+        {
+            "id": "t-rev",
+            "project": "agent-orchestrator",
+            "status": "reviewing",
+            "task": "Fix preflight cgroup memory",
+            "paths": "preflight.py",
+            "acceptance": "python3 -m unittest test_preflight",
+            "revisions": 0,
+            "last_feedback": "",
+            "attempts": [
+                {
+                    "id": "worker_aaaaaaaaaaaa",
+                    "kind": "worker",
+                    "runner": "worker1",
+                    "provider": "vibe",
+                    "status": "done",
+                    "started": now - 180.0,
+                    "ended": now - 60.0,
+                    "verdict": None,
+                },
+                {
+                    "id": "review_111111111111",
+                    "kind": "review",
+                    "runner": "vivobook",
+                    "provider": "antigravity",
+                    "status": "launching",
+                    "started": now - 55.0,
+                    "ended": None,
+                    "verdict": None,
+                },
+            ],
+        },
+        {
+            "id": "t-ready",
+            "project": "fleet-src",
+            "status": "ready",
+            "task": "Add cost guard counters",
+            "paths": "agent.py",
+            "acceptance": "python3 -m unittest test_agent_cost_guard",
+            "revisions": 0,
+            "last_feedback": "",
+            "attempts": [
+                {
+                    "id": "worker_bbbbbbbbbbbb",
+                    "kind": "worker",
+                    "runner": "vivobook",
+                    "provider": "antigravity",
+                    "status": "done",
+                    "started": now - 300.0,
+                    "ended": now - 200.0,
+                    "verdict": None,
+                },
+                {
+                    "id": "review_cccccccccccc",
+                    "kind": "review",
+                    "runner": "worker1",
+                    "provider": "vibe",
+                    "status": "done",
+                    "started": now - 190.0,
+                    "ended": now - 150.0,
+                    "verdict": {"verdict": "pass", "reason": "clean"},
+                },
+            ],
+        },
+    ]
+    return tasks, runners
+
+
+class TestFleetTuiModel(unittest.TestCase):
+    def test_provider_info_icons_and_ascii_fallback(self):
+        for raw, brand in (("claude", "anthropic"), ("vibe", "mistral"), ("antigravity", "gemini")):
+            nerd = model.provider_info(raw, ascii_only=False)
+            plain = model.provider_info(raw, ascii_only=True)
+            self.assertEqual(nerd["brand"], brand)
+            self.assertEqual(plain["brand"], brand)
+            self.assertTrue(nerd["color"].startswith("#"))
+            self.assertTrue(all(ord(ch) < 128 for ch in plain["icon"]), plain)
+            self.assertNotEqual(nerd["icon"], "")
+
+    def test_project_tabs_and_filtering(self):
+        tasks, runners = _sample_data()
+        projects = model.extract_projects(tasks, runners, [{"name": "proofinfer"}])
+        self.assertEqual(projects[0], "all")
+        for expected in ("agent-orchestrator", "fleet-src", "Myprod", "proofinfer", "sandbox"):
+            self.assertIn(expected, projects)
+
+        ao_state = model.build_graph_state(tasks, runners, project="agent-orchestrator", now=2000.0)
+        self.assertEqual([t["id"] for t in ao_state["tasks"]], ["t-write", "t-rev"])
+        self.assertEqual(ao_state["counts"]["running"], 1)
+        self.assertEqual(ao_state["counts"]["reviewing"], 1)
+        self.assertEqual(ao_state["counts"].get("ready", 0), 0)
+
+        ready_only = model.build_graph_state(tasks, runners, project="all", state_filter="ready", now=2000.0)
+        self.assertEqual([t["id"] for t in ready_only["tasks"]], ["t-ready"])
+
+    def test_step_durations_verdict_and_animated_arrows(self):
+        tasks, runners = _sample_data(now=2000.0)
+        state = model.build_graph_state(tasks, runners, project="all", now=2000.0)
+        by_id = {t["id"]: t for t in state["tasks"]}
+        self.assertAlmostEqual(by_id["t-rev"]["worker_duration_s"], 120.0, places=1)
+        self.assertAlmostEqual(by_id["t-rev"]["review_duration_s"], 55.0, places=1)
+        self.assertEqual(by_id["t-ready"]["verdict"], "pass")
+        self.assertEqual(by_id["t-ready"]["verdict_reason"], "clean")
+
+        arrows = {a["task_id"]: a for a in state["arrows"]}
+        self.assertEqual(arrows["t-write"]["kind"], "writing")
+        self.assertEqual(arrows["t-rev"]["kind"], "reviewing")
+        self.assertTrue(arrows["t-rev"]["cross_model"])
+
+        # Animation frames visibly advance for writing and reviewing arrows
+        rev_frames = {model.animate_arrow_text(arrows["t-rev"], f, ascii_only=False) for f in range(6)}
+        write_frames = {model.animate_arrow_text(arrows["t-write"], f, ascii_only=False) for f in range(4)}
+        self.assertGreaterEqual(len(rev_frames), 3)
+        self.assertGreaterEqual(len(write_frames), 2)
+        plain_frame = model.animate_arrow_text(arrows["t-rev"], 1, ascii_only=True)
+        self.assertTrue(all(ord(ch) < 128 for ch in plain_frame), plain_frame)
+
+    def test_read_live_log_tail_reads_local_attempt_log_safely(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            att = Path(tmp) / "attempts" / "worker_222222222222"
+            att.mkdir(parents=True)
+            (att / "output.log").write_text("\n".join(f"line {i}" for i in range(100)), encoding="utf-8")
+            tail = model.read_live_log_tail("t-write", "worker_222222222222", home_dirs=[tmp], max_lines=10)
+            self.assertEqual(len(tail), 10)
+            self.assertEqual(tail[-1], "line 99")
+
+
+if __name__ == "__main__":
+    unittest.main()
