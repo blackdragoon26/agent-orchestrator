@@ -30,6 +30,7 @@ Exit code 0 when the preflight passes, 1 when it fails, 2 on bad arguments.
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -169,22 +170,161 @@ def _capacity_threshold(name, default):
     return value if value > 0 else default
 
 
-def _available_memory_mb(meminfo_path):
+_VM_STAT_PAGE_SIZE_RE = re.compile(r"page size of (\d+) bytes")
+_VM_STAT_AVAILABLE_KEYS = frozenset({
+    "Pages free",
+    "Pages inactive",
+    "Pages speculative",
+})
+
+
+def _read_cgroup_limit(path):
+    try:
+        with open(path, encoding="ascii") as handle:
+            raw = handle.read().strip()
+        if raw == "max":
+            return None
+        value = int(raw)
+        return value if value >= 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _read_cgroup_inactive_file(cg_dir):
+    try:
+        with open(os.path.join(cg_dir, "memory.stat"), encoding="ascii") as handle:
+            for line in handle:
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == "inactive_file":
+                    value = int(parts[1])
+                    return value if value >= 0 else 0
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _cgroup_memory_remaining_mb(
+    cgroup_proc_path="/proc/self/cgroup",
+    cgroup_root="/sys/fs/cgroup",
+):
+    rel = None
+    try:
+        with open(cgroup_proc_path, encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("0::"):
+                    rel = line[3:].strip().lstrip("/")
+                    break
+    except (OSError, UnicodeError):
+        return None
+    if rel is None:
+        return None
+    cg_dir = os.path.join(cgroup_root, rel)
+    limits = [
+        val for val in (
+            _read_cgroup_limit(os.path.join(cg_dir, "memory.max")),
+            _read_cgroup_limit(os.path.join(cg_dir, "memory.high")),
+        )
+        if val is not None
+    ]
+    if not limits:
+        return None
+    limit_bytes = min(limits)
+    try:
+        with open(os.path.join(cg_dir, "memory.current"), encoding="ascii") as handle:
+            current_bytes = int(handle.read().strip())
+    except (OSError, ValueError):
+        return None
+    inactive_file = _read_cgroup_inactive_file(cg_dir)
+    working_bytes = max(0, current_bytes - inactive_file)
+    return max(0, (limit_bytes - working_bytes) // (1024 ** 2))
+
+
+def _macos_available_memory_mb(vm_stat_output=None):
+    if vm_stat_output is None:
+        try:
+            result = subprocess.run(
+                ["/usr/bin/vm_stat"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        vm_stat_output = result.stdout
+    if not vm_stat_output:
+        return None
+
+    page_size = 4096
+    total_pages = 0
+    matched = False
+    for line in vm_stat_output.splitlines():
+        if "page size of" in line:
+            match = _VM_STAT_PAGE_SIZE_RE.search(line)
+            if match:
+                page_size = int(match.group(1))
+            continue
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        if key.strip() in _VM_STAT_AVAILABLE_KEYS:
+            raw = value.strip().rstrip(".")
+            try:
+                total_pages += int(raw)
+                matched = True
+            except ValueError:
+                continue
+    if not matched:
+        return None
+    return (total_pages * page_size) // (1024 ** 2)
+
+
+def _available_memory_mb(meminfo_path, cgroup_proc_path=None, cgroup_root="/sys/fs/cgroup"):
+    if meminfo_path == "/proc/meminfo" and cgroup_proc_path is None and sys.platform == "darwin":
+        return _macos_available_memory_mb()
+
+    host_mb = None
     try:
         with open(meminfo_path, encoding="ascii") as meminfo:
             for line in meminfo:
                 if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) // 1024
-    except FileNotFoundError:
+                    host_mb = int(line.split()[1]) // 1024
+                    break
+    except (OSError, ValueError, IndexError):
         pass
-    return None
+
+    if cgroup_proc_path is not None:
+        cg_path = cgroup_proc_path
+    elif meminfo_path == "/proc/meminfo":
+        cg_path = "/proc/self/cgroup"
+    else:
+        cg_path = None
+
+    cgroup_mb = (
+        _cgroup_memory_remaining_mb(cg_path, cgroup_root)
+        if cg_path is not None
+        else None
+    )
+    if host_mb is not None and cgroup_mb is not None:
+        return min(host_mb, cgroup_mb)
+    return host_mb if host_mb is not None else cgroup_mb
 
 
-def check_capacity(path=None, meminfo_path="/proc/meminfo"):
+def check_capacity(
+    path=None,
+    meminfo_path="/proc/meminfo",
+    cgroup_proc_path=None,
+    cgroup_root="/sys/fs/cgroup",
+):
     """Check worktree disk space and available memory in MiB."""
     path = _worktree_tempdir() if path is None else os.fsdecode(path)
     disk_free_mb = shutil.disk_usage(path).free // (1024 ** 2)
-    mem_available_mb = _available_memory_mb(meminfo_path)
+    mem_available_mb = _available_memory_mb(
+        meminfo_path,
+        cgroup_proc_path=cgroup_proc_path,
+        cgroup_root=cgroup_root,
+    )
     min_disk_mb = _capacity_threshold("FLEET_MIN_DISK_MB", 1024)
     min_mem_mb = _capacity_threshold("FLEET_MIN_MEM_MB", 512)
     return {
