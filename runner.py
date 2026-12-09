@@ -340,6 +340,138 @@ def outside_paths(changed, paths):
     return sorted(p for p in changed if not _inside_paths(p, entries))
 
 
+_RAN_LINE_RE = re.compile(r"^Ran \d+ tests?\b")
+_STATUS_LINE_RE = re.compile(r"^(?:FAILED|OK)(?:\s*\(.*\))?$")
+
+
+def _is_separator_line(line):
+    return len(line) >= 20 and all(ch in "=-" for ch in line)
+
+
+def _is_dash_separator(line):
+    return len(line) >= 20 and all(ch == "-" for ch in line)
+
+
+def _is_warning_line(line):
+    return "ResourceWarning" in line or "Enable tracemalloc" in line
+
+
+def _truncate_block(block, limit):
+    if limit <= 0:
+        return ""
+    if len(block) <= limit:
+        return block
+    marker = "\n...\n"
+    if limit <= len(marker) + 10:
+        return block[:limit]
+    head = (limit - len(marker)) // 2
+    tail = limit - len(marker) - head
+    return block[:head] + marker + block[-tail:]
+
+
+def acceptance_excerpt(output, limit=1500) -> str:
+    """Summarize acceptance output: extract unittest FAIL/ERROR blocks (dropping
+    ResourceWarning / Enable tracemalloc lines) plus final Ran and FAILED/OK
+    lines, cutting at whole blocks when longer than limit. With no FAIL/ERROR
+    block, return the last `limit` chars."""
+    if not isinstance(output, str) or not output or limit <= 0:
+        return ""
+
+    lines = [line for line in output.splitlines() if not _is_warning_line(line)]
+
+    blocks = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if not line.startswith(("FAIL: ", "ERROR: ")):
+            i += 1
+            continue
+        block = [line]
+        seen_header_sep = False
+        j = i + 1
+        while j < n:
+            cur = lines[j]
+            if cur.startswith(("FAIL: ", "ERROR: ")):
+                break
+            if _RAN_LINE_RE.match(cur) or _STATUS_LINE_RE.match(cur):
+                break
+            if _is_separator_line(cur):
+                nxt = None
+                for k in range(j + 1, n):
+                    if lines[k].strip():
+                        nxt = lines[k]
+                        break
+                is_body_next = (
+                    nxt is not None
+                    and not _is_separator_line(nxt)
+                    and not nxt.startswith(("FAIL: ", "ERROR: ", "Ran ", "FAILED", "OK"))
+                )
+                if (not seen_header_sep and _is_dash_separator(cur) and is_body_next
+                        and (len(block) == 1
+                             or (len(block) == 2 and nxt.startswith("Traceback ")))):
+                    seen_header_sep = True
+                    block.append(cur)
+                    j += 1
+                    continue
+                j += 1
+                break
+            block.append(cur)
+            j += 1
+        while block and not block[-1].strip():
+            block.pop()
+        blocks.append("\n".join(block))
+        i = j
+
+    if not blocks:
+        return output[-limit:]
+
+    last_ran = None
+    last_status = None
+    for line in lines:
+        if line.startswith("Ran "):
+            last_ran = line
+        elif line.startswith("FAILED") or line.startswith("OK"):
+            last_status = line
+
+    tail_lines = []
+    if last_ran is not None:
+        tail_lines.append(last_ran)
+    if last_status is not None:
+        tail_lines.append(last_status)
+
+    full = "\n".join(blocks + tail_lines)
+    if len(full) <= limit:
+        return full
+
+    kept = []
+    used = 0
+    for block in blocks:
+        add = len(block) + (1 if kept else 0)
+        if used + add <= limit:
+            kept.append(block)
+            used += add
+        else:
+            break
+
+    if not kept:
+        head_block = _truncate_block(blocks[0], limit)
+        remaining = len(blocks) - 1
+        if remaining > 0:
+            return head_block + "\n... (%d more failure blocks)" % remaining
+        return head_block
+
+    remaining = len(blocks) - len(kept)
+    if remaining == 0:
+        out = "\n".join(kept)
+        for tline in tail_lines:
+            if len(out) + 1 + len(tline) <= limit:
+                out += "\n" + tline
+        return out
+
+    return "\n".join(kept) + "\n... (%d more failure blocks)" % remaining
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Never follow redirects: urllib's default handler would re-send the
     Authorization header to whatever host the Location names."""
@@ -1005,6 +1137,7 @@ class Runner:
             prompt = ("Task: %s\n"
                       "Only edit files under: %s\n"
                       "Acceptance: %s\n"
+                      "The runner runs acceptance tests itself and gives you the result, do not try to run tests.\n"
                       "Edit files in this working directory only. Do not commit or push."
                       % (lease["task"], lease["paths"] or "(repo)",
                          lease["acceptance"] or "(none given)"))
@@ -1295,10 +1428,10 @@ class Runner:
                 if astate.timed_out:
                     reason = "acceptance timed out after %ds" % lease["work_limit"]
                 elif acode != 0:
-                    reason = "acceptance failed (exit %d): %s" % (acode, aout[-1500:])
+                    reason = "acceptance failed (exit %d): %s" % (acode, acceptance_excerpt(aout))
                 else:
                     acceptance_result = {"code": 0,
-                                         "output_tail": redact.redact(aout[-1500:])}
+                                         "output_tail": redact.redact(acceptance_excerpt(aout))}
                 if acceptance_result is None:
                     ok = self.report("/v1/attempts/%s/review" % attempt_id, {
                         "verdict": "reject", "reason": redact.redact(reason),

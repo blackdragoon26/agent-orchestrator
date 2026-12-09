@@ -47,6 +47,7 @@ ${ACCEPTANCE_LINES}
 See exactly what changed with: git diff ${BASE}
 Read any file in this repo to judge correctness and fit. Do not penalize the change for files you can open yourself.
 Do not run the tests, the acceptance command or any other test command yourself: test commands are denied here. Judge the change by reading it.
+The runner runs acceptance tests itself and gives you the result, do not try to run tests.
 Pass only if the change correctly and minimally does the task with no obvious bug, scope creep, or slop. Reject otherwise with a short concrete reason.
 Output ONLY one JSON object as the final line, nothing after it:
 {\"verdict\":\"pass\"}  or  {\"verdict\":\"reject\",\"reason\":\"<short reason>\"}"

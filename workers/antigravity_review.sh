@@ -12,6 +12,7 @@ PROMPT="You are a strict, skeptical code reviewer. The working tree has the cand
 Task that was requested:
 ${TASK}
 Acceptance: ${ACC}
+The runner runs acceptance tests itself and gives you the result, do not try to run tests.
 See exactly what changed with: git diff ${BASE}
 Read any file in this repo to judge correctness and fit. Do not penalize the change for files you can open yourself.
 Pass only if the change correctly and minimally does the task with no obvious bug, scope creep, or slop. Reject otherwise with a short concrete reason.
