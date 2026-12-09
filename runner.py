@@ -15,6 +15,7 @@ import binascii
 import hashlib
 import json
 import os
+import platform
 import re
 import select
 import shlex
@@ -232,6 +233,39 @@ def _env_int(name, default):
         return int(os.environ.get(name, str(default)))
     except ValueError:
         return default
+
+
+def _adapter_work_limit(work_limit):
+    """Give adapters a 60s margin below work_limit when work_limit > 120."""
+    if work_limit > 120:
+        return max(60, work_limit - 60)
+    return work_limit
+
+
+def _normalize_arch(raw):
+    """Normalize a machine architecture name to amd64 or arm64, else None."""
+    if not isinstance(raw, str):
+        return None
+    low = raw.strip().lower()
+    if low in ("x86_64", "amd64"):
+        return "amd64"
+    if low in ("aarch64", "arm64"):
+        return "arm64"
+    return None
+
+
+def _parse_csv(raw):
+    """Split a comma-separated CLI value into unique non-empty stripped items."""
+    if not raw:
+        return []
+    seen = set()
+    out = []
+    for part in raw.split(","):
+        item = part.strip()
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
 
 
 def _parse_reset(text, now):
@@ -514,6 +548,17 @@ class Runner:
         self.home = args.home
         self.heartbeat = args.heartbeat
         self.idle = args.idle
+        self.arch = getattr(args, "arch", None)
+        raw_tags = getattr(args, "tags", None)
+        self.tags = list(raw_tags) if raw_tags else []
+        raw_opt_in = getattr(args, "opt_in_tags", None)
+        self.opt_in_tags = list(raw_opt_in) if raw_opt_in else []
+        raw_roles = getattr(args, "roles", None)
+        self.roles = list(raw_roles) if raw_roles is not None else None
+        raw_auth = getattr(args, "auth_checks", None)
+        self.auth_checks = dict(raw_auth) if raw_auth else {}
+        self._auth_ttl = 300.0
+        self._auth_cache = {}
         self.projects_path = getattr(args, "projects_path", None)
         self.allowed_remotes = getattr(args, "allowed_remotes", None)
         clone_dir = getattr(args, "clone_dir", None) or "~/fleet-projects"
@@ -533,6 +578,7 @@ class Runner:
         self._disallowed_logged = set()
         self._clone_failed_at = {}
         self._legacy_lease_until = None
+        self._legacy_lease_level = 2
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirect())
         # attempt_id -> (repo, worktree) for worktrees this runner created.
@@ -792,6 +838,57 @@ class Runner:
             sys.stderr.write("runner: git fetch failed (%s)\n" % type(error).__name__)
         return True
 
+    def _health_payload(self, ok, **extra):
+        health = {"ok": bool(ok)}
+        health.update(extra)
+        payload = {
+            "health": health,
+            "tags": list(self.tags),
+            "opt_in_tags": list(self.opt_in_tags),
+            "providers": list(self.providers),
+            "roles": list(self.roles) if self.roles is not None else list(_PROJECT_ROLES),
+        }
+        if self.arch is not None:
+            payload["arch"] = self.arch
+        return payload
+
+    def _lease_health(self):
+        health = {"ok": True}
+        try:
+            cap = preflight.check_capacity(self.home)
+        except Exception:
+            return health
+        if isinstance(cap, dict):
+            if cap.get("disk_free_mb") is not None:
+                health["disk_free_mb"] = cap["disk_free_mb"]
+            if cap.get("mem_available_mb") is not None:
+                health["mem_available_mb"] = cap["mem_available_mb"]
+        return health
+
+    def _available_providers(self):
+        if not self.auth_checks:
+            return list(self.providers)
+        now = self.clock()
+        available = []
+        for provider in self.providers:
+            argv = self.auth_checks.get(provider)
+            if not argv:
+                available.append(provider)
+                continue
+            cached = self._auth_cache.get(provider)
+            if cached is not None and (now - cached[0]) < self._auth_ttl:
+                ok = cached[1]
+            else:
+                try:
+                    result = preflight.check_auth({"auth_check": argv})
+                except Exception:
+                    result = {"ok": None}
+                ok = result.get("ok") if isinstance(result, dict) else True
+                self._auth_cache[provider] = (now, ok)
+            if ok is not False:
+                available.append(provider)
+        return available
+
     def lease(self):
         """Returns (None, None) when there is no work (204), (lease, None)
         on success, or (None, reason) on any error (3xx, bad status, bad
@@ -800,18 +897,67 @@ class Runner:
         if self.allowed_remotes is not None:
             self.sync_projects()
 
+        active_providers = self._available_providers()
+        if not active_providers:
+            self.post("/v1/runners/health", self._health_payload(False, reason="auth failed"))
+            return None, None
+
         now = self.clock()
         was_legacy = self._legacy_lease_until is not None
-        send_projects = (not was_legacy) or (now >= self._legacy_lease_until)
-        payload = {"providers": self.providers}
-        if send_projects:
-            payload["projects"] = self._lease_projects()
+        probe_full = (not was_legacy) or (now >= self._legacy_lease_until)
+        level = 2 if probe_full else self._legacy_lease_level
+
+        lease_projects = self._lease_projects() if level >= 1 else None
+        if lease_projects is not None and self.roles is not None:
+            allowed_roles = set(self.roles)
+            lease_projects = {
+                name: [r for r in proj_roles if r in allowed_roles]
+                for name, proj_roles in lease_projects.items()
+            }
+        payload = {"providers": active_providers}
+        if level >= 1:
+            payload["projects"] = lease_projects
+        if level >= 2:
+            if self.arch is not None:
+                payload["arch"] = self.arch
+            if self.tags:
+                payload["tags"] = list(self.tags)
+            if self.opt_in_tags:
+                payload["opt_in_tags"] = list(self.opt_in_tags)
+            if self.roles is not None:
+                payload["roles"] = list(self.roles)
+            payload["health"] = self._lease_health()
 
         status, body = self.post("/v1/lease", payload)
-        if send_projects and status == 400 and _is_unknown_keys_error(body):
-            status, body = self.post("/v1/lease", {"providers": self.providers})
+        if level >= 2 and status == 400 and _is_unknown_keys_error(body):
+            if self.opt_in_tags:
+                return None, "queue server rejected lease metadata; refusing to lease without opt_in_tags"
+            status, body = self.post(
+                "/v1/lease",
+                {"providers": active_providers, "projects": lease_projects},
+            )
             if status == 204 or (status == 200 and isinstance(body, dict)):
                 self._legacy_lease_until = self.clock() + LEGACY_LEASE_DURATION
+                self._legacy_lease_level = 1
+                if not was_legacy:
+                    sys.stderr.write(
+                        "runner: queue server rejected metadata keys; "
+                        "falling back without metadata for %ds\n"
+                        % int(LEGACY_LEASE_DURATION))
+                if status == 204:
+                    return None, None
+                return body, None
+            if not (status == 400 and _is_unknown_keys_error(body)):
+                return None, "lease request failed (status %s)" % status
+            level = 1
+
+        if level == 1 and status == 400 and _is_unknown_keys_error(body):
+            if self.opt_in_tags:
+                return None, "queue server rejected lease metadata; refusing to lease without opt_in_tags"
+            status, body = self.post("/v1/lease", {"providers": active_providers})
+            if status == 204 or (status == 200 and isinstance(body, dict)):
+                self._legacy_lease_until = self.clock() + LEGACY_LEASE_DURATION
+                self._legacy_lease_level = 0
                 if not was_legacy:
                     sys.stderr.write(
                         "runner: queue server rejected projects key; "
@@ -823,25 +969,49 @@ class Runner:
             return None, "lease request failed (status %s)" % status
 
         if status == 204:
-            if send_projects and was_legacy:
+            if probe_full and was_legacy:
                 self._legacy_lease_until = None
+                self._legacy_lease_level = 2
                 sys.stderr.write(
-                    "runner: queue server accepted projects key; "
-                    "resuming with projects\n")
+                    "runner: queue server accepted lease metadata; "
+                    "resuming full lease payload\n")
             return None, None
         if status == 200 and isinstance(body, dict):
-            if send_projects and was_legacy:
+            if probe_full and was_legacy:
                 self._legacy_lease_until = None
+                self._legacy_lease_level = 2
                 sys.stderr.write(
-                    "runner: queue server accepted projects key; "
-                    "resuming with projects\n")
+                    "runner: queue server accepted lease metadata; "
+                    "resuming full lease payload\n")
             return body, None
         return None, "lease request failed (status %s)" % status
 
     def report(self, path, payload):
-        """True when the queue answered a report with 200."""
-        status, _ = self.post(path, payload)
-        return status == 200
+        """True when the queue answered a report with 200.
+        Retries transient network errors (status is None) and 5xx up to 3 total
+        attempts with 2s then 4s backoff. Never retries 200 or 4xx (e.g. 409)."""
+        delays = (2, 4)
+        status = None
+        for attempt in range(len(delays) + 1):
+            status, _ = self.post(path, payload)
+            if status == 200:
+                return True
+            retryable = status is None or (isinstance(status, int) and 500 <= status < 600)
+            if not retryable or attempt >= len(delays):
+                return False
+            self.sleep(delays[attempt])
+        return False
+
+    def release_attempt(self, attempt_id):
+        """Cleanly release an attempt back to the queue."""
+        return self.report("/v1/attempts/%s/release" % attempt_id, {})
+
+    def report_offline(self):
+        """Notify the queue that this runner is offline."""
+        return self.report(
+            "/v1/runners/health",
+            self._health_payload(False, state="offline"),
+        )
 
     # -- lease validation ---------------------------------------------------
 
@@ -1089,6 +1259,8 @@ class Runner:
         required_role = "work" if kind == "worker" else "review"
         if required_role not in proj["roles"]:
             return self._report_placement(attempt_id, "role not served")
+        if self.roles is not None and required_role not in self.roles:
+            return self._report_placement(attempt_id, "role not served")
         repo = proj["path"]
         try:
             guardrails.assert_allowed(repo)
@@ -1106,6 +1278,8 @@ class Runner:
         except PermissionError:
             return self._report_placement(attempt_id, "excluded")
 
+        if kind == "worker" and self.adapters.get(lease["provider"]) is None:
+            return self._report_placement(attempt_id, "no worker adapter")
         if kind == "review" and self.reviews.get(lease["provider"]) is None:
             return self._report_placement(attempt_id, "no review adapter")
 
@@ -1150,6 +1324,7 @@ class Runner:
 
             adapter = self.adapters[lease["provider"]]
             env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env["ORCH_WORK_LIMIT"] = str(_adapter_work_limit(lease["work_limit"]))
             with open(os.devnull, "rb") as devnull:
                 proc = subprocess.Popen(
                     ["bash", str(adapter), worktree, prompt_path],
@@ -1450,6 +1625,7 @@ class Runner:
 
             adapter = self.reviews[lease["provider"]]
             env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env["ORCH_WORK_LIMIT"] = str(_adapter_work_limit(lease["work_limit"]))
             with open(os.devnull, "rb") as devnull:
                 proc = subprocess.Popen(
                     ["bash", str(adapter), worktree, spec_path],
@@ -1514,6 +1690,7 @@ class Runner:
             if short is not None:
                 # Not enough disk or memory on this runner: request no lease.
                 sys.stderr.write("runner: capacity short: %s\n" % short)
+                self.post("/v1/runners/health", self._health_payload(False, reason=short))
                 if once:
                     return 1
                 self.sleep(self.idle)
@@ -1563,11 +1740,13 @@ def _load_token(path):
         return None
 
 
-def _load_adapters(providers):
+def _load_adapters(providers, roles=("work", "review")):
     """Map each provider to its worker and review adapter paths; a relative
     path resolves against runner.py's folder. A missing worker entry -> None
-    (caller exits 2). A provider without a "review" entry gets None: the
-    runner reports placement "no review adapter" if a review lease names it."""
+    (caller exits 2). When "work" is not in roles, a provider with worker=None
+    (or omitted) is allowed if a valid "review" string is present (setting
+    adapters[provider] = None). A provider without a "review" entry gets None:
+    the runner reports placement "no review adapter" if a review lease names it."""
     env = os.environ.get("FLEET_CONFIG")
     path = Path(env) if env else RUNNER_DIR / "config" / "workers.json"
     try:
@@ -1577,9 +1756,9 @@ def _load_adapters(providers):
         return None
     entries = {}
     for worker in (doc.get("workers") if isinstance(doc, dict) else None) or []:
-        if (isinstance(worker, dict) and isinstance(worker.get("name"), str)
-                and isinstance(worker.get("worker"), str)):
+        if isinstance(worker, dict) and isinstance(worker.get("name"), str):
             entries[worker["name"]] = worker
+    needs_work = "work" in roles
     adapters = {}
     reviews = {}
     for provider in providers:
@@ -1588,12 +1767,32 @@ def _load_adapters(providers):
             sys.stderr.write("runner: provider %r has no entry in the workers "
                              "registry\n" % provider)
             return None
-        adapter = Path(entry["worker"])
-        if not adapter.is_absolute():
-            adapter = RUNNER_DIR / adapter
-        adapters[provider] = adapter
+        raw_worker = entry.get("worker")
         raw_review = entry.get("review")
-        if isinstance(raw_review, str) and raw_review:
+        has_worker = isinstance(raw_worker, str) and bool(raw_worker)
+        has_review = isinstance(raw_review, str) and bool(raw_review)
+        if needs_work:
+            if not has_worker:
+                sys.stderr.write("runner: provider %r has no worker adapter in "
+                                 "the workers registry\n" % provider)
+                return None
+            adapter = Path(raw_worker)
+            if not adapter.is_absolute():
+                adapter = RUNNER_DIR / adapter
+            adapters[provider] = adapter
+        else:
+            if has_worker:
+                adapter = Path(raw_worker)
+                if not adapter.is_absolute():
+                    adapter = RUNNER_DIR / adapter
+                adapters[provider] = adapter
+            elif raw_worker is None and has_review:
+                adapters[provider] = None
+            else:
+                sys.stderr.write("runner: provider %r has no valid worker or "
+                                 "review adapter in the workers registry\n" % provider)
+                return None
+        if has_review:
             review = Path(raw_review)
             if not review.is_absolute():
                 review = RUNNER_DIR / review
@@ -1601,6 +1800,31 @@ def _load_adapters(providers):
         else:
             reviews[provider] = None
     return adapters, reviews
+
+
+def _load_auth_checks(providers):
+    """Map each provider that declares a valid 'auth_check' argv list in
+    workers.json to that list. Missing or unreadable config returns {}."""
+    env = os.environ.get("FLEET_CONFIG")
+    path = Path(env) if env else RUNNER_DIR / "config" / "workers.json"
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    entries = {}
+    for worker in (doc.get("workers") if isinstance(doc, dict) else None) or []:
+        if isinstance(worker, dict) and isinstance(worker.get("name"), str):
+            entries[worker["name"]] = worker
+    checks = {}
+    for provider in providers:
+        entry = entries.get(provider)
+        if not isinstance(entry, dict):
+            continue
+        argv = entry.get("auth_check")
+        if (isinstance(argv, list) and argv
+                and all(isinstance(part, str) and part for part in argv)):
+            checks[provider] = list(argv)
+    return checks
 
 
 def _parse_project_entry(entry, base_dir, source, warn=True):
@@ -1718,6 +1942,10 @@ def main(argv=None):
     parser.add_argument("--home", required=True)
     parser.add_argument("--allowed-remotes", default=None)
     parser.add_argument("--clone-dir", default="~/fleet-projects")
+    parser.add_argument("--arch", default=None)
+    parser.add_argument("--tags", default="")
+    parser.add_argument("--opt-in-tags", default="")
+    parser.add_argument("--roles", default="work,review")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--heartbeat", type=float, default=30)
     parser.add_argument("--idle", type=float, default=30)
@@ -1730,10 +1958,26 @@ def main(argv=None):
     if not providers:
         sys.stderr.write("runner: --providers must name at least one provider\n")
         return 2
-    adapters = _load_adapters(providers)
+    roles = _parse_csv(args.roles)
+    if not roles or any(role not in _PROJECT_ROLES for role in roles):
+        sys.stderr.write("runner: --roles must be a non-empty subset of work,review\n")
+        return 2
+    if args.arch is None:
+        arch = _normalize_arch(platform.machine())
+    elif not args.arch.strip():
+        arch = None
+    else:
+        arch = _normalize_arch(args.arch)
+        if arch is None:
+            sys.stderr.write("runner: --arch must be amd64 or arm64\n")
+            return 2
+    tags = _parse_csv(args.tags)
+    opt_in_tags = _parse_csv(args.opt_in_tags)
+    adapters = _load_adapters(providers, roles=roles)
     if adapters is None:
         return 2
     args.adapters, args.reviews = adapters
+    args.auth_checks = _load_auth_checks(providers)
     projects_path = args.projects
     projects = _load_projects(projects_path, warn_entries=False)
     if projects is None:
@@ -1746,6 +1990,10 @@ def main(argv=None):
 
     args.token = token
     args.providers = providers
+    args.arch = arch
+    args.tags = tags
+    args.opt_in_tags = opt_in_tags
+    args.roles = roles
     args.projects_path = projects_path
     args.projects = projects
     args._defer_auto_load = True
@@ -1758,6 +2006,7 @@ def main(argv=None):
     try:
         return runner.run(args.once)
     except KeyboardInterrupt:
+        runner.report_offline()
         return 0
 
 

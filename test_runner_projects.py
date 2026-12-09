@@ -930,10 +930,12 @@ class RunnerProjectsTest(unittest.TestCase):
         self.assertFalse((self.fake_user_home / "fleet-projects").exists())
         lease_posts = q.posts("/v1/lease")
         self.assertEqual(len(lease_posts), 1)
-        self.assertEqual(lease_posts[0][1], {
-            "providers": ["codex"],
-            "projects": {"alpha": ["work", "review"]},
-        })
+        self.assertEqual(lease_posts[0][1]["providers"], ["codex"])
+        self.assertEqual(lease_posts[0][1]["projects"], {"alpha": ["work", "review"]})
+        self.assertEqual(lease_posts[0][1]["roles"], ["work", "review"])
+        self.assertIs(lease_posts[0][1]["health"]["ok"], True)
+        self.assertNotIn("tags", lease_posts[0][1])
+        self.assertNotIn("opt_in_tags", lease_posts[0][1])
         self.assertEqual(len([p for p, _ in q.posts() if p.endswith("/result")]), 1)
         self.assertNotIn(self.token, proc.stdout + proc.stderr)
 
@@ -961,7 +963,7 @@ class RunnerProjectsTest(unittest.TestCase):
         q = self.start_queue(lease_handler=lease_handler)
         r = self.make_runner(q.url, clock=clock)
 
-        # Cycle 1: sends with "projects" -> 400 unknown keys -> retries without "projects" -> gets lease.
+        # Cycle 1: sends full payload -> 400 unknown keys -> retries providers+projects -> 400 -> retries providers -> gets lease.
         err1 = io.StringIO()
         with contextlib.redirect_stderr(err1):
             lease, error = r.lease()
@@ -969,9 +971,10 @@ class RunnerProjectsTest(unittest.TestCase):
         self.assertIsNotNone(lease)
         self.assertEqual(len([ln for ln in err1.getvalue().splitlines() if ln.strip()]), 1)
         posts = [b for _, b in q.posts("/v1/lease")]
-        self.assertEqual(len(posts), 2)
+        self.assertEqual(len(posts), 3)
         self.assertIn("projects", posts[0])
-        self.assertNotIn("projects", posts[1])
+        self.assertIn("projects", posts[1])
+        self.assertNotIn("projects", posts[2])
 
         # Local role check (5) still applies in fallback mode!
         self.assertEqual(r.handle(lease), 0)
@@ -989,8 +992,8 @@ class RunnerProjectsTest(unittest.TestCase):
         self.assertIsNone(lease)
         self.assertEqual(err2.getvalue(), "")
         posts = [b for _, b in q.posts("/v1/lease")]
-        self.assertEqual(len(posts), 3)
-        self.assertNotIn("projects", posts[2])
+        self.assertEqual(len(posts), 4)
+        self.assertNotIn("projects", posts[3])
 
         # At 600 s: re-probe still hits old server -> retries without "projects",
         # extends fallback 600 s, no duplicate switch log.
@@ -1002,9 +1005,9 @@ class RunnerProjectsTest(unittest.TestCase):
         self.assertIsNone(lease)
         self.assertEqual(err2b.getvalue(), "")
         posts = [b for _, b in q.posts("/v1/lease")]
-        self.assertEqual(len(posts), 5)
-        self.assertIn("projects", posts[3])
-        self.assertNotIn("projects", posts[4])
+        self.assertEqual(len(posts), 7)
+        self.assertIn("projects", posts[4])
+        self.assertNotIn("projects", posts[6])
 
         # 600 s later: re-probe hits transient 503 -> error, stays in expired-fallback state.
         server_mode["state"] = "503"
@@ -1013,8 +1016,8 @@ class RunnerProjectsTest(unittest.TestCase):
         self.assertIsNone(lease)
         self.assertIsNotNone(error)
         posts = [b for _, b in q.posts("/v1/lease")]
-        self.assertEqual(len(posts), 6)
-        self.assertIn("projects", posts[5])
+        self.assertEqual(len(posts), 8)
+        self.assertIn("projects", posts[7])
 
         # Next cycle: server now upgraded -> probes with "projects", succeeds, logs 1 resume line!
         server_mode["state"] = "new"
@@ -1025,15 +1028,15 @@ class RunnerProjectsTest(unittest.TestCase):
         self.assertIsNone(lease)
         self.assertEqual(len([ln for ln in err3.getvalue().splitlines() if ln.strip()]), 1)
         posts = [b for _, b in q.posts("/v1/lease")]
-        self.assertEqual(len(posts), 7)
-        self.assertIn("projects", posts[6])
+        self.assertEqual(len(posts), 9)
+        self.assertIn("projects", posts[8])
 
         # Next cycle stays in normal mode with "projects", no switch log.
         err4 = io.StringIO()
         with contextlib.redirect_stderr(err4):
             r.lease()
         self.assertEqual(err4.getvalue(), "")
-        self.assertIn("projects", q.posts("/v1/lease")[7][1])
+        self.assertIn("projects", q.posts("/v1/lease")[9][1])
 
     def test_9b_other_400_does_not_fall_back(self):
         cases = [

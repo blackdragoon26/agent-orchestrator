@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Submit fleet work to the shared queue (queue_server.py) from the command line.
 
-    python3 fleet_queue_cli.py submit        --repo PATH [--base REF] --task TEXT [--paths P] [--acceptance CMD] [--work-limit N] [--id ID]
+    python3 fleet_queue_cli.py submit        --repo PATH [--base REF] --task TEXT [--paths P] [--acceptance CMD] [--work-limit N] [--id ID] [--writer W] [--require-arch ARCH] [--require-tag TAG ...]
     python3 fleet_queue_cli.py submit-batch  --repo PATH [--base REF] --file tasks.jsonl
+    python3 fleet_queue_cli.py runners
     python3 fleet_queue_cli.py status        [--id ID] [--all]
     python3 fleet_queue_cli.py requeue       [--status STATUS] [--id ID]
     python3 fleet_queue_cli.py cancel        (--id ID | --status STATUS) [--as applied|dropped]
@@ -170,6 +171,12 @@ def _cmd_submit(args, client, projects_file, settings):
     task = _queue_task(line, args.repo, projects_file, args.base)
     if args.work_limit is not None:
         task["work_limit"] = args.work_limit
+    if args.writer:
+        task["writer"] = args.writer
+    if args.require_arch:
+        task["require_arch"] = args.require_arch
+    if args.require_tags:
+        task["require_tags"] = list(args.require_tags)
     _warn_unpushed_base(args.repo, task["base_sha"])
     task_id = client.submit(task)
     print("submitted %s base=%s project=%s" % (task_id, task["base_sha"][:10], task["project"]))
@@ -254,6 +261,44 @@ def _cmd_cancel(args, client, projects_file, settings):
         client.cancel(task_id)
         print("cancelled %s" % task_id)
     print("%d task(s) cancelled" % len(ids))
+    return 0
+
+
+def _health_text(health):
+    if isinstance(health, dict) and health.get("ok") is True:
+        return "ok"
+    if isinstance(health, dict) and health.get("ok") is False:
+        return "fail"
+    return "unknown"
+
+
+def _join_or(value, fallback):
+    return ",".join(value) if value else fallback
+
+
+def _cmd_runners(args, client, projects_file, settings):
+    """One line per runner known to the queue:
+    <runner> <online|offline>[ paused] arch=.. roles=.. tags=.. opt_in=.. health=.. task=.."""
+    runners = client.list_runners()
+    if not runners:
+        print("no runners")
+        return 0
+    for entry in runners:
+        if not isinstance(entry, dict):
+            continue
+        parts = [str(entry.get("runner", "?")),
+                 "online" if entry.get("online") else "offline"]
+        if entry.get("paused"):
+            parts.append("paused")
+        arch = entry.get("arch")
+        parts.append("arch=%s" % (arch if arch else "unknown"))
+        parts.append("roles=%s" % _join_or(entry.get("roles"), "all"))
+        parts.append("tags=%s" % _join_or(entry.get("tags"), "none"))
+        parts.append("opt_in=%s" % _join_or(entry.get("opt_in_tags"), "none"))
+        parts.append("health=%s" % _health_text(entry.get("health")))
+        task_id = entry.get("task_id")
+        parts.append("task=%s" % (task_id if task_id else "idle"))
+        print(" ".join(parts))
     return 0
 
 
@@ -659,6 +704,11 @@ def build_parser():
     s.add_argument("--acceptance")
     s.add_argument("--work-limit", type=int, dest="work_limit")
     s.add_argument("--id")
+    s.add_argument("--writer", help="pin the task to this provider (writer)")
+    s.add_argument("--require-arch", dest="require_arch",
+                   help="only runners on this arch (amd64, arm64, x86_64, aarch64) may take it")
+    s.add_argument("--require-tag", action="append", dest="require_tags", default=None,
+                   metavar="TAG", help="runner must carry this tag; repeatable")
     s.set_defaults(fn=_cmd_submit)
 
     sb = sub.add_parser("submit-batch")
@@ -672,6 +722,9 @@ def build_parser():
     st.add_argument("--all", dest="include_closed", action="store_true",
                     help="parity with fleet.py status; the queue lists every task")
     st.set_defaults(fn=_cmd_status)
+
+    rn = sub.add_parser("runners", help="list runners known to the queue")
+    rn.set_defaults(fn=_cmd_runners, needs_client=True)
 
     rq = sub.add_parser("requeue")
     rq.add_argument("--status", default="escalated")
