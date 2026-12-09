@@ -6,6 +6,34 @@ Run the examples from the directory containing `fleet.py`. Use the same `FLEET_H
 
 Only `fleet.py`, `gc.py`, `metrics.py`, and `status_page.py` are argparse CLIs: they print their options with `--help`. The other scripts are not. `budget.py --help` just runs its report (and creates `budget.db`); `config_validate.py`, `guardrails.py`, `memory.py`, and `events.py` ignore extra arguments and run their own main; `preflight.py` takes positional arguments.
 
+## Daily driver: the shared queue from your laptop
+
+**Setup once.** Keep a client checkout of this repo on your laptop and add its `bin/` directory to `PATH` so `fleet` runs `bin/fleet` (a thin wrapper around `fleet_queue_cli.py`). Create `~/.fleet-client/config.json` with mode `0600` containing `{"url": "http://QUEUE_HOST:8787", "token_file": "~/.fleet-client/submit.token", "projects_file": "~/.fleet-client/projects.json"}` (use a placeholder or your private queue host, never a real address in docs; `FLEET_QUEUE_URL`, `FLEET_QUEUE_TOKEN`, and `FLEET_QUEUE_PROJECTS` override individual keys). Create the submit token file (`~/.fleet-client/submit.token`) with mode `0600`; put only its `sha256` hex digest into the queue server's `tokens.json` `"submit"` list.
+
+**Daily loop.**
+
+```sh
+fleet project add /path/to/repo
+fleet project list
+fleet submit --repo /path/to/repo --task 'Describe the change' --paths 'src' --acceptance 'python3 -m unittest'
+fleet submit-batch --repo /path/to/repo --file tasks.jsonl
+fleet status
+fleet watch --id TASK_ID
+fleet export --id TASK_ID
+fleet apply TASK_ID
+fleet apply TASK_ID --commit -m 'Short imperative summary'
+fleet apply TASK_ID --onto-head
+fleet cancel --id TASK_ID
+```
+
+**What `fleet apply` checks.** Before touching the repo, `fleet apply` (`queue_apply.py`) verifies the downloaded patch's `sha256` digest, requires a clean git work tree top-level with no merge/rebase/cherry-pick in progress, confirms `base_sha` is present locally and that applying the patch reproduces the reviewed `tree_id` (tree match), requires `HEAD == base_sha` unless `--onto-head` is passed (which three-way applies onto a descendant `HEAD` and notes that the result is not tree-verified), and requires a `"test"` command in the local projects file entry. By default it leaves changes staged (`--commit -m MSG` commits with `git commit -s`). Next it runs the project's `"test"` command from the local projects file. On apply failure, tree mismatch, or test failure/timeout, it automatically undoes only the patch's touched paths back to the clean starting state (exit 1, or exit 3 if undo cannot prove a clean tree and unchanged `HEAD`). Optional `"after_apply"` post-apply hooks (`if_changed` globs and `run` command) come from the local projects file only, never from the queue; if a hook fails after tests pass, changes are kept (exit 4).
+
+**Phone alerts.** `queue_notify.py` runs next to the queue server (reading `queue.db` read-only via `--home`), loads the ntfy URL from a `0600` file (`--url-file`, created with `--new-url-file`), and sends alerts on `ready`, `escalated`, and `rejected` containing only the task id, status, and project (plus `fleet apply <id>` on `ready`). Never put the ntfy URL on a command line or in a log.
+
+**Projects on runners.** `fleet project add` registers a project on the queue and maps a local repo (or `--clone-to DIR`) in your local projects file; `fleet project list` shows registered projects and runner readiness. Runners with `--allowed-remotes` auto-clone registered URLs into `--clone-dir` (default `~/fleet-projects`) only when the URL matches one of their configured `https://.../` prefixes. Per-runner `"roles"` (`work`, `review`) and `"acceptance_prefix"` (e.g. `nice -n 10 env CARGO_BUILD_JOBS=2`) live in that runner's own `--projects` file. A manual entry in the runner's projects file stops auto-cloning for that project, so add it after the runner has cloned the repo. Starting `queue_server.py` with `--require-known-project` makes the queue refuse tasks for unknown projects.
+
+**Escalated tasks.** Check the task state with `fleet status --id TASK_ID` (which prints the task id, status, and each attempt's kind, runner, provider, and `self_review`), and read the full escalation or rejection reason from the queue API (`GET /v1/tasks/<id>`) or the dashboard. Then fix the spec and submit a new task id: `fleet requeue` resets the task as-is and cannot carry new feedback.
+
 ## fleet.py subcommands
 
 ```sh
