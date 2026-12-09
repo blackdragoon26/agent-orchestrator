@@ -162,6 +162,25 @@ def _warn_unpushed_base(repo, base_sha):
         )
 
 
+_ARCH_ALIASES = {
+    "amd64": "amd64",
+    "x86_64": "amd64",
+    "arm64": "arm64",
+    "aarch64": "arm64",
+}
+
+
+def _normalize_require_arch(value):
+    norm = _ARCH_ALIASES.get(str(value).strip().lower())
+    if norm is None:
+        raise ValueError("invalid --require-arch %r (use amd64, arm64, x86_64, or aarch64)" % (value,))
+    return norm
+
+
+def _safe_term(value):
+    return re.sub(r"[^\x20-\x7e]", "?", str(value))
+
+
 def _cmd_submit(args, client, projects_file, settings):
     line = {"task": args.task}
     for key in ("id", "paths", "acceptance"):
@@ -174,9 +193,15 @@ def _cmd_submit(args, client, projects_file, settings):
     if args.writer:
         task["writer"] = args.writer
     if args.require_arch:
-        task["require_arch"] = args.require_arch
+        task["require_arch"] = _normalize_require_arch(args.require_arch)
     if args.require_tags:
-        task["require_tags"] = list(args.require_tags)
+        clean_tags = []
+        for raw in args.require_tags:
+            tag = str(raw).strip()
+            if tag and tag not in clean_tags:
+                clean_tags.append(tag)
+        if clean_tags:
+            task["require_tags"] = clean_tags
     _warn_unpushed_base(args.repo, task["base_sha"])
     task_id = client.submit(task)
     print("submitted %s base=%s project=%s" % (task_id, task["base_sha"][:10], task["project"]))
@@ -273,7 +298,9 @@ def _health_text(health):
 
 
 def _join_or(value, fallback):
-    return ",".join(value) if value else fallback
+    if not isinstance(value, list) or not value:
+        return fallback
+    return ",".join(_safe_term(item) for item in value)
 
 
 def _cmd_runners(args, client, projects_file, settings):
@@ -286,18 +313,18 @@ def _cmd_runners(args, client, projects_file, settings):
     for entry in runners:
         if not isinstance(entry, dict):
             continue
-        parts = [str(entry.get("runner", "?")),
+        parts = [_safe_term(entry.get("runner", "?")),
                  "online" if entry.get("online") else "offline"]
         if entry.get("paused"):
             parts.append("paused")
         arch = entry.get("arch")
-        parts.append("arch=%s" % (arch if arch else "unknown"))
+        parts.append("arch=%s" % (_safe_term(arch) if arch else "unknown"))
         parts.append("roles=%s" % _join_or(entry.get("roles"), "all"))
         parts.append("tags=%s" % _join_or(entry.get("tags"), "none"))
         parts.append("opt_in=%s" % _join_or(entry.get("opt_in_tags"), "none"))
         parts.append("health=%s" % _health_text(entry.get("health")))
         task_id = entry.get("task_id")
-        parts.append("task=%s" % (task_id if task_id else "idle"))
+        parts.append("task=%s" % (_safe_term(task_id) if task_id else "idle"))
         print(" ".join(parts))
     return 0
 

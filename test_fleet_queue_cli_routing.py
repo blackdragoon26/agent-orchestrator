@@ -119,6 +119,19 @@ class TestFleetQueueCliRouting(unittest.TestCase):
         self.assertEqual(task["require_arch"], "arm64")
         self.assertEqual(task["require_tags"], ["on-demand", "opus-gate"])
 
+        # x86_64 alias normalizes to amd64; invalid arch fails cleanly
+        r2 = self._cli("submit", "--repo", str(self.repo), "--id", "t-x86",
+                       "--task", "x86 task", "--require-arch", "x86_64",
+                       "--require-tag", "", "--require-tag", "a", "--require-tag", "a")
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        task2 = QueueClient(self.url, str(self.token_file)).status("t-x86")
+        self.assertEqual(task2["require_arch"], "amd64")
+        self.assertEqual(task2["require_tags"], ["a"])
+
+        r3 = self._cli("submit", "--repo", str(self.repo), "--id", "t-bad",
+                       "--task", "bad arch", "--require-arch", "sparc")
+        self.assertNotEqual(r3.returncode, 0)
+
     def test_runners_subcommand_prints_online_arch_roles_tags_and_health(self):
         store = QueueStore(str(self.tmp / "home" / "queue.db"))
         store.report_health(
