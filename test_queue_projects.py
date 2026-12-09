@@ -249,10 +249,18 @@ class QueueProjectsTest(unittest.TestCase):
         self.assertEqual(migrated.list_runners(), [{
             "runner": "legacy-vm",
             "last_seen": 99.0,
+            "online": False,
             "paused": False,
             "attempt_id": None,
             "task_id": None,
             "projects": None,
+            "arch": None,
+            "tags": None,
+            "opt_in_tags": None,
+            "providers": None,
+            "roles": None,
+            "health": None,
+            "health_ts": None,
         }])
         proj, created = migrated.register_project("alpha", "https://github.com/org/alpha")
         self.assertTrue(created)

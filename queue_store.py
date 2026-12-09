@@ -20,6 +20,8 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 _ATTEMPT_ID = re.compile(r"(?:worker|review)_[0-9a-f]{12}")
 _VERDICTS = ("pass", "reject", "escalate", "retry")
 _ROLES = ("work", "review")
+_ARCHES = ("amd64", "arm64")
+_ONLINE_WINDOW = 90.0
 _UNSET = object()
 _TIMEOUT = 30.0
 
@@ -39,7 +41,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     last_feedback TEXT NOT NULL DEFAULT '',
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     interruptions INTEGER NOT NULL DEFAULT 0,
-    cancel_confirmed INTEGER NOT NULL DEFAULT 0
+    cancel_confirmed INTEGER NOT NULL DEFAULT 0,
+    writer TEXT,
+    require_arch TEXT,
+    require_tags TEXT
 );
 CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY NOT NULL,
@@ -75,7 +80,14 @@ CREATE TABLE IF NOT EXISTS paused_runners (
 CREATE TABLE IF NOT EXISTS runners (
     runner TEXT PRIMARY KEY NOT NULL,
     last_seen REAL,
-    projects TEXT
+    projects TEXT,
+    arch TEXT,
+    tags TEXT,
+    opt_in_tags TEXT,
+    providers TEXT,
+    roles TEXT,
+    health TEXT,
+    health_ts REAL
 );
 CREATE TABLE IF NOT EXISTS projects (
     name TEXT PRIMARY KEY NOT NULL,
@@ -100,7 +112,7 @@ CREATE INDEX IF NOT EXISTS patches_by_task ON patches(task_id)
 _TASK_FIELDS = """
     id, project, base_sha, task, paths, acceptance, work_limit,
     status, revisions, priority, created, last_feedback, cancel_requested,
-    cancel_confirmed
+    cancel_confirmed, writer, require_arch, require_tags
 """
 
 
@@ -123,6 +135,72 @@ def _matches(pattern, value):
 def _validate_name(value, field):
     if not _matches(_NAME, value):
         raise ValueError(f"invalid {field}")
+
+
+def _validate_optional_name(value, field):
+    if value is None:
+        return None
+    _validate_name(value, field)
+    return value
+
+
+_ARCH_ALIASES = {
+    "amd64": "amd64",
+    "x86_64": "amd64",
+    "arm64": "arm64",
+    "aarch64": "arm64",
+}
+
+
+def _validate_arch(value, field="arch"):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be one of amd64, arm64")
+    normalized = _ARCH_ALIASES.get(value)
+    if normalized is None:
+        raise ValueError(f"{field} must be one of amd64, arm64")
+    return normalized
+
+
+def _validate_name_list(value, field):
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be a list")
+    seen = set()
+    clean = []
+    for item in value:
+        _validate_name(item, field)
+        if item not in seen:
+            seen.add(item)
+            clean.append(item)
+    return clean
+
+
+def _validate_roles(value):
+    if value is None:
+        return None
+    if not isinstance(value, list) or not value:
+        raise ValueError("roles must be a non-empty list")
+    seen = set()
+    clean = []
+    for role in value:
+        if not isinstance(role, str) or role not in _ROLES:
+            raise ValueError("role must be work or review")
+        if role not in seen:
+            seen.add(role)
+            clean.append(role)
+    return clean
+
+
+def _validate_health(health):
+    if not isinstance(health, dict) or not isinstance(health.get("ok"), bool):
+        raise ValueError("health must be an object with a boolean ok field")
+    try:
+        return json.dumps(health, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("health must be JSON-serializable") from exc
 
 
 def _validate_project_name(name):
@@ -174,7 +252,7 @@ def _validate_projects(projects):
     return validated
 
 
-def _parse_projects(raw):
+def _parse_dict(raw):
     if isinstance(raw, str):
         try:
             parsed = json.loads(raw)
@@ -182,6 +260,20 @@ def _parse_projects(raw):
             return None
         return parsed if isinstance(parsed, dict) else None
     return None
+
+
+def _parse_list(raw):
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, list) else None
+    return None
+
+
+def _parse_projects(raw):
+    return _parse_dict(raw)
 
 
 def _finite_number(value, field):
@@ -231,6 +323,7 @@ def _task_dict(row):
     task["priority"] = int.from_bytes(task["priority"][8:], "big", signed=True)
     task["cancel_requested"] = bool(task["cancel_requested"])
     task["cancel_confirmed"] = bool(task["cancel_confirmed"])
+    task["require_tags"] = _parse_list(task.get("require_tags"))
     task["attempts"] = []
     return task
 
@@ -299,26 +392,79 @@ def _benched(db, provider, now):
     ).fetchone() is not None
 
 
-def _touch_runner(db, runner, now, projects=_UNSET):
+def _touch_runner(db, runner, now, projects=_UNSET, arch=_UNSET, tags=_UNSET,
+                  opt_in_tags=_UNSET, providers=_UNSET, roles=_UNSET,
+                  health=_UNSET, health_ts=_UNSET):
     """Record that this runner was seen now (even when its lease came back empty)."""
-    if projects is _UNSET:
-        db.execute(
-            """
-            INSERT INTO runners (runner, last_seen) VALUES (?, ?)
-            ON CONFLICT(runner) DO UPDATE SET last_seen = excluded.last_seen
-            """,
-            (runner, now),
-        )
-    else:
-        encoded = None if projects is None else json.dumps(projects)
-        db.execute(
-            """
-            INSERT INTO runners (runner, last_seen, projects) VALUES (?, ?, ?)
-            ON CONFLICT(runner) DO UPDATE SET last_seen = excluded.last_seen,
-                                              projects = excluded.projects
-            """,
-            (runner, now, encoded),
-        )
+    columns = ["runner", "last_seen"]
+    values = [runner, now]
+    updates = ["last_seen = excluded.last_seen"]
+    for col, val, encode_json in (
+        ("projects", projects, True),
+        ("arch", arch, False),
+        ("tags", tags, True),
+        ("opt_in_tags", opt_in_tags, True),
+        ("providers", providers, True),
+        ("roles", roles, True),
+        ("health", health, False),
+        ("health_ts", health_ts, False),
+    ):
+        if val is not _UNSET:
+            columns.append(col)
+            if encode_json:
+                values.append(None if val is None else json.dumps(val))
+            else:
+                values.append(val)
+            updates.append(f"{col} = excluded.{col}")
+    col_sql = ", ".join(columns)
+    placeholders = ", ".join("?" for _ in columns)
+    update_sql = ", ".join(updates)
+    db.execute(
+        f"INSERT INTO runners ({col_sql}) VALUES ({placeholders}) "
+        f"ON CONFLICT(runner) DO UPDATE SET {update_sql}",
+        values,
+    )
+
+
+def _load_runner_meta(db, runner):
+    row = db.execute(
+        "SELECT arch, tags, opt_in_tags, roles, health, health_ts FROM runners WHERE runner = ?",
+        (runner,),
+    ).fetchone()
+    if row is None:
+        return None, None, None, None, None, None
+    return (
+        row["arch"],
+        _parse_list(row["tags"]),
+        _parse_list(row["opt_in_tags"]),
+        _parse_list(row["roles"]),
+        _parse_dict(row["health"]),
+        row["health_ts"],
+    )
+
+
+def _runner_health_ok(health, health_ts, now):
+    if health_ts is None:
+        return True
+    return (
+        isinstance(health, dict)
+        and health.get("ok") is True
+        and (now - health_ts) <= _ONLINE_WINDOW
+    )
+
+
+def _task_matches_runner(task_require_arch, task_require_tags,
+                         effective_arch, effective_tags, effective_opt_in_tags):
+    if task_require_arch is not None and effective_arch != task_require_arch:
+        return False
+    task_tags = set(task_require_tags or ())
+    if task_require_tags:
+        if not (task_tags <= set(effective_tags or ())):
+            return False
+    if effective_opt_in_tags:
+        if not (set(effective_opt_in_tags) <= task_tags):
+            return False
+    return True
 
 
 def _is_known_project(db, project):
@@ -334,12 +480,14 @@ def _is_known_project(db, project):
 class QueueStore:
     """Store queue state in a SQLite database shared by runner processes."""
 
-    def __init__(self, path, clock=time.time, self_review=(), require_known_project=False):
+    def __init__(self, path, clock=time.time, self_review=(), require_known_project=False,
+                 runner_policy=None):
         # Resolve symlinks before interpreting a following ".." component.
         self._path = os.path.realpath(path)
         self._clock = clock
         self._self_review = frozenset(self_review)
         self._require_known_project = bool(require_known_project)
+        self._runner_policy = self._validate_runner_policy(runner_policy)
         for name in self._self_review:
             _validate_name(name, "self_review provider")
         with closing(self._connect()) as db:
@@ -369,9 +517,64 @@ class QueueStore:
                     db.execute(
                         "ALTER TABLE tasks ADD COLUMN cancel_confirmed INTEGER NOT NULL DEFAULT 0"
                     )
+                for col, col_type in (
+                    ("writer", "TEXT"),
+                    ("require_arch", "TEXT"),
+                    ("require_tags", "TEXT"),
+                ):
+                    if col not in task_columns:
+                        db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_type}")
                 runner_columns = {row[1] for row in db.execute("PRAGMA table_info(runners)")}
-                if "projects" not in runner_columns:
-                    db.execute("ALTER TABLE runners ADD COLUMN projects TEXT")
+                for col, col_type in (
+                    ("projects", "TEXT"),
+                    ("arch", "TEXT"),
+                    ("tags", "TEXT"),
+                    ("opt_in_tags", "TEXT"),
+                    ("providers", "TEXT"),
+                    ("roles", "TEXT"),
+                    ("health", "TEXT"),
+                    ("health_ts", "REAL"),
+                ):
+                    if col not in runner_columns:
+                        db.execute(f"ALTER TABLE runners ADD COLUMN {col} {col_type}")
+
+    @staticmethod
+    def _validate_runner_policy(policy):
+        if policy is None:
+            return {}
+        if not isinstance(policy, dict):
+            raise ValueError("runner_policy must be an object")
+        clean = {}
+        for runner_name, entry in policy.items():
+            _validate_name(runner_name, "runner_policy runner")
+            if not isinstance(entry, dict):
+                raise ValueError("runner_policy entry must be an object")
+            unknown = set(entry) - {"opt_in_tags", "roles"}
+            if unknown:
+                raise ValueError("unknown keys in runner_policy")
+            item = {}
+            if "opt_in_tags" in entry and entry["opt_in_tags"] is not None:
+                item["opt_in_tags"] = _validate_name_list(entry["opt_in_tags"], "opt_in_tags")
+            if "roles" in entry and entry["roles"] is not None:
+                item["roles"] = _validate_roles(entry["roles"])
+            clean[runner_name] = item
+        return clean
+
+    def _apply_runner_policy(self, runner, effective_opt_in_tags, effective_roles):
+        policy = self._runner_policy.get(runner)
+        if not policy:
+            return effective_opt_in_tags, effective_roles
+        if policy.get("opt_in_tags"):
+            merged = list(effective_opt_in_tags or ())
+            for tag in policy["opt_in_tags"]:
+                if tag not in merged:
+                    merged.append(tag)
+            effective_opt_in_tags = merged
+        if policy.get("roles"):
+            base_roles = effective_roles if effective_roles is not None else list(_ROLES)
+            allowed = set(policy["roles"])
+            effective_roles = [r for r in base_roles if r in allowed]
+        return effective_opt_in_tags, effective_roles
 
     def _connect(self):
         db = sqlite3.connect(self._path, timeout=_TIMEOUT, isolation_level=None)
@@ -392,7 +595,8 @@ class QueueStore:
             yield db
 
     def submit(self, project, base_sha, task, paths="", acceptance="", work_limit=1800,
-               task_id=None, priority=0, require_known_project=None):
+               task_id=None, priority=0, require_known_project=None,
+               writer=None, require_arch=None, require_tags=None):
         if not _matches(_PROJECT, project) or project in (".", ".."):
             raise ValueError("invalid project")
         if not _matches(_SHA, base_sha):
@@ -407,6 +611,10 @@ class QueueStore:
         if task_id is not None:
             _validate_name(task_id, "task_id")
         priority = _encode_priority(priority)
+        writer = _validate_optional_name(writer, "writer")
+        require_arch = _validate_arch(require_arch, "require_arch")
+        require_tags = _validate_name_list(require_tags, "require_tags")
+        encoded_tags = None if require_tags is None else json.dumps(require_tags)
         enforce_known = (self._require_known_project if require_known_project is None
                          else bool(require_known_project))
 
@@ -427,11 +635,13 @@ class QueueStore:
             db.execute(
                 """
                 INSERT INTO tasks (id, project, base_sha, task, paths, acceptance,
-                                   work_limit, priority, created)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   work_limit, priority, created,
+                                   writer, require_arch, require_tags)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (task_id, project, base_sha, task, paths, acceptance,
-                 work_limit, priority, self._clock()),
+                 work_limit, priority, self._clock(),
+                 writer, require_arch, encoded_tags),
             )
         return task_id
 
@@ -466,7 +676,33 @@ class QueueStore:
         with self._transaction(write=False) as db:
             return _is_known_project(db, project)
 
-    def _validate_lease_args(self, runner, providers, lease_seconds, projects=None):
+    def report_health(self, runner, health, arch=_UNSET, tags=_UNSET,
+                      opt_in_tags=_UNSET, providers=_UNSET, roles=_UNSET):
+        _validate_name(runner, "runner")
+        encoded_health = _validate_health(health)
+        if arch is not _UNSET:
+            arch = _validate_arch(arch, "arch")
+        if tags is not _UNSET:
+            tags = _validate_name_list(tags, "tags")
+        if opt_in_tags is not _UNSET:
+            opt_in_tags = _validate_name_list(opt_in_tags, "opt_in_tags")
+        if providers is not _UNSET:
+            providers = _validate_name_list(providers, "providers")
+        if roles is not _UNSET:
+            roles = _validate_roles(roles)
+
+        with self._transaction() as db:
+            now = self._clock()
+            _touch_runner(
+                db, runner, now,
+                arch=arch, tags=tags, opt_in_tags=opt_in_tags,
+                providers=providers, roles=roles,
+                health=encoded_health, health_ts=now,
+            )
+
+    def _validate_lease_args(self, runner, providers, lease_seconds, projects=None,
+                             arch=_UNSET, tags=_UNSET, opt_in_tags=_UNSET,
+                             roles=_UNSET, health=_UNSET):
         _validate_name(runner, "runner")
         if not isinstance(providers, list) or not providers:
             raise ValueError("providers must be a non-empty list")
@@ -475,31 +711,64 @@ class QueueStore:
             _validate_name(provider, "provider")
         lease_seconds = _finite_number(lease_seconds, "lease_seconds")
         projects = _validate_projects(projects)
-        return providers, lease_seconds, projects
+        if arch is not _UNSET:
+            arch = _validate_arch(arch, "arch")
+        if tags is not _UNSET:
+            tags = _validate_name_list(tags, "tags")
+        if opt_in_tags is not _UNSET:
+            opt_in_tags = _validate_name_list(opt_in_tags, "opt_in_tags")
+        if roles is not _UNSET:
+            roles = _validate_roles(roles)
+        if health is not _UNSET:
+            health = _validate_health(health)
+        return providers, lease_seconds, projects, arch, tags, opt_in_tags, roles, health
 
-    def lease_work(self, runner, providers, lease_seconds=120, projects=None):
-        providers, lease_seconds, projects = self._validate_lease_args(
-            runner, providers, lease_seconds, projects
+    def lease_work(self, runner, providers, lease_seconds=120, projects=None,
+                   arch=_UNSET, tags=_UNSET, opt_in_tags=_UNSET,
+                   roles=_UNSET, health=_UNSET):
+        (providers, lease_seconds, projects, arch, tags,
+         opt_in_tags, roles, health) = self._validate_lease_args(
+            runner, providers, lease_seconds, projects,
+            arch=arch, tags=tags, opt_in_tags=opt_in_tags,
+            roles=roles, health=health,
         )
 
         self.expire_leases()
         with self._transaction() as db:
             now = self._clock()
-            _touch_runner(db, runner, now, projects)
+            _touch_runner(
+                db, runner, now, projects=projects,
+                arch=arch, tags=tags, opt_in_tags=opt_in_tags,
+                providers=list(providers), roles=roles,
+                health=health, health_ts=(now if health is not _UNSET else _UNSET),
+            )
             if db.execute("SELECT 1 FROM paused_runners WHERE runner = ?", (runner,)).fetchone():
                 return None
+            (effective_arch, effective_tags, effective_opt_in_tags,
+             effective_roles, effective_health, effective_health_ts) = _load_runner_meta(db, runner)
+            effective_opt_in_tags, effective_roles = self._apply_runner_policy(
+                runner, effective_opt_in_tags, effective_roles
+            )
+            if not _runner_health_ok(effective_health, effective_health_ts, now):
+                return None
+            if effective_roles is None:
+                effective_roles = ["work", "review"]
+            if "work" not in effective_roles:
+                return None
             allowed = (None if projects is None
-                       else {name for name, roles in projects.items() if "work" in roles})
+                       else {name for name, proj_roles in projects.items() if "work" in proj_roles})
             if allowed is not None and not allowed:
                 return None
-            provider = next((name for name in providers if not _benched(db, name, now)), None)
-            if provider is None:
+            available = [name for name in providers if not _benched(db, name, now)]
+            if not available:
                 return None
             task = None
+            provider = None
             with closing(db.execute(
                 """
                 SELECT id AS task_id, project, base_sha, task, paths, acceptance,
-                       work_limit, revisions, last_feedback
+                       work_limit, revisions, last_feedback,
+                       writer, require_arch, require_tags
                 FROM tasks AS t
                 WHERE status = 'queued' AND cancel_requested = 0
                   AND NOT EXISTS (
@@ -511,9 +780,21 @@ class QueueStore:
                 (runner,),
             )) as cur:
                 for row in cur:
-                    if allowed is None or row["project"] in allowed:
-                        task = row
-                        break
+                    if allowed is not None and row["project"] not in allowed:
+                        continue
+                    if not _task_matches_runner(
+                        row["require_arch"], _parse_list(row["require_tags"]),
+                        effective_arch, effective_tags, effective_opt_in_tags,
+                    ):
+                        continue
+                    if row["writer"] is not None:
+                        if row["writer"] not in available:
+                            continue
+                        provider = row["writer"]
+                    else:
+                        provider = available[0]
+                    task = row
+                    break
             if task is None:
                 return None
             lease_expires = _finite_number(now + lease_seconds, "lease expiry")
@@ -531,31 +812,66 @@ class QueueStore:
                 if inserted.rowcount:
                     break
             db.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task["task_id"],))
-            return dict(task, attempt_id=attempt_id, kind="worker", provider=provider,
-                        lease_expires=lease_expires)
+            return {
+                "attempt_id": attempt_id,
+                "task_id": task["task_id"],
+                "kind": "worker",
+                "provider": provider,
+                "project": task["project"],
+                "base_sha": task["base_sha"],
+                "task": task["task"],
+                "paths": task["paths"],
+                "acceptance": task["acceptance"],
+                "work_limit": task["work_limit"],
+                "revisions": task["revisions"],
+                "last_feedback": task["last_feedback"],
+                "lease_expires": lease_expires,
+            }
 
-    def lease_review(self, runner, providers, lease_seconds=120, projects=None):
+    def lease_review(self, runner, providers, lease_seconds=120, projects=None,
+                     arch=_UNSET, tags=_UNSET, opt_in_tags=_UNSET,
+                     roles=_UNSET, health=_UNSET):
         """Lease the next reviewable candidate: a task in review_pending whose
         latest stored patch was produced by a worker attempt of a provider
         other than the reviewer (unless the provider is in self_review)."""
-        providers, lease_seconds, projects = self._validate_lease_args(
-            runner, providers, lease_seconds, projects
+        (providers, lease_seconds, projects, arch, tags,
+         opt_in_tags, roles, health) = self._validate_lease_args(
+            runner, providers, lease_seconds, projects,
+            arch=arch, tags=tags, opt_in_tags=opt_in_tags,
+            roles=roles, health=health,
         )
 
         self.expire_leases()
         with self._transaction() as db:
             now = self._clock()
-            _touch_runner(db, runner, now, projects)
+            _touch_runner(
+                db, runner, now, projects=projects,
+                arch=arch, tags=tags, opt_in_tags=opt_in_tags,
+                providers=list(providers), roles=roles,
+                health=health, health_ts=(now if health is not _UNSET else _UNSET),
+            )
             if db.execute("SELECT 1 FROM paused_runners WHERE runner = ?", (runner,)).fetchone():
                 return None
+            (effective_arch, effective_tags, effective_opt_in_tags,
+             effective_roles, effective_health, effective_health_ts) = _load_runner_meta(db, runner)
+            effective_opt_in_tags, effective_roles = self._apply_runner_policy(
+                runner, effective_opt_in_tags, effective_roles
+            )
+            if not _runner_health_ok(effective_health, effective_health_ts, now):
+                return None
+            if effective_roles is None:
+                effective_roles = ["work", "review"]
+            if "review" not in effective_roles:
+                return None
             allowed = (None if projects is None
-                       else {name for name, roles in projects.items() if "review" in roles})
+                       else {name for name, proj_roles in projects.items() if "review" in proj_roles})
             if allowed is not None and not allowed:
                 return None
             candidates = db.execute(
                 """
                 SELECT t.id AS task_id, t.project, t.base_sha, t.task, t.paths,
                        t.acceptance, t.work_limit, t.revisions, t.last_feedback,
+                       t.require_arch, t.require_tags,
                        p.tree_id, p.digest, p.patch, a.provider AS worker_provider
                 FROM tasks AS t
                 JOIN patches AS p ON p.task_id = t.id
@@ -572,6 +888,11 @@ class QueueStore:
             ).fetchall()
             for candidate in candidates:
                 if allowed is not None and candidate["project"] not in allowed:
+                    continue
+                if not _task_matches_runner(
+                    candidate["require_arch"], _parse_list(candidate["require_tags"]),
+                    effective_arch, effective_tags, effective_opt_in_tags,
+                ):
                     continue
                 worker_provider = candidate["worker_provider"]
                 reviewer = next(
@@ -820,10 +1141,16 @@ class QueueStore:
             if not isinstance(reason, str):
                 raise ValueError("reason must be a string")
             db.execute(
-                "INSERT INTO placement_failures (task_id, runner, reason) VALUES (?, ?, ?)",
+                "INSERT OR REPLACE INTO placement_failures (task_id, runner, reason) VALUES (?, ?, ?)",
                 (attempt["task_id"], runner, reason),
             )
             _release_attempt(db, attempt, attempt_id, now, "placement_failed")
+
+    def release_attempt(self, attempt_id, runner):
+        with self._transaction() as db:
+            now = self._clock()
+            attempt = _current_attempt(db, attempt_id, runner, now)
+            _release_attempt(db, attempt, attempt_id, now, "released")
 
     def expire_leases(self):
         with self._transaction() as db:
@@ -984,14 +1311,21 @@ class QueueStore:
         ordered by name, with its last heartbeat/lease time and the attempt
         it is currently launching (if any)."""
         with self._transaction(write=False) as db:
-            seen = {}
-            runner_projects = {}
-            for row in db.execute("SELECT runner, last_seen, projects FROM runners"):
-                seen[row["runner"]] = row["last_seen"]
-                runner_projects[row["runner"]] = _parse_projects(row["projects"])
+            now = self._clock()
+            meta = {}
+            for row in db.execute(
+                """
+                SELECT runner, last_seen, projects, arch, tags, opt_in_tags,
+                       providers, roles, health, health_ts
+                FROM runners
+                """
+            ):
+                meta[row["runner"]] = row
             paused = {row["runner"] for row in db.execute("SELECT runner FROM paused_runners")}
             runners = []
-            for name in sorted(set(seen) | paused):
+            for name in sorted(set(meta) | paused):
+                row = meta.get(name)
+                last_seen = row["last_seen"] if row is not None else None
                 attempt = db.execute(
                     """
                     SELECT id, task_id FROM attempts
@@ -1002,11 +1336,19 @@ class QueueStore:
                 ).fetchone()
                 runners.append({
                     "runner": name,
-                    "last_seen": seen.get(name),
+                    "last_seen": last_seen,
+                    "online": bool(last_seen is not None and (now - last_seen) <= _ONLINE_WINDOW),
                     "paused": name in paused,
                     "attempt_id": attempt["id"] if attempt is not None else None,
                     "task_id": attempt["task_id"] if attempt is not None else None,
-                    "projects": runner_projects.get(name),
+                    "projects": _parse_projects(row["projects"]) if row is not None else None,
+                    "arch": row["arch"] if row is not None else None,
+                    "tags": _parse_list(row["tags"]) if row is not None else None,
+                    "opt_in_tags": _parse_list(row["opt_in_tags"]) if row is not None else None,
+                    "providers": _parse_list(row["providers"]) if row is not None else None,
+                    "roles": _parse_list(row["roles"]) if row is not None else None,
+                    "health": _parse_dict(row["health"]) if row is not None else None,
+                    "health_ts": row["health_ts"] if row is not None else None,
                 })
             return runners
 

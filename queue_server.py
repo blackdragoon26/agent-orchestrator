@@ -72,7 +72,7 @@ def load_tokens(path):
         doc = json.loads(text)
     except ValueError as error:
         fail("tokens file is not valid JSON: %s" % error)
-    if not isinstance(doc, dict) or set(doc) != {"submit", "actions", "runners"}:
+    if not isinstance(doc, dict) or not ({"submit", "actions", "runners"} <= set(doc) <= {"submit", "actions", "runners", "runner_policy"}):
         fail('tokens file must be {"submit": [...], "actions": [...], "runners": {...}}')
     for key in ("submit", "actions"):
         if not isinstance(doc[key], list):
@@ -112,6 +112,18 @@ def load_tokens(path):
         if len(names) > 1:
             fail("a token digest is used for more than one runner")
     return entries
+
+
+def load_runner_policy(path):
+    """Read optional runner_policy floor from a validated tokens file."""
+    with open(path, "r", encoding="utf-8") as handle:
+        doc = json.load(handle)
+    policy = doc.get("runner_policy")
+    if policy is None:
+        return {}
+    if not isinstance(policy, dict):
+        fail('"runner_policy" must be an object')
+    return policy
 
 
 def lookup_token(entries, digest):
@@ -487,7 +499,8 @@ def require_keys(body, allowed, required=()):
 @route("POST", "/v1/tasks", r"/v1/tasks", {"submit"})
 def create_task(handler, body, runner, groups):
     error = require_keys(body, {"project", "base_sha", "task", "paths", "acceptance",
-                                "work_limit", "id", "priority"},
+                                "work_limit", "id", "priority",
+                                "writer", "require_arch", "require_tags"},
                          {"project", "base_sha", "task"})
     if error:
         handler._reply(400, {"error": error})
@@ -511,6 +524,9 @@ def create_task(handler, body, runner, groups):
         work_limit=body.get("work_limit", 1800),
         task_id=task_id, priority=body.get("priority", 0),
         require_known_project=handler.server.require_known_project,
+        writer=body.get("writer"),
+        require_arch=body.get("require_arch"),
+        require_tags=body.get("require_tags"),
     )
     handler._reply(200 if existed else 201, {"id": new_id})
 
@@ -540,6 +556,25 @@ def list_runners(handler, body, runner, groups):
     handler._reply(200, handler.server.store.list_runners())
 
 
+@route("POST", "/v1/runners/health", r"/v1/runners/health", {"runner"})
+def runner_health(handler, body, runner, groups):
+    error = require_keys(
+        body,
+        {"health", "arch", "tags", "opt_in_tags", "providers", "roles"},
+        {"health"},
+    )
+    if error:
+        handler._reply(400, {"error": error})
+        return
+    meta = {
+        k: body[k]
+        for k in ("arch", "tags", "opt_in_tags", "providers", "roles")
+        if k in body
+    }
+    handler.server.store.report_health(runner, body["health"], **meta)
+    handler._reply(200, {"ok": True})
+
+
 @route("GET", "/v1/tasks/{id}", r"/v1/tasks/([^/]+)", {"submit", "actions"})
 def get_task(handler, body, runner, groups):
     handler._reply(200, handler.server.store.get_task(groups[0]))
@@ -547,7 +582,11 @@ def get_task(handler, body, runner, groups):
 
 @route("POST", "/v1/lease", r"/v1/lease", {"runner"})
 def lease(handler, body, runner, groups):
-    error = require_keys(body, {"providers", "projects"}, {"providers"})
+    error = require_keys(
+        body,
+        {"providers", "projects", "arch", "tags", "opt_in_tags", "roles", "health"},
+        {"providers"},
+    )
     if error:
         handler._reply(400, {"error": error})
         return
@@ -558,13 +597,20 @@ def lease(handler, body, runner, groups):
             return
     else:
         projects = None
+    meta = {
+        k: body[k]
+        for k in ("arch", "tags", "opt_in_tags", "roles", "health")
+        if k in body
+    }
     store = handler.server.store
     lease_seconds = handler.server.lease_seconds
     lease_dict = store.lease_review(runner, body["providers"],
-                                    lease_seconds=lease_seconds, projects=projects)
+                                    lease_seconds=lease_seconds, projects=projects,
+                                    **meta)
     if lease_dict is None:
         lease_dict = store.lease_work(runner, body["providers"],
-                                      lease_seconds=lease_seconds, projects=projects)
+                                      lease_seconds=lease_seconds, projects=projects,
+                                      **meta)
     if lease_dict is None:
         handler._reply(204)
     else:
@@ -583,6 +629,15 @@ def heartbeat(handler, body, runner, groups):
     result = store.heartbeat(groups[0], runner,
                              lease_seconds=handler.server.lease_seconds)
     handler._reply(200, result)
+
+
+@route("POST", "/v1/attempts/{id}/release", r"/v1/attempts/([^/]+)/release", {"runner"})
+def release(handler, body, runner, groups):
+    if body:
+        handler._reply(400, {"error": "unknown keys"})
+        return
+    handler.server.store.release_attempt(groups[0], runner)
+    handler._reply(200, {"ok": True})
 
 
 @route("POST", "/v1/attempts/{id}/result", r"/v1/attempts/([^/]+)/result", {"runner"})
@@ -783,6 +838,7 @@ def main(argv=None):
     check_bind_host(args.host)
 
     token_entries = load_tokens(args.tokens)
+    runner_policy = load_runner_policy(args.tokens)
 
     os.makedirs(args.home, exist_ok=True)
     try:
@@ -790,6 +846,7 @@ def main(argv=None):
             os.path.join(args.home, "queue.db"),
             self_review=self_review,
             require_known_project=args.require_known_project,
+            runner_policy=runner_policy,
         )
     except Exception as error:
         fail("cannot open queue store in %s: %s" % (args.home, error))
