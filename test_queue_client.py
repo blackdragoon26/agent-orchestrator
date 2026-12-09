@@ -126,8 +126,8 @@ class QueueClientTest(unittest.TestCase):
         task = task_from_fleet(json.dumps(line), str(self.repo), str(self.projects))
         self.assertEqual(task, {"project": "sandbox", "base_sha": self.head, "task": "do it",
                                 "id": "t1", "paths": "docs,README.md",
-                                "acceptance": "test -f docs", "priority": 5})
-        self.assertNotIn("work_limit", task)
+                                "acceptance": "test -f docs", "priority": 5,
+                                "work_limit": 600})
         # a parsed object works too, and absent fields are simply not copied
         task2 = task_from_fleet({"task": "only task"}, str(self.repo), str(self.projects))
         self.assertEqual(task2, {"project": "sandbox", "base_sha": self.head,

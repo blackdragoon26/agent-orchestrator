@@ -233,11 +233,13 @@ def task_from_fleet(line, repo, projects_file):
 
     `line` is a raw jsonl line (or an already-parsed object) with the fields
     cmd_submit_batch in fleet.py accepts — required `task`, optional `id`,
-    `paths`, `acceptance`, `work_limit` — plus `priority`. `repo` is the task's
-    repository: project is the name whose path in projects_file equals the
-    repo's real path (never guessed; an unknown repo raises ValueError) and
-    base_sha is git rev-parse HEAD of the repo. id, task, acceptance, paths and
-    priority are copied when present.
+    `paths`, `acceptance`, `work_limit` — plus `priority`, `writer`,
+    `require_arch`, and `require_tags`. `repo` is the task's repository:
+    project is the name whose path in projects_file equals the repo's real path
+    (never guessed; an unknown repo raises ValueError) and base_sha is
+    git rev-parse HEAD of the repo. id, task, acceptance, paths, priority,
+    work_limit, writer, require_arch, and require_tags are copied when present
+    and not None.
     """
     if isinstance(line, (str, bytes)):
         try:
@@ -261,7 +263,8 @@ def task_from_fleet(line, repo, projects_file):
         raise ValueError("unknown repo %s: no project in %s has that path"
                          % (repo, projects_file))
     queue_task = {"project": project, "base_sha": _git_head(repo_real), "task": task_text}
-    for key in ("id", "acceptance", "paths", "priority"):
-        if key in obj:
+    for key in ("id", "acceptance", "paths", "priority",
+                "work_limit", "writer", "require_arch", "require_tags"):
+        if key in obj and obj[key] is not None:
             queue_task[key] = obj[key]
     return queue_task
