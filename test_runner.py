@@ -222,7 +222,17 @@ class PlacementTest(WithQueue):
 
     def test_unknown_project(self):
         self.submit(project="ghost")
-        self.check_placement("x")
+        r = self.run_once(self.url)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        t = self.store().get_task("x")
+        self.assertEqual(t["status"], "queued")
+        self.assertEqual(t["attempts"], [])
+        self.assertEqual(self.adapter_runs(), [])
+        runners = {entry["runner"]: entry for entry in self.store().list_runners()}
+        self.assertEqual(runners["vm"]["projects"], {
+            "sandbox": ["work", "review"],
+            "secret": ["work", "review"],
+        })
 
     def test_excluded_project(self):
         self.submit(project="secret", base=self.secret_base)

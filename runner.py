@@ -17,13 +17,16 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -55,6 +58,172 @@ HTTP_TIMEOUT = 30
 # heartbeat), wait at most this many seconds for its output pipes to reach
 # EOF before closing them.
 PIPE_GRACE = 10.0
+
+_PROJECT_ROLES = ("work", "review")
+SYNC_INTERVAL = 60.0
+CLONE_TIMEOUT = 600
+CLONE_RETRY_INTERVAL = 600.0
+FETCH_TIMEOUT = 300
+LEGACY_LEASE_DURATION = 600.0
+
+
+def clean_git_env(environ=None):
+    """Copy environ with every GIT_* variable removed and GIT_TERMINAL_PROMPT=0."""
+    src = os.environ if environ is None else environ
+    env = {k: v for k, v in src.items() if not k.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def is_valid_remote_url(url):
+    """True when url is a valid https remote URL: starts with 'https://',
+    not starting with '-', no userinfo, no '..', no query/fragment, no
+    whitespace or control chars, non-empty host and path."""
+    if not isinstance(url, str) or not url or url.startswith("-"):
+        return False
+    if not url.startswith("https://"):
+        return False
+    if "?" in url or "#" in url or "\\" in url:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in url):
+        return False
+    if ".." in url or ".." in urllib.parse.unquote(url):
+        return False
+    rest = url[len("https://"):]
+    slash = rest.find("/")
+    if slash <= 0:
+        return False
+    authority = rest[:slash]
+    path = rest[slash + 1:]
+    if not authority or "@" in authority or authority.endswith(":") or not path or "//" in rest:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if (parsed.scheme != "https" or parsed.username is not None
+            or parsed.password is not None):
+        return False
+    if not parsed.hostname or parsed.query or parsed.fragment:
+        return False
+    return True
+
+
+def is_valid_remote_prefix(prefix):
+    """True when prefix starts with 'https://' and ends with '/', with a
+    valid host and no userinfo, '..', query, fragment, or whitespace."""
+    if (not isinstance(prefix, str) or not prefix.startswith("https://")
+            or not prefix.endswith("/")):
+        return False
+    if "?" in prefix or "#" in prefix or "\\" in prefix:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in prefix):
+        return False
+    if ".." in prefix or ".." in urllib.parse.unquote(prefix):
+        return False
+    rest = prefix[len("https://"):]
+    slash = rest.find("/")
+    if slash <= 0:
+        return False
+    authority = rest[:slash]
+    if not authority or "@" in authority or authority.endswith(":") or "//" in rest:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(prefix)
+        _ = parsed.port
+    except ValueError:
+        return False
+    return (parsed.scheme == "https" and bool(parsed.hostname)
+            and parsed.username is None and parsed.password is None
+            and not parsed.query and not parsed.fragment)
+
+
+def is_allowed_remote_url(url, prefixes):
+    """True when url passes validation and starts with an allowed prefix."""
+    if not prefixes or not is_valid_remote_url(url):
+        return False
+    for prefix in prefixes:
+        if (is_valid_remote_prefix(prefix) and url.startswith(prefix)
+                and len(url) > len(prefix)):
+            return True
+    return False
+
+
+def build_clone_argv(url, dest):
+    """Build the exact git clone argv for auto-cloning a remote URL into dest."""
+    return [
+        "git",
+        "-c", "protocol.file.allow=never",
+        "-c", "core.hooksPath=/dev/null",
+        "clone",
+        "--quiet",
+        "--no-recurse-submodules",
+        "--",
+        url,
+        str(dest),
+    ]
+
+
+def build_fetch_argv(repo):
+    """Build the git fetch argv for fetching origin in repo."""
+    return [
+        "git", "-C", str(repo),
+        "-c", "protocol.file.allow=never",
+        "-c", "core.hooksPath=/dev/null",
+        "fetch", "--quiet", "origin",
+    ]
+
+
+def _default_clone(url, tmpdir):
+    proc = subprocess.run(
+        build_clone_argv(url, tmpdir),
+        capture_output=True, text=True,
+        env=clean_git_env(), timeout=CLONE_TIMEOUT,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("git clone exited %d" % proc.returncode)
+
+
+def _default_fetch(repo):
+    proc = subprocess.run(
+        build_fetch_argv(repo),
+        capture_output=True, text=True,
+        env=clean_git_env(), timeout=FETCH_TIMEOUT,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("git fetch exited %d" % proc.returncode)
+
+
+def _is_unknown_keys_error(body):
+    return (isinstance(body, dict) and len(body) == 1
+            and "error" in body and type(body["error"]) is str
+            and body["error"] == "unknown keys")
+
+
+def _normalize_projects(projects):
+    """Normalize a projects mapping into {name: {path, roles, acceptance_prefix}}."""
+    normalized = {}
+    if not isinstance(projects, dict):
+        return normalized
+    for name, value in projects.items():
+        if isinstance(value, str):
+            normalized[name] = {
+                "path": value,
+                "roles": list(_PROJECT_ROLES),
+                "acceptance_prefix": None,
+            }
+        elif isinstance(value, dict) and isinstance(value.get("path"), str):
+            roles = value.get("roles")
+            entry = {
+                "path": value["path"],
+                "roles": list(_PROJECT_ROLES) if roles is None else list(roles),
+                "acceptance_prefix": value.get("acceptance_prefix") or None,
+            }
+            if isinstance(value.get("url"), str):
+                entry["url"] = value["url"]
+            normalized[name] = entry
+    return normalized
 
 
 def _env_int(name, default):
@@ -204,22 +373,75 @@ class _LeaseState:
 
 
 class Runner:
-    def __init__(self, args):
+    def __init__(self, args, *, clock=None, sleep=None, clone_fn=None, fetch_fn=None):
         self.queue = args.queue.rstrip("/")
         self.token = args.token
         self.providers = args.providers
         self.adapters = args.adapters
         self.reviews = args.reviews
-        self.projects = args.projects
         self.home = args.home
         self.heartbeat = args.heartbeat
         self.idle = args.idle
+        self.projects_path = getattr(args, "projects_path", None)
+        self.allowed_remotes = getattr(args, "allowed_remotes", None)
+        clone_dir = getattr(args, "clone_dir", None) or "~/fleet-projects"
+        self.clone_dir = os.path.abspath(os.path.expanduser(str(clone_dir)))
+        self.clock = clock or time.monotonic
+        self.sleep = sleep or time.sleep
+        self.clone_fn = clone_fn or _default_clone
+        self.fetch_fn = fetch_fn or _default_fetch
+        self._manual_projects = _normalize_projects(args.projects)
+        self._auto_projects = {}
+        if not getattr(args, "_defer_auto_load", False):
+            auto_loaded = _load_projects(self._auto_projects_path(), missing_ok=True)
+            if auto_loaded is not None:
+                self._auto_projects = auto_loaded
+        self.projects = {**self._auto_projects, **self._manual_projects}
+        self._last_sync = None
+        self._disallowed_logged = set()
+        self._clone_failed_at = {}
+        self._legacy_lease_until = None
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirect())
         # attempt_id -> (repo, worktree) for worktrees this runner created.
         self._created = {}
 
     # -- HTTP -------------------------------------------------------------
+
+    @staticmethod
+    def _parse_json_body(raw):
+        if not raw:
+            return None
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+
+    def get(self, path):
+        """GET JSON from the queue. Returns (status, parsed body or None).
+        status is None when the queue could not be reached at all."""
+        req = urllib.request.Request(
+            self.queue + path, method="GET",
+            headers={"Authorization": "Bearer " + self.token})
+        try:
+            with self.opener.open(req, timeout=HTTP_TIMEOUT) as resp:
+                status = resp.status
+                raw = resp.read()
+        except urllib.error.HTTPError as error:
+            raw = b""
+            try:
+                raw = error.read()
+            except Exception:
+                pass
+            finally:
+                try:
+                    error.close()
+                except Exception:
+                    pass
+            return error.code, self._parse_json_body(raw)
+        except Exception:
+            return None, None
+        return status, self._parse_json_body(raw)
 
     def post(self, path, payload):
         """POST JSON to the queue. Returns (status, parsed body or None).
@@ -235,29 +457,252 @@ class Runner:
                 status = resp.status
                 raw = resp.read()
         except urllib.error.HTTPError as error:
+            raw = b""
             try:
-                error.read()
+                raw = error.read()
             except Exception:
                 pass
-            return error.code, None
+            finally:
+                try:
+                    error.close()
+                except Exception:
+                    pass
+            return error.code, self._parse_json_body(raw)
         except Exception:
             return None, None
-        body = None
-        if raw:
+        return status, self._parse_json_body(raw)
+
+    # -- projects & auto-clone -------------------------------------------
+
+    def _auto_projects_path(self):
+        return os.path.join(self.home, "projects.auto.json")
+
+    def reload_projects(self):
+        """Reload --projects (when configured) and HOME/projects.auto.json.
+        The --projects file wins on a name clash. If a file becomes unreadable
+        or invalid, keep the last good set and log one stderr line."""
+        if self.projects_path is not None:
+            loaded = _load_projects(self.projects_path)
+            if loaded is not None:
+                self._manual_projects = loaded
+        auto_loaded = _load_projects(self._auto_projects_path(), missing_ok=True)
+        if auto_loaded is not None:
+            self._auto_projects = auto_loaded
+        self.projects = {**self._auto_projects, **self._manual_projects}
+
+    def _is_git_work_tree(self, path):
+        if not os.path.isdir(path):
+            return False
+        try:
+            proc = self._git(path, "rev-parse", "--is-inside-work-tree", "--show-toplevel")
+        except OSError:
+            return False
+        if proc.returncode != 0:
+            return False
+        lines = proc.stdout.splitlines()
+        if len(lines) < 2 or lines[0].strip() != "true":
+            return False
+        return os.path.realpath(lines[1].strip()) == os.path.realpath(path)
+
+    def _lease_projects(self):
+        served = {}
+        for name, info in self.projects.items():
+            if self._is_git_work_tree(info["path"]):
+                served[name] = list(info["roles"])
+        return served
+
+    def _record_auto_project(self, name, path, url):
+        auto_path = self._auto_projects_path()
+        entries = None
+        if os.path.exists(auto_path):
             try:
-                body = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                body = None
-        return status, body
+                doc = json.loads(Path(auto_path).read_text(encoding="utf-8"))
+                if isinstance(doc, dict) and isinstance(doc.get("projects"), list):
+                    entries = [e for e in doc["projects"]
+                               if isinstance(e, dict) and e.get("name") != name]
+            except (OSError, UnicodeDecodeError, ValueError):
+                entries = None
+        if entries is None:
+            entries = []
+            for existing_name, existing_info in self._auto_projects.items():
+                if existing_name == name:
+                    continue
+                item = {"name": existing_name, "path": existing_info["path"]}
+                if "url" in existing_info:
+                    item["url"] = existing_info["url"]
+                entries.append(item)
+        abs_path = os.path.abspath(path)
+        entries.append({"name": name, "path": abs_path, "url": url})
+        os.makedirs(self.home, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".projects.auto.", suffix=".tmp",
+                                        dir=self.home)
+        fd_owned = True
+        try:
+            os.fchmod(fd, 0o600)
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+            fd_owned = False
+            with handle:
+                json.dump({"projects": entries}, handle, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, auto_path)
+        except Exception:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        self._auto_projects[name] = {
+            "path": abs_path,
+            "roles": list(_PROJECT_ROLES),
+            "acceptance_prefix": None,
+            "url": url,
+        }
+        self.projects = {**self._auto_projects, **self._manual_projects}
+
+    def _clone_project(self, name, url, dest):
+        tmpdir = None
+        try:
+            os.makedirs(self.clone_dir, exist_ok=True)
+            tmpdir = tempfile.mkdtemp(prefix=".tmp-%s-" % name, dir=self.clone_dir)
+            result = self.clone_fn(url, tmpdir)
+            if result is False:
+                raise RuntimeError("clone failed")
+            if os.path.lexists(dest):
+                shutil.rmtree(tmpdir, ignore_errors=True)
+                tmpdir = None
+                sys.stderr.write(
+                    "runner: clone destination already exists for project %s; skipping\n"
+                    % name)
+                return
+            os.rename(tmpdir, dest)
+            tmpdir = None
+        except Exception as error:
+            if tmpdir is not None:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+            self._clone_failed_at[name] = self.clock()
+            sys.stderr.write("runner: clone failed for project %s (%s)\n"
+                             % (name, type(error).__name__))
+            return
+        self._clone_failed_at.pop(name, None)
+        try:
+            self._record_auto_project(name, dest, url)
+        except Exception as error:
+            sys.stderr.write(
+                "runner: failed to update projects.auto.json for %s (%s)\n"
+                % (name, type(error).__name__))
+
+    def sync_projects(self):
+        """Sync projects registered in the queue at most once per 60 s,
+        only when --allowed-remotes is configured."""
+        if self.allowed_remotes is None:
+            return
+        now = self.clock()
+        if self._last_sync is not None and (now - self._last_sync) < SYNC_INTERVAL:
+            return
+        self._last_sync = now
+
+        status, body = self.get("/v1/projects")
+        if (status != 200 or not isinstance(body, dict)
+                or not isinstance(body.get("projects"), list)):
+            sys.stderr.write("runner: project sync failed (status %s)\n" % status)
+            return
+
+        for entry in body["projects"]:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            url = entry.get("url")
+            if (not isinstance(name, str) or not _PROJECT.fullmatch(name)
+                    or name in (".", "..")):
+                continue
+            if name in self.projects:
+                continue
+            if not is_allowed_remote_url(url, self.allowed_remotes):
+                if name not in self._disallowed_logged:
+                    self._disallowed_logged.add(name)
+                    sys.stderr.write(
+                        "runner: skipping disallowed remote for project %s\n" % name)
+                continue
+            last_fail = self._clone_failed_at.get(name)
+            if (last_fail is not None
+                    and (self.clock() - last_fail) < CLONE_RETRY_INTERVAL):
+                continue
+            dest = os.path.join(self.clone_dir, name)
+            if os.path.lexists(dest):
+                sys.stderr.write(
+                    "runner: clone destination already exists for project %s; skipping\n"
+                    % name)
+                continue
+            self._clone_project(name, url, dest)
+
+    def _maybe_fetch_origin(self, repo):
+        """When --allowed-remotes is configured and repo's origin remote URL
+        passes validation and prefix check, run git fetch --quiet origin once.
+        Returns True if a fetch was attempted."""
+        if not self.allowed_remotes:
+            return False
+        remote_proc = self._git(repo, "remote", "get-url", "origin")
+        if remote_proc.returncode != 0:
+            return False
+        origin_url = remote_proc.stdout.strip()
+        if not is_allowed_remote_url(origin_url, self.allowed_remotes):
+            return False
+        try:
+            self.fetch_fn(repo)
+        except Exception as error:
+            sys.stderr.write("runner: git fetch failed (%s)\n" % type(error).__name__)
+        return True
 
     def lease(self):
         """Returns (None, None) when there is no work (204), (lease, None)
         on success, or (None, reason) on any error (3xx, bad status, bad
         JSON, unreachable)."""
-        status, body = self.post("/v1/lease", {"providers": self.providers})
+        self.reload_projects()
+        if self.allowed_remotes is not None:
+            self.sync_projects()
+
+        now = self.clock()
+        was_legacy = self._legacy_lease_until is not None
+        send_projects = (not was_legacy) or (now >= self._legacy_lease_until)
+        payload = {"providers": self.providers}
+        if send_projects:
+            payload["projects"] = self._lease_projects()
+
+        status, body = self.post("/v1/lease", payload)
+        if send_projects and status == 400 and _is_unknown_keys_error(body):
+            status, body = self.post("/v1/lease", {"providers": self.providers})
+            if status == 204 or (status == 200 and isinstance(body, dict)):
+                self._legacy_lease_until = self.clock() + LEGACY_LEASE_DURATION
+                if not was_legacy:
+                    sys.stderr.write(
+                        "runner: queue server rejected projects key; "
+                        "falling back without projects for %ds\n"
+                        % int(LEGACY_LEASE_DURATION))
+                if status == 204:
+                    return None, None
+                return body, None
+            return None, "lease request failed (status %s)" % status
+
         if status == 204:
+            if send_projects and was_legacy:
+                self._legacy_lease_until = None
+                sys.stderr.write(
+                    "runner: queue server accepted projects key; "
+                    "resuming with projects\n")
             return None, None
         if status == 200 and isinstance(body, dict):
+            if send_projects and was_legacy:
+                self._legacy_lease_until = None
+                sys.stderr.write(
+                    "runner: queue server accepted projects key; "
+                    "resuming with projects\n")
             return body, None
         return None, "lease request failed (status %s)" % status
 
@@ -343,7 +788,7 @@ class Runner:
             if status == 409:
                 state.stale = True
                 state.kill(proc)
-            elif isinstance(body, dict) and body.get("cancel") is True:
+            elif status == 200 and isinstance(body, dict) and body.get("cancel") is True:
                 state.cancel = True
                 state.kill(proc)
 
@@ -506,15 +951,22 @@ class Runner:
         base_sha = lease["base_sha"]
 
         # Placement checks, before any worktree exists.
-        repo = self.projects.get(project)
-        if repo is None:
+        proj = self.projects.get(project)
+        if proj is None:
             return self._report_placement(attempt_id, "unknown project")
+        required_role = "work" if kind == "worker" else "review"
+        if required_role not in proj["roles"]:
+            return self._report_placement(attempt_id, "role not served")
+        repo = proj["path"]
         try:
             guardrails.assert_allowed(repo)
         except PermissionError:
             return self._report_placement(attempt_id, "excluded")
         if self._git(repo, "cat-file", "-e", "%s^{commit}" % base_sha).returncode != 0:
-            return self._report_placement(attempt_id, "base commit missing")
+            fetched = self._maybe_fetch_origin(repo)
+            if (not fetched
+                    or self._git(repo, "cat-file", "-e", "%s^{commit}" % base_sha).returncode != 0):
+                return self._report_placement(attempt_id, "base commit missing")
 
         worktree = os.path.join(self.home, "work", attempt_id)
         try:
@@ -530,7 +982,8 @@ class Runner:
 
         if kind == "review":
             return self._handle_review(lease, attempt_id, repo, base_sha,
-                                       worktree, attempt_dir)
+                                       worktree, attempt_dir,
+                                       acceptance_prefix=proj["acceptance_prefix"])
 
         prompt_path = os.path.join(attempt_dir, "prompt.txt")
 
@@ -700,18 +1153,22 @@ class Runner:
 
     # -- review leases ---------------------------------------------------------
 
-    def _run_acceptance(self, attempt_id, worktree, acceptance, work_limit):
+    def _run_acceptance(self, attempt_id, worktree, acceptance, work_limit,
+                        acceptance_prefix=None):
         """Run the task's acceptance command in the review worktree: 'bash -c
-        <acceptance>' with cwd=worktree, stdin from /dev/null, every GIT_*
-        variable removed from the environment, its own session, and the whole
-        process group killed at work_limit. Like any adapter run, it is
-        covered by the lease: heartbeats go out while it runs, a 409 kills
-        the group and posts nothing, and {"cancel": true} kills it and the
-        outcome is still posted. Returns (proc, state, exit_code,
-        combined_output)."""
+        <acceptance>' (prefixed with shlex.split(acceptance_prefix) when set)
+        with cwd=worktree, stdin from /dev/null, every GIT_* variable removed
+        from the environment, its own session, and the whole process group
+        killed at work_limit. Like any adapter run, it is covered by the lease:
+        heartbeats go out while it runs, a 409 kills the group and posts
+        nothing, and {"cancel": true} kills it and the outcome is still posted.
+        Returns (proc, state, exit_code, combined_output)."""
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        argv = ["bash", "-c", acceptance]
+        if acceptance_prefix:
+            argv = shlex.split(acceptance_prefix) + argv
         with open(os.devnull, "rb") as devnull:
-            proc = subprocess.Popen(["bash", "-c", acceptance], cwd=worktree,
+            proc = subprocess.Popen(argv, cwd=worktree,
                                     stdin=devnull, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, env=env,
                                     start_new_session=True)
@@ -747,7 +1204,7 @@ class Runner:
         return "retry", "unparseable review output: %s" % out_s[-200:]
 
     def _handle_review(self, lease, attempt_id, repo, base_sha, worktree,
-                       attempt_dir):
+                       attempt_dir, acceptance_prefix=None):
         """Serve one review lease: rebuild the leased candidate in a detached
         worktree at base_sha, run the acceptance check, then the provider's
         review adapter, and POST the verdict to .../review. The worktree is
@@ -820,7 +1277,8 @@ class Runner:
             acceptance = lease["acceptance"]
             if acceptance.strip():
                 proc_a, astate, acode, aout = self._run_acceptance(
-                    attempt_id, worktree, acceptance, lease["work_limit"])
+                    attempt_id, worktree, acceptance, lease["work_limit"],
+                    acceptance_prefix=acceptance_prefix)
                 if astate.stale:
                     # A 409 heartbeat: the attempt is no longer ours, report nothing.
                     return 0
@@ -925,7 +1383,7 @@ class Runner:
                 sys.stderr.write("runner: capacity short: %s\n" % short)
                 if once:
                     return 1
-                time.sleep(self.idle)
+                self.sleep(self.idle)
                 continue
             lease, error = self.lease()
             if error is not None:
@@ -933,13 +1391,13 @@ class Runner:
                 code = 1
                 if once:
                     return code
-                time.sleep(self.idle)
+                self.sleep(self.idle)
                 continue
             if lease is None:
                 code = 0  # no work
                 if once:
                     return code
-                time.sleep(self.idle)
+                self.sleep(self.idle)
                 continue
             try:
                 code = self.handle(lease)
@@ -947,7 +1405,7 @@ class Runner:
                 code = self._lease_failed(lease, error)
                 if once:
                     return code
-                time.sleep(self.idle)
+                self.sleep(self.idle)
                 continue
             if once:
                 return code
@@ -1012,26 +1470,110 @@ def _load_adapters(providers):
     return adapters, reviews
 
 
-def _load_projects(path):
+def _parse_project_entry(entry, base_dir, source, warn=True):
+    if not isinstance(entry, dict):
+        if warn:
+            sys.stderr.write("runner: ignoring invalid project entry in %s\n" % source)
+        return None
+    name = entry.get("name")
+    raw_path = entry.get("path")
+    if (not isinstance(name, str) or not _PROJECT.fullmatch(name)
+            or name in (".", "..")
+            or not isinstance(raw_path, str) or not raw_path.strip()):
+        if warn:
+            sys.stderr.write("runner: ignoring invalid project entry in %s\n" % source)
+        return None
+    if "roles" in entry:
+        raw_roles = entry["roles"]
+        if not isinstance(raw_roles, list):
+            if warn:
+                sys.stderr.write("runner: ignoring project %s in %s: invalid roles\n"
+                                 % (name, source))
+            return None
+        roles = []
+        seen = set()
+        for role in raw_roles:
+            if not isinstance(role, str) or role not in _PROJECT_ROLES or role in seen:
+                if warn:
+                    sys.stderr.write("runner: ignoring project %s in %s: invalid roles\n"
+                                     % (name, source))
+                return None
+            seen.add(role)
+            roles.append(role)
+    else:
+        roles = list(_PROJECT_ROLES)
+    if "acceptance_prefix" in entry:
+        prefix = entry["acceptance_prefix"]
+        if not isinstance(prefix, str):
+            if warn:
+                sys.stderr.write(
+                    "runner: ignoring project %s in %s: invalid acceptance_prefix\n"
+                    % (name, source))
+            return None
+        try:
+            shlex.split(prefix)
+        except ValueError:
+            if warn:
+                sys.stderr.write(
+                    "runner: ignoring project %s in %s: invalid acceptance_prefix\n"
+                    % (name, source))
+            return None
+    else:
+        prefix = None
+    expanded = os.path.expanduser(raw_path)
+    if not os.path.isabs(expanded):
+        expanded = os.path.join(base_dir, expanded)
+    info = {
+        "path": os.path.abspath(expanded),
+        "roles": roles,
+        "acceptance_prefix": prefix or None,
+    }
+    if isinstance(entry.get("url"), str):
+        info["url"] = entry["url"]
+    return name, info
+
+
+def _load_projects(path, missing_ok=False, warn_entries=True):
     # Relative project paths resolve against the folder of the projects file,
     # not the current directory; "~" still expands. Absolute paths are stored.
     file_path = os.path.abspath(os.path.expanduser(str(path)))
+    if missing_ok and not os.path.exists(file_path):
+        return {}
     try:
         doc = json.loads(Path(file_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
+    except (OSError, UnicodeDecodeError, ValueError) as error:
         sys.stderr.write("runner: cannot load projects file %s: %s\n" % (path, error))
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("projects"), list):
+        sys.stderr.write("runner: invalid projects file %s\n" % path)
         return None
     base_dir = os.path.dirname(file_path)
     projects = {}
-    if isinstance(doc, dict):
-        for project in doc.get("projects") or []:
-            if (isinstance(project, dict) and isinstance(project.get("name"), str)
-                    and isinstance(project.get("path"), str)):
-                entry = os.path.expanduser(project["path"])
-                if not os.path.isabs(entry):
-                    entry = os.path.join(base_dir, entry)
-                projects[project["name"]] = os.path.abspath(entry)
+    for project in doc["projects"]:
+        parsed = _parse_project_entry(project, base_dir, path, warn=warn_entries)
+        if parsed is not None:
+            name, info = parsed
+            projects[name] = info
     return projects
+
+
+def _load_allowed_remotes(path):
+    file_path = os.path.abspath(os.path.expanduser(str(path)))
+    try:
+        doc = json.loads(Path(file_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        sys.stderr.write("runner: cannot load allowed-remotes file %s: %s\n" % (path, error))
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("prefixes"), list):
+        sys.stderr.write("runner: invalid allowed-remotes file %s\n" % path)
+        return None
+    prefixes = []
+    for prefix in doc["prefixes"]:
+        if not is_valid_remote_prefix(prefix):
+            sys.stderr.write("runner: invalid remote prefix in %s\n" % path)
+            return None
+        prefixes.append(prefix)
+    return tuple(prefixes)
 
 
 def main(argv=None):
@@ -1041,6 +1583,8 @@ def main(argv=None):
     parser.add_argument("--providers", required=True)
     parser.add_argument("--projects", required=True)
     parser.add_argument("--home", required=True)
+    parser.add_argument("--allowed-remotes", default=None)
+    parser.add_argument("--clone-dir", default="~/fleet-projects")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--heartbeat", type=float, default=30)
     parser.add_argument("--idle", type=float, default=30)
@@ -1057,13 +1601,22 @@ def main(argv=None):
     if adapters is None:
         return 2
     args.adapters, args.reviews = adapters
-    projects = _load_projects(args.projects)
+    projects_path = args.projects
+    projects = _load_projects(projects_path, warn_entries=False)
     if projects is None:
         return 2
+    allowed_remotes = None
+    if args.allowed_remotes is not None:
+        allowed_remotes = _load_allowed_remotes(args.allowed_remotes)
+        if allowed_remotes is None:
+            return 2
 
     args.token = token
     args.providers = providers
+    args.projects_path = projects_path
     args.projects = projects
+    args._defer_auto_load = True
+    args.allowed_remotes = allowed_remotes
     args.home = args.home
     os.makedirs(os.path.join(args.home, "work"), exist_ok=True)
     os.makedirs(os.path.join(args.home, "attempts"), exist_ok=True)
