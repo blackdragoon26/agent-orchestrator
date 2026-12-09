@@ -34,7 +34,12 @@ def git(cwd, *args):
 
 
 def clean_env():
-    return {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+    return {
+        k: v for k, v in os.environ.items()
+        if not k.lower().endswith("_proxy")
+        and not k.startswith("FLEET_QUEUE_")
+        and k != "FLEET_CLIENT_CONFIG"
+    }
 
 
 def make_repo(path):
@@ -110,6 +115,8 @@ class FleetQueueCliTest(unittest.TestCase):
 
     def cli(self, *args, token_file=None, env_extra=None):
         env = clean_env()
+        env["HOME"] = str(self.tmp / "empty-home")
+        env["FLEET_CLIENT_CONFIG"] = str(self.tmp / "no-config.json")
         env["FLEET_QUEUE_URL"] = self.url
         env["FLEET_QUEUE_TOKEN"] = str(token_file or self.token_file)
         env["FLEET_QUEUE_PROJECTS"] = str(self.projects)
@@ -248,6 +255,8 @@ class FleetQueueCliTest(unittest.TestCase):
 
     def test_missing_queue_url_exits_nonzero(self):
         env = clean_env()
+        env["HOME"] = str(self.tmp / "empty-home")
+        env["FLEET_CLIENT_CONFIG"] = str(self.tmp / "no-config.json")
         env["FLEET_QUEUE_TOKEN"] = str(self.token_file)
         env["FLEET_QUEUE_PROJECTS"] = str(self.projects)
         r = subprocess.run([sys.executable, str(ROOT / "fleet_queue_cli.py"), "status"],
