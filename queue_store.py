@@ -833,7 +833,8 @@ class QueueStore:
                      roles=_UNSET, health=_UNSET):
         """Lease the next reviewable candidate: a task in review_pending whose
         latest stored patch was produced by a worker attempt of a provider
-        other than the reviewer (unless the provider is in self_review)."""
+        other than the reviewer (unless the provider is in self_review).
+        The reviewing runner is never the runner that wrote the latest patch."""
         (providers, lease_seconds, projects, arch, tags,
          opt_in_tags, roles, health) = self._validate_lease_args(
             runner, providers, lease_seconds, projects,
@@ -872,7 +873,8 @@ class QueueStore:
                 SELECT t.id AS task_id, t.project, t.base_sha, t.task, t.paths,
                        t.acceptance, t.work_limit, t.revisions, t.last_feedback,
                        t.require_arch, t.require_tags,
-                       p.tree_id, p.digest, p.patch, a.provider AS worker_provider
+                       p.tree_id, p.digest, p.patch, a.provider AS worker_provider,
+                       a.runner AS worker_runner
                 FROM tasks AS t
                 JOIN patches AS p ON p.task_id = t.id
                 LEFT JOIN attempts AS a ON a.id = p.attempt_id
@@ -887,6 +889,8 @@ class QueueStore:
                 (runner,),
             ).fetchall()
             for candidate in candidates:
+                if candidate["worker_runner"] == runner:
+                    continue
                 if allowed is not None and candidate["project"] not in allowed:
                     continue
                 if not _task_matches_runner(

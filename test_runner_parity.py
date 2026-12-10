@@ -62,7 +62,8 @@ class Parity(tr.WithQueue):
         self.assertEqual(self.store().get_task("x")["status"], "review_pending")
 
     def review_once(self, providers="vibe"):
-        r = self.run_once(self.url, providers=providers)
+        # the review must be leased by a runner that did not write the patch (runner `vm`)
+        r = self.run_once(self.url, providers=providers, token_file=self.reviewer_token_file)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r, self.store().get_task("x")
 
@@ -200,7 +201,7 @@ class CapacityTest(Parity):
     def test_low_capacity_blocks_reviews_too(self):
         self.candidate()
         self.env["FLEET_MIN_DISK_MB"] = str(10 ** 12)
-        r = self.run_once(self.url, providers="vibe")
+        r = self.run_once(self.url, providers="vibe", token_file=self.reviewer_token_file)
         self.assertEqual(r.returncode, 1)
         t = self.store().get_task("x")
         self.assertEqual(t["status"], "review_pending")

@@ -103,14 +103,15 @@ class Base(unittest.TestCase):
             f'echo "$1" >> "{self.mark}"\ncd "$1"\n' + body + "\n")
         self.adapter.chmod(0o755)
 
-    def runner_argv(self, url, providers="codex", extra=()):
+    def runner_argv(self, url, providers="codex", extra=(), token_file=None):
         return [sys.executable, str(ROOT / "runner.py"), "--queue", url,
-                "--token-file", str(self.token_file), "--providers", providers,
+                "--token-file", str(token_file or self.token_file), "--providers", providers,
                 "--projects", str(self.tmp / "projects.json"), "--home", str(self.home), *extra]
 
-    def run_once(self, url, providers="codex", extra=(), timeout=120):
-        return subprocess.run(self.runner_argv(url, providers, ["--once", *extra]), env=self.env,
-                              capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    def run_once(self, url, providers="codex", extra=(), timeout=120, token_file=None):
+        return subprocess.run(self.runner_argv(url, providers, ["--once", *extra], token_file=token_file),
+                              env=self.env, capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
 
     def adapter_runs(self):
         return self.mark.read_text().split() if self.mark.exists() else []
@@ -121,11 +122,16 @@ class WithQueue(Base):
         super().setUp()
         self.SUB = "tok-sub-" + secrets.token_hex(16)
         self.OTHER = "tok-vivo-" + secrets.token_hex(16)
+        self.REVIEWER = "tok-mac-" + secrets.token_hex(16)
+        self.reviewer_token_file = self.tmp / "reviewer.token"
+        self.reviewer_token_file.write_text(self.REVIEWER + "\n")
+        os.chmod(self.reviewer_token_file, 0o600)
         qtmp = self.tmp / "queue"
         qtmp.mkdir()
         tokens = qtmp / "tokens.json"
         tokens.write_text(json.dumps({"submit": [h(self.SUB)], "actions": [],
-                                      "runners": {"vm": h(self.token), "vivobook": h(self.OTHER)}}))
+                                      "runners": {"vm": h(self.token), "vivobook": h(self.OTHER),
+                                                  "mac": h(self.REVIEWER)}}))
         os.chmod(tokens, 0o600)
         out = qtmp / "out"
         self.qhome = qtmp / "home"
@@ -580,7 +586,7 @@ class ReviewRunnerTest(WithQueue):
         self.assertEqual(self.store().get_task("x")["status"], "review_pending")
 
     def review_once(self, providers="vibe"):
-        r = self.run_once(self.url, providers=providers)
+        r = self.run_once(self.url, providers=providers, token_file=self.reviewer_token_file)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return self.store().get_task("x")
 
@@ -717,7 +723,8 @@ class ReviewAcceptanceLeaseTest(WithQueue):
 
     def test_long_acceptance_keeps_the_lease(self):
         self.slow_candidate(acceptance="sleep 7 && test -f EDITED.txt")
-        r = self.run_once(self.url, providers="vibe", extra=["--heartbeat", "0.5"])
+        r = self.run_once(self.url, providers="vibe", extra=["--heartbeat", "0.5"],
+                          token_file=self.reviewer_token_file)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         t = self.store().get_task("x")
         self.assertEqual(t["status"], "ready", t)
@@ -727,7 +734,8 @@ class ReviewAcceptanceLeaseTest(WithQueue):
     def test_cancel_during_acceptance(self):
         pidfile = self.tmp / "acceptance.pid"
         self.slow_candidate(acceptance=f'echo $$ > "{pidfile}"; sleep 30 & sleep 30')
-        runner = subprocess.Popen(self.runner_argv(self.url, "vibe", ["--once", "--heartbeat", "0.5"]),
+        runner = subprocess.Popen(self.runner_argv(self.url, "vibe", ["--once", "--heartbeat", "0.5"],
+                                                   token_file=self.reviewer_token_file),
                                   env=self.env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: runner.poll() is None and runner.kill())
@@ -808,7 +816,7 @@ class AdapterMissingTest(WithQueue):
         self.set_review('echo "vibe: command not found" >&2\nexit 127')
         self.submit(acceptance="test -f EDITED.txt")
         self.assertEqual(self.run_once(self.url, providers="codex").returncode, 0)
-        r = self.run_once(self.url, providers="vibe")
+        r = self.run_once(self.url, providers="vibe", token_file=self.reviewer_token_file)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         t = self.store().get_task("x")
         self.assertEqual(t["status"], "review_pending")

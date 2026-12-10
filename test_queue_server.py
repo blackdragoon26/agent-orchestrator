@@ -414,7 +414,7 @@ class SelfReviewServerTest(ServerTest):
         self.submit()
         _, w = self.srv.call("POST", "/v1/lease", self.VM, {"providers": ["vibe"]})
         self.srv.call("POST", f"/v1/attempts/{w['attempt_id']}/result", self.VM, self.result_body())
-        code, r = self.srv.call("POST", "/v1/lease", self.VM, {"providers": ["vibe"]})
+        code, r = self.srv.call("POST", "/v1/lease", self.VIVO, {"providers": ["vibe"]})
         self.assertEqual((code, r["kind"], r["provider"]), (200, "review", "vibe"))
 
 
@@ -476,11 +476,11 @@ class SelfReviewExportServerTest(ServerTest):
         self.submit()
         _, w = self.srv.call("POST", "/v1/lease", self.VM, {"providers": ["vibe"]})
         self.srv.call("POST", f"/v1/attempts/{w['attempt_id']}/result", self.VM, self.result_body())
-        _, r = self.srv.call("POST", "/v1/lease", self.VM, {"providers": ["vibe"]})
+        _, r = self.srv.call("POST", "/v1/lease", self.VIVO, {"providers": ["vibe"]})
         self.assertIs(r["self_review"], True)
         body = {"verdict": "pass", "reason": "", "tree_id": TREE,
                 "digest": hashlib.sha256(b"diff --git a b\n").hexdigest()}
-        self.assertEqual(self.srv.call("POST", f"/v1/attempts/{r['attempt_id']}/review", self.VM, body)[0], 200)
+        self.assertEqual(self.srv.call("POST", f"/v1/attempts/{r['attempt_id']}/review", self.VIVO, body)[0], 200)
         code, e = self.srv.call("GET", "/v1/tasks/x/export", self.SUB)
         self.assertEqual((code, e["self_review"]), (200, True))
 

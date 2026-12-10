@@ -340,7 +340,7 @@ class ReviewStoreTest(unittest.TestCase):
     def test_cross_model_rule(self):
         s = self.make()
         self.candidate(s)
-        self.assertIsNone(s.lease_review("vm", ["codex"]))   # same provider, no self-review
+        self.assertIsNone(s.lease_review("vivo", ["codex"]))  # same provider, no self-review
         self.assertIsNone(s.lease_work("vm", ["codex"]))     # review_pending is never work
         r = s.lease_review("vivo", ["codex", "vibe"])
         self.assertEqual((r["kind"], r["provider"], r["task_id"]), ("review", "vibe", "x"))
@@ -353,17 +353,17 @@ class ReviewStoreTest(unittest.TestCase):
     def test_self_review_only_when_configured(self):
         s = self.make(self_review=("vibe",))
         self.candidate(s, worker="vibe")
-        self.assertEqual(s.lease_review("vm", ["vibe"])["provider"], "vibe")
+        self.assertEqual(s.lease_review("vivo", ["vibe"])["provider"], "vibe")
         s2 = self.make()
         self.candidate(s2, worker="vibe")
-        self.assertIsNone(s2.lease_review("vm", ["vibe"]))
+        self.assertIsNone(s2.lease_review("vivo", ["vibe"]))
 
     def test_skips_candidates_this_runner_may_not_review(self):
         s = self.make()
         self.candidate(s, task_id="a", worker="vibe")
         self.clock.t += 1
         self.candidate(s, task_id="b", worker="codex")
-        self.assertEqual(s.lease_review("vm", ["vibe"])["task_id"], "b")
+        self.assertEqual(s.lease_review("vivo", ["vibe"])["task_id"], "b")
 
     def test_pass_makes_ready_and_export_binds_verdict(self):
         s = self.make()

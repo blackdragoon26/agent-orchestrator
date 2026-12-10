@@ -561,10 +561,10 @@ class QueueProjectsTest(unittest.TestCase):
                          (200, "worker", "tbc", "codex"))
         self.assertEqual(self.complete_work(work["attempt_id"], self.tok_a), "review_pending")
 
-        code, rev = self.call("POST", "/v1/lease", self.tok_a, {"providers": ["vibe"]})
+        code, rev = self.call("POST", "/v1/lease", self.tok_b, {"providers": ["vibe"]})
         self.assertEqual((code, rev["kind"], rev["task_id"], rev["provider"]),
                          (200, "review", "tbc", "vibe"))
-        self.assertEqual(self.complete_review(rev["attempt_id"], self.tok_a), "ready")
+        self.assertEqual(self.complete_review(rev["attempt_id"], self.tok_b), "ready")
 
         code, runners = self.call("GET", "/v1/runners", self.tok_submit)
         self.assertEqual(code, 200)
