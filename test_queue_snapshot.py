@@ -68,7 +68,8 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual([t["id"] for t in fleet["tasks"]], ["t2", "t1", "t0"])  # newest first
         for t in fleet["tasks"]:
             self.assertEqual(set(t), {"id", "status", "revisions", "created", "last_activity", "summary",
-                                      "self_reviewed"})
+                                      "self_reviewed", "project", "worker_runner", "worker_provider",
+                                      "reviewer_runner", "reviewer_provider"})
             self.assertIsNone(t["self_reviewed"])  # nothing reviewed yet
             self.assertEqual(t["summary"], "")
             self.assertGreaterEqual(t["last_activity"], t["created"])

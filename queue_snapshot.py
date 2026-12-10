@@ -14,7 +14,8 @@ by queue_store.py). The database is only ever opened through a sqlite3
 queue.db bytes are unchanged by a snapshot.
 
 The dashboard never receives task text, acceptance commands, paths, patches or
-tokens: task entries carry only id, status, revisions, timestamps and an
+tokens: task entries carry only id, project, status, revisions, timestamps,
+worker/reviewer runner and provider metadata, self-review status and an
 always-empty summary.
 
 Usage::
@@ -88,6 +89,20 @@ def _tables(conn):
         "SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
+def _table_columns(conn, table):
+    return {row[1] for row in conn.execute("PRAGMA table_info(%s)" % table)}
+
+
+def _parse_list(raw):
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, list) else None
+    return None
+
+
 def _available(conn, name, max_tasks, now):
     tables = _tables(conn)
     if "tasks" not in tables:
@@ -100,25 +115,36 @@ def _available(conn, name, max_tasks, now):
 
     activity = _attempt_activity(conn, tables)
     reviewed = _self_reviewed(conn, tables)
+    workers = _latest_attempts_by_kind(conn, tables, "worker")
+    reviewers = _latest_attempts_by_kind(conn, tables, "review")
 
+    task_cols = _table_columns(conn, "tasks")
+    project_expr = "project" if "project" in task_cols else "NULL"
     rows = conn.execute(
-        "SELECT id, status, revisions, created FROM tasks "
-        "ORDER BY created DESC, id DESC LIMIT ?",
+        "SELECT id, status, revisions, created, %s FROM tasks "
+        "ORDER BY created DESC, id DESC LIMIT ?" % project_expr,
         (max(0, int(max_tasks)),),
     ).fetchall()
     tasks = []
-    for task_id, status, revisions, created in rows:
+    for task_id, status, revisions, created, project in rows:
         created_at = float(created)
         seen = activity.get(task_id)
         last_activity = created_at if seen is None else max(created_at, seen)
+        worker_runner, worker_provider = workers.get(task_id, (None, None))
+        reviewer_runner, reviewer_provider = reviewers.get(task_id, (None, None))
         tasks.append({
             "id": task_id,
+            "project": project,
             "status": status,
             "revisions": int(revisions),
             "created": created_at,
             "last_activity": last_activity,
             "summary": "",
             "self_reviewed": reviewed.get(task_id),
+            "worker_runner": worker_runner,
+            "worker_provider": worker_provider,
+            "reviewer_runner": reviewer_runner,
+            "reviewer_provider": reviewer_provider,
         })
     return {
         "name": name,
@@ -127,7 +153,7 @@ def _available(conn, name, max_tasks, now):
         "total_tasks": total,
         "tasks": tasks,
         "live": [],
-        "runners": _runners(conn, tables),
+        "runners": _runners(conn, tables, now),
         "benches": _benches(conn, tables, now),
     }
 
@@ -175,34 +201,78 @@ def _self_reviewed(conn, tables):
     return reviewed
 
 
-def _runners(conn, tables):
+def _latest_attempts_by_kind(conn, tables, kind):
+    """task_id -> (runner, provider) of the task's latest attempt of ``kind``."""
+    latest = {}
+    if "attempts" not in tables:
+        return latest
+    for task_id, runner, provider in conn.execute(
+        "SELECT task_id, runner, provider FROM attempts WHERE kind = ? "
+        "ORDER BY started DESC, rowid DESC",
+        (kind,),
+    ):
+        if task_id not in latest:
+            latest[task_id] = (runner, provider)
+    return latest
+
+
+def _runners(conn, tables, now):
     """The same entries QueueStore.list_runners() returns, read directly."""
-    seen = {}
+    meta = {}
     if "runners" in tables:
-        for runner, last_seen in conn.execute("SELECT runner, last_seen FROM runners"):
-            seen[runner] = last_seen
+        runner_cols = _table_columns(conn, "runners")
+        select_cols = [
+            "runner",
+            "last_seen" if "last_seen" in runner_cols else "NULL",
+            "arch" if "arch" in runner_cols else "NULL",
+            "providers" if "providers" in runner_cols else "NULL",
+            "roles" if "roles" in runner_cols else "NULL",
+        ]
+        for runner, last_seen, arch, providers, roles in conn.execute(
+            "SELECT %s FROM runners" % ", ".join(select_cols)
+        ):
+            meta[runner] = {
+                "last_seen": last_seen,
+                "arch": arch if isinstance(arch, str) else None,
+                "providers": _parse_list(providers),
+                "roles": _parse_list(roles),
+            }
     paused = set()
     if "paused_runners" in tables:
         for (runner,) in conn.execute("SELECT runner FROM paused_runners"):
             paused.add(runner)
+    active_by_runner = {}
+    if "attempts" in tables:
+        for row_runner, row_id, row_task_id, row_kind, row_provider, row_started in conn.execute(
+            "SELECT runner, id, task_id, kind, provider, started FROM attempts "
+            "WHERE status = 'launching' ORDER BY started DESC, rowid DESC"
+        ):
+            active_by_runner.setdefault(row_runner, []).append({
+                "attempt_id": row_id,
+                "task_id": row_task_id,
+                "kind": row_kind,
+                "provider": row_provider,
+                "started": None if row_started is None else float(row_started),
+            })
     runners = []
-    for name in sorted(set(seen) | paused):
-        attempt_id = task_id = None
-        if "attempts" in tables:
-            row = conn.execute(
-                "SELECT id, task_id FROM attempts "
-                "WHERE runner = ? AND status = 'launching' "
-                "ORDER BY started DESC, rowid DESC LIMIT 1",
-                (name,),
-            ).fetchone()
-            if row is not None:
-                attempt_id, task_id = row
+    for name in sorted(set(meta) | paused):
+        info = meta.get(name)
+        last_seen = info["last_seen"] if info is not None else None
+        active = active_by_runner.get(name, [])
+        current = active[0] if active else None
         runners.append({
             "runner": name,
-            "last_seen": seen.get(name),
+            "last_seen": last_seen,
+            "online": bool(last_seen is not None and (now - float(last_seen)) <= 90.0),
             "paused": name in paused,
-            "attempt_id": attempt_id,
-            "task_id": task_id,
+            "arch": info["arch"] if info is not None else None,
+            "providers": info["providers"] if info is not None else None,
+            "roles": info["roles"] if info is not None else None,
+            "attempt_id": current["attempt_id"] if current is not None else None,
+            "task_id": current["task_id"] if current is not None else None,
+            "kind": current["kind"] if current is not None else None,
+            "provider": current["provider"] if current is not None else None,
+            "active_attempts": active,
         })
     return runners
 
