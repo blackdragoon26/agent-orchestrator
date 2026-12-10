@@ -12,6 +12,8 @@ puts its token on argv, in URLs, or in logs.
 import argparse
 import base64
 import binascii
+import concurrent.futures
+import fcntl
 import hashlib
 import json
 import os
@@ -29,6 +31,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 import guardrails
@@ -548,6 +551,8 @@ class Runner:
         self.home = args.home
         self.heartbeat = args.heartbeat
         self.idle = args.idle
+        raw_pool = getattr(args, "pool", 1)
+        self.pool = max(1, int(1 if raw_pool is None else raw_pool))
         self.arch = getattr(args, "arch", None)
         raw_tags = getattr(args, "tags", None)
         self.tags = list(raw_tags) if raw_tags else []
@@ -583,6 +588,9 @@ class Runner:
             urllib.request.ProxyHandler({}), _NoRedirect())
         # attempt_id -> (repo, worktree) for worktrees this runner created.
         self._created = {}
+        self._created_lock = threading.Lock()
+        self._repo_locks_guard = threading.Lock()
+        self._repo_locks = {}
 
     # -- HTTP -------------------------------------------------------------
 
@@ -1165,13 +1173,47 @@ class Runner:
                     pass
         return out, err, code
 
-    def _remove_worktree(self, repo, worktree):
+    @contextmanager
+    def _repo_lock(self, repo):
+        real_repo = os.path.realpath(str(repo))
+        with self._repo_locks_guard:
+            lock = self._repo_locks.get(real_repo)
+            if lock is None:
+                lock = threading.Lock()
+                self._repo_locks[real_repo] = lock
+        lock.acquire()
+        fd = None
+        locked = False
         try:
-            self._git(repo, "worktree", "remove", "--force", worktree)
-            self._git(repo, "worktree", "prune")
-        except Exception:
-            pass
-        shutil.rmtree(worktree, ignore_errors=True)
+            locks_dir = os.path.join(self.home, "locks")
+            os.makedirs(locks_dir, exist_ok=True)
+            digest = hashlib.sha256(os.fsencode(real_repo)).hexdigest()[:16]
+            lock_path = os.path.join(locks_dir, "%s.lock" % digest)
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+            yield
+        finally:
+            if locked and fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            lock.release()
+
+    def _remove_worktree(self, repo, worktree):
+        with self._repo_lock(repo):
+            try:
+                self._git(repo, "worktree", "remove", "--force", worktree)
+                self._git(repo, "worktree", "prune")
+            except Exception:
+                pass
+            shutil.rmtree(worktree, ignore_errors=True)
 
     def _lease_failed(self, lease, error):
         """An unexpected exception while handling one lease: write one line to
@@ -1183,7 +1225,8 @@ class Runner:
         if isinstance(attempt_id, str) and _ATTEMPT_ID.fullmatch(attempt_id):
             self.report("/v1/attempts/%s/placement" % attempt_id,
                         {"reason": "runner error: %s" % type(error).__name__})
-            entry = self._created.pop(attempt_id, None)
+            with self._created_lock:
+                entry = self._created.pop(attempt_id, None)
             if entry is not None:
                 self._remove_worktree(entry[0], entry[1])
         return 1
@@ -1266,11 +1309,16 @@ class Runner:
             guardrails.assert_allowed(repo)
         except PermissionError:
             return self._report_placement(attempt_id, "excluded")
-        if self._git(repo, "cat-file", "-e", "%s^{commit}" % base_sha).returncode != 0:
-            fetched = self._maybe_fetch_origin(repo)
-            if (not fetched
-                    or self._git(repo, "cat-file", "-e", "%s^{commit}" % base_sha).returncode != 0):
-                return self._report_placement(attempt_id, "base commit missing")
+        with self._repo_lock(repo):
+            base_ok = (self._git(repo, "cat-file", "-e", "%s^{commit}" % base_sha).returncode == 0)
+            if not base_ok:
+                fetched = self._maybe_fetch_origin(repo)
+                base_ok = (
+                    fetched
+                    and self._git(repo, "cat-file", "-e", "%s^{commit}" % base_sha).returncode == 0
+                )
+        if not base_ok:
+            return self._report_placement(attempt_id, "base commit missing")
 
         worktree = os.path.join(self.home, "work", attempt_id)
         try:
@@ -1297,10 +1345,12 @@ class Runner:
         try:
             # Only a worktree this runner created in this attempt (the path
             # did not exist before) may ever be removed again.
-            created = not os.path.lexists(worktree)
-            if created:
-                self._created[attempt_id] = (repo, worktree)
-            proc_git = self._git(repo, "worktree", "add", "--detach", worktree, base_sha)
+            with self._repo_lock(repo):
+                created = not os.path.lexists(worktree)
+                if created:
+                    with self._created_lock:
+                        self._created[attempt_id] = (repo, worktree)
+                proc_git = self._git(repo, "worktree", "add", "--detach", worktree, base_sha)
             if proc_git.returncode != 0:
                 return self._report_placement(attempt_id, "worktree add failed")
 
@@ -1377,7 +1427,8 @@ class Runner:
                                        cancel_confirmed)
         finally:
             if created:
-                self._created.pop(attempt_id, None)
+                with self._created_lock:
+                    self._created.pop(attempt_id, None)
                 self._remove_worktree(repo, worktree)
 
     @staticmethod
@@ -1522,10 +1573,12 @@ class Runner:
         tree_id = lease["tree_id"]
         created = False
         try:
-            created = not os.path.lexists(worktree)
-            if created:
-                self._created[attempt_id] = (repo, worktree)
-            proc_git = self._git(repo, "worktree", "add", "--detach", worktree, base_sha)
+            with self._repo_lock(repo):
+                created = not os.path.lexists(worktree)
+                if created:
+                    with self._created_lock:
+                        self._created[attempt_id] = (repo, worktree)
+                proc_git = self._git(repo, "worktree", "add", "--detach", worktree, base_sha)
             if proc_git.returncode != 0:
                 return self._report_placement(attempt_id, "worktree add failed")
 
@@ -1679,12 +1732,59 @@ class Runner:
             return 0 if ok else 1
         finally:
             if created:
-                self._created.pop(attempt_id, None)
+                with self._created_lock:
+                    self._created.pop(attempt_id, None)
                 self._remove_worktree(repo, worktree)
 
     # -- main loop ------------------------------------------------------------
 
+    def _run_lease(self, lease):
+        try:
+            return self.handle(lease)
+        except Exception as error:
+            return self._lease_failed(lease, error)
+
+    def _run_pool(self, once):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.pool) as executor:
+            in_flight = set()
+            while True:
+                fill_error = False
+                while len(in_flight) < self.pool:
+                    short = self._capacity_short()
+                    if short is not None:
+                        sys.stderr.write("runner: capacity short: %s\n" % short)
+                        self.post("/v1/runners/health", self._health_payload(False, reason=short))
+                        fill_error = True
+                        break
+                    lease, error = self.lease()
+                    if error is not None:
+                        sys.stderr.write("runner: %s\n" % error)
+                        fill_error = True
+                        break
+                    if lease is None:
+                        break
+                    in_flight.add(executor.submit(self._run_lease, lease))
+
+                if once:
+                    if not in_flight:
+                        return 1 if fill_error else 0
+                    codes = [fut.result() for fut in in_flight]
+                    return 0 if all(code == 0 for code in codes) else 1
+
+                if in_flight:
+                    done, in_flight = concurrent.futures.wait(
+                        in_flight,
+                        timeout=self.idle,
+                        return_when=concurrent.futures.FIRST_COMPLETED,
+                    )
+                    for fut in done:
+                        fut.result()
+                else:
+                    self.sleep(self.idle)
+
     def run(self, once):
+        if self.pool > 1:
+            return self._run_pool(once)
         while True:
             short = self._capacity_short()
             if short is not None:
@@ -1949,7 +2049,12 @@ def main(argv=None):
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--heartbeat", type=float, default=30)
     parser.add_argument("--idle", type=float, default=30)
+    parser.add_argument("--pool", type=int, default=1)
     args = parser.parse_args(argv)
+
+    if args.pool < 1:
+        sys.stderr.write("runner: --pool must be at least 1\n")
+        return 2
 
     token = _load_token(args.token_file)
     if token is None:

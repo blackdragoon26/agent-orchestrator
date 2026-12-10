@@ -1330,14 +1330,15 @@ class QueueStore:
             for name in sorted(set(meta) | paused):
                 row = meta.get(name)
                 last_seen = row["last_seen"] if row is not None else None
-                attempt = db.execute(
+                active_rows = db.execute(
                     """
-                    SELECT id, task_id FROM attempts
+                    SELECT id, task_id, kind, provider, started FROM attempts
                     WHERE runner = ? AND status = 'launching'
-                    ORDER BY started DESC, rowid DESC LIMIT 1
+                    ORDER BY started DESC, rowid DESC
                     """,
                     (name,),
-                ).fetchone()
+                ).fetchall()
+                attempt = active_rows[0] if active_rows else None
                 runners.append({
                     "runner": name,
                     "last_seen": last_seen,
@@ -1345,6 +1346,16 @@ class QueueStore:
                     "paused": name in paused,
                     "attempt_id": attempt["id"] if attempt is not None else None,
                     "task_id": attempt["task_id"] if attempt is not None else None,
+                    "active_attempts": [
+                        {
+                            "attempt_id": active["id"],
+                            "task_id": active["task_id"],
+                            "kind": active["kind"],
+                            "provider": active["provider"],
+                            "started": active["started"],
+                        }
+                        for active in active_rows
+                    ],
                     "projects": _parse_projects(row["projects"]) if row is not None else None,
                     "arch": row["arch"] if row is not None else None,
                     "tags": _parse_list(row["tags"]) if row is not None else None,

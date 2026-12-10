@@ -253,6 +253,7 @@ class QueueProjectsTest(unittest.TestCase):
             "paused": False,
             "attempt_id": None,
             "task_id": None,
+            "active_attempts": [],
             "projects": None,
             "arch": None,
             "tags": None,
