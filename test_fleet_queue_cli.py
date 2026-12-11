@@ -3,7 +3,10 @@ started on 127.0.0.1 in a temp dir (the pattern from test_queue_server.py), a
 temp git repo and a temp projects file.
 Run from the repo root: python3 -m unittest -q test_fleet_queue_cli
 """
+import builtins
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -14,9 +17,11 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(os.getcwd())
 
+import fleet_queue_cli
 from queue_client import QueueClient
 from queue_store import QueueStore
 
@@ -266,6 +271,118 @@ class FleetQueueCliTest(unittest.TestCase):
         err = r.stderr.strip()
         self.assertEqual(len(err.splitlines()), 1)
         self.assertIn("FLEET_QUEUE_URL", err)
+
+
+class FleetTuiImportErrorTest(unittest.TestCase):
+    """``_cmd_tui`` must only blame textual when textual itself is missing."""
+
+    def _tui_args(self):
+        return fleet_queue_cli.build_parser().parse_args(["tui"])
+
+    def _run_cmd_tui(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = fleet_queue_cli._cmd_tui(
+                self._tui_args(),
+                client=mock.MagicMock(),
+                projects_file="/tmp/projects.json",
+                settings=mock.MagicMock(),
+            )
+        return rc, err.getvalue()
+
+    def test_fleet_tui_import_error_is_reported_verbatim(self):
+        real_import = builtins.__import__
+
+        def fake_import(name, *args, **kwargs):
+            if name == "fleet_tui":
+                raise ImportError("boom")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=fake_import):
+            rc, err = self._run_cmd_tui()
+        self.assertEqual(rc, 1)
+        # the real exception type and message survive ...
+        self.assertIn("ImportError", err)
+        self.assertIn("boom", err)
+        self.assertIn("cannot start the tui", err)
+        # ... and textual is never mentioned (it imported fine)
+        self.assertNotIn("textual", err)
+
+    def test_missing_textual_prints_the_textual_message(self):
+        real_import = builtins.__import__
+
+        def fake_import(name, *args, **kwargs):
+            if name == "textual":
+                raise ImportError("No module named 'textual'")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=fake_import):
+            rc, err = self._run_cmd_tui()
+        self.assertEqual(rc, 1)
+        self.assertIn("requires textual", err)
+        self.assertIn("fleet-tui-venv", err)
+
+
+class BinFleetLauncherTest(unittest.TestCase):
+    """bin/fleet: POSIX sh launcher picking the tui venv interpreter."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        # guarantee a python3 on PATH even if the runner only exposes the
+        # venv interpreter: shim python3 -> sys.executable
+        shim = self.tmp / "bin"
+        shim.mkdir()
+        python3 = shim / "python3"
+        python3.write_text("#!/bin/sh\nexec %s \"$@\"\n" % sys.executable)
+        os.chmod(python3, 0o755)
+        self.env = clean_env()
+        self.env["PATH"] = str(shim) + os.pathsep + self.env.get("PATH", "")
+
+    def _run_fleet(self, *args, home="unset"):
+        env = dict(self.env)
+        if home == "unset":
+            env.pop("HOME", None)
+        else:
+            env["HOME"] = str(home)
+        return subprocess.run(
+            ["sh", str(ROOT / "bin" / "fleet"), *args],
+            capture_output=True, text=True, timeout=60, env=env,
+            stdin=subprocess.DEVNULL,
+        )
+
+    def test_tui_uses_venv_python_when_present_and_passes_all_args(self):
+        home = self.tmp / "home"
+        venv_python = home / ".local" / "share" / "fleet-tui-venv" / "bin" / "python"
+        venv_python.parent.mkdir(parents=True)
+        venv_python.write_text('#!/bin/sh\necho "VENVPY $*"\n')
+        os.chmod(venv_python, 0o755)
+        r = self._run_fleet("tui", "--project", "sandbox", "--refresh", "5", home=home)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("VENVPY", r.stdout)
+        # every argument is passed through unchanged, after the cli path
+        self.assertIn("fleet_queue_cli.py tui --project sandbox --refresh 5", r.stdout)
+
+    def test_without_venv_falls_back_to_python3(self):
+        home = self.tmp / "home-no-venv"
+        (home / ".local" / "share").mkdir(parents=True)
+        r = self._run_fleet("tui", "--help", home=home)
+        # python3 ran the real CLI: argparse printed the tui help, exit 0
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tui", r.stdout)
+        self.assertNotIn("VENVPY", r.stdout)
+
+    def test_unset_home_and_no_args_do_not_trip_set_u(self):
+        r = self._run_fleet()  # no args, HOME unset
+        self.assertNotEqual(r.returncode, 0)
+        combined = (r.stdout + r.stderr).lower()
+        self.assertNotIn("unbound", combined)
+        self.assertNotIn("parameter not set", combined)
+        # and with HOME unset plus the tui arg, it still falls back to python3
+        r = self._run_fleet("tui", "--help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tui", r.stdout)
 
 
 if __name__ == "__main__":

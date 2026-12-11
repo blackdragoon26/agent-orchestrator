@@ -698,12 +698,23 @@ def _cmd_apply(args, client, projects_file, settings):
 
 
 def _cmd_tui(args, client, projects_file, settings):
+    # Textual itself missing -> the dedicated install hint.
     try:
-        import fleet_tui
+        import textual  # noqa: F401
     except ImportError:
         sys.stderr.write(
             "fleet_queue_cli: fleet tui requires textual "
             "(install into ~/.local/share/fleet-tui-venv or pip install textual)\n"
+        )
+        return 1
+    # Textual is importable, so any failure here is a real bug in fleet_tui:
+    # report the original exception type and message, never blame textual.
+    try:
+        import fleet_tui
+    except Exception as exc:
+        sys.stderr.write(
+            "fleet_queue_cli: cannot start the tui: %s: %s\n"
+            % (type(exc).__name__, exc)
         )
         return 1
     return fleet_tui.run_tui(

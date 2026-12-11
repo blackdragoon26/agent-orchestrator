@@ -1,6 +1,12 @@
 #!/bin/sh
+# Thin launcher for fleet_queue_cli.py. POSIX sh only, no bash-isms.
+# With `set -u` in effect, ${1:-} and ${HOME:-} keep "no arguments" and
+# "HOME unset" from failing, and "$@" passes every argument through unchanged.
 set -eu
 cli=$(python3 -c 'import os, sys; print(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))), "fleet_queue_cli.py"))' "$0")
+# `fleet tui` needs textual: use the dedicated tui venv interpreter when it
+# exists, otherwise fall back to plain python3 (which then reports the
+# missing textual import itself).
 if [ "${1:-}" = "tui" ] && [ -n "${HOME:-}" ] && [ -x "$HOME/.local/share/fleet-tui-venv/bin/python" ]; then
     exec "$HOME/.local/share/fleet-tui-venv/bin/python" "$cli" "$@"
 fi

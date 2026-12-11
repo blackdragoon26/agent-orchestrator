@@ -82,6 +82,33 @@ python3 fleet.py watch --since 3600 --backlog 8000
 - `fleet.py reconcile` resolves attempts left `launching` by a crash: with an `exit.json` receipt they become `done`, otherwise `ambiguous`. Running or reviewing tasks go back to `queued` (or `review_pending` when an intact candidate patch exists), or `escalated` after 2 ambiguous attempts.
 - `fleet.py watch` tails the live logs under `$FLEET_HOME/live`. `--only PROVIDER` (codex, vibe, antigravity), `--since SECONDS` replays logs touched in the last N seconds (default 600), `--backlog BYTES` of each recent log to replay (default 4000). It does not open `fleet.db`; it reads `$FLEET_HOME/live`. Ctrl-C stops it.
 
+## fleet tui (interactive dashboard)
+
+`fleet tui` opens a full-screen Textual dashboard of the shared queue. The screen has four areas:
+
+- **Top line** -- ` fleet ` plus one clickable tab per project (`[all]` and one per project name, the active one highlighted); on the right a one-line summary `N online · N writing · N reviewing · N stuck` (`stuck` counts `escalated` tasks).
+- **Graph (left)** -- one box per runner machine, drawn with box borders and the runner name in the top border. Each box lists its provider slots with the provider icon in its brand colour, the role it is doing (`writing`, `review`, `idle`) and the task id it holds. Every task that is being written or reviewed is a drawn line from the writer machine's box to the reviewer machine's box, with the task id on the line and an arrow head pointing writer -> reviewer; while the task is writing/reviewing a dot travels along the line. No line is drawn for a pair when nothing is happening.
+- **Details (right, ~28 columns)** -- for the selected task: task id, `project`, `writer` (runner + provider), `reviewer`, `state` (+ revisions), `age`, then the spec, verdict, last feedback and the live log tail, plus the key help (`enter: logs`, `a: apply`). For a selected machine: its runner, arch, health, roles, projects and its active task(s).
+- **Task list (bottom, full width)** -- one row per task, exactly one line tall, truncated with `…` when too wide: `● task-id  state  writer → reviewer  12m`. The header row shows the current filter (`ACTIVE`/`RECENT`/`ALL`) and the visible count; the list scrolls when there are more rows than fit and keeps at least six rows at small terminal sizes.
+- **Footer** -- `f: active/recent/all   p: project   click anything for details   q: quit`, showing the filter that is currently active.
+
+Clicking a machine box (border, title or empty area), a drawn arrow, an agent line inside a box, or a task row all fill the details panel. Keys: `f` cycles the task filter `active -> recent -> all -> active` (`active` = `queued`, `running`, `reviewing`, `review_pending`, `escalated`; `recent` = tasks with activity in the last 24 h; `all` = everything), `p` cycles the project tab (project tabs filter the tasks to that project; `all` shows everything), `a` applies the selected `ready` task (two presses: the first arms and says what would be applied, the second confirms and runs it off the event loop), `enter` jumps to the log tail of the selected task, `q` quits. Colours: green = ok/ready, yellow = in progress (`queued`/`running`/`reviewing`/`review_pending`), red = `escalated`/`rejected` (needs you), grey = finished/cancelled.
+
+**TUI setup.** The dashboard needs `textual` 8.2.8 in a dedicated `uv` venv -- no pip, no sudo:
+
+```sh
+uv venv ~/.local/share/fleet-tui-venv
+uv pip install --python ~/.local/share/fleet-tui-venv/bin/python textual==8.2.8
+```
+
+`bin/fleet` runs the `tui` subcommand with `~/.local/share/fleet-tui-venv/bin/python` when that file exists and is executable, and with plain `python3` otherwise (every other subcommand always uses `python3`); if the TUI cannot start, `fleet_queue_cli.py` prints the actual failing import. Put `fleet` on your `PATH` with a symlink:
+
+```sh
+ln -s ~/fleet-run/bin/fleet ~/.local/bin/fleet
+```
+
+The screen is legible at 140x44 and usable at 100x30 and 80x24.
+
 ## The burner
 
 ```sh

@@ -2,9 +2,17 @@
 """Interactive Textual TUI for ``fleet tui``.
 
 Renders the pure, side-effect-free data model from ``fleet_tui_model`` as a
-clickable Textual app: a top project tab bar, machine boxes with provider
-slots on the left, an animated queue hub with arrows in the center, a task
-list, and a scrollable detail panel with live log tails on the right.
+clickable Textual app with four areas:
+
+- a top bar with clickable project tabs and a right-aligned one-line summary,
+- a graph canvas (a single widget that owns the whole graph geometry) drawing
+  one box per runner machine plus the task arrows between the boxes, and
+  hit-testing real click coordinates in its own ``on_click``,
+- a fixed-width details panel driven by a persistent, id-keyed selection,
+- a bottom task list with one stable row widget per task, updated in place.
+
+Because nothing in the hot path is destroyed and remounted on refresh, a
+click whose press/release straddles a refresh still lands.
 
 Public API:
 
@@ -33,26 +41,73 @@ import fleet_tui_model
 __all__ = [
     "run_tui",
     "FleetTuiApp",
+    "GraphCanvas",
     "ProjectTabButton",
-    "AgentNode",
-    "ArrowChip",
     "TaskChip",
-    "MachineBox",
     "sanitize_id",
 ]
 
-# Per-status colors for arrows / task chips.
+# Per-status colors: green = ok, yellow = in progress, red = needs the
+# operator, grey = finished/cancelled.
 STATE_COLORS = {
-    "queued": "#94a3b8",
-    "running": "#38bdf8",
+    "queued": "#facc15",
+    "running": "#facc15",
     "review_pending": "#facc15",
-    "reviewing": "#a78bfa",
+    "reviewing": "#facc15",
     "ready": "#4ade80",
-    "escalated": "#fb923c",
+    "escalated": "#f87171",
     "rejected": "#f87171",
     "cancelled": "#64748b",
+    "applied": "#64748b",
+    "dropped": "#64748b",
+    "done": "#4ade80",
 }
 DEFAULT_COLOR = "#e2e8f0"
+
+# Row markers per status.
+_MARKERS = {
+    "queued": "○",
+    "running": "●",
+    "review_pending": "◐",
+    "reviewing": "◐",
+    "ready": "✓",
+    "escalated": "!",
+    "rejected": "!",
+    "cancelled": "·",
+}
+_MARKERS_ASCII = {
+    "queued": "o",
+    "running": "*",
+    "review_pending": "%",
+    "reviewing": "%",
+    "ready": "+",
+    "escalated": "!",
+    "rejected": "!",
+    "cancelled": "-",
+}
+
+# Box/arrow glyphs.
+_GLYPHS = {
+    "tl": "╭", "tr": "╮", "bl": "╰", "br": "╯", "h": "─", "v": "│",
+    "head_r": "▶", "head_l": "◀", "head_d": "▼", "head_u": "▲",
+    "dot": "●", "arrow": "→",
+}
+_GLYPHS_ASCII = {
+    "tl": "+", "tr": "+", "bl": "+", "br": "+", "h": "-", "v": "|",
+    "head_r": ">", "head_l": "<", "head_d": "v", "head_u": "^",
+    "dot": "o", "arrow": "->",
+}
+
+# The ``f`` key cycles these filters, in this order; the default is "active".
+FILTER_CYCLE = ("active", "recent", "all")
+ACTIVE_FILTER_STATES = frozenset(
+    {"queued", "running", "reviewing", "review_pending", "escalated"}
+)
+RECENT_WINDOW_S = 24 * 3600.0
+
+# Width (columns) of the right-hand details panel: a bordered box, so the
+# inner content width is DETAILS_WIDTH - 2.
+DETAILS_WIDTH = 40
 
 _ID_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
 
@@ -81,15 +136,17 @@ def _clean(text):
     return _CONTROL_CHARS.sub("", str(text))
 
 
-def _unique_id(base, used):
-    """Return ``base`` (or ``base-N``) not already present in ``used``."""
-    candidate = base if base else "widget"
-    suffix = 2
-    while candidate in used:
-        candidate = "%s-%d" % (base, suffix)
-        suffix += 1
-    used.add(candidate)
-    return candidate
+def _truncate(text, width, ascii_only=False):
+    """Clip ``text`` to ``width`` cells, ending with an ellipsis when clipped."""
+    text = str(text)
+    try:
+        width = int(width)
+    except (TypeError, ValueError):
+        width = 0
+    if width <= 0 or len(text) <= width:
+        return text
+    ellipsis = "..." if ascii_only else "…"
+    return text[: max(0, width - len(ellipsis))] + ellipsis
 
 
 def _fmt_duration(seconds):
@@ -105,24 +162,72 @@ def _fmt_duration(seconds):
     return "%dm%02ds" % (minutes, int(seconds % 60))
 
 
-async def _remove_children(container) -> None:
-    """Awaitably remove all children (works for coroutine or AwaitRemove)."""
-    result = container.remove_children()
-    if result is not None:
-        await result
+def _kv(label, value):
+    """One label/value line for the details panel (fixed left label column)."""
+    return "%-11s%s" % (str(label), str(value))
 
 
-async def _mount(container, widgets) -> None:
-    """Awaitably mount widgets (works for coroutine or AwaitMount)."""
-    if not widgets:
-        return
-    result = container.mount(*widgets)
+def _agent_runner(agent):
+    """The runner part of a model agent string (``runner:provider``), or None."""
+    text = str(agent or "")
+    if ":" in text:
+        head = text.split(":", 1)[0].strip()
+        if head:
+            return head
+    return None
+
+
+def _task_activity_ts(task):
+    """Newest attempt timestamp of a task (started/ended), or None."""
+    best = None
+    for attempt in (task or {}).get("attempts") or []:
+        for key in ("started", "ended"):
+            value = (attempt or {}).get(key)
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                continue
+            if value and (best is None or value > best):
+                best = value
+    return best
+
+
+def _visible_tasks(tasks, project, state_filter, now):
+    """Tasks shown under one project tab and one state filter.
+
+    ``active`` = queued/running/reviewing/review_pending/escalated,
+    ``recent`` = activity within the last 24 h, ``all`` = everything.
+    """
+    visible = []
+    for task in tasks or []:
+        task = task or {}
+        if project and project != "all" and task.get("project") != project:
+            continue
+        status = task.get("status")
+        if state_filter == "active":
+            if status not in ACTIVE_FILTER_STATES:
+                continue
+        elif state_filter == "recent":
+            activity = _task_activity_ts(task)
+            if activity is None or (now - activity) > RECENT_WINDOW_S:
+                continue
+        elif state_filter and state_filter != "all":
+            # any other value filters by exact status (model semantics)
+            if status != state_filter:
+                continue
+        visible.append(task)
+    return visible
+
+
+async def _remove_widget(widget) -> None:
+    """Awaitably remove one widget (works for coroutine or AwaitRemove)."""
+    result = widget.remove()
     if result is not None:
         await result
 
 
 class ProjectTabButton(Static):
-    """Clickable project tab in the top tab bar."""
+    """Clickable project tab in the top bar."""
 
     can_focus = True
 
@@ -130,7 +235,7 @@ class ProjectTabButton(Static):
 
     def __init__(self, name, **kwargs):
         self.project_name = str(name)
-        super().__init__(Text(_clean(self.project_name)), **kwargs)
+        super().__init__(Text(_clean("[%s]" % self.project_name)), **kwargs)
         self.add_class("project-tab")
 
     async def on_click(self, event: events.Click) -> None:
@@ -140,184 +245,806 @@ class ProjectTabButton(Static):
         await self.app.set_project(self.project_name)
 
 
-class AgentNode(Static):
-    """Clickable provider slot inside a machine box."""
+class TaskChip(Static):
+    """One task row in the bottom list: a single line, never wrapped.
+
+    Row widgets are stable: a refresh updates them in place instead of
+    remounting them, so a click is never lost mid-refresh.
+    """
 
     can_focus = True
 
     BINDINGS = [Binding("enter", "select", "Select", show=False)]
 
-    def __init__(self, runner, provider, slot, ascii_only=False, **kwargs):
-        self.runner = str(runner)
-        self.provider = str(provider)
-        self.slot = dict(slot or {})
-        info = fleet_tui_model.provider_info(provider, ascii_only=ascii_only)
-        role = self.slot.get("role") or "idle"
-        label = "%s %s %s" % (info["icon"], self.provider, role)
-        task_id = self.slot.get("task_id")
-        if task_id:
-            label = "%s %s" % (label, task_id)
-        super().__init__(Text(_clean(label), style=info["color"]), **kwargs)
-        self.add_class("selectable")
-
-    async def on_click(self, event: events.Click) -> None:
-        await self.app.select_agent(self.runner, self.provider, self.id)
-
-    async def action_select(self) -> None:
-        await self.app.select_agent(self.runner, self.provider, self.id)
-
-
-class ArrowChip(Static):
-    """Clickable animated arrow edge; animation updates it in place."""
-
-    can_focus = True
-
-    BINDINGS = [Binding("enter", "select", "Select", show=False)]
-
-    def __init__(self, arrow, ascii_only=False, **kwargs):
-        self.arrow = dict(arrow or {})
+    def __init__(self, summary, width=80, ascii_only=False, **kwargs):
+        self.summary = dict(summary or {})
+        self.task_id = self.summary.get("id")
         self.ascii_only = bool(ascii_only)
         super().__init__(Text(""), **kwargs)
         self.add_class("selectable")
-        self.render_frame(0)
+        self.update_summary(self.summary, width, 12, 10, 20)
 
-    def render_frame(self, frame) -> None:
-        """Render one animation frame into this chip via ``.update(...)``."""
-        text = _clean(
-            fleet_tui_model.animate_arrow_text(
-                self.arrow, frame, ascii_only=self.ascii_only
-            )
+    def update_summary(self, summary, width, id_w=12, state_w=10, route_w=20) -> None:
+        """Re-render this row in place from a fresh summary."""
+        self.summary = dict(summary or {})
+        if self.task_id is None:
+            self.task_id = self.summary.get("id")
+        status = str(self.summary.get("status") or "?")
+        color = STATE_COLORS.get(status, DEFAULT_COLOR)
+        text = Text(self._render_line(width, id_w, state_w, route_w), style=color)
+        try:
+            self.update(text)
+        except Exception:
+            # Not mounted yet (constructor): just store the text under our
+            # own name (``renderable`` is a Textual Static member, not ours).
+            self._pending_text = text
+
+    def _render_line(self, width, id_w, state_w, route_w):
+        """One fixed-column line: marker id  state  route  age (right-aligned).
+
+        The id keeps its full length (the whole line is clipped to ``width``
+        with an ellipsis when it cannot fit), so a long id can never push the
+        state, route and age columns off the row on a reasonably wide screen.
+        """
+        s = self.summary
+        status = str(s.get("status") or "?")
+        markers = _MARKERS_ASCII if self.ascii_only else _MARKERS
+        arrow = "->" if self.ascii_only else _GLYPHS["arrow"]
+        marker = markers.get(status, markers.get("running", "●"))
+        tid = _clean(str(s.get("id") or "?"))
+        writer = _clean(str(s.get("worker_runner") or "-"))
+        reviewer = s.get("reviewer_runner")
+        # A missing reviewer shows as ``-``; the arrow stays inside the route
+        # column, which is truncated with an ellipsis when it is too long.
+        route = "%s %s %s" % (writer, arrow, _clean(str(reviewer)) if reviewer else "-")
+        route = _truncate(route, route_w, self.ascii_only)
+        if status == "reviewing":
+            age = _fmt_duration(s.get("review_duration_s"))
+        else:
+            age = _fmt_duration(s.get("worker_duration_s"))
+        line = "%s %-*s  %-*s  %-*s  %*s" % (
+            marker, id_w, tid, state_w, status, route_w, route, 8, age,
         )
-        color = STATE_COLORS.get(self.arrow.get("status"), DEFAULT_COLOR)
-        self.update(Text(text, style="bold %s" % color))
+        return _truncate(_clean(line), width, self.ascii_only)
 
     async def on_click(self, event: events.Click) -> None:
-        await self.app.select_task(self.arrow.get("task_id"), self.id)
+        await self.app.select_task(self.task_id, self.id)
 
     async def action_select(self) -> None:
-        await self.app.select_task(self.arrow.get("task_id"), self.id)
+        await self.app.select_task(self.task_id, self.id)
 
 
-class TaskChip(Static):
-    """Clickable task row in the scrollable task list."""
+class FooterBar(Static):
+    """The bottom key-help line.
+
+    Its content depends on the screen width (it is truncated to it), so it
+    re-renders itself whenever its own width changes -- the same resize hook
+    the graph canvas uses.
+    """
+
+    def on_resize(self, event) -> None:
+        try:
+            app = self.app
+        except Exception:
+            return
+        render = getattr(app, "_render_footer", None)
+        if callable(render):
+            try:
+                render()
+            except Exception:
+                pass
+
+
+class GraphCanvas(Static):
+    """The graph area: machine boxes plus task arrows, drawn as text.
+
+    This one widget owns the whole graph geometry.  It is never remounted on
+    refresh (only re-rendered in place), and its ``on_click`` hit-tests the
+    real click position against the geometry it just drew, so clicking a
+    machine box (border/title/empty area), an arrow line or an agent line all
+    work by construction.
+    """
 
     can_focus = True
 
-    BINDINGS = [Binding("enter", "select", "Select", show=False)]
+    def __init__(self, **kwargs):
+        super().__init__(Text(""), **kwargs)
+        self._machines = []
+        self._arrows = []
+        self._ascii = False
+        self._frame = 0
+        # NOTE: our own name -- ``self._size`` is Textual's Widget attribute
+        # (a ``Size``) and must never hold a plain tuple.
+        self._canvas_size = (80, 24)
+        self._boxes = {}
+        self._arrow_layouts = []
+        self._hit_arrows = {}
+        self._selection = None
 
-    def __init__(self, summary, ascii_only=False, **kwargs):
-        self.summary = dict(summary or {})
-        self.task_id = self.summary.get("id")
-        status = str(self.summary.get("status") or "?")
-        writer = self.summary.get("worker_provider") or "-"
-        reviewer = self.summary.get("reviewer_provider") or "-"
-        label = _clean(
-            "[%s] %s %s %s->%s"
-            % (
-                status,
-                self.task_id,
-                self.summary.get("project") or "-",
-                writer,
-                reviewer,
+    # ------------------------------------------------------------------
+    # Data in, drawing out (always in place)
+    # ------------------------------------------------------------------
+
+    def set_data(self, machines, arrows, ascii_only=False) -> None:
+        self._machines = list(machines or [])
+        self._arrows = list(arrows or [])
+        self._ascii = bool(ascii_only)
+        self._draw()
+
+    def set_selection(self, selection) -> None:
+        self._selection = selection
+        self._draw()
+
+    def tick(self) -> None:
+        """Advance the traveling-dot animation and redraw in place."""
+        self._frame += 1
+        self._draw()
+
+    def glyphs(self):
+        return _GLYPHS_ASCII if self._ascii else _GLYPHS
+
+    def canvas_size(self):
+        """The (width, height) in cells the graph was last drawn with."""
+        return self._canvas_size
+
+    def on_resize(self, event) -> None:
+        self._draw()
+
+    def _measure(self):
+        w, h = self._canvas_size
+        try:
+            region = self.content_region
+            if region.width > 0 and region.height > 0:
+                w, h = int(region.width), int(region.height)
+        except Exception:
+            pass
+        self._canvas_size = (w, h)
+        return w, h
+
+    def _draw(self) -> None:
+        w, h = self._measure()
+        if w <= 0 or h <= 0:
+            return
+        boxes = self._layout_boxes(w)
+        self._boxes = boxes
+        cells = [[(" ", None) for _ in range(w)] for _ in range(h)]
+        self._draw_arrows(cells, boxes, w, h)
+        self._draw_boxes(cells, boxes)
+        self._draw_dots(cells, boxes)
+        self.update(self._to_text(cells, w, h))
+
+    def _put(self, cells, x, y, text, style) -> None:
+        h = len(cells)
+        w = len(cells[0]) if h else 0
+        for i, ch in enumerate(str(text)):
+            xx = x + i
+            if 0 <= xx < w and 0 <= y < h:
+                cells[y][xx] = (ch, style)
+
+    def _to_text(self, cells, w, h):
+        plain = []
+        spans = []
+        pos = 0
+        for y in range(h):
+            style = None
+            run_start = None
+            for x in range(w):
+                ch, st = cells[y][x]
+                plain.append(ch)
+                if st != style:
+                    if style is not None and run_start is not None:
+                        spans.append((style, run_start, pos))
+                    style = st
+                    run_start = pos
+                pos += 1
+            if style is not None and run_start is not None:
+                spans.append((style, run_start, pos))
+            if y < h - 1:
+                plain.append("\n")
+                pos += 1
+        text = Text("".join(plain))
+        for style, start, end in spans:
+            text.stylize(style, start, end)
+        return text
+
+    # ------------------------------------------------------------------
+    # Machine box layout
+    # ------------------------------------------------------------------
+
+    def _box_shape(self, machine, width):
+        machine = machine or {}
+        name = _clean(str(machine.get("runner") or "?"))
+        entries = []
+        longest = len(name) + 2
+        for slot in machine.get("slots") or []:
+            slot = slot or {}
+            provider = str(slot.get("provider") or "?")
+            info = fleet_tui_model.provider_info(provider, ascii_only=self._ascii)
+            # What the slot is actually doing right now: a worker slot is
+            # "writing", a review slot is "review", anything else is "idle".
+            role = _clean(str(slot.get("role") or "idle"))
+            if role == "worker":
+                role = "writing"
+            elif role != "review":
+                role = "idle"
+            task_id = slot.get("task_id")
+            line1 = _clean("%s %s %s" % (info["icon"], provider, role))
+            task_text = _clean(str(task_id)) if task_id else ""
+            entries.append(
+                {
+                    "provider": provider,
+                    "line1": line1,
+                    "style": info["color"],
+                    "task_id": task_text,
+                }
             )
-        )
-        color = STATE_COLORS.get(status, DEFAULT_COLOR)
-        super().__init__(Text(label, style=color), **kwargs)
-        self.add_class("selectable")
+            longest = max(longest, len(line1), len(task_text) + 1)
+        bw = min(max(longest + 2, 18), 34)
+        bw = min(bw, max(int(width), 18))
+        bh = 2 + sum(2 if entry["task_id"] else 1 for entry in entries)
+        return bw, bh, entries
+
+    def _layout_boxes(self, width):
+        boxes = {}
+        gap = 8
+        x = 0
+        y = 0
+        row_h = 0
+        for machine in self._machines:
+            machine = machine or {}
+            runner = str(machine.get("runner") or "?")
+            bw, bh, entries = self._box_shape(machine, width)
+            if x > 0 and x + bw > width:
+                x = 0
+                y += row_h + 1
+                row_h = 0
+            ports = {}
+            yy = y + 1
+            for entry in entries:
+                ports[entry["provider"]] = yy
+                yy += 2 if entry["task_id"] else 1
+            boxes[runner] = {
+                "rect": (x, y, bw, bh),
+                "ports": ports,
+                "entries": entries,
+                "machine": machine,
+            }
+            x += bw + gap
+            row_h = max(row_h, bh)
+        return boxes
+
+    def _draw_boxes(self, cells, boxes) -> None:
+        g = self.glyphs()
+        sel = self._selection or {}
+        for runner, box in boxes.items():
+            x, y, bw, bh = box["rect"]
+            machine = box.get("machine") or {}
+            selected = (
+                sel.get("kind") in ("runner", "agent") and sel.get("runner") == runner
+            )
+            if selected:
+                border = "bold #c084fc"
+            elif machine.get("paused"):
+                border = "#94a3b8"
+            elif machine.get("online") and machine.get("health_ok"):
+                border = "#4ade80"
+            elif machine.get("online"):
+                border = "#facc15"
+            else:
+                border = "#64748b"
+            title = _clean(runner)
+            max_title = max(0, bw - 4)
+            if len(title) > max_title:
+                title = title[: max(0, max_title - 1)] + "…"
+            top = (
+                g["tl"]
+                + " "
+                + title
+                + " "
+                + g["h"] * max(0, bw - len(title) - 4)
+                + g["tr"]
+            )
+            self._put(cells, x, y, top, border)
+            yy = y + 1
+            for entry in box["entries"]:
+                self._put(cells, x, yy, g["v"], border)
+                self._put(cells, x + bw - 1, yy, g["v"], border)
+                self._put(
+                    cells,
+                    x + 1,
+                    yy,
+                    _truncate(" " + entry["line1"], bw - 2, self._ascii),
+                    entry["style"],
+                )
+                yy += 1
+                if entry["task_id"]:
+                    self._put(cells, x, yy, g["v"], border)
+                    self._put(cells, x + bw - 1, yy, g["v"], border)
+                    self._put(
+                        cells,
+                        x + 1,
+                        yy,
+                        _truncate(" " + entry["task_id"], bw - 2, self._ascii),
+                        "dim",
+                    )
+                    yy += 1
+            bottom = g["bl"] + g["h"] * max(0, bw - 2) + g["br"]
+            self._put(cells, x, y + bh - 1, bottom, border)
+
+    # ------------------------------------------------------------------
+    # Arrows (drawn lines from the writer box to the reviewer box)
+    # ------------------------------------------------------------------
+
+    def _path_cells(self, start, end, horizontal_first, head_char, g):
+        cells = []
+        x, y = start
+
+        def step_x():
+            nonlocal x
+            cells.append((x, y, g["h"]))
+            x += 1 if end[0] > x else -1
+
+        def step_y():
+            nonlocal y
+            cells.append((x, y, g["v"]))
+            y += 1 if end[1] > y else -1
+
+        if horizontal_first:
+            while x != end[0]:
+                step_x()
+            while y != end[1]:
+                step_y()
+        else:
+            while y != end[1]:
+                step_y()
+            while x != end[0]:
+                step_x()
+        cells.append((end[0], end[1], head_char))
+        return cells
+
+    def _with_label(self, path, label):
+        """Put the task id on the longest straight run of the path.
+
+        The label is truncated with an ellipsis when the corridor is short, so
+        it always fits inside the drawn line (``●─── task-id ───▶``).
+        """
+        body = path[:-1]
+        if not body:
+            return path, [], ""
+        runs = []
+        current = [body[0]]
+        for cell in body[1:]:
+            if cell[2] == current[-1][2]:
+                current.append(cell)
+            else:
+                runs.append(current)
+                current = [cell]
+        runs.append(current)
+        best = max(runs, key=len)
+        # Keep the first cell of the run free for the start dot (●).
+        avail = best[1:]
+        if len(avail) < 3:
+            return path, [], ""
+        label = _truncate(label, len(avail), self._ascii)
+        start_i = (len(avail) - len(label)) // 2
+        label_cells = [
+            (avail[start_i + i][0], avail[start_i + i][1]) for i in range(len(label))
+        ]
+        return path, label_cells, label
+
+    def _path_blocked(self, path):
+        """True when any path cell lies inside a machine box (no free corridor)."""
+        for (px, py, _ch) in path:
+            for box in self._boxes.values():
+                bx, by, bw, bh = box["rect"]
+                if bx <= px < bx + bw and by <= py < by + bh:
+                    return True
+        return False
+
+    def _route(self, wb, rb, w, h, arrow, g):
+        """Route one arrow through the free space between the two boxes.
+
+        Returns ``(path, label_cells, label_text, start, end)`` or ``None``.
+        The path never enters a box: it starts at the writer box's right
+        border and ends at the reviewer box's left border (mirrored when the
+        reviewer is genuinely to the left), or is an L-shaped path in free
+        space when the two boxes are not on the same row.  A self-review pair
+        (``rb is wb``) gets a short self-loop on the box instead (see
+        :meth:`_self_loop`), never a line leaving the graph area.
+        """
+        wx, wy, ww, wh = wb["rect"]
+        from_agent = str(arrow.get("from_agent") or "")
+        wprovider = from_agent.split(":", 1)[1] if ":" in from_agent else None
+        sy = wb["ports"].get(wprovider) or wy + max(1, wh // 2)
+        label = " %s " % _clean(str(arrow.get("task_id") or "?"))
+        if rb is not None and rb is wb:
+            # Self-review pair (worker_runner == reviewer_runner): there is
+            # no corridor to route through, and a stub leaving the box to the
+            # right would run across the empty graph and into the details
+            # panel.  Draw a short self-loop attached to the same box, or
+            # nothing at all when there is no room around it.
+            return self._self_loop(wb, w, h, label, g)
+        if rb is None:
+            # No reviewer machine yet (e.g. writing into the queue): a short
+            # stub leaving the writer box, right (or left when there is no
+            # room), stopping before any other box in the same row.
+            x0 = wx + ww
+            right_limit = w - 1
+            for other in self._boxes.values():
+                obx, oby, _obw, obh = other["rect"]
+                if obx >= x0 and oby <= sy < oby + obh:
+                    right_limit = min(right_limit, obx - 1)
+            if right_limit - x0 + 1 >= 3:
+                n = min(24, right_limit - x0 + 1)
+                path = [(x, sy, g["h"]) for x in range(x0, x0 + n - 1)]
+                path.append((x0 + n - 1, sy, g["head_r"]))
+                if self._path_blocked(path):
+                    return None
+                start, end = (x0, sy), (x0 + n - 1, sy)
+                path, label_cells, label_text = self._with_label(path, label)
+                return path, label_cells, label_text, start, end
+            x0 = wx - 1
+            left_limit = 0
+            for other in self._boxes.values():
+                obx, oby, obw, obh = other["rect"]
+                if obx + obw <= wx and oby <= sy < oby + obh:
+                    left_limit = max(left_limit, obx + obw)
+            if x0 - left_limit >= 2:
+                n = min(24, x0 - left_limit + 1)
+                path = [(x, sy, g["h"]) for x in range(x0, x0 - n + 2, -1)]
+                path.append((x0 - n + 1, sy, g["head_l"]))
+                if self._path_blocked(path):
+                    return None
+                start, end = (x0, sy), (x0 - n + 1, sy)
+                path, label_cells, label_text = self._with_label(path, label)
+                return path, label_cells, label_text, start, end
+            return None
+        rx, ry, rw, rh = rb["rect"]
+        to_agent = str(arrow.get("to_agent") or "")
+        rprovider = to_agent.split(":", 1)[1] if ":" in to_agent else None
+        ty = rb["ports"].get(rprovider) or ry + max(1, rh // 2)
+        same_band = (wy < ry + rh) and (ry < wy + wh)
+        if same_band and rx >= wx + ww + 1:
+            # Writer left of reviewer: right border -> left border.
+            start = (wx + ww, sy)
+            end = (rx - 1, ty)
+            head, horizontal = g["head_r"], True
+        elif same_band and rx + rw <= wx - 1:
+            # Reviewer genuinely to the left: draw right-to-left (◀).
+            start = (wx - 1, sy)
+            end = (rx + rw, ty)
+            head, horizontal = g["head_l"], True
+        elif not same_band and ry >= wy + wh + 1:
+            # Reviewer below: L-shaped path through the free rows between.
+            start = (wx + ww // 2, wy + wh)
+            end = (rx + rw // 2, ry - 1)
+            head, horizontal = g["head_d"], False
+        elif not same_band and ry + rh <= wy - 1:
+            # Reviewer above: L-shaped path through the free rows between.
+            start = (wx + ww // 2, wy - 1)
+            end = (rx + rw // 2, ry + rh)
+            head, horizontal = g["head_u"], False
+        else:
+            return None
+        if start == end:
+            return None
+        path = self._path_cells(start, end, horizontal, head, g)
+        if self._path_blocked(path):
+            # No free corridor between the two boxes: draw no arrow at all
+            # rather than a fragment crossing a machine box.
+            return None
+        path, label_cells, label_text = self._with_label(path, label)
+        return path, label_cells, label_text, start, end
+
+    def _self_loop(self, wb, w, h, label, g):
+        """Route for a self-review pair (``rb is wb``): a short self-loop.
+
+        The loop sits on the row directly under the box's bottom border (or
+        on the row above the top border when there is no room below), centered
+        on the box, so every one of its cells stays inside the graph canvas
+        and outside every machine box -- it can never run off into the
+        details panel.  Returns ``(path, label_cells, label_text, start, end)``
+        or ``None`` when no such row exists (then no arrow is drawn at all).
+        """
+        wx, wy, ww, wh = wb["rect"]
+        cx = wx + ww // 2
+        for ly, left_glyph, head_glyph, right_glyph in (
+            (wy + wh, g["bl"], g["head_l"], g["br"]),
+            (wy - 1, g["tl"], g["head_u"], g["tr"]),
+        ):
+            if not (0 <= ly < h):
+                continue
+            cells = [(cx - 1, ly), (cx, ly), (cx + 1, ly)]
+            if any(not (0 <= x < w) for (x, _y) in cells):
+                continue
+            if self._path_blocked([(x, y, g["h"]) for (x, y) in cells]):
+                continue
+            path = [
+                (cx - 1, ly, left_glyph),
+                (cx, ly, head_glyph),
+                (cx + 1, ly, right_glyph),
+            ]
+            path, label_cells, label_text = self._with_label(path, label)
+            return path, label_cells, label_text, (cx - 1, ly), (cx + 1, ly)
+        return None
+
+    def _draw_arrows(self, cells, boxes, w, h) -> None:
+        g = self.glyphs()
+        self._hit_arrows = {}
+        self._arrow_layouts = []
+        rects = [box["rect"] for box in boxes.values()]
+
+        def inside_box(x, y):
+            for (bx, by, bw, bh) in rects:
+                if bx <= x < bx + bw and by <= y < by + bh:
+                    return True
+            return False
+
+        sel = self._selection or {}
+        for arrow in self._arrows:
+            arrow = arrow or {}
+            task_id = str(arrow.get("task_id") or "")
+            status = str(arrow.get("status") or "")
+            if status not in ACTIVE_FILTER_STATES:
+                # This pair holds no active task: draw no arrow at all.
+                continue
+            wb = boxes.get(_agent_runner(arrow.get("from_agent")))
+            if wb is None:
+                continue
+            to_agent = str(arrow.get("to_agent") or "")
+            rb = (
+                boxes.get(_agent_runner(to_agent))
+                if to_agent and to_agent not in ("queue", "reviewer")
+                else None
+            )
+            route = self._route(wb, rb, w, h, arrow, g)
+            if route is None:
+                continue
+            path, label_cells, label_text, start, end = route
+            if not (
+                0 <= start[0] < w
+                and 0 <= start[1] < h
+                and 0 <= end[0] < w
+                and 0 <= end[1] < h
+            ):
+                # No arrow may ever start or end outside the graph canvas.
+                continue
+            color = STATE_COLORS.get(status, DEFAULT_COLOR)
+            selected = sel.get("kind") == "task" and sel.get("task_id") == task_id
+            style = ("bold " if selected else "") + color
+            for (x, y, ch) in path:
+                if 0 <= x < w and 0 <= y < h and not inside_box(x, y):
+                    cells[y][x] = (ch, style)
+                    self._hit_arrows[(x, y)] = task_id
+            if path:
+                sx, sy = start
+                if 0 <= sx < w and 0 <= sy < h and not inside_box(sx, sy):
+                    cells[sy][sx] = (g["dot"], style)
+                    self._hit_arrows[(sx, sy)] = task_id
+            for (x, y), ch in zip(label_cells, label_text):
+                if 0 <= x < w and 0 <= y < h and not inside_box(x, y):
+                    cells[y][x] = (ch, style)
+                    self._hit_arrows[(x, y)] = task_id
+            self._arrow_layouts.append(
+                {
+                    "task_id": task_id,
+                    "status": status,
+                    "start": start,
+                    "end": end,
+                    "path": path,
+                    "label_cells": label_cells,
+                    "from_rect": wb["rect"],
+                    "to_rect": rb["rect"] if rb is not None else None,
+                }
+            )
+
+    def _draw_dots(self, cells, boxes) -> None:
+        g = self.glyphs()
+        rects = [box["rect"] for box in boxes.values()]
+
+        def inside_box(x, y):
+            for (bx, by, bw, bh) in rects:
+                if bx <= x < bx + bw and by <= y < by + bh:
+                    return True
+            return False
+
+        h = len(cells)
+        w = len(cells[0]) if h else 0
+        for layout in self._arrow_layouts:
+            if layout["status"] not in ("running", "reviewing"):
+                continue
+            label_set = set(layout["label_cells"])
+            dot_path = [
+                cell
+                for cell in layout["path"][:-1]
+                if (cell[0], cell[1]) not in label_set and not inside_box(cell[0], cell[1])
+            ]
+            if not dot_path:
+                continue
+            x, y, _ = dot_path[self._frame % len(dot_path)]
+            if 0 <= x < w and 0 <= y < h:
+                color = STATE_COLORS.get(layout["status"], DEFAULT_COLOR)
+                cells[y][x] = (g["dot"], "bold " + color)
+
+    # ------------------------------------------------------------------
+    # Hit testing (the single owner of the graph geometry)
+    # ------------------------------------------------------------------
+
+    def hit_test(self, x, y):
+        """What is at canvas-local cell (x, y): a box, an agent line or an arrow."""
+        for runner, box in self._boxes.items():
+            bx, by, bw, bh = box["rect"]
+            if bx <= x < bx + bw and by <= y < by + bh:
+                for provider, py in (box.get("ports") or {}).items():
+                    if y == py:
+                        return {"kind": "agent", "runner": runner, "provider": provider}
+                return {"kind": "runner", "runner": runner}
+        task_id = self._hit_arrows.get((x, y))
+        if task_id is not None:
+            return {"kind": "task", "task_id": task_id}
+        return None
+
+    def _candidate_points(self, event):
+        """Canvas-local points for a click, from its real screen coordinates."""
+        points = []
+        screen_x = getattr(event, "screen_x", None)
+        screen_y = getattr(event, "screen_y", None)
+        if isinstance(screen_x, int) and isinstance(screen_y, int):
+            try:
+                region = self.content_region
+                points.append((screen_x - region.x, screen_y - region.y))
+            except Exception:
+                pass
+        points.append((int(event.x), int(event.y)))
+        unique = []
+        for point in points:
+            if point not in unique:
+                unique.append(point)
+        return unique
 
     async def on_click(self, event: events.Click) -> None:
-        await self.app.select_task(self.task_id, self.id)
+        for (x, y) in self._candidate_points(event):
+            target = self.hit_test(x, y)
+            if target is None:
+                continue
+            if target["kind"] == "task":
+                await self.app.select_task(target["task_id"])
+            elif target["kind"] == "agent":
+                await self.app.select_agent(target["runner"], target["provider"])
+            else:
+                await self.app.select_runner(target["runner"])
+            return
 
-    async def action_select(self) -> None:
-        await self.app.select_task(self.task_id, self.id)
+    # ------------------------------------------------------------------
+    # Geometry probes (used by tests to click exact cells)
+    # ------------------------------------------------------------------
 
+    def box_point(self, runner):
+        """A cell on the machine box's own border (the title row)."""
+        box = self._boxes.get(str(runner))
+        if not box:
+            return None
+        x, y, _bw, _bh = box["rect"]
+        return (x + 1, y)
 
-class MachineBox(Vertical):
-    """One runner machine: header line plus one ``AgentNode`` per slot."""
+    def agent_point(self, runner, provider):
+        """A cell on an agent line inside a machine box."""
+        box = self._boxes.get(str(runner))
+        if not box:
+            return None
+        y = (box.get("ports") or {}).get(str(provider))
+        if y is None:
+            return None
+        return (box["rect"][0] + 2, y)
 
-    def __init__(self, machine, ascii_only=False, used=None, **kwargs):
-        super().__init__(**kwargs)
-        if used is None:
-            used = set()
-        self.machine = dict(machine or {})
-        self.ascii_only = bool(ascii_only)
-        runner = self.machine.get("runner")
-        arch = self.machine.get("arch") or "?"
-        if self.machine.get("paused"):
-            badge = "paused"
-        elif self.machine.get("online"):
-            badge = "online" if self.machine.get("health_ok") else "unhealthy"
-        else:
-            badge = "offline"
-        self._header = Static(
-            Text(_clean("%s %s [%s]" % (runner, arch, badge))),
-            classes="machine-header",
-        )
-        self._slot_widgets = []
-        for slot in self.machine.get("slots") or []:
-            provider = slot.get("provider")
-            slot_id = _unique_id(
-                "agent-%s-%s" % (sanitize_id(runner), sanitize_id(provider)), used
+    def arrow_point(self, task_id):
+        """A drawn (hit-testable) cell on the arrow line of a task."""
+        for layout in self._arrow_layouts:
+            if layout["task_id"] == str(task_id):
+                candidates = [
+                    (cell[0], cell[1])
+                    for cell in layout["label_cells"]
+                    if (cell[0], cell[1]) in self._hit_arrows
+                ]
+                if not candidates:
+                    candidates = [
+                        (cell[0], cell[1])
+                        for cell in layout["path"]
+                        if (cell[0], cell[1]) in self._hit_arrows
+                    ]
+                if candidates:
+                    return candidates[len(candidates) // 2]
+        return None
+
+    def arrow_geometries(self):
+        """The computed geometry of every drawn arrow, for tests.
+
+        Each entry has ``task_id``, ``status``, ``start``, ``end``, ``path``
+        (list of ``(x, y)`` cells), ``rect`` (the ``(x, y, w, h)`` bounding
+        rect of all of the arrow's cells), ``from_rect`` and ``to_rect`` (the
+        two machine box rectangles, ``to_rect`` is None for a queue stub), so
+        the "never overlaps a box / stays inside the graph canvas" rules can be
+        asserted without parsing the screen.
+        """
+        geometries = []
+        for layout in self._arrow_layouts:
+            to_rect = layout.get("to_rect")
+            geometries.append(
+                {
+                    "task_id": layout.get("task_id"),
+                    "status": layout.get("status"),
+                    "start": tuple(layout.get("start") or (0, 0)),
+                    "end": tuple(layout.get("end") or (0, 0)),
+                    "path": [tuple(cell[:2]) for cell in (layout.get("path") or [])],
+                    "rect": self._layout_rect(layout),
+                    "from_rect": tuple(layout.get("from_rect") or (0, 0, 0, 0)),
+                    "to_rect": tuple(to_rect) if to_rect is not None else None,
+                }
             )
-            self._slot_widgets.append(
-                AgentNode(runner, provider, slot, ascii_only=self.ascii_only, id=slot_id)
-            )
+        return geometries
 
-    def compose(self) -> ComposeResult:
-        yield self._header
-        yield from self._slot_widgets
+    @staticmethod
+    def _layout_rect(layout):
+        """The ``(x, y, w, h)`` bounding rect of one arrow layout's cells."""
+        cells = [tuple(cell[:2]) for cell in (layout.get("path") or [])]
+        for key in ("start", "end"):
+            point = layout.get(key)
+            if point:
+                cells.append(tuple(point))
+        cells.extend(tuple(cell[:2]) for cell in (layout.get("label_cells") or []))
+        if not cells:
+            return (0, 0, 0, 0)
+        xs = [cell[0] for cell in cells]
+        ys = [cell[1] for cell in cells]
+        x0, y0 = min(xs), min(ys)
+        return (x0, y0, max(xs) - x0 + 1, max(ys) - y0 + 1)
+
+    def arrow_rects(self):
+        """``task_id -> (x, y, w, h)`` of every drawn arrow.
+
+        Exposed the same way :meth:`box_rects` exposes the machine boxes, so
+        tests can assert that no arrow's geometry leaves the graph canvas.
+        """
+        return {
+            str(layout.get("task_id")): self._layout_rect(layout)
+            for layout in self._arrow_layouts
+        }
+
+    def box_rects(self):
+        """``runner -> (x, y, w, h)`` of every drawn machine box."""
+        return {runner: tuple(box["rect"]) for runner, box in self._boxes.items()}
 
 
 class FleetTuiApp(App):
-    """Interactive fleet graph TUI on top of ``fleet_tui_model``."""
+    """Interactive fleet dashboard on top of ``fleet_tui_model``."""
 
     CSS = """
 #root { height: 1fr; }
-#tab-bar { height: 3; }
-#main { height: 1fr; }
-#workspace { width: 1fr; height: 1fr; }
-#graph-row { height: 1fr; }
-#machines { width: 28; height: 1fr; }
-#queue-hub { width: 36; height: 1fr; }
-#tasks { width: 1fr; height: 1fr; }
-#detail-scroll { width: 46; height: 1fr; border-left: solid $surface-lighten-2; }
-#detail-content { width: 1fr; height: auto; padding: 0 1; }
-#status-bar { height: 1; padding: 0 1; color: $text-muted; }
+#top-bar { height: 1; }
+#brand { width: auto; height: 1; padding: 0 1; color: $text-muted; }
+#tabs { width: auto; height: 1; }
+#summary { width: 1fr; height: 1; content-align: right middle; color: $text-muted; }
+#middle { height: 1fr; min-height: 3; }
+#graph { width: 1fr; height: 1fr; }
+#details { width: 40; height: 1fr; border: solid $surface-lighten-2; }
+#detail-scroll { width: 1fr; height: 1fr; }
+#detail-content { width: 1fr; height: auto; }
+#detail-hints { width: 1fr; height: auto; padding: 0 1; color: $text-muted; }
+#task-panel { height: 30%; min-height: 8; max-height: 17; border-top: solid $surface-lighten-2; }
+#task-header { width: 1fr; height: 1; padding: 0 1; color: $text-muted; }
+#task-list { height: 1fr; }
+#footer { width: 1fr; height: 1; padding: 0 1; color: $text-muted; }
 
-ProjectTabButton {
-    width: auto;
-    height: 3;
-    min-width: 5;
-    padding: 0 1;
-    border: solid $surface-lighten-2;
-    content-align: center middle;
-}
-ProjectTabButton:hover { background: $boost; border: solid $primary; }
-ProjectTabButton:focus { background: $boost; border: solid $accent; }
-ProjectTabButton.active { background: $primary; border: solid $accent; }
+ProjectTabButton { width: auto; height: 1; padding: 0 1; }
+ProjectTabButton:hover { background: $boost; }
+ProjectTabButton:focus { background: $boost; }
+ProjectTabButton.active { background: $primary; }
 
-MachineBox {
-    width: 1fr;
-    height: auto;
-    border: solid $surface-lighten-2;
-    margin-bottom: 1;
-}
-.machine-header { width: 1fr; height: 1; color: $text-muted; }
-AgentNode { width: 1fr; height: 1; }
-AgentNode:hover { background: $boost; }
-AgentNode:focus { background: $primary; }
-AgentNode.selected { background: $accent; }
+GraphCanvas { width: 1fr; height: 1fr; overflow-x: hidden; overflow-y: hidden; }
 
-.col-header { width: 1fr; height: 1; color: $text-muted; }
-.queue-counts { width: 1fr; height: auto; }
-ArrowChip { width: 1fr; height: 1; }
-ArrowChip:hover { background: $boost; }
-ArrowChip:focus { background: $primary; }
-ArrowChip.selected { background: $accent; }
-
-TaskChip { width: 1fr; height: 2; padding: 0 1; }
+TaskChip { width: 1fr; height: 1; padding: 0 1; }
 TaskChip:hover { background: $boost; }
-TaskChip:focus { background: $primary; }
+TaskChip:focus { background: $boost; }
 TaskChip.selected { background: $accent; }
 """
 
@@ -326,6 +1053,7 @@ TaskChip.selected { background: $accent; }
         Binding("p", "cycle_project", "Project", show=False),
         Binding("f", "cycle_filter", "Filter", show=False),
         Binding("a", "apply_ready", "Apply", show=False),
+        Binding("enter", "show_logs", "Logs", show=False),
     ]
 
     def __init__(
@@ -345,7 +1073,7 @@ TaskChip.selected { background: $accent; }
         self.projects_file = projects_file
         self.settings = settings
         self._active_project = str(project or "all")
-        self._state_filter = "all"
+        self._state_filter = "active"
         try:
             refresh_value = float(refresh)
         except (TypeError, ValueError):
@@ -369,6 +1097,8 @@ TaskChip.selected { background: $accent; }
             "tasks": [],
             "now": 0.0,
         }
+        # Persistent, id-keyed selection: survives refreshes, filters and
+        # remounts because the details panel is rendered from ids, not widgets.
         self.selected = None
         self._all_summaries = {}
         self._all_machines = []
@@ -386,6 +1116,10 @@ TaskChip.selected { background: $accent; }
         self._detail_plain = ""
         self._status_text = ""
         self._rebuild_lock = asyncio.Lock()
+        # Stable widget ids so rows/tabs are updated in place, never remounted.
+        self._row_ids = {}
+        self._tab_ids = {}
+        self._taken_ids = set()
 
     # ------------------------------------------------------------------
     # Public attributes
@@ -411,7 +1145,9 @@ TaskChip.selected { background: $accent; }
         """Plain text currently rendered in the side detail panel."""
         renderable = None
         try:
-            renderable = self.query_one("#detail-content", Static).renderable
+            # Public rendering API: Static has no ``renderable`` attribute in
+            # Textual 8, so ask the widget for what it renders instead.
+            renderable = self.query_one("#detail-content", Static).render()
         except Exception:
             renderable = None
         if renderable is None:
@@ -426,24 +1162,62 @@ TaskChip.selected { background: $accent; }
         except Exception:
             return self._detail_plain
 
+    def task_row_width(self) -> int:
+        """Usable width (cells) of one task row line."""
+        width = 0
+        try:
+            width = int(self.query_one("#task-list").content_region.width)
+        except Exception:
+            width = 0
+        if width <= 0:
+            try:
+                width = int(self.screen.size.width) - DETAILS_WIDTH
+            except Exception:
+                width = 80 - DETAILS_WIDTH
+        try:
+            if getattr(self.query_one("#task-list"), "show_vertical_scrollbar", False):
+                width -= 2
+        except Exception:
+            pass
+        return max(10, width - 2)
+
+    def detail_panel_width(self) -> int:
+        """Usable width (cells) of one line inside the details panel.
+
+        The panel is a bordered box of ``DETAILS_WIDTH`` columns, so the
+        content lines fit in ``DETAILS_WIDTH - 2`` cells; every line of
+        ``detail_text()`` is clipped to this width and never wraps mid-value.
+        """
+        return max(10, DETAILS_WIDTH - 2)
+
     # ------------------------------------------------------------------
     # Layout
     # ------------------------------------------------------------------
 
     def compose(self) -> ComposeResult:
         with Vertical(id="root"):
-            yield Horizontal(id="tab-bar")
-            with Horizontal(id="main"):
-                with Vertical(id="workspace"):
-                    with Horizontal(id="graph-row"):
-                        yield VerticalScroll(id="machines")
-                        yield Vertical(id="queue-hub")
-                        yield VerticalScroll(id="tasks")
-                with VerticalScroll(id="detail-scroll"):
-                    yield Static(Text("Nothing selected."), id="detail-content")
-            yield Static(Text(""), id="status-bar")
+            with Horizontal(id="top-bar"):
+                yield Static(Text(" fleet "), id="brand")
+                yield Horizontal(id="tabs")
+                yield Static(Text(""), id="summary")
+            with Horizontal(id="middle"):
+                yield GraphCanvas(id="graph")
+                with Vertical(id="details"):
+                    with VerticalScroll(id="detail-scroll"):
+                        yield Static(Text("Nothing selected."), id="detail-content")
+                    # Key hints pinned to the bottom of the details box, always
+                    # visible no matter how far the content is scrolled.
+                    yield Static(Text(""), id="detail-hints")
+            with Vertical(id="task-panel"):
+                yield Static(Text(""), id="task-header")
+                yield VerticalScroll(id="task-list")
+            yield FooterBar(Text(""), id="footer")
 
     async def on_mount(self) -> None:
+        try:
+            self.query_one("#details").border_title = "DETAILS"
+        except Exception:
+            pass
         if self.refresh_interval > 0:
             self.set_interval(self.refresh_interval, self._on_refresh_timer)
         self.set_interval(0.25, self._on_animation_timer)
@@ -453,6 +1227,23 @@ TaskChip.selected { background: $accent; }
         # inside textual's Timer); run the first load after the next refresh.
         self.call_after_refresh(self._on_refresh_timer)
         await self._rebuild()
+        # The footer depends on the state filter and the screen width, both
+        # only known once the first rebuild has run: render the key help
+        # line here so it is never empty at startup.
+        self._render_footer()
+
+    async def on_resize(self, event) -> None:
+        # The footer line is truncated to the current screen width, so it
+        # must be re-rendered whenever the width changes.
+        base = getattr(super(), "on_resize", None)
+        if callable(base):
+            try:
+                result = base(event)
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception:
+                pass
+        self._render_footer()
 
     # ------------------------------------------------------------------
     # Timers
@@ -467,16 +1258,19 @@ TaskChip.selected { background: $accent; }
             pass
 
     def _on_animation_timer(self) -> None:
-        # Update existing ArrowChip widgets in place; never remount here.
-        self._frame += 1
-        for chip in self.query(ArrowChip):
-            try:
-                chip.render_frame(self._frame)
-            except Exception:
-                pass
+        # Redraw the graph canvas in place; never remount anything here.
+        canvas = self._canvas()
+        if canvas is not None:
+            canvas.tick()
+
+    def _canvas(self):
+        try:
+            return self.query_one("#graph", GraphCanvas)
+        except Exception:
+            return None
 
     # ------------------------------------------------------------------
-    # Data refresh / rebuild (single guarded async path)
+    # Data refresh / rebuild (single guarded async path, in-place updates)
     # ------------------------------------------------------------------
 
     def _now(self) -> float:
@@ -489,10 +1283,7 @@ TaskChip.selected { background: $accent; }
 
     def _set_status(self, text) -> None:
         self._status_text = _clean(text)
-        try:
-            self.query_one("#status-bar", Static).update(Text(self._status_text))
-        except Exception:
-            pass
+        self._render_footer()
 
     async def _rebuild(self) -> None:
         async with self._rebuild_lock:
@@ -531,14 +1322,8 @@ TaskChip.selected { background: $accent; }
         self._tasks_raw = tasks
         self._runners_raw = runners
         self._projects_raw = projects
-        self.graph_state = fleet_tui_model.build_graph_state(
-            tasks,
-            runners,
-            projects,
-            project=self._active_project,
-            state_filter=self._state_filter,
-            now=now,
-        )
+        # Full picture (for tabs, the summary line, machine details and the
+        # id-keyed lookup used by the details panel) ...
         all_state = fleet_tui_model.build_graph_state(
             tasks, runners, projects, project="all", state_filter="all", now=now
         )
@@ -546,97 +1331,266 @@ TaskChip.selected { background: $accent; }
             summary.get("id"): summary for summary in all_state.get("tasks") or []
         }
         self._all_machines = list(all_state.get("machines") or [])
+        names = list(all_state.get("projects") or ["all"])
+        # ... and the currently visible slice (project tab + state filter).
+        visible = _visible_tasks(tasks, self._active_project, self._state_filter, now)
+        state = fleet_tui_model.build_graph_state(
+            visible, runners, projects, project="all", state_filter="all", now=now
+        )
+        state["projects"] = names
+        state["active_project"] = self._active_project
+        state["state_filter"] = self._state_filter
+        self.graph_state = state
 
-        used = set()
-        names = list(self.graph_state.get("projects") or ["all"])
-        try:
-            tab_bar = self.query_one("#tab-bar")
-        except Exception:
-            tab_bar = None
-        if tab_bar is not None:
-            if names != self._tab_names:
-                # Rebuild the tab bar only when the project set changes.
-                self._tab_names = names
-                tabs = [
-                    ProjectTabButton(
-                        name, id=_unique_id("tab-" + sanitize_id(name), used)
-                    )
-                    for name in names
-                ]
-                await _remove_children(tab_bar)
-                await _mount(tab_bar, tabs)
-            for tab in self.query(ProjectTabButton):
-                tab.set_class(tab.project_name == self._active_project, "active")
-
-        await self._rebuild_container("#machines", self._build_machines(used))
-        await self._rebuild_container("#queue-hub", self._build_queue(used))
-        await self._rebuild_container("#tasks", self._build_tasks(used))
-
+        await self._sync_tabs(names)
+        self._render_summary()
+        canvas = self._canvas()
+        if canvas is not None:
+            canvas.set_data(
+                state.get("machines"), state.get("arrows"), self.ascii_only
+            )
+            canvas.set_selection(self.selected)
+        await self._sync_task_rows(state.get("tasks") or [])
+        self._render_task_header()
         if errors:
             self._set_status("refresh error: " + "; ".join(errors))
-        else:
-            state = self.graph_state
-            self._set_status(
-                "project=%s filter=%s tasks=%d arrows=%d runners=%d refresh=%.1fs%s"
-                % (
-                    self._active_project,
-                    self._state_filter,
-                    len(state.get("tasks") or []),
-                    len(state.get("arrows") or []),
-                    len(state.get("machines") or []),
-                    self.refresh_interval,
-                    " ascii" if self.ascii_only else "",
-                )
-            )
         self._highlight_selection()
         await self._render_detail()
+        # Every input of the footer (filter, screen width) can change here.
+        self._render_footer()
 
-    async def _rebuild_container(self, selector, widgets) -> None:
+    # ------------------------------------------------------------------
+    # Stable widget syncing (update in place; mount/remove only the diff)
+    # ------------------------------------------------------------------
+
+    def _tab_widget_id(self, name):
+        key = str(name)
+        if key in self._tab_ids:
+            return self._tab_ids[key]
+        base = "tab-" + sanitize_id(key)
+        candidate = base
+        n = 2
+        while candidate in self._taken_ids:
+            candidate = "%s-%d" % (base, n)
+            n += 1
+        self._tab_ids[key] = candidate
+        self._taken_ids.add(candidate)
+        return candidate
+
+    def _row_widget_id(self, task_id):
+        key = str(task_id)
+        if key in self._row_ids:
+            return self._row_ids[key]
+        base = "task-" + sanitize_id(key)
+        candidate = base
+        n = 2
+        while candidate in self._taken_ids:
+            candidate = "%s-%d" % (base, n)
+            n += 1
+        self._row_ids[key] = candidate
+        self._taken_ids.add(candidate)
+        return candidate
+
+    async def _sync_tabs(self, names) -> None:
         try:
-            container = self.query_one(selector)
+            tabs_bar = self.query_one("#tabs")
         except Exception:
             return
-        await _remove_children(container)
-        await _mount(container, widgets)
-
-    def _build_machines(self, used):
-        widgets = []
-        for machine in self.graph_state.get("machines") or []:
-            box_id = _unique_id("machine-" + sanitize_id(machine.get("runner")), used)
-            widgets.append(
-                MachineBox(machine, ascii_only=self.ascii_only, used=used, id=box_id)
+        existing = {tab.project_name: tab for tab in tabs_bar.query(ProjectTabButton)}
+        name_set = set(names)
+        doomed = [tab for name, tab in existing.items() if name not in name_set]
+        if doomed:
+            # Never unmount the focused widget while it has focus.
+            self._move_focus_before_remove(
+                doomed,
+                [tab for name, tab in existing.items() if name in name_set],
             )
-        return widgets
+        for tab in doomed:
+            await _remove_widget(tab)
+            existing.pop(tab.project_name, None)
+        for name in names:
+            tab = existing.get(name)
+            if tab is None:
+                tab = ProjectTabButton(name, id=self._tab_widget_id(name))
+                result = tabs_bar.mount(tab)
+                if result is not None:
+                    await result
+                existing[name] = tab
+            tab.set_class(tab.project_name == self._active_project, "active")
 
-    def _build_queue(self, used):
-        counts = self.graph_state.get("counts") or {}
-        lines = ["QUEUE"]
-        for status in fleet_tui_model.COUNTED_STATUSES:
-            lines.append("%-15s %d" % (status, int(counts.get(status, 0) or 0)))
-        widgets = [Static(Text("\n".join(lines)), classes="queue-counts")]
-        widgets.append(Static(Text("ARROWS"), classes="col-header"))
-        for arrow in self.graph_state.get("arrows") or []:
-            chip_id = _unique_id("arrow-" + sanitize_id(arrow.get("task_id")), used)
-            widgets.append(ArrowChip(arrow, ascii_only=self.ascii_only, id=chip_id))
-        return widgets
+    def _focused_widget(self):
+        """The widget that currently has focus, or None."""
+        try:
+            return self.screen.focused
+        except Exception:
+            return None
 
-    def _build_tasks(self, used):
-        summaries = self.graph_state.get("tasks") or []
-        widgets = [Static(Text("TASKS (%d)" % len(summaries)), classes="col-header")]
-        for summary in summaries:
-            chip_id = _unique_id("task-" + sanitize_id(summary.get("id")), used)
-            widgets.append(TaskChip(summary, ascii_only=self.ascii_only, id=chip_id))
-        return widgets
-
-    def _highlight_selection(self) -> None:
-        for chip in self.query(".selectable"):
-            chip.set_class(False, "selected")
-        widget_id = (self.selected or {}).get("widget_id")
-        if widget_id:
+    def _move_focus_before_remove(self, doomed, survivors):
+        """Focus a neighbour before unmounting the focused widget."""
+        focused = self._focused_widget()
+        if focused is None:
+            return
+        if not any(focused is widget for widget in doomed):
+            return
+        for widget in survivors:
             try:
-                self.query_one("#" + widget_id).set_class(True, "selected")
+                widget.focus()
+                return
+            except Exception:
+                continue
+        canvas = self._canvas()
+        if canvas is not None:
+            try:
+                canvas.focus()
             except Exception:
                 pass
+
+    def _column_widths(self, summaries, width):
+        """Fixed row columns: id, state, route (age is a fixed 8-cell column)."""
+        id_w = 0
+        state_w = 0
+        route_w = 0
+        arrow = "->" if self.ascii_only else _GLYPHS["arrow"]
+        for summary in summaries:
+            summary = summary or {}
+            id_w = max(id_w, len(str(summary.get("id") or "")))
+            state_w = max(state_w, len(str(summary.get("status") or "?")))
+            writer = str(summary.get("worker_runner") or "-")
+            reviewer = summary.get("reviewer_runner")
+            route = "%s %s %s" % (writer, arrow, str(reviewer) if reviewer else "-")
+            route_w = max(route_w, len(route))
+        id_w = min(id_w, 30)
+        state_w = min(state_w, 14)
+        fixed = 2 + id_w + 2 + state_w + 2 + 8 + 2
+        route_w = min(max(route_w, 10), 30, max(10, width - fixed))
+        return id_w, state_w, route_w
+
+    async def _sync_task_rows(self, summaries) -> None:
+        try:
+            container = self.query_one("#task-list")
+        except Exception:
+            return
+        rows = {}
+        for row in list(container.query(TaskChip)):
+            rows[row.task_id] = row
+        wanted_set = set(str((s or {}).get("id")) for s in summaries)
+        doomed = [rows[tid] for tid in rows if tid not in wanted_set]
+        if doomed:
+            # Only unmount rows whose task is no longer visible, and never
+            # the focused one while it still has focus.
+            self._move_focus_before_remove(
+                doomed,
+                [rows[tid] for tid in rows if tid in wanted_set],
+            )
+        for row in doomed:
+            await _remove_widget(row)
+            rows.pop(row.task_id, None)
+        width = self.task_row_width()
+        id_w, state_w, route_w = self._column_widths(summaries, width)
+        for index, summary in enumerate(summaries):
+            tid = str((summary or {}).get("id"))
+            row = rows.get(tid)
+            if row is not None:
+                # Stable row: refresh its content in place.
+                row.update_summary(summary, width, id_w, state_w, route_w)
+                continue
+            row = TaskChip(
+                summary,
+                width=width,
+                ascii_only=self.ascii_only,
+                id=self._row_widget_id(tid),
+            )
+            row.update_summary(summary, width, id_w, state_w, route_w)
+            anchor = None
+            for later in summaries[index + 1:]:
+                later_id = str((later or {}).get("id"))
+                if later_id in rows:
+                    anchor = rows[later_id]
+                    break
+            if anchor is not None:
+                result = container.mount(row, before=anchor)
+            else:
+                result = container.mount(row)
+            if result is not None:
+                await result
+            rows[tid] = row
+
+    def _highlight_selection(self) -> None:
+        sel = self.selected or {}
+        sel_task = sel.get("task_id") if sel.get("kind") == "task" else None
+        for row in self.query(TaskChip):
+            row.set_class(row.task_id == sel_task, "selected")
+        canvas = self._canvas()
+        if canvas is not None:
+            canvas.set_selection(self.selected)
+
+    # ------------------------------------------------------------------
+    # Top bar / header / footer (updated in place)
+    # ------------------------------------------------------------------
+
+    def _summary_text(self):
+        machines = self._all_machines or []
+        online = sum(1 for m in machines if (m or {}).get("online"))
+        writing = sum(
+            1 for s in self._all_summaries.values() if (s or {}).get("status") == "running"
+        )
+        reviewing = sum(
+            1 for s in self._all_summaries.values() if (s or {}).get("status") == "reviewing"
+        )
+        stuck = sum(
+            1
+            for s in self._all_summaries.values()
+            if (s or {}).get("status") == "escalated"
+        )
+        sep = "|" if self.ascii_only else "·"
+        return _clean(
+            "%d online %s %d writing %s %d reviewing %s %d stuck"
+            % (online, sep, writing, sep, reviewing, sep, stuck)
+        )
+
+    def _render_summary(self) -> None:
+        try:
+            summary = self.query_one("#summary", Static)
+        except Exception:
+            return
+        summary.update(Text(self._summary_text()))
+
+    def _render_task_header(self) -> None:
+        try:
+            header = self.query_one("#task-header", Static)
+        except Exception:
+            return
+        label = {
+            "active": "ACTIVE",
+            "recent": "RECENT",
+            "all": "ALL",
+        }.get(self._state_filter, str(self._state_filter).upper())
+        count = len(
+            _visible_tasks(
+                self._tasks_raw, self._active_project, self._state_filter, self._now()
+            )
+        )
+        h_char = "-" if self.ascii_only else "─"
+        width = self.task_row_width() + 2
+        text = _clean("%s %s (%d) " % (h_char, label, count))
+        text = text + h_char * max(0, width - len(text))
+        header.update(Text(_truncate(text, width, self.ascii_only)))
+
+    def _render_footer(self) -> None:
+        try:
+            footer = self.query_one("#footer", Static)
+        except Exception:
+            return
+        # Only the key help and the current filter; no debug status line.
+        keys = _clean(
+            "f: filter [%s]   p: project   click: details   "
+            "enter: logs   a: apply   q: quit" % self._state_filter
+        )
+        try:
+            width = int(self.screen.size.width) - 2
+        except Exception:
+            width = 0
+        footer.update(Text(_truncate(keys, width, self.ascii_only)))
 
     # ------------------------------------------------------------------
     # Selection + detail panel
@@ -667,14 +1621,42 @@ TaskChip.selected { background: $accent; }
         self._highlight_selection()
         await self._render_detail()
 
+    async def select_runner(self, runner, widget_id=None) -> None:
+        selection = {"kind": "runner", "runner": runner, "widget_id": widget_id}
+        if selection != self.selected:
+            self._disarm_apply()
+        self.selected = selection
+        self._highlight_selection()
+        await self._render_detail()
+
     async def _render_detail(self) -> None:
-        text = "\n".join(self._detail_lines())
+        # One label/value pair per line, every line clipped to the panel width
+        # so nothing ever wraps mid-value (the Text is also set to no-wrap).
+        width = self.detail_panel_width()
+        lines = [
+            _truncate(_clean(line), width, self.ascii_only)
+            for line in self._detail_lines()
+        ]
+        text = "\n".join(lines)
         self._detail_plain = text
         try:
             content = self.query_one("#detail-content", Static)
         except Exception:
-            return
-        content.update(Text(text))
+            content = None
+        if content is not None:
+            renderable = Text(text)
+            try:
+                renderable.no_wrap = True
+            except Exception:
+                pass
+            content.update(renderable)
+        try:
+            hints = self.query_one("#detail-hints", Static)
+            hints.update(
+                Text("\n".join(_clean(line) for line in self._help_lines()))
+            )
+        except Exception:
+            pass
 
     def _detail_lines(self):
         selected = self.selected
@@ -682,9 +1664,11 @@ TaskChip.selected { background: $accent; }
             lines = [
                 "Nothing selected.",
                 "",
-                "Click a project tab, agent slot, arrow, or task chip.",
-                "Keys: p project, f filter, a apply ready, q quit.",
+                "Click a machine box, arrow, agent line or task row.",
+                "Keys: f filter, p project, a apply, enter logs, q quit.",
             ]
+        elif selected.get("kind") == "runner":
+            lines = self._runner_lines(selected.get("runner"))
         elif selected.get("kind") == "agent":
             lines = self._agent_lines(selected.get("runner"), selected.get("provider"))
         else:
@@ -693,6 +1677,70 @@ TaskChip.selected { background: $accent; }
         # verdict_reason, last_feedback, live log lines, task ids, runner
         # names): strip terminal control characters before rendering.
         return [_clean(line) for line in lines]
+
+    def _help_lines(self):
+        # Rendered in the fixed hints area at the bottom of the details box.
+        return ["enter: logs", "a: apply ready (press a twice)"]
+
+    def _runner_lines(self, runner):
+        machine = None
+        for candidate in self._all_machines:
+            if (candidate or {}).get("runner") == runner:
+                machine = candidate
+                break
+        machine = machine or {}
+        raw = None
+        for candidate in self._runners_raw:
+            if (candidate or {}).get("runner") == runner:
+                raw = candidate
+                break
+        raw = raw or {}
+        roles = set()
+        for slot in machine.get("slots") or []:
+            role = (slot or {}).get("role")
+            if role and role != "idle":
+                roles.add(str(role))
+        for role in raw.get("roles") or []:
+            if role:
+                roles.add(str(role))
+        projects = sorted((raw.get("projects") or {}).keys())
+        lines = [
+            _kv("runner", runner),
+            _kv("arch", machine.get("arch") or "?"),
+            _kv(
+                "online",
+                "%s health=%s paused=%s"
+                % (
+                    bool(machine.get("online")),
+                    bool(machine.get("health_ok")),
+                    bool(machine.get("paused")),
+                ),
+            ),
+            _kv("roles", ", ".join(sorted(roles)) or "-"),
+            _kv("projects", ", ".join(projects) or "-"),
+        ]
+        active = []
+        for slot in machine.get("slots") or []:
+            slot = slot or {}
+            if slot.get("task_id"):
+                lines.append(
+                    _kv(
+                        "slot",
+                        "%s %s (%s)"
+                        % (
+                            slot.get("provider") or "?",
+                            slot.get("role") or "idle",
+                            _fmt_duration(slot.get("elapsed_s")),
+                        ),
+                    )
+                )
+                lines.append(_kv("task", slot.get("task_id")))
+                if slot.get("task_id") not in active:
+                    active.append(slot.get("task_id"))
+        for task_id in active:
+            lines.append("")
+            lines.extend(self._task_lines(task_id))
+        return lines
 
     def _agent_lines(self, runner, provider):
         machine = None
@@ -707,20 +1755,23 @@ TaskChip.selected { background: $accent; }
         machine = machine or {}
         slot = slot or {}
         lines = [
-            "agent: %s:%s" % (runner, provider),
-            "model: %s (%s) %s" % (info["label"], info["brand"], info["color"]),
-            "arch: %s" % (machine.get("arch") or "?"),
-            "online: %s paused: %s health_ok: %s"
-            % (
-                bool(machine.get("online")),
-                bool(machine.get("paused")),
-                bool(machine.get("health_ok")),
+            _kv("agent", "%s:%s" % (runner, provider)),
+            _kv("model", "%s (%s)" % (info["label"], info["brand"])),
+            _kv("arch", machine.get("arch") or "?"),
+            _kv(
+                "online",
+                "%s paused=%s health=%s"
+                % (
+                    bool(machine.get("online")),
+                    bool(machine.get("paused")),
+                    bool(machine.get("health_ok")),
+                ),
             ),
-            "role: %s" % (slot.get("role") or "idle"),
-            "slot status: %s" % (slot.get("status") or "-"),
-            "task: %s" % (slot.get("task_id") or "-"),
-            "attempt: %s" % (slot.get("attempt_id") or "-"),
-            "elapsed: %s" % _fmt_duration(slot.get("elapsed_s")),
+            _kv("role", slot.get("role") or "idle"),
+            _kv("status", slot.get("status") or "-"),
+            _kv("task", slot.get("task_id") or "-"),
+            _kv("attempt", slot.get("attempt_id") or "-"),
+            _kv("elapsed", _fmt_duration(slot.get("elapsed_s"))),
         ]
         task_id = slot.get("task_id")
         if task_id:
@@ -750,42 +1801,55 @@ TaskChip.selected { background: $accent; }
             )
             summaries = state.get("tasks") or []
             summary = summaries[0] if summaries else {}
+        status = str(summary.get("status") or "?")
+        writer_desc = "%s (%s)" % (
+            summary.get("worker_runner") or "-",
+            summary.get("worker_provider") or "-",
+        )
+        reviewer_desc = "%s (%s)" % (
+            summary.get("reviewer_runner") or "-",
+            summary.get("reviewer_provider") or "-",
+        )
+        if status == "reviewing":
+            age = _fmt_duration(summary.get("review_duration_s"))
+        else:
+            age = _fmt_duration(summary.get("worker_duration_s"))
+        width = self.detail_panel_width()
+        # One label/value pair per line; the task id is the first line and is
+        # truncated with an ellipsis (by _render_detail) when it is too long.
         lines = [
-            "task: %s" % summary.get("id"),
-            "project: %s" % summary.get("project"),
-            "status: %s" % summary.get("status"),
-            "spec: %s" % (summary.get("task") or ""),
-            "paths: %s" % (summary.get("paths") or ""),
-            "acceptance: %s" % (summary.get("acceptance") or ""),
-            "revisions: %s" % summary.get("revisions"),
+            str(summary.get("id") or task_id),
+            _kv("project", summary.get("project") or "-"),
+            _kv("writer", writer_desc),
+            _kv("reviewer", reviewer_desc),
+            _kv("state", "%s (revisions %s)" % (status, summary.get("revisions") or 0)),
+            _kv("age", age),
+            "",
+            "spec:",
         ]
-        for role in ("worker", "reviewer"):
-            runner = summary.get("%s_runner" % role)
-            provider = summary.get("%s_provider" % role)
-            duration = _fmt_duration(summary.get("%s_duration_s" % role))
-            if provider:
-                info = fleet_tui_model.provider_info(
-                    provider, ascii_only=self.ascii_only
-                )
-                model = " %s[%s]" % (info["label"], info["color"])
-            else:
-                model = ""
-            lines.append(
-                "%s: %s / %s%s (%s)"
-                % (role, runner or "-", provider or "-", model, duration)
-            )
+        # The task spec is capped to ~4 lines with an ellipsis instead of
+        # dumping the whole text.
+        spec = str(summary.get("task") or "")
+        spec_lines = spec.splitlines() or [""]
+        if len(spec_lines) > 4:
+            spec_lines = spec_lines[:4]
+            spec_lines[3] = _truncate(spec_lines[3] + " …", width, self.ascii_only)
+        lines.extend(spec_lines)
+        lines.append(_kv("paths", summary.get("paths") or ""))
+        lines.append(_kv("acceptance", summary.get("acceptance") or ""))
         verdict = summary.get("verdict")
+        lines.append(_kv("verdict", verdict or "-"))
         reason = summary.get("verdict_reason")
-        verdict_line = "verdict: %s" % (verdict or "-")
         if reason:
-            verdict_line = "%s - %s" % (verdict_line, reason)
-        lines.append(verdict_line)
-        lines.append("last_feedback: %s" % (summary.get("last_feedback") or "-"))
+            # On its own line so a long reason stays contiguous (it is still
+            # clipped to the panel width by _render_detail).
+            lines.append(str(reason))
+        lines.append(_kv("feedback", summary.get("last_feedback") or "-"))
         if self._apply_result and self._apply_result[0] == task_id:
             _, rc, output = self._apply_result
             output_text = str(output or "").strip()
             last_line = output_text.splitlines()[-1] if output_text else ""
-            lines.append("apply: rc=%s %s" % (rc, last_line))
+            lines.append(_kv("apply", "rc=%s %s" % (rc, last_line)))
         if attempt_id is None:
             attempts = summary.get("attempts") or []
             if attempts:
@@ -835,13 +1899,27 @@ TaskChip.selected { background: $accent; }
         await self._rebuild()
 
     async def action_cycle_filter(self) -> None:
-        filters = list(fleet_tui_model.STATE_FILTERS)
-        if self._state_filter in filters:
-            index = filters.index(self._state_filter)
-        else:
+        # Deterministic cycle active -> recent -> all -> active: the state
+        # change and the header/footer update happen synchronously, before any
+        # await, so rapid presses can never be dropped or reordered.
+        cycle = FILTER_CYCLE
+        try:
+            index = cycle.index(self._state_filter)
+        except ValueError:
             index = -1
-        self._state_filter = filters[(index + 1) % len(filters)]
+        self._state_filter = cycle[(index + 1) % len(cycle)]
+        self._render_task_header()
+        self._render_footer()
         await self._rebuild()
+
+    def action_show_logs(self) -> None:
+        """Jump the details panel to the log tail of the selected task."""
+        try:
+            scroll = self.query_one("#detail-scroll", VerticalScroll)
+            scroll.scroll_end(animate=False)
+        except Exception:
+            pass
+        self._set_status("logs: showing the tail of the selected task")
 
     def _disarm_apply(self) -> None:
         """Clear any pending (unconfirmed) apply arming."""
@@ -870,14 +1948,18 @@ TaskChip.selected { background: $accent; }
         selected = self.selected or {}
         if selected.get("kind") == "task":
             task_id = selected.get("task_id")
-        elif selected.get("kind") == "agent":
+        else:
+            runner = selected.get("runner")
+            provider = selected.get("provider")
             for machine in self._all_machines:
-                if machine.get("runner") == selected.get("runner"):
+                if machine.get("runner") == runner:
                     for slot in machine.get("slots") or []:
-                        if slot.get("provider") == selected.get("provider") and slot.get(
-                            "task_id"
-                        ):
-                            task_id = slot.get("task_id")
+                        if provider is None or slot.get("provider") == provider:
+                            if slot.get("task_id"):
+                                task_id = slot.get("task_id")
+                                break
+                    if task_id:
+                        break
         summary = self._all_summaries.get(task_id) if task_id else None
         if summary is None:
             self._disarm_apply()
