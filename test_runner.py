@@ -19,7 +19,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -1066,6 +1066,296 @@ class HealthPayloadTest(unittest.TestCase):
         now[0] += runner_module.HEALTH_POST_INTERVAL + 1
         r._post_health()
         self.assertEqual(len(posts), 2)
+
+    def test_post_health_counts_skipped_ticks_and_reapplies_the_last_sample(self):
+        # The idle-loop tick is coalesced while a health post is in flight
+        # (inside HEALTH_POST_INTERVAL), but no longer silently: skipped ticks
+        # are counted, the count travels inside the health payload (the
+        # runners row the status/metrics views read counters from), and the
+        # post that goes out after the interval re-samples, so the last skipped
+        # input is re-applied, never lost.
+        import runner as runner_module
+        r = self.make_runner()
+        posts = []
+        r.post = lambda path, payload: (posts.append((path, payload)) or (200, {}))
+        now = [1000.0]
+        r.clock = lambda: now[0]
+        samples = iter([{"load1": 1.0}, {"load1": 2.0}])
+        with mock.patch.object(runner_module, "_machine_load",
+                               side_effect=lambda: next(samples)):
+            r._post_health()   # first post goes out (samples load1 1.0)
+            r._post_health()   # tick dropped while the post interval runs
+            r._post_health()   # tick dropped again
+            self.assertEqual(len(posts), 1)
+            self.assertEqual(r._health_skipped, 2)  # counted, not silent
+            now[0] += runner_module.HEALTH_POST_INTERVAL + 1
+            r._post_health()   # interval over: one more post goes out
+        self.assertEqual(len(posts), 2)
+        path, payload = posts[1]
+        self.assertEqual(path, "/v1/runners/health")
+        self.assertEqual(payload["health"]["skipped_ticks"], 2)
+        self.assertEqual(payload["load1"], 2.0)   # last input, re-applied
+        self.assertEqual(r._health_skipped, 0)      # cleared after an accepted post
+
+
+class SyncRebuildCoalescingTest(unittest.TestCase):
+    """The project-sync rebuild (sync_projects) must not skip a tick silently.
+
+    Single-flight under _rebuild_lock (one rebuild in flight at a time);
+    ticks coalesced away are counted (_rebuild_skipped) and the count travels
+    inside the health payload; a tick coalesced while a rebuild was in flight
+    is applied once that rebuild ends, so the final local state always
+    matches the newest input (no lost update).
+    """
+
+    def make_runner(self):
+        import runner as runner_module
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        args = SimpleNamespace(
+            queue="http://127.0.0.1:9", token="tok", providers=["codex"],
+            adapters={}, reviews={}, home=tmp.name, heartbeat=30.0, idle=30.0,
+            pool=1, arch="amd64", tags=[], opt_in_tags=[], roles=None,
+            auth_checks={}, projects={}, projects_path=None,
+            allowed_remotes=("https://github.com/owner/",),
+            clone_dir=os.path.join(tmp.name, "clones"), _defer_auto_load=True,
+        )
+        r = runner_module.Runner(args)
+        r.clock = lambda: 1000.0
+        self.cloned = []
+        r.clone_fn = lambda url, tmpdir: self.cloned.append(url)
+        return r
+
+    def install_queue(self, r, state):
+        """Fake queue GETs: /v1/projects answers with the input as of the
+        call. Returns the list of requested paths."""
+        gets = []
+
+        def fake_get(path):
+            gets.append(path)
+            if path == "/v1/projects":
+                return 200, {"projects": list(state["projects"])}
+            return 404, None
+
+        r.get = fake_get
+        return gets
+
+    def run_in_flight_rebuild(self, r, state, ticks):
+        """Start one rebuild in a thread and hold it in flight (its first
+        GET blocks until released), then fire `ticks` ticks at it. Returns
+        (thread, entered, release, gets)."""
+        entered = threading.Event()
+        release = threading.Event()
+        gets = self.install_queue(r, state)
+
+        def blocking_get(path):
+            gets.append(path)
+            projects = list(state["projects"])  # input captured at call time
+            if path == "/v1/projects" and len(gets) == 1:
+                entered.set()
+                release.wait(10.0)  # the rebuild stays in flight
+            return 200, {"projects": projects}
+
+        r.get = blocking_get
+        thread = threading.Thread(target=r.sync_projects)
+        thread.start()
+        self.assertTrue(entered.wait(5.0))
+        for _ in range(ticks):
+            r.sync_projects()  # ticks arriving during the in-flight rebuild
+        return thread, release, gets
+
+    def test_two_inputs_during_one_in_flight_rebuild_apply_newest_and_count(self):
+        r = self.make_runner()
+        state = {"projects": [{"name": "p1", "url": "https://github.com/owner/p1"}]}
+        thread, release, gets = self.run_in_flight_rebuild(r, state, ticks=2)
+        # Coalesced away while the rebuild is in flight: counted, not silent,
+        # and no second rebuild was started (still single-flight).
+        self.assertEqual(r._rebuild_skipped, 2)
+        self.assertEqual(len(gets), 1)
+        # The input changes while the rebuild is in flight, then it ends.
+        state["projects"] = [{"name": "p3", "url": "https://github.com/owner/p3"}]
+        release.set()
+        thread.join(10.0)
+        self.assertFalse(thread.is_alive())
+        # The last input was applied once the in-flight rebuild ended: the
+        # newest queue list was fetched and rendered, never lost.
+        self.assertEqual(gets, ["/v1/projects", "/v1/projects"])
+        self.assertEqual(self.cloned, ["https://github.com/owner/p1",
+                                       "https://github.com/owner/p3"])
+        self.assertEqual(r._rebuild_skipped, 2)  # non-zero coalesced count
+        self.assertFalse(r._rebuild_pending)
+        self.assertFalse(r._rebuild_in_flight)
+
+    def test_rebuild_skipped_count_reaches_the_health_payload(self):
+        r = self.make_runner()
+        state = {"projects": [{"name": "p1", "url": "https://github.com/owner/p1"}]}
+        thread, release, _gets = self.run_in_flight_rebuild(r, state, ticks=2)
+        release.set()
+        thread.join(10.0)
+        self.assertFalse(thread.is_alive())
+        # The count reaches the health payload itself (its output, not the
+        # wire): the same chain /v1/runners/health -> runners row -> fleet
+        # runners already reads counters from.
+        payload = r._health_payload(True)
+        self.assertIs(payload["health"]["ok"], True)
+        self.assertEqual(payload["health"]["rebuild_skipped"], 2)
+
+    def test_single_input_rebuild_path_is_unchanged(self):
+        r = self.make_runner()
+        state = {"projects": [{"name": "solo", "url": "https://github.com/owner/solo"}]}
+        gets = self.install_queue(r, state)
+        r.sync_projects()
+        # One input: one rebuild, applied once, nothing coalesced or counted.
+        self.assertEqual(gets, ["/v1/projects"])
+        self.assertEqual(self.cloned, ["https://github.com/owner/solo"])
+        self.assertEqual(r._rebuild_skipped, 0)
+        self.assertFalse(r._rebuild_pending)
+        self.assertFalse(r._rebuild_in_flight)
+        self.assertEqual(r._health_payload(True)["health"]["rebuild_skipped"], 0)
+        # The 60 s coalescing is kept: an immediate second tick does not
+        # rebuild again (it is only counted, never silent).
+        r.sync_projects()
+        self.assertEqual(gets, ["/v1/projects"])
+        self.assertEqual(r._rebuild_skipped, 1)
+
+
+def _make_pool_runner(tmp, pool):
+    """An in-process Runner with a fake queue client, for pool-loop tests."""
+    import runner as runner_module
+    work = Path(tmp) / "work"
+    attempts = Path(tmp) / "attempts"
+    work.mkdir(exist_ok=True)
+    attempts.mkdir(exist_ok=True)
+    args = SimpleNamespace(
+        queue="http://127.0.0.1:8787", token="tok", providers=["vibe"],
+        projects_path=str(Path(tmp) / "projects.json"),
+        projects={"demo": {"path": tmp, "roles": ["work", "review"], "acceptance_prefix": None}},
+        _defer_auto_load=True, allowed_remotes=None, clone_dir=str(Path(tmp) / "clones"),
+        home=tmp, heartbeat=15, idle=0.02, pool=pool,
+        adapters={"vibe": Path(tmp) / "vibe.sh"}, reviews={"vibe": Path(tmp) / "vibe_review.sh"},
+        arch="arm64", tags=[], opt_in_tags=[], roles=["work", "review"], auth_checks={},
+    )
+    r = runner_module.Runner(args)
+    r.sleep = lambda _s: None
+    r.post = lambda path, payload: (200, {})
+    return r
+
+
+class PoolOnceFillErrorTest(unittest.TestCase):
+    """--once with a pool must not swallow a fill_error: the reason a pool
+    slot could not be filled goes to stderr and the exit code is the
+    documented --once failure code (1). Success and "nothing to do" stay 0."""
+
+    def test_fill_error_is_reported_on_stderr_and_exits_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = _make_pool_runner(tmp, pool=2)
+            r._capacity_short = lambda: None
+            outcomes = iter([
+                ({"attempt_id": "worker_111111111111", "task_id": "t1", "kind": "worker"}, None),
+                (None, "queue unreachable: connection refused"),
+            ])
+            r.lease = lambda: next(outcomes)
+            r.handle = lambda lease: 0
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = r.run(once=True)
+            self.assertEqual(rc, 1)
+            self.assertIn("queue unreachable: connection refused", err.getvalue())
+
+    def test_a_raising_lease_is_a_fill_error_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = _make_pool_runner(tmp, pool=2)
+            r._capacity_short = lambda: None
+            def boom():
+                raise RuntimeError("fill exploded")
+            r.lease = boom
+            r.handle = lambda lease: 0
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = r.run(once=True)
+            self.assertEqual(rc, 1)
+            self.assertIn("lease request failed", err.getvalue())
+
+    def test_success_and_nothing_to_do_exit_codes_are_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = _make_pool_runner(tmp, pool=2)
+            r._capacity_short = lambda: None
+            outcomes = iter([
+                ({"attempt_id": "worker_111111111111", "task_id": "t1", "kind": "worker"}, None),
+                ({"attempt_id": "worker_222222222222", "task_id": "t2", "kind": "worker"}, None),
+                (None, None),
+            ])
+            r.lease = lambda: next(outcomes)
+            r.handle = lambda lease: 0
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = r.run(once=True)
+            self.assertEqual(rc, 0)
+            self.assertEqual(err.getvalue(), "")
+        with tempfile.TemporaryDirectory() as tmp:
+            r = _make_pool_runner(tmp, pool=2)
+            r._capacity_short = lambda: None
+            r.lease = lambda: (None, None)
+            r.handle = lambda lease: 0
+            with redirect_stderr(io.StringIO()):
+                rc = r.run(once=True)
+            self.assertEqual(rc, 0)  # nothing to do
+
+
+class CapacityScalesWithSlotsTest(unittest.TestCase):
+    """FLEET_MIN_MEM_MB is a per-slot floor: the runner requires
+    min_mem_mb * slots_in_flight_after_this_lease before leasing, so a
+    --pool N runner cannot take N leases that each fit alone. A one-slot
+    runner is unaffected."""
+
+    def _memory_mocks(self, available_mb=1500, min_mem_mb="1000"):
+        import runner as runner_module
+        from collections import namedtuple
+        disk = namedtuple("usage", "total used free")(1 << 40, 0, 1 << 40)
+        return mock.patch.dict(os.environ, {"FLEET_MIN_MEM_MB": min_mem_mb}), \
+            mock.patch.object(runner_module.preflight, "_available_memory_mb",
+                              return_value=available_mb), \
+            mock.patch("shutil.disk_usage", return_value=disk)
+
+    def test_second_slot_refused_when_memory_fits_one_slot_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = _make_pool_runner(tmp, pool=2)
+            lease_calls = []
+            def fake_lease():
+                lease_calls.append(1)
+                n = len(lease_calls)
+                return ({"attempt_id": "worker_%012x" % n, "task_id": "t%d" % n,
+                         "kind": "worker"}, None)
+            r.lease = fake_lease
+            r.handle = lambda lease: 0
+            env, mem, disk = self._memory_mocks()
+            with env, mem, disk:
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = r.run(once=True)
+            self.assertEqual(rc, 1)
+            self.assertEqual(len(lease_calls), 1)  # the second slot was never requested
+            self.assertIn("low memory (1500 MiB available, need 2000 MiB)", err.getvalue())
+
+    def test_one_slot_runner_is_unaffected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = _make_pool_runner(tmp, pool=1)
+            lease_calls = []
+            def fake_lease():
+                lease_calls.append(1)
+                n = len(lease_calls)
+                return ({"attempt_id": "worker_%012x" % n, "task_id": "t%d" % n,
+                         "kind": "worker"}, None)
+            r.lease = fake_lease
+            r.handle = lambda lease: 0
+            env, mem, disk = self._memory_mocks()
+            with env, mem, disk:
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = r.run(once=True)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(lease_calls), 1)
+            self.assertNotIn("low memory", err.getvalue())
 
 
 class MachineLoadReportTest(WithQueue):

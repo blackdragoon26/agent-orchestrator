@@ -366,6 +366,30 @@ class ReviewStoreTest(unittest.TestCase):
         self.candidate(s, task_id="b", worker="codex")
         self.assertEqual(s.lease_review("vivo", ["vibe"])["task_id"], "b")
 
+    def test_lease_review_fails_closed_when_patch_writer_is_unknown(self):
+        # A patch whose attempt_id has no matching attempt row leaves the
+        # LEFT JOIN's worker_runner NULL. The self-review rule cannot be
+        # checked against an unknown writer, so no runner gets the lease.
+        s = self.make()
+        self.candidate(s, task_id="ghost", worker="codex", runner="vm")
+        # a second, newer patch for the same task pointing at a missing attempt
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.execute(
+                "INSERT INTO patches (attempt_id, task_id, base_sha, tree_id, digest, patch) "
+                "VALUES ('worker_ffffffffffff', 'ghost', ?, ?, ?, ?)",
+                (SHA, "c" * 40, hashlib.sha256(PATCH).hexdigest(), PATCH),
+            )
+            conn.commit()
+        # the runner named in the task's attempt history gets no review lease
+        self.assertIsNone(s.lease_review("vm", ["codex", "vibe"]))
+        # nor does anyone else: an unknown writer cannot be excluded
+        self.assertIsNone(s.lease_review("vivo", ["codex", "vibe"]))
+        # a normal task, whose patch's attempt row exists, still leases
+        s2 = self.make()
+        self.candidate(s2, task_id="normal", worker="codex", runner="mac")
+        r = s2.lease_review("vivo", ["vibe"])
+        self.assertEqual(r["task_id"], "normal")
+
     def test_pass_makes_ready_and_export_binds_verdict(self):
         s = self.make()
         self.candidate(s)
