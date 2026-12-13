@@ -6,10 +6,11 @@
 #         optionally arch_pin {"require_arch": ..., "runner_arch": ...}}
 # Bounded like the other review adapters: the prompt names the touched paths and
 # the reviewer reads only the diff and those files, and the run is capped by
-# ORCH_REVIEW_MAXTOKENS (default 120000) / ORCH_REVIEW_TIMELIMIT (600s via the
-# runner; standalone the existing ORCH_AGY_TIMEOUT / ORCH_WORK_LIMIT chain
-# applies); agy takes the time cap as --print-timeout, and a token-cap stop is
-# reported on stderr in one line.
+# ORCH_REVIEW_MAXTOKENS (default 120000) / ORCH_REVIEW_TIMELIMIT (default
+# 600 s; then ORCH_VIBE_TIMELIMIT, then ORCH_WORK_LIMIT capped at 600). agy
+# takes the time cap as --print-timeout; it has no token flag, so the token
+# budget is enforced by trimming the diff handed to the reviewer (head -c,
+# ~4 chars per token), and a token-cap stop is reported on stderr in one line.
 set -u
 source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
 WT="$1"; SPEC="$2"
@@ -91,40 +92,47 @@ if isinstance(pin, dict) and pin.get("require_arch"):
 print("\n".join(lines))
 PY
 )"
+# Bounded review: a hard token cap and a tighter time cap, both overridable
+# by env, in this order: ORCH_REVIEW_TIMELIMIT -> ORCH_VIBE_TIMELIMIT ->
+# ORCH_WORK_LIMIT capped at 600 -> 600 s (the runner sets
+# ORCH_REVIEW_TIMELIMIT to at most 600s for review leases). agy takes the
+# time cap as --print-timeout.
+if [[ "${ORCH_REVIEW_MAXTOKENS:-}" =~ ^[1-9][0-9]*$ ]]; then
+    MAXTOKENS="$ORCH_REVIEW_MAXTOKENS"
+else
+    MAXTOKENS="120000"
+fi
+# agy has no --max-tokens flag: the token cap bites through the diff budget
+# below (and the --print-timeout wall clock), not through a CLI flag.
+DIFF_CHARS=$(( MAXTOKENS * 4 ))
+if [[ "${ORCH_REVIEW_TIMELIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
+    TIMEOUT="${ORCH_REVIEW_TIMELIMIT}s"
+elif [ -n "${ORCH_VIBE_TIMELIMIT:-}" ]; then
+    TIMEOUT="${ORCH_VIBE_TIMELIMIT}s"
+elif [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
+    W="${ORCH_WORK_LIMIT}"
+    if (( W > 600 )); then
+        W="600"
+    fi
+    TIMEOUT="${W}s"
+else
+    TIMEOUT="600s"
+fi
 PROMPT="You are a strict, skeptical code reviewer. The working tree has the candidate change already applied.
 Task that was requested:
 ${TASK}
 ${ACCEPTANCE_LINES}
 ${SCOPE_LINES}
 The runner runs acceptance tests itself and gives you the result, do not try to run tests.
-See exactly what changed with: git diff ${BASE}
+See exactly what changed with: git diff ${BASE} | head -c ${DIFF_CHARS} (the diff handed to you is capped at ${DIFF_CHARS} chars, about ${MAXTOKENS} tokens at 4 chars per token)
 Pass only if the change correctly and minimally does the task with no obvious bug, scope creep, or slop. Reject otherwise, with a short concrete reason.
 Output ONLY one JSON object as the final line, nothing after it:
 {\"verdict\":\"pass\"}  or  {\"verdict\":\"reject\",\"reason\":\"<short reason>\"}"
-# Bounded review: a hard token cap and a tighter time cap, both overridable by
-# env. ORCH_REVIEW_* wins; otherwise the existing ORCH_AGY_TIMEOUT /
-# ORCH_WORK_LIMIT behaviour applies unchanged. The runner sets
-# ORCH_REVIEW_TIMELIMIT to at most 600s for review leases. agy takes the time
-# cap as --print-timeout.
-if [[ "${ORCH_REVIEW_MAXTOKENS:-}" =~ ^[1-9][0-9]*$ ]]; then
-    MAXTOKENS="$ORCH_REVIEW_MAXTOKENS"
-else
-    MAXTOKENS="120000"
-fi
-if [[ "${ORCH_REVIEW_TIMELIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
-    TIMEOUT="${ORCH_REVIEW_TIMELIMIT}s"
-elif [ -n "${ORCH_AGY_TIMEOUT:-}" ]; then
-    TIMEOUT="$ORCH_AGY_TIMEOUT"
-elif [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
-    TIMEOUT="${ORCH_WORK_LIMIT}s"
-else
-    TIMEOUT="1200s"
-fi
 EXTRA=()
 [ -n "${ORCH_AGY_MODEL:-}" ] && EXTRA+=(--model "$ORCH_AGY_MODEL")
 # agy's stdout is streamed (and captured) so a token-cap stop can be named on
 # stderr in one line; the runner records a token_limit reason for it.
-CAPLOG="$(mktemp "${TMPDIR:-/tmp}/agy-review.XXXXXX")"
+CAPLOG="$(mktemp "${TMPDIR:-/tmp}/review-cap.XXXXXX")"
 trap 'rm -f "$CAPLOG"' EXIT
 run_worker agy -p "$PROMPT" --dangerously-skip-permissions \
     --effort "${ORCH_AGY_EFFORT:-high}" --print-timeout "$TIMEOUT" "${EXTRA[@]}" | tee "$CAPLOG"

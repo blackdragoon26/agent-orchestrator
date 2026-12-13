@@ -7,13 +7,17 @@
 # {"verdict":"reject","reason":"..."}.
 # Bounded like the other review adapters: the prompt names the touched paths
 # and the reviewer reads only the diff and those files, and the run is capped
-# by ORCH_REVIEW_MAXTOKENS (default 120000) / ORCH_REVIEW_TIMELIMIT (600s via
-# the runner; standalone ORCH_REVIEW_TIMELIMIT / ORCH_WORK_LIMIT apply, else
-# 600s). codex has no token/time flags, so the time cap is enforced with
-# coreutils timeout when present; a token-cap stop in the output is reported
-# on stderr in one line.
+# by ORCH_REVIEW_MAXTOKENS (default 120000) / ORCH_REVIEW_TIMELIMIT (default
+# 600 s; then ORCH_VIBE_TIMELIMIT, then ORCH_WORK_LIMIT capped at 600). The
+# model call goes through the run_worker wrapper from _scrub.sh like every
+# other adapter. codex has no --time-limit flag, so the wall-clock cap is a
+# coreutils timeout AROUND that wrapper; codex has no --max-tokens flag
+# either, so the token budget is enforced by trimming the diff handed to the
+# reviewer (head -c, ~4 chars per token). A token-cap stop in the output is
+# reported on stderr in one line.
 set -u
-source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
+SCRUB="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/_scrub.sh"
+source "$SCRUB" || exit 3
 WT="$1"; SPEC="$2"
 [[ "$SPEC" = /* ]] || SPEC="$PWD/$SPEC"
 CDPATH= cd -- "$WT" || exit 3
@@ -64,38 +68,50 @@ if isinstance(pin, dict) and pin.get("require_arch"):
 print("\n".join(lines))
 PY
 )"
+# Bounded review: a hard token cap and a tighter time cap, both overridable by
+# env, in this order: ORCH_REVIEW_TIMELIMIT -> ORCH_VIBE_TIMELIMIT ->
+# ORCH_WORK_LIMIT capped at 600 -> 600 s (the runner sets
+# ORCH_REVIEW_TIMELIMIT to at most 600s for review leases).
+if [[ "${ORCH_REVIEW_MAXTOKENS:-}" =~ ^[1-9][0-9]*$ ]]; then
+    MAXTOKENS="$ORCH_REVIEW_MAXTOKENS"
+else
+    MAXTOKENS="120000"
+fi
+# codex has no --max-tokens flag: the token cap bites through the diff budget
+# below (and the wall-clock kill), not through a CLI flag.
+DIFF_CHARS=$(( MAXTOKENS * 4 ))
+if [[ "${ORCH_REVIEW_TIMELIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
+    LIMIT="$ORCH_REVIEW_TIMELIMIT"
+elif [ -n "${ORCH_VIBE_TIMELIMIT:-}" ]; then
+    LIMIT="$ORCH_VIBE_TIMELIMIT"
+elif [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
+    LIMIT="${ORCH_WORK_LIMIT}"
+    if (( LIMIT > 600 )); then
+        LIMIT="600"
+    fi
+else
+    LIMIT="600"
+fi
 PROMPT="You are a strict, skeptical code reviewer. Do not edit anything.
 You are inside the project working tree with the candidate change already applied.
 Task that was requested:
 ${TASK}
 Acceptance: ${ACC}
 ${SCOPE_LINES}
-See exactly what changed with: git diff ${BASE}
+See exactly what changed with: git diff ${BASE} | head -c ${DIFF_CHARS} (the diff handed to you is capped at ${DIFF_CHARS} chars, about ${MAXTOKENS} tokens at 4 chars per token)
 Pass only if the change correctly and minimally does the task with no obvious bug, scope creep, or slop. Reject otherwise, with a short concrete reason.
 Output ONLY one JSON object as the final line, nothing after it:
 {\"verdict\":\"pass\"}  or  {\"verdict\":\"reject\",\"reason\":\"<short reason>\"}"
-# Bounded review: a hard token cap and a tighter time cap, both overridable by
-# env (ORCH_REVIEW_* wins, then ORCH_WORK_LIMIT, else 120000 tokens / 600s).
-if [[ "${ORCH_REVIEW_MAXTOKENS:-}" =~ ^[1-9][0-9]*$ ]]; then
-    MAXTOKENS="$ORCH_REVIEW_MAXTOKENS"
-else
-    MAXTOKENS="120000"
-fi
-if [[ "${ORCH_REVIEW_TIMELIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
-    LIMIT="$ORCH_REVIEW_TIMELIMIT"
-elif [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
-    LIMIT="$ORCH_WORK_LIMIT"
-else
-    LIMIT="600"
-fi
 ARGS=(exec -c model_reasoning_effort=high -c approval_policy="never" --sandbox read-only "$PROMPT")
-# codex has no --max-tokens/--time-limit flags: the time cap is enforced with
-# coreutils timeout when available (the runner's lease bound always applies
-# as well), and the token cap MAXTOKENS is reported when the run stops on it.
-CAPLOG="$(mktemp "${TMPDIR:-/tmp}/codex-review.XXXXXX")"
+# The model call goes through the run_worker wrapper (env scrubbing included)
+# like every other adapter. codex has no --time-limit flag, so the wall-clock
+# cap is a hard kill around the wrapper: timeout cannot exec a shell
+# function, so it runs a child bash that sources _scrub.sh and calls the same
+# run_worker with the same argv.
+CAPLOG="$(mktemp "${TMPDIR:-/tmp}/review-cap.XXXXXX")"
 trap 'rm -f "$CAPLOG"' EXIT
 if command -v timeout >/dev/null 2>&1; then
-    timeout "$LIMIT" codex "${ARGS[@]}" </dev/null | tee "$CAPLOG"
+    timeout "$LIMIT" bash -c 'source "$1"; shift; run_worker codex "$@"' _ "$SCRUB" "${ARGS[@]}" | tee "$CAPLOG"
 else
     run_worker codex "${ARGS[@]}" | tee "$CAPLOG"
 fi

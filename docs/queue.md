@@ -38,13 +38,18 @@ contract:
   collapsed, at most 40) and instructs the reviewer to read **the diff and
   those files only** — plus, when a touched file is a module, its own test
   file — and to stop reading once it can decide. No repo-wide exploration.
-- a hard token cap and a tighter time cap, both overridable by env:
-  `ORCH_REVIEW_MAXTOKENS` (default 120000) and `ORCH_REVIEW_TIMELIMIT`
-  (600 s via the runner, never above the lease's work limit; standalone the
-  existing `ORCH_VIBE_TIMELIMIT` / `ORCH_WORK_LIMIT` / `ORCH_AGY_TIMEOUT`
-  chain applies). `vibe` receives them as real flags (`--max-tokens`,
-  `--time-limit`); the other CLIs take what they support and the run is
-  otherwise bounded by the lease.
+- a hard token cap and a tighter time cap, both overridable by env, in this
+  order: `ORCH_REVIEW_TIMELIMIT` -> `ORCH_VIBE_TIMELIMIT` -> `ORCH_WORK_LIMIT`
+  capped at 600 -> **600 s** (the runner sets `ORCH_REVIEW_TIMELIMIT` to at
+  most 600 s for review leases, so a review with no env var set at all is
+  capped at 600 s). `ORCH_REVIEW_MAXTOKENS` defaults to 120000. Every adapter
+  calls the model through the `run_worker` wrapper from `workers/_scrub.sh`
+  (env scrubbing included); `timeout` may only ever wrap that wrapper, never
+  the bare CLI. `vibe` receives the caps as real flags (`--max-tokens`,
+  `--time-limit`); `agy` takes the time cap as `--print-timeout`; `codex` has
+  no cap flags of its own, so its time cap is a hard `timeout` around the
+  wrapper and its token budget is enforced by trimming the diff handed to the
+  reviewer (`git diff <base> | head -c`, about 4 chars per token).
 - if the model hits the token cap, the adapter prints one line on stderr —
   `review: stopped at token cap` — and the runner records a `token_limit`
   reason (a retry verdict) instead of an empty one. The provider is *not*

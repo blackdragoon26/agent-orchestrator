@@ -7,9 +7,11 @@
 #         optionally arch_pin {"require_arch": ..., "runner_arch": ...}}
 # The review is bounded: the reviewer may only read the diff and the touched
 # paths (plus a touched module's own test file), and vibe runs under a hard
-# token cap (ORCH_REVIEW_MAXTOKENS, default 120000) and a tighter time cap
-# (ORCH_REVIEW_TIMELIMIT, 600s via the runner; standalone the existing
-# ORCH_VIBE_TIMELIMIT / ORCH_WORK_LIMIT chain applies).
+# token cap (ORCH_REVIEW_MAXTOKENS, default 120000, passed as --max-tokens)
+# and a tighter time cap, in this order: ORCH_REVIEW_TIMELIMIT ->
+# ORCH_VIBE_TIMELIMIT -> ORCH_WORK_LIMIT capped at 600 -> 600 s. The runner
+# sets ORCH_REVIEW_TIMELIMIT to at most 600 s for review leases, so a
+# review defaults to 600 s unless the operator overrides it.
 set -u
 source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
 source "$(dirname -- "${BASH_SOURCE[0]}")/_vibe_model.sh" || exit 3
@@ -102,11 +104,11 @@ The runner runs acceptance tests itself and gives you the result, do not try to 
 Pass only if the change correctly and minimally does the task with no obvious bug, scope creep, or slop. Reject otherwise with a short concrete reason.
 Output ONLY one JSON object as the final line, nothing after it:
 {\"verdict\":\"pass\"}  or  {\"verdict\":\"reject\",\"reason\":\"<short reason>\"}"
-# Bounded review: a hard token cap and a tighter time cap, both overridable
-# by env. ORCH_REVIEW_* wins; otherwise the existing ORCH_VIBE_TIMELIMIT /
-# ORCH_WORK_LIMIT behaviour applies unchanged. The runner sets
-# ORCH_REVIEW_TIMELIMIT to at most 600s for review leases, so the effective
-# review cap is 600s unless the operator overrides it.
+# Bounded review: a hard token cap and a tighter time cap, both overridable by
+# env, in this order: ORCH_REVIEW_TIMELIMIT -> ORCH_VIBE_TIMELIMIT ->
+# ORCH_WORK_LIMIT capped at 600 -> 600 s. The runner sets
+# ORCH_REVIEW_TIMELIMIT to at most 600s for review leases, so a review
+# defaults to 600s unless the operator overrides it.
 if [[ "${ORCH_REVIEW_MAXTOKENS:-}" =~ ^[1-9][0-9]*$ ]]; then
     MAXTOKENS="$ORCH_REVIEW_MAXTOKENS"
 else
@@ -117,16 +119,19 @@ if [[ "${ORCH_REVIEW_TIMELIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
 elif [ -n "${ORCH_VIBE_TIMELIMIT:-}" ]; then
     LIMIT="$ORCH_VIBE_TIMELIMIT"
 elif [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
-    LIMIT="$ORCH_WORK_LIMIT"
+    LIMIT="${ORCH_WORK_LIMIT}"
+    if (( LIMIT > 600 )); then
+        LIMIT="600"
+    fi
 else
-    LIMIT="1200"
+    LIMIT="600"
 fi
 EXTRA=()
 [ -n "${ORCH_VIBE_MAXPRICE:-}" ] && EXTRA+=(--max-price "$ORCH_VIBE_MAXPRICE")
 [ -n "${ORCH_VIBE_MODEL:-}" ] && EXTRA+=(--model "$ORCH_VIBE_MODEL")
 # vibe's stdout is streamed (and captured) so a token-cap stop can be named on
 # stderr in one line; the runner records a token_limit reason for it.
-CAPLOG="$(mktemp "${TMPDIR:-/tmp}/vibe-review.XXXXXX")"
+CAPLOG="$(mktemp "${TMPDIR:-/tmp}/review-cap.XXXXXX")"
 trap 'rm -f "$CAPLOG"' EXIT
 run_vibe vibe --workdir "$PWD" --trust --auto-approve --thinking high \
      --time-limit "$LIMIT" --max-tokens "$MAXTOKENS" --output text -p "$PROMPT" "${EXTRA[@]}" | tee "$CAPLOG"
