@@ -125,20 +125,33 @@ class TestAdapterHardening(unittest.TestCase):
             _make_stub_cli(bin_dir, "agy", dump)
             _make_stub_cli(bin_dir, "vibe", dump)
 
+            # Writers (antigravity.sh, vibe.sh) take ORCH_WORK_LIMIT uncapped
+            # (default 1400 s) and their own explicit timeout wins. Reviewers
+            # cap it: the review time limit is min(ORCH_WORK_LIMIT, 600) unless
+            # an explicit ORCH_REVIEW_TIMELIMIT / ORCH_VIBE_TIMELIMIT wins (the
+            # runner sets ORCH_REVIEW_TIMELIMIT = min(work_limit, 600) for
+            # review leases).
             cases = [
                 ("antigravity.sh", [str(wt), str(prompt_file)], {}, "--print-timeout", "1400s"),
                 ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "0"}, "--print-timeout", "1400s"),
+                ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "300"}, "--print-timeout", "300s"),
                 ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400"}, "--print-timeout", "2400s"),
                 ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400", "ORCH_AGY_TIMEOUT": "900s"}, "--print-timeout", "900s"),
-                ("antigravity_review.sh", [str(wt), str(spec)], {}, "--print-timeout", "1200s"),
-                ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900"}, "--print-timeout", "1900s"),
-                ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900", "ORCH_AGY_TIMEOUT": "800s"}, "--print-timeout", "800s"),
+                ("antigravity_review.sh", [str(wt), str(spec)], {}, "--print-timeout", "600s"),
+                ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "0"}, "--print-timeout", "600s"),
+                ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "300"}, "--print-timeout", "300s"),
+                ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900"}, "--print-timeout", "600s"),
+                ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900", "ORCH_VIBE_TIMELIMIT": "800"}, "--print-timeout", "800s"),
+                ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900", "ORCH_REVIEW_TIMELIMIT": "450"}, "--print-timeout", "450s"),
                 ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "0"}, "--time-limit", "1400"),
+                ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "300"}, "--time-limit", "300"),
                 ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400"}, "--time-limit", "2400"),
                 ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400", "ORCH_VIBE_TIMELIMIT": "900"}, "--time-limit", "900"),
-                ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "0"}, "--time-limit", "1200"),
-                ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900"}, "--time-limit", "1900"),
+                ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "0"}, "--time-limit", "600"),
+                ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "300"}, "--time-limit", "300"),
+                ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900"}, "--time-limit", "600"),
                 ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900", "ORCH_VIBE_TIMELIMIT": "800"}, "--time-limit", "800"),
+                ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900", "ORCH_REVIEW_TIMELIMIT": "450"}, "--time-limit", "450"),
             ]
             for adapter in ("antigravity.sh", "antigravity_review.sh", "vibe.sh", "vibe_review.sh"):
                 self.assertTrue(os.access(ROOT / "workers" / adapter, os.X_OK), msg=f"{adapter} lost +x")
