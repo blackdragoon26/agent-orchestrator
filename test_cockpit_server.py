@@ -101,6 +101,16 @@ if mode == "flag":
 if mode == "denied":
     sys.stderr.write("Tool call denied: run rm -rf /\n")
 
+if mode == "submit":
+    # like fleet-submit would: record the submitted ids on the spool for this
+    # session (one known to the queue, one gone), then answer normally
+    spool = os.environ.get("FLEET_COCKPIT_SPOOL")
+    session = os.environ.get("FLEET_COCKPIT_SESSION")
+    if spool and session:
+        with open(spool, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"session": session, "task_id": "fixture-1"}) + "\n")
+            fh.write(json.dumps({"session": session, "task_id": "t-gone"}) + "\n")
+
 sys.stdout.write(json.dumps(entries) + "\n")
 if mode != "nousage":
     write_export()
@@ -180,6 +190,20 @@ def pid_alive(pid):
         return False
 
 
+FIXTURE_RUNNERS = [
+    {"runner": "vivobook", "arch": "amd64", "online": True, "paused": False,
+     "providers": ["vibe", "antigravity"], "roles": ["work", "review"],
+     "health": {"ok": True}, "projects": {"seeded": ["work"]},
+     "last_seen": 1.0},
+    {"runner": "worker1", "arch": "arm64", "online": True, "paused": False,
+     "providers": ["claude"], "roles": ["work"], "health": {"ok": True},
+     "projects": {"seeded": ["work"]}, "last_seen": 2.0},
+    {"runner": "oldbox", "arch": "amd64", "online": False, "paused": False,
+     "providers": [], "roles": [], "health": {"ok": False}, "projects": {},
+     "last_seen": None},
+]
+
+
 class FakeQueueHandler(BaseHTTPRequestHandler):
     qhome = None
 
@@ -223,6 +247,36 @@ class FakeQueueHandler(BaseHTTPRequestHandler):
         task = doc.get(task_id) if isinstance(doc, dict) else None
         return task if isinstance(task, dict) else None
 
+    def _runners(self):
+        qhome = Path(self.qhome)
+        try:
+            runners = json.loads((qhome / "runners.json").read_text())
+        except (OSError, ValueError):
+            runners = []
+        try:
+            paused = set(json.loads((qhome / "paused.json").read_text()))
+        except (OSError, ValueError):
+            paused = set()
+        out = []
+        for runner in runners:
+            runner = dict(runner)
+            if runner.get("runner") in paused:
+                runner["paused"] = True
+            out.append(runner)
+        return out
+
+    def _set_paused(self, name, paused):
+        qhome = Path(self.qhome)
+        try:
+            current = set(json.loads((qhome / "paused.json").read_text()))
+        except (OSError, ValueError):
+            current = set()
+        if paused:
+            current.add(name)
+        else:
+            current.discard(name)
+        (qhome / "paused.json").write_text(json.dumps(sorted(current)))
+
     def do_POST(self):
         raw = self._record()
         mode = self._mode()
@@ -251,7 +305,30 @@ class FakeQueueHandler(BaseHTTPRequestHandler):
             else:
                 self._reply(200, {"ok": True})
         elif path == "/v1/actions":
-            self._reply(200, {"ok": True})
+            if mode == "fail_actions":
+                self._reply(500, {"error": "action refused"})
+                return
+            try:
+                body = json.loads(raw.decode("utf-8") or "{}")
+            except ValueError:
+                body = {}
+            action = body.get("action")
+            if action == "pause_runner":
+                name = body.get("runner")
+                if not isinstance(name, str):
+                    self._reply(400, {"error": "runner must be a string"})
+                else:
+                    self._set_paused(name, True)  # like the queue: INSERT OR IGNORE
+                    self._reply(200, {"ok": True})
+            elif action == "resume_runner":
+                name = body.get("runner")
+                if not isinstance(name, str):
+                    self._reply(400, {"error": "runner must be a string"})
+                else:
+                    self._set_paused(name, False)  # like the queue: DELETE
+                    self._reply(200, {"ok": True})
+            else:
+                self._reply(200, {"ok": True})
         else:
             self._reply(404, {"error": "not found"})
 
@@ -259,6 +336,9 @@ class FakeQueueHandler(BaseHTTPRequestHandler):
         self._record()
         mode = self._mode()
         path = self.path
+        if path == "/v1/runners":
+            self._reply(200, self._runners())
+            return
         found = re.fullmatch(r"/v1/tasks/([^/]+)/log", path)
         if found:
             task = self._task(found.group(1))
@@ -309,6 +389,8 @@ class FakeQueue:
         self.qhome.mkdir(parents=True, exist_ok=True)
         FakeQueueHandler.qhome = str(self.qhome)
         (self.qhome / "tasks.json").write_text(json.dumps({"fixture-1": FIXTURE_TASK}))
+        (self.qhome / "runners.json").write_text(json.dumps(FIXTURE_RUNNERS))
+        (self.qhome / "paused.json").write_text(json.dumps([]))
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeQueueHandler)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.url = "http://127.0.0.1:%d" % self.httpd.server_address[1]
@@ -321,6 +403,22 @@ class FakeQueue:
         doc = json.loads(path.read_text()) if path.exists() else {}
         doc[task_id] = task
         path.write_text(json.dumps(doc))
+
+    def set_paused(self, runner, paused):
+        path = self.qhome / "paused.json"
+        current = set(json.loads(path.read_text())) if path.exists() else set()
+        if paused:
+            current.add(runner)
+        else:
+            current.discard(runner)
+        path.write_text(json.dumps(sorted(current)))
+
+    def paused(self):
+        path = self.qhome / "paused.json"
+        try:
+            return set(json.loads(path.read_text()))
+        except (OSError, ValueError):
+            return set()
 
     def calls(self):
         path = self.qhome / "queue_calls.jsonl"
@@ -768,7 +866,7 @@ class CockpitServerTest(unittest.TestCase):
         self.assertEqual(status, 201)
         conv = doc["conversation"]
         self.assertEqual(set(conv), {"id", "project", "title", "created", "last_activity",
-                                     "message_count"})
+                                     "message_count", "pinned"})
         self.assertEqual(conv["project"], "convproj")
         self.assertEqual(len(conv["id"]), 12)
         int(conv["id"], 16)
@@ -832,11 +930,21 @@ class CockpitServerTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("-p") + 1], "second message")  # no preamble later
 
         status, doc = s.call("GET", "/v1/conversations", token=s.chat)
-        self.assertIn(conv_id, [c["id"] for c in doc["conversations"]])
+        conversations = doc["conversations"]
+        self.assertIn(conv_id, [c["id"] for c in conversations])
+        # the pinned boss (created on first start in the first sidebar
+        # project) is first in the unfiltered list
+        self.assertTrue(conversations[0]["pinned"])
+        self.assertEqual(conversations[0]["title"], "boss")
         status, doc = s.call("GET", "/v1/conversations?project=convproj", token=s.chat)
-        self.assertIn(conv_id, [c["id"] for c in doc["conversations"]])
+        convs = doc["conversations"]
+        self.assertIn(conv_id, [c["id"] for c in convs])
+        # ... and first in every project view, even another project's
+        self.assertTrue(convs[0]["pinned"])
+        self.assertEqual(convs[0]["project"], "ghost")
         status, doc = s.call("GET", "/v1/conversations?project=ghost", token=s.chat)
-        self.assertEqual(doc["conversations"], [])
+        self.assertEqual([c["title"] for c in doc["conversations"]], ["boss"])
+        self.assertTrue(doc["conversations"][0]["pinned"])
         projects = {p["name"]: p for p in s.call("GET", "/v1/projects", token=s.chat)[1]["projects"]}
         self.assertEqual(projects["convproj"]["conversations"], 1)
         status, got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)
@@ -1142,10 +1250,11 @@ class StartupTest(unittest.TestCase):
             proc.stderr.close()
 
     def test_route_table_is_the_vetted_set(self):
-        """Every route that exists is vetting-visible, and the only mutating
-        task routes are the prepare/confirm/abort trio from the handshake
-        (covered by TestConfirmHandshake): an accidental new mutating route
-        fails this test."""
+        """Every route that exists is vetting-visible: the step-2 task
+        prepare/confirm/abort trio plus the log (covered by
+        TestConfirmHandshake) and the step-3 machine quartet (GET
+        /v1/machines + action/confirm/abort, covered by TestMachineHandshake).
+        An accidental new mutating route fails this test."""
         patterns = {(method, pattern) for method, pattern, _, _, _ in cockpit_server.ROUTES}
         self.assertEqual(patterns, {
             ("GET", "/v1/health"),
@@ -1159,6 +1268,10 @@ class StartupTest(unittest.TestCase):
             ("POST", "/v1/tasks/{id}/confirm"),
             ("POST", "/v1/tasks/{id}/abort"),
             ("GET", "/v1/tasks/{id}/log"),
+            ("GET", "/v1/machines"),
+            ("POST", "/v1/machines/{runner}/action"),
+            ("POST", "/v1/machines/{runner}/confirm"),
+            ("POST", "/v1/machines/{runner}/abort"),
         })
 
 
@@ -1516,6 +1629,404 @@ class TestPendingExpiryInProcess(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(done["result"], {"cancelled": "fixture-1"})
         self.assertEqual(stub.calls, [("cancel", "fixture-1")])
+
+
+class TestMachineHandshake(unittest.TestCase):
+    """Step 3: machine pause/resume over the same prepare/confirm handshake,
+    in front of a fake queue that counts every request it receives."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.fake_queue = FakeQueue(tmp / "qhome")
+        cls.srv = Cockpit(tmp / "machines", queue_url=cls.fake_queue.url, remotes=())
+        cls.srv.wait_listening()
+        cls.srv.set_stub_mode("ok")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.fake_queue.stop()
+        cls._tmp.cleanup()
+
+    def calls(self):
+        return self.fake_queue.calls()
+
+    def test_list_machines_shape(self):
+        s = self.srv
+        status, doc = s.call("GET", "/v1/machines", token=s.chat)
+        self.assertEqual(status, 200, doc)
+        machines = {m["runner"]: m for m in doc["machines"]}
+        self.assertEqual(set(machines), {"vivobook", "worker1", "oldbox"})
+        vivobook = machines["vivobook"]
+        self.assertEqual(set(vivobook),
+                         {"runner", "arch", "online", "paused", "roles", "health",
+                          "provider"})
+        self.assertEqual(vivobook["arch"], "amd64")
+        self.assertTrue(vivobook["online"])
+        self.assertFalse(vivobook["paused"])
+        self.assertEqual(vivobook["roles"], ["work", "review"])
+        self.assertEqual(vivobook["health"], {"ok": True})
+        self.assertEqual(vivobook["provider"], "vibe")
+        self.assertFalse(machines["oldbox"]["online"])
+        # the actions token works too
+        status, doc = s.call("GET", "/v1/machines", token=s.actions)
+        self.assertEqual(status, 200)
+
+    def test_pause_prepare_zero_queue_calls_confirm_one_action_call(self):
+        s = self.srv
+        q = self.fake_queue
+        q.set_paused("vivobook", False)
+        self.addCleanup(q.set_paused, "vivobook", False)
+        n0 = len(self.calls())
+        status, doc = s.call("POST", "/v1/machines/vivobook/action", token=s.chat,
+                             body={"action": "pause"})
+        self.assertEqual(status, 201, doc)
+        self.assertTrue(is_pending_id(doc["pending"]))
+        self.assertEqual(doc["expires_in"], 120)
+        self.assertEqual(doc["summary"],
+                         "pause vivobook (no new work; a running attempt finishes)")
+        self.assertEqual(len(self.calls()), n0)  # prepare: ZERO queue requests
+        status, done = s.call("POST", "/v1/machines/vivobook/confirm", token=s.chat,
+                              body={"pending": doc["pending"]})
+        self.assertEqual(status, 200, done)
+        self.assertEqual(done["ok"], True)
+        self.assertEqual(done["action"], "pause")
+        self.assertEqual(done["runner"], "vivobook")
+        self.assertTrue(done["paused"])
+        self.assertTrue(done["changed"])
+        calls = self.calls()[n0:]
+        # confirm: the runner-list read plus exactly one pause action
+        self.assertEqual([c["path"] for c in calls],
+                         ["/v1/runners", "/v1/actions"])
+        self.assertEqual(calls[-1]["method"], "POST")
+        self.assertEqual(json.loads(calls[-1]["body"]),
+                         {"action": "pause_runner", "runner": "vivobook"})
+        self.assertEqual(calls[-1]["authorization"], "Bearer " + s.queue_actions_token)
+        self.assertEqual(q.paused(), {"vivobook"})
+        # a replay of the used pending is a 409 with no further queue call
+        n1 = len(self.calls())
+        status, replay = s.call("POST", "/v1/machines/vivobook/confirm", token=s.chat,
+                                body={"pending": doc["pending"]})
+        self.assertEqual(status, 409)
+        self.assertEqual(replay["error"], "unknown or expired pending action")
+        self.assertNotIn(doc["pending"], json.dumps(replay))
+        self.assertEqual(len(self.calls()), n1)
+
+    def test_pause_on_already_paused_is_200_with_changed_false(self):
+        s = self.srv
+        q = self.fake_queue
+        q.set_paused("worker1", True)
+        self.addCleanup(q.set_paused, "worker1", False)
+        status, doc = s.call("POST", "/v1/machines/worker1/action", token=s.chat,
+                             body={"action": "pause"})
+        self.assertEqual(status, 201)
+        status, done = s.call("POST", "/v1/machines/worker1/confirm", token=s.chat,
+                              body={"pending": doc["pending"]})
+        self.assertEqual(status, 200, done)
+        self.assertTrue(done["paused"])
+        self.assertFalse(done["changed"])  # idempotent, honest
+        self.assertEqual(q.paused(), {"worker1"})
+
+    def test_resume_flow_and_resume_on_unpaused_is_changed_false(self):
+        s = self.srv
+        q = self.fake_queue
+        q.set_paused("vivobook", True)
+        self.addCleanup(q.set_paused, "vivobook", False)
+        n0 = len(self.calls())
+        status, doc = s.call("POST", "/v1/machines/vivobook/action", token=s.chat,
+                             body={"action": "resume"})
+        self.assertEqual(status, 201)
+        self.assertEqual(doc["summary"], "resume vivobook (takes new work again)")
+        self.assertEqual(len(self.calls()), n0)  # prepare: zero queue calls
+        status, done = s.call("POST", "/v1/machines/vivobook/confirm", token=s.chat,
+                              body={"pending": doc["pending"]})
+        self.assertEqual(status, 200, done)
+        self.assertFalse(done["paused"])
+        self.assertTrue(done["changed"])
+        self.assertEqual(q.paused(), set())
+        # resume on an unpaused machine: still 200, changed false
+        status, doc = s.call("POST", "/v1/machines/vivobook/action", token=s.chat,
+                             body={"action": "resume"})
+        status, done = s.call("POST", "/v1/machines/vivobook/confirm", token=s.chat,
+                              body={"pending": doc["pending"]})
+        self.assertEqual(status, 200, done)
+        self.assertFalse(done["paused"])
+        self.assertFalse(done["changed"])
+
+    def test_unknown_runner_is_404_and_never_an_action_call(self):
+        s = self.srv
+        n0 = len(self.calls())
+        # prepare is blind (zero queue calls) even for an unknown runner
+        status, doc = s.call("POST", "/v1/machines/ghostbox/action", token=s.chat,
+                             body={"action": "pause"})
+        self.assertEqual(status, 201, doc)
+        self.assertEqual(len(self.calls()), n0)
+        status, err = s.call("POST", "/v1/machines/ghostbox/confirm", token=s.chat,
+                             body={"pending": doc["pending"]})
+        self.assertEqual(status, 404)
+        self.assertEqual(err["error"], "unknown machine")
+        calls = self.calls()[n0:]
+        # the only queue call is the runner-list read: never a pause/resume
+        self.assertEqual([c["path"] for c in calls], ["/v1/runners"])
+        self.assertNotIn("ghostbox", self.fake_queue.paused())
+
+    def test_abort_and_mismatch_are_409_without_queue_action(self):
+        s = self.srv
+        q = self.fake_queue
+        q.set_paused("vivobook", False)
+        self.addCleanup(q.set_paused, "vivobook", False)
+        n0 = len(self.calls())
+        status, doc = s.call("POST", "/v1/machines/vivobook/action", token=s.chat,
+                             body={"action": "pause"})
+        self.assertEqual(status, 201)
+        pending = doc["pending"]
+        # a confirm naming a different runner does not consume the pair
+        status, wrong = s.call("POST", "/v1/machines/worker1/confirm", token=s.chat,
+                               body={"pending": pending})
+        self.assertEqual(status, 409)
+        self.assertNotIn(pending, json.dumps(wrong))
+        self.assertEqual(len(self.calls()), n0)
+        # abort drops the prepare without executing
+        status, aborted = s.call("POST", "/v1/machines/vivobook/abort", token=s.chat,
+                                 body={"pending": pending})
+        self.assertEqual((status, aborted), (200, {"ok": True}))
+        self.assertEqual(len(self.calls()), n0)  # no queue call at all
+        status, _ = s.call("POST", "/v1/machines/vivobook/confirm", token=s.chat,
+                           body={"pending": pending})
+        self.assertEqual(status, 409)
+        self.assertEqual(q.paused(), set())
+        # abort of an unknown/used id is a 409
+        status, _ = s.call("POST", "/v1/machines/vivobook/abort", token=s.chat,
+                           body={"pending": pending})
+        self.assertEqual(status, 409)
+        # the right pair still works after all that
+        status, doc = s.call("POST", "/v1/machines/vivobook/action", token=s.chat,
+                             body={"action": "pause"})
+        status, done = s.call("POST", "/v1/machines/vivobook/confirm", token=s.chat,
+                              body={"pending": doc["pending"]})
+        self.assertEqual(status, 200, done)
+        self.assertTrue(done["paused"])
+
+    def test_bad_requests(self):
+        s = self.srv
+        t = s.chat
+        self.assertEqual(s.call("POST", "/v1/machines/vivobook/action", token=t,
+                                body={"action": "explode"})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/machines/vivobook/action", token=t,
+                                body={"action": "pause", "note": "x"})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/machines/vivobook/action", token=t,
+                                body={})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/machines/vivobook/action", token=t,
+                                body={"action": 5})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/machines/%s/action" % ("a" * 65),
+                                token=t, body={"action": "pause"})[0], 404)
+        self.assertEqual(s.call("POST", "/v1/machines/vivobook/confirm", token=t,
+                                body={"pending": "not-hex"})[0], 409)
+        self.assertEqual(s.call("POST", "/v1/machines/vivobook/confirm", token=t,
+                                body={})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/machines/vivobook/confirm", token=t,
+                                body={"pending": 5})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/machines/vivobook/abort", token=t,
+                                body={"pending": "0" * 64})[0], 409)
+        # auth/role discipline like every route
+        self.assertEqual(s.call("GET", "/v1/machines")[0], 401)
+        self.assertEqual(s.call("POST", "/v1/machines/vivobook/action",
+                                body={"action": "pause"})[0], 401)
+        self.assertEqual(s.call("PUT", "/v1/machines", token=t, body={})[0], 405)
+
+    def test_confirm_maps_queue_failures(self):
+        s = self.srv
+        q = self.fake_queue
+        q.set_mode("fail_actions")
+        self.addCleanup(q.set_mode, "ok")
+        q.set_paused("vivobook", False)
+        self.addCleanup(q.set_paused, "vivobook", False)
+        status, doc = s.call("POST", "/v1/machines/vivobook/action", token=s.chat,
+                             body={"action": "pause"})
+        self.assertEqual(status, 201)
+        status, err = s.call("POST", "/v1/machines/vivobook/confirm", token=s.chat,
+                             body={"pending": doc["pending"]})
+        self.assertEqual(status, 502)
+        self.assertEqual(q.paused(), set())
+
+    def test_machines_502_without_a_queue(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        store = CockpitStore(root / "home")
+        state = cockpit_server.CockpitState(store=store, vibe=None,
+                                            projects_root=str(root / "projects"),
+                                            turns_dir=str(root / "turns"),
+                                            queue_actions=None)
+        entries = [(h("tok-chat"), "chat")]
+        srv = cockpit_server.CockpitHTTPServer(("127.0.0.1", 0), cockpit_server.Handler,
+                                               state, entries, 30.0, 60.0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        status, doc = http_call(base, "GET", "/v1/machines", token="tok-chat")
+        self.assertEqual(status, 502)
+        # a prepare is still blind (no queue needed) and answers 201 ...
+        status, doc = http_call(base, "POST", "/v1/machines/vivobook/action",
+                                token="tok-chat", body={"action": "pause"})
+        self.assertEqual(status, 201)
+        # ... but only a confirm executes, and it needs the queue: 502
+        status, doc = http_call(base, "POST", "/v1/machines/vivobook/confirm",
+                                token="tok-chat", body={"pending": doc["pending"]})
+        self.assertEqual(status, 502)
+
+
+class TestConversationTasksAndPin(unittest.TestCase):
+    """Step 3: tasks recorded on the conversation that created them (via the
+    submit spool a fleet-submit call fills) and the pinned boss."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.fake_queue = FakeQueue(tmp / "qhome")
+        cls.srv = Cockpit(tmp / "convtasks", queue_url=cls.fake_queue.url, remotes=())
+        cls.srv.wait_listening()
+        cls.srv.set_stub_mode("ok")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.fake_queue.stop()
+        cls._tmp.cleanup()
+
+    def test_boss_created_on_first_start_and_pinned_first(self):
+        s = self.srv
+        status, doc = s.call("GET", "/v1/conversations", token=s.chat)
+        self.assertEqual(status, 200)
+        convs = doc["conversations"]
+        self.assertEqual(len(convs), 1)  # only the boss on a fresh home
+        boss = convs[0]
+        self.assertEqual(boss["title"], "boss")
+        self.assertTrue(boss["pinned"])
+        self.assertEqual(boss["project"], "ghost")  # first project in the sidebar
+        self.assertEqual(boss["message_count"], 0)
+        # pinned first in a project view too
+        status, doc = s.call("GET", "/v1/conversations?project=seeded", token=s.chat)
+        self.assertEqual([c["title"] for c in doc["conversations"]], ["boss"])
+
+    def test_create_with_pinned_true_unpins_the_boss(self):
+        s = self.srv
+        s.set_stub_mode("ok")
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "seeded", "message": None,
+                                   "pinned": True})
+        self.assertEqual(status, 201, doc)
+        conv = doc["conversation"]
+        self.assertTrue(conv["pinned"])
+        status, doc = s.call("GET", "/v1/conversations", token=s.chat)
+        convs = doc["conversations"]
+        self.assertEqual(convs[0]["id"], conv["id"])  # the new one is first
+        self.assertTrue(convs[0]["pinned"])
+        boss = [c for c in convs if c["title"] == "boss"][0]
+        self.assertFalse(boss["pinned"])  # at most one pinned
+        # pinned must be a bool
+        status, _ = s.call("POST", "/v1/conversations", token=s.chat,
+                           body={"project": "seeded", "message": None,
+                                 "pinned": "yes"})
+        self.assertEqual(status, 400)
+        # unknown keys still 400
+        status, _ = s.call("POST", "/v1/conversations", token=s.chat,
+                           body={"project": "seeded", "message": None,
+                                 "pin": True})
+        self.assertEqual(status, 400)
+
+    def test_turn_submits_are_recorded_and_listed_with_status(self):
+        s = self.srv
+        q = self.fake_queue
+        q.set_task("fixture-1", dict(FIXTURE_TASK, status="running"))
+        s.set_stub_mode("ok")
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "seeded", "message": "make a task"})
+        self.assertEqual(status, 201, doc)
+        conv_id = doc["conversation"]["id"]
+        status, got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)
+        self.assertEqual(got["tasks"], [])  # stub did not submit yet
+        # now a turn whose session "submits" (the stub appends to the spool)
+        s.set_stub_mode("submit")
+        status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                             token=s.chat, body={"text": "submit one please"})
+        self.assertEqual(status, 200, doc)
+        s.set_stub_mode("ok")
+        status, got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)
+        # the known id with its queue status; the gone id is skipped
+        self.assertEqual(got["tasks"], [{"id": "fixture-1", "status": "running"}])
+        # the spool was drained (the file may exist, but it is empty)
+        spool = s.home / "submit-spool.jsonl"
+        self.assertFalse(spool.exists() and spool.read_text().strip())
+        # the ids are persisted on the conversation (both, newest last;
+        # the gone one is only skipped when rendering)
+        stored = json.loads((s.home / "conversations.json").read_text())
+        entry = [c for c in stored["conversations"] if c["id"] == conv_id][0]
+        self.assertEqual(entry["tasks"], ["fixture-1", "t-gone"])
+        # a second submit turn appends (newest last)
+        s.set_stub_mode("submit")
+        s.call("POST", "/v1/conversations/%s/messages" % conv_id, token=s.chat,
+               body={"text": "again"})
+        s.set_stub_mode("ok")
+        status, got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)
+        self.assertEqual(got["tasks"], [{"id": "fixture-1", "status": "running"}])
+
+    def test_conversation_tasks_helper_skips_gone_and_caps_at_five(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        store = CockpitStore(root / "home")
+        store.add_project("p", str(root / "r"), None, "local")
+        state = cockpit_server.CockpitState(
+            store=store, vibe=None, projects_root=str(root / "projects"),
+            turns_dir=str(root / "turns"), queue_actions=_StubQueueActions())
+        conv = store.create_conversation("p", "sid")
+        for i in range(8):
+            store.record_task(conv["id"], "task-%d" % i)
+        store.record_task(conv["id"], "t-gone")
+        # _StubQueueActions.task answers FIXTURE_TASK for any id except t-gone
+        stub = state.queue_actions
+        original = stub.task
+
+        def task(task_id):
+            if task_id == "t-gone":
+                raise cockpit_server.QueueRejected(404, "unknown task")
+            return original(task_id)
+        stub.task = task
+        got = cockpit_server.conversation_tasks(state, store.get_conversation(conv["id"]))
+        # newest last, at most 5, the gone one skipped
+        self.assertEqual([t["id"] for t in got],
+                         ["task-4", "task-5", "task-6", "task-7"])
+        self.assertEqual(got[0]["status"], "escalated")
+
+    def test_drain_submit_spool_matches_only_the_session(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        store = CockpitStore(root / "home")
+        state = cockpit_server.CockpitState(store=store, vibe=None,
+                                            projects_root=str(root / "projects"),
+                                            turns_dir=str(root / "turns"))
+        spool = root / "home" / "submit-spool.jsonl"
+        spool.write_text(
+            json.dumps({"session": "s1", "task_id": "a"}) + "\n"
+            + json.dumps({"session": "s2", "task_id": "b"}) + "\n"
+            + "not json\n"
+            + json.dumps({"session": "s1", "task_id": "c"}) + "\n")
+        self.assertEqual(cockpit_server.drain_submit_spool(state, "s1"), ["a", "c"])
+        # drained: only the other session's line and the corrupt one stay
+        self.assertEqual(cockpit_server.drain_submit_spool(state, "s1"), [])
+        kept = spool.read_text().splitlines()
+        self.assertEqual(len(kept), 2)
+        self.assertEqual(cockpit_server.drain_submit_spool(state, "s2"), ["b"])
+        self.assertEqual(cockpit_server.drain_submit_spool(state, "nope"), [])
+        # a missing spool is fine
+        (root / "home" / "submit-spool.jsonl").unlink()
+        self.assertEqual(cockpit_server.drain_submit_spool(state, "s1"), [])
 
 
 if __name__ == "__main__":

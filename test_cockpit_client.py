@@ -68,7 +68,10 @@ class CockpitClientTest(unittest.TestCase):
         self.assertIn(conv["id"], [c["id"] for c in convs])
         convs = self.client.list_conversations(project="cli-local")
         self.assertIn(conv["id"], [c["id"] for c in convs])
-        self.assertEqual(self.client.list_conversations(project="ghost"), [])
+        # the pinned boss shows in every project view, first
+        ghost = self.client.list_conversations(project="ghost")
+        self.assertEqual([c["title"] for c in ghost], ["boss"])
+        self.assertTrue(ghost[0]["pinned"])
 
         got = self.client.get_conversation(conv["id"])
         self.assertEqual(got["tasks"], [])
@@ -360,6 +363,103 @@ class CockpitClientActionsTest(unittest.TestCase):
         with self.assertRaises(CockpitError) as cm:
             self.client.prepare_action("fixture-1", "note-requeue")  # note required
         self.assertEqual(cm.exception.status, 400)
+
+
+class CockpitClientMachinesTest(unittest.TestCase):
+    """The machine methods (list/prepare/confirm/abort) and pinned
+    conversations through the client, against a real server + fake queue."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.fake_queue = FakeQueue(tmp / "qhome")
+        cls.srv = Cockpit(tmp / "srv", queue_url=cls.fake_queue.url, remotes=())
+        cls.srv.wait_listening()
+        cls.srv.set_stub_mode("ok")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.fake_queue.stop()
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        self.token_file = self.srv.tmp / "client.token"
+        self.token_file.write_text(self.srv.chat + "\n")
+        os.chmod(self.token_file, 0o600)
+        self.client = CockpitClient(self.srv.base, str(self.token_file))
+
+    def test_list_machines(self):
+        machines = self.client.list_machines()
+        by_name = {m["runner"]: m for m in machines}
+        self.assertEqual(set(by_name), {"vivobook", "worker1", "oldbox"})
+        self.assertEqual(by_name["vivobook"]["provider"], "vibe")
+        self.assertFalse(by_name["vivobook"]["paused"])
+        self.assertEqual(self.fake_queue.calls()[-1]["path"], "/v1/runners")
+
+    def test_machine_pause_resume_handshake(self):
+        q = self.fake_queue
+        q.set_paused("vivobook", False)
+        self.addCleanup(q.set_paused, "vivobook", False)
+        n0 = len(q.calls())
+        prepared = self.client.prepare_machine_action("vivobook", "pause")
+        self.assertEqual(set(prepared), {"pending", "expires_in", "summary"})
+        self.assertIn("pause vivobook", prepared["summary"])
+        self.assertEqual(len(q.calls()), n0)  # prepare: nothing to the queue
+        confirmed = self.client.confirm_machine_action("vivobook", prepared["pending"])
+        self.assertEqual(confirmed["ok"], True)
+        self.assertEqual(confirmed["runner"], "vivobook")
+        self.assertTrue(confirmed["paused"])
+        self.assertTrue(confirmed["changed"])
+        calls = q.calls()[n0:]
+        self.assertEqual([c["path"] for c in calls], ["/v1/runners", "/v1/actions"])
+        self.assertEqual(q.paused(), {"vivobook"})
+        # idempotent pause: 200, changed false
+        prepared = self.client.prepare_machine_action("vivobook", "pause")
+        confirmed = self.client.confirm_machine_action("vivobook", prepared["pending"])
+        self.assertTrue(confirmed["paused"])
+        self.assertFalse(confirmed["changed"])
+        # resume
+        prepared = self.client.prepare_machine_action("vivobook", "resume")
+        confirmed = self.client.confirm_machine_action("vivobook", prepared["pending"])
+        self.assertFalse(confirmed["paused"])
+        self.assertTrue(confirmed["changed"])
+        self.assertEqual(q.paused(), set())
+        # abort
+        n1 = len(q.calls())
+        prepared = self.client.prepare_machine_action("worker1", "pause")
+        self.assertEqual(self.client.abort_machine_action("worker1", prepared["pending"]),
+                         {"ok": True})
+        self.assertEqual(len(q.calls()), n1)
+        # unknown runner: prepare is blind, confirm is a 404 CockpitError
+        prepared = self.client.prepare_machine_action("ghostbox", "pause")
+        with self.assertRaises(CockpitError) as cm:
+            self.client.confirm_machine_action("ghostbox", prepared["pending"])
+        self.assertEqual(cm.exception.status, 404)
+        self.assertNotIn(prepared["pending"], str(cm.exception))
+        # a used pending: 409
+        prepared = self.client.prepare_machine_action("worker1", "resume")
+        self.client.confirm_machine_action("worker1", prepared["pending"])
+        with self.assertRaises(CockpitError) as cm:
+            self.client.confirm_machine_action("worker1", prepared["pending"])
+        self.assertEqual(cm.exception.status, 409)
+
+    def test_create_conversation_pinned_through_the_client(self):
+        created = self.client.create_conversation("seeded", None, pinned=True)
+        self.assertTrue(created["conversation"]["pinned"])
+        convs = self.client.list_conversations()
+        self.assertEqual(convs[0]["id"], created["conversation"]["id"])
+        self.assertTrue(convs[0]["pinned"])
+        # pinning a second one unpins the first (at most one boss)
+        other = self.client.create_conversation("seeded", None, pinned=True)
+        self.assertTrue(other["conversation"]["pinned"])
+        convs = self.client.list_conversations()
+        self.assertEqual(convs[0]["id"], other["conversation"]["id"])
+        self.assertFalse([c for c in convs if c["id"] == created["conversation"]["id"]][0]["pinned"])
+        # default is not pinned
+        plain = self.client.create_conversation("seeded", None)
+        self.assertFalse(plain["conversation"]["pinned"])
 
 
 if __name__ == "__main__":
