@@ -86,7 +86,7 @@ python3 fleet.py watch --since 3600 --backlog 8000
 
 `fleet tui` opens a full-screen Textual dashboard of the shared queue, laid out for reading at a glance:
 
-- **Top line** -- ` fleet ` plus one short summary: `<queue host> shared · N online · N writing · N reviewing` (plus `· N escalated` when any). No counts block.
+- **Top line** -- ` fleet ` plus one short summary: `<queue host> shared · N online · N writing · N reviewing` (plus `· N escalated` when any) and the age of the data on screen, `updated 12s ago` (shortened to `12s ago` on narrow screens, `updated -` before the first successful load, `updated 12s ago (stale)` after a failed refresh). No counts block.
 - **Project sidebar (left, scrollable)** -- one line per project (`all` plus every project name) with a small badge counting its active tasks (`queued`/`running`/`reviewing`/`review_pending`/`escalated`). Home/End/PgUp/PgDn and the mouse wheel scroll it; clicking a line selects that project. `p` still cycles projects, but the sidebar is the primary control.
 - **Graph (middle)** -- one box per runner machine, drawn with box borders and the runner name in the top border. Each provider slot is one line: a provider icon, a coloured state dot plus at most one word (`writing`, `reviewing`; idle slots show only the dot), and below the slots a cpu/mem bar line: `load1/cpu_count` and `(mem_total-mem_available)/mem_total` as 5-cell bars (`■` filled, `□` empty, grey when the runner reports no metrics). A live task (running/reviewing) is a drawn line from the writer's box to the reviewer's box, with a travelling dot while it runs; the line carries a short badge label -- the task's 1-based number in the list (or its id when the id is already short) -- never a truncated id.
 - **DETAILS (right, fixed width)** -- for the selected task: `#N <id>` (the same number the arrow badge shows), then one short line per field, no sentences, no wrapping: `project`, `writer` (runner + provider), `reviewer`, `state` (the one word), `revs`, `age` (how long ago the current state began, e.g. `5m ago`; `running` shows a live attempt's duration), `spec`, `paths`, `acceptance`, `verdict`, `feedback`, `apply`, `attempt`, and the log tail. For a selected machine: runner, arch, online/health/paused, `load`, `mem`, roles, projects and its active task(s); for an agent line: agent, model, role, status, task, attempt, elapsed plus its task.
@@ -114,6 +114,10 @@ ln -s ~/fleet-run/bin/fleet ~/.local/bin/fleet
 ```
 
 The screen is legible at 140x44 and usable at 100x30 and 80x24. Set `FLEET_TUI_IMAGES=0` to force the badge-glyph provider icons (e.g. in a plain pty or for screenshots).
+
+**Refresh and the local snapshot cache.** The UI thread never waits on the queue: on startup the dashboard paints immediately from a local snapshot cache, then a single background fetcher polls the queue (default every 2 s, `--refresh SECONDS`) off the UI thread and updates the widgets in place; a tick that fires while a fetch is still running is dropped, never queued. The top line shows when the data was last loaded (`updated Xs ago`, recomputed every 0.25 s). The `f` (state filter) and `p` (project) keys re-derive the visible rows from the data already in memory and repaint instantly -- they never hit the queue.
+
+The cache lives in `~/.cache/fleet-tui/snapshot.json` and stores only the last raw payload the queue returned (`tasks`, `runners`, `projects`, exactly as the client returned them) plus a `fetched_at` timestamp and a `version` -- never a token, a URL with credentials, or an environment dump. It is written atomically (temp file + rename) after every successful refresh, so a failed write leaves the previous snapshot in place. To use another location (tests do this), set `FLEET_TUI_CACHE_DIR=/some/dir`; to wipe the cache entirely: `rm -rf ~/.cache/fleet-tui` (the TUI then just starts empty and fills in after the first refresh).
 
 ## The burner
 
@@ -248,6 +252,7 @@ python3 preflight.py codex /path/to/repo main
 | `FLEET_EXCLUSIONS` | `exclusions.json` to read instead of `config/exclusions.json` beside `fleet.py`. |
 | `FLEET_MEMORY_DIR` | Memory root instead of `memory/` beside `fleet.py`. |
 | `FLEET_TUI_IMAGES` | `0` forces the badge-glyph provider icons in `fleet tui` (no `textual-image` logos), for terminals without kitty/iTerm2 graphics or for tests. |
+| `FLEET_TUI_CACHE_DIR` | Directory for the `fleet tui` snapshot cache instead of `~/.cache/fleet-tui` (default `~/.cache/fleet-tui`; wipe with `rm -rf ~/.cache/fleet-tui`). |
 
 ## Which commands write state
 

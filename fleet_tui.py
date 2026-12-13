@@ -24,6 +24,15 @@ the badge path.
 Because nothing in the hot path is destroyed and remounted on refresh, a
 click whose press/release straddles a refresh still lands.
 
+The UI thread never waits on the network: the app paints first from the local
+snapshot cache (``fleet_tui_cache``, ``~/.cache/fleet-tui``), then a single
+background fetcher performs the client calls and every derivation off the UI
+thread and hands the finished payload back to the UI thread, which only
+applies it to widgets.  A refresh tick while a fetch is in flight is dropped,
+never queued, so the client is idle between cycles.  ``f``/``p`` re-derive
+the visible rows from the raw data already in memory.  The top line carries
+an ``updated Xs ago`` age recomputed by the 0.25 s animation timer.
+
 Public API:
 
 - ``run_tui(client, projects_file=None, settings=None, project='all',
@@ -48,6 +57,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Static
 
+import fleet_tui_cache
 import fleet_tui_model
 
 # ``textual-image`` is strictly optional: when the package (or the terminal's
@@ -375,6 +385,32 @@ def _fmt_running(seconds):
     if seconds < 60.0:
         return "%ds" % int(seconds)
     return "%dm" % int(seconds // 60)
+
+
+def _fmt_updated_age(seconds):
+    """The short age form used by the top line: "12s ago", "4m ago", "1h ago".
+
+    Never wider than 8 cells, so the age never pushes the summary off screen.
+    """
+    if seconds is None:
+        return "-"
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        return "-"
+    if seconds < 60.0:
+        return "%ds ago" % int(seconds)
+    if seconds < 3600.0:
+        return "%dm ago" % int(seconds // 60)
+    if seconds < 86400.0:
+        return "%dh ago" % int(seconds // 3600)
+    days = int(seconds // 86400)
+    text = "%dd ago" % days
+    if len(text) > 8:
+        text = "%dy ago" % (days // 365)
+    if len(text) > 8:
+        text = text[:8]
+    return text
 
 
 def _kv(label, value):
@@ -1414,6 +1450,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         apply_fn=None,
         log_reader=None,
         clock=None,
+        cache_dir=None,
     ):
         super().__init__()
         self.client = client
@@ -1434,6 +1471,17 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self.apply_fn = apply_fn
         self.log_reader = log_reader
         self.clock = clock
+        # Local snapshot cache (``fleet_tui_cache``): an explicit directory
+        # wins, else ``$FLEET_TUI_CACHE_DIR``, else ``~/.cache/fleet-tui``.
+        self._cache_dir_override = cache_dir
+        # Epoch (in the app clock's terms) of the last successful load; None
+        # before the first one.  ``_updated_stale`` marks a failed refresh,
+        # which keeps the old timestamp.
+        self._updated_ts = None
+        self._updated_stale = False
+        # Single-flight background fetch: the asyncio task currently fetching
+        # + deriving off the UI thread (None when idle).
+        self._fetch_task = None
         self.graph_state = {
             "projects": ["all"],
             "active_project": self._active_project,
@@ -1461,7 +1509,6 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._apply_in_flight_task = None
         self._detail_plain = ""
         self._status_text = ""
-        self._rebuild_lock = asyncio.Lock()
         # Stable widget ids so rows/tabs are updated in place, never remounted.
         self._row_ids = {}
         self._proj_ids = {}
@@ -1578,17 +1625,20 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             self.query_one("#sidebar").focus()
         except Exception:
             pass
+        # Startup paint from the local snapshot cache: a local file read plus a
+        # local derivation, before any network call starts.  With an empty
+        # cache this paints the empty state; the first fetch fills it in.
+        self._load_cached_snapshot()
+        await self._refresh_local()
         if self.refresh_interval > 0:
             self.set_interval(self.refresh_interval, self._on_refresh_timer)
         self.set_interval(0.25, self._on_animation_timer)
-        # Insurance: make sure the first data load happens even if this
-        # handler's awaited rebuild is somehow not observed by the test.
-        # Never schedule a timer with a non-positive interval (ZeroDivisionError
-        # inside textual's Timer); run the first load after the next refresh.
-        self.call_after_refresh(self._on_refresh_timer)
-        await self._rebuild()
+        # First background fetch -- never awaited here, so a slow queue can
+        # never delay the first paint.  Never schedule a timer with a
+        # non-positive interval (ZeroDivisionError inside textual's Timer).
+        self._on_refresh_timer()
         # The footer depends on the state filter and the screen width, both
-        # only known once the first rebuild has run: render the key help
+        # only known once the first view has been rendered: render the key help
         # line here so it is never empty at startup.
         self._render_footer()
 
@@ -1610,18 +1660,25 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     # ------------------------------------------------------------------
 
     def _on_refresh_timer(self) -> None:
-        # Schedule the async data refresh; safe whether or not Textual
-        # awaits coroutine timer callbacks.
+        # Single-flight: while a fetch is in flight a tick is dropped, never
+        # queued, so the request rate can never exceed the interval and the
+        # client is idle between cycles.
+        if self._fetch_task is not None and not self._fetch_task.done():
+            return
         try:
-            asyncio.get_running_loop().create_task(self._rebuild())
+            loop = asyncio.get_running_loop()
         except RuntimeError:
-            pass
+            return
+        self._fetch_task = loop.create_task(self._fetch_and_apply())
 
     def _on_animation_timer(self) -> None:
         # Redraw the graph canvas in place; never remount anything here.
         canvas = self._canvas()
         if canvas is not None:
             canvas.tick()
+        # The "updated Xs ago" age on the top line is recomputed from
+        # self._updated_ts here -- never a network call.
+        self._render_summary()
 
     def _canvas(self):
         try:
@@ -1630,7 +1687,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             return None
 
     # ------------------------------------------------------------------
-    # Data refresh / rebuild (single guarded async path, in-place updates)
+    # Data refresh (one background fetcher; the UI thread only applies)
     # ------------------------------------------------------------------
 
     def _now(self) -> float:
@@ -1641,19 +1698,73 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 pass
         return time.time()
 
+    def _cache_dir(self):
+        """The snapshot cache directory (explicit arg, else env, else default)."""
+        if self._cache_dir_override:
+            return str(self._cache_dir_override)
+        return fleet_tui_cache.cache_dir()
+
+    def _load_cached_snapshot(self) -> None:
+        """Load the last snapshot synchronously (a local file; never raises)."""
+        snapshot = fleet_tui_cache.load_snapshot(self._cache_dir())
+        if snapshot is None:
+            return
+        self._tasks_raw = list(snapshot.get("tasks") or [])
+        self._runners_raw = list(snapshot.get("runners") or [])
+        self._projects_raw = list(snapshot.get("projects") or [])
+        try:
+            self._updated_ts = float(snapshot.get("fetched_at"))
+        except (TypeError, ValueError):
+            self._updated_ts = None
+        self._updated_stale = False
+
     def _set_status(self, text) -> None:
         self._status_text = _clean(text)
         self._render_footer()
 
     async def _rebuild(self) -> None:
-        async with self._rebuild_lock:
-            try:
-                await self._do_rebuild()
-            except Exception as exc:
-                self._set_status("rebuild error: %s" % (exc,))
+        """Await one full refresh (fetch + apply) that started at or after this
+        call, so a caller that just changed the client data sees fresh data.
 
-    async def _do_rebuild(self) -> None:
+        Still single-flight: an already in-flight background fetch is awaited
+        first, never queued behind or run next to another one.
+        """
+        task = self._fetch_task
+        if task is not None and not task.done():
+            try:
+                await task
+            except Exception:
+                pass
+        self._on_refresh_timer()
+        task = self._fetch_task
+        if task is not None:
+            try:
+                await task
+            except Exception:
+                pass
+
+    async def _fetch_and_apply(self) -> None:
+        """UI-loop task: fetch + derive in a worker thread, then apply here."""
+        try:
+            payload = await asyncio.to_thread(self._fetch_and_derive)
+        except Exception as exc:
+            payload = {"errors": ["fetch error: %s" % (exc,)], "cache_ok": True}
+        try:
+            await self._apply_payload(payload)
+        except Exception as exc:
+            self._set_status("rebuild error: %s" % (exc,))
+
+    def _fetch_and_derive(self):
+        """One fetch cycle -- runs in a worker thread, never on the UI thread.
+
+        Performs the three client calls (in order: status, list_runners,
+        list_projects), the derivation (full picture and visible slice,
+        badge counts, visible task slice, ``_number_by_task``) and the
+        snapshot write.  Returns the payload the UI thread applies.
+        """
         now = self._now()
+        project = self._active_project
+        state_filter = self._state_filter
         tasks, runners, projects = [], [], []
         errors = []
         client = self.client
@@ -1667,7 +1778,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 if not callable(fn):
                     continue
                 try:
-                    value = await asyncio.to_thread(fn)
+                    value = fn()
                 except Exception as exc:
                     errors.append("%s failed: %s" % (label, exc))
                     continue
@@ -1677,48 +1788,151 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                     runners = list(value or [])
                 else:
                     projects = list(value or [])
+        if errors:
+            # A failed client call leaves the last good data (and the last
+            # good snapshot) untouched; the UI marks the age stale.
+            return {"errors": errors, "cache_ok": True}
         if not projects:
             projects = self._read_projects_file()
-        self._tasks_raw = tasks
-        self._runners_raw = runners
-        self._projects_raw = projects
-        # Full picture (for the sidebar badges, the summary line, machine
-        # details and the id-keyed lookup used by the details panel) ...
+        full = self._derive_full(tasks, runners, projects, now)
+        view = dict(full)
+        view.update(
+            self._derive_visible(
+                tasks, runners, projects, full["names"], project, state_filter, now
+            )
+        )
+        cache_ok = fleet_tui_cache.save_snapshot(
+            self._cache_dir(), tasks, runners, projects, now
+        )
+        return {
+            "tasks": tasks,
+            "runners": runners,
+            "projects": projects,
+            "fetched_at": now,
+            "view": view,
+            "project": project,
+            "state_filter": state_filter,
+            "errors": [],
+            "cache_ok": cache_ok,
+        }
+
+    async def _apply_payload(self, payload) -> None:
+        """UI thread: apply a finished fetch payload to the widgets."""
+        errors = payload.get("errors") or []
+        if errors:
+            # Keep the last good data and the old timestamp; only the age
+            # goes stale.
+            self._updated_stale = True
+            self._set_status("refresh error: " + "; ".join(errors))
+            self._render_summary()
+            self._render_footer()
+            return
+        self._tasks_raw = list(payload.get("tasks") or [])
+        self._runners_raw = list(payload.get("runners") or [])
+        self._projects_raw = list(payload.get("projects") or [])
+        try:
+            self._updated_ts = float(payload.get("fetched_at"))
+        except (TypeError, ValueError):
+            self._updated_ts = self._now()
+        self._updated_stale = False
+        view = dict(payload.get("view") or {})
+        if (self._active_project, self._state_filter) != (
+            payload.get("project"),
+            payload.get("state_filter"),
+        ):
+            # The filter changed while the fetch was in flight: re-derive the
+            # visible slice locally from the fresh raw data.
+            view.update(
+                self._derive_visible(
+                    self._tasks_raw,
+                    self._runners_raw,
+                    self._projects_raw,
+                    view.get("names") or ["all"],
+                    self._active_project,
+                    self._state_filter,
+                    self._now(),
+                )
+            )
+        await self._apply_view(view)
+        if not payload.get("cache_ok", True):
+            self._set_status("cache write failed (snapshot not updated)")
+
+    # ------------------------------------------------------------------
+    # Derivation (pure; runs in the fetch thread or locally on the UI thread)
+    # ------------------------------------------------------------------
+
+    def _derive_full(self, tasks, runners, projects, now):
+        """The filter-independent picture: summaries, machines, names, badges."""
         all_state = fleet_tui_model.build_graph_state(
             tasks, runners, projects, project="all", state_filter="all", now=now
         )
-        self._all_summaries = {
+        all_summaries = {
             summary.get("id"): summary for summary in all_state.get("tasks") or []
         }
-        self._all_machines = list(all_state.get("machines") or [])
+        all_machines = list(all_state.get("machines") or [])
         names = list(all_state.get("projects") or ["all"])
         # Per-project badge: the count of its active tasks (queued/running/
         # reviewing/review_pending/escalated) over all tasks, not just the
         # visible slice.
         badges = {}
-        for summary in self._all_summaries.values():
+        for summary in all_summaries.values():
             if summary.get("status") in ACTIVE_FILTER_STATES:
                 project = str(summary.get("project") or "?")
                 badges[project] = badges.get(project, 0) + 1
         badges["all"] = sum(badges.values())
-        self._badge_counts = badges
-        # ... and the currently visible slice (project + state filter).
-        visible = _visible_tasks(tasks, self._active_project, self._state_filter, now)
+        return {
+            "all_summaries": all_summaries,
+            "all_machines": all_machines,
+            "names": names,
+            "badges": badges,
+        }
+
+    def _derive_visible(self, tasks, runners, projects, names, project, state_filter, now):
+        """The currently visible slice (project + state filter) and its numbers."""
+        visible = _visible_tasks(tasks, project, state_filter, now)
         state = fleet_tui_model.build_graph_state(
             visible, runners, projects, project="all", state_filter="all", now=now
         )
         state["projects"] = names
-        state["active_project"] = self._active_project
-        state["state_filter"] = self._state_filter
-        self.graph_state = state
+        state["active_project"] = project
+        state["state_filter"] = state_filter
         # The 1-based numbers of the visible list: the arrow badges and the
         # DETAILS ``#N`` both come from here.
-        self._number_by_task = {
+        number_by_task = {
             str(summary.get("id")): summary.get("number")
             for summary in state.get("tasks") or []
         }
+        return {"state": state, "number_by_task": number_by_task}
 
-        await self._sync_sidebar(names)
+    async def _refresh_local(self) -> None:
+        """Re-derive the view from the raw data already in memory (no client
+        call) and repaint immediately -- used at startup (cache paint) and by
+        the ``f``/``p``/sidebar project changes."""
+        now = self._now()
+        tasks, runners, projects = (
+            self._tasks_raw,
+            self._runners_raw,
+            self._projects_raw,
+        )
+        full = self._derive_full(tasks, runners, projects, now)
+        view = dict(full)
+        view.update(
+            self._derive_visible(
+                tasks, runners, projects, full["names"],
+                self._active_project, self._state_filter, now,
+            )
+        )
+        await self._apply_view(view)
+
+    async def _apply_view(self, view) -> None:
+        """UI thread: apply a derived view to the widgets (in place, no remount)."""
+        self._all_summaries = view.get("all_summaries") or {}
+        self._all_machines = list(view.get("all_machines") or [])
+        self._badge_counts = view.get("badges") or {}
+        state = view.get("state") or {}
+        self.graph_state = state
+        self._number_by_task = view.get("number_by_task") or {}
+        await self._sync_sidebar(view.get("names") or ["all"])
         self._render_summary()
         canvas = self._canvas()
         if canvas is not None:
@@ -1727,8 +1941,6 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             )
             canvas.set_selection(self.selected)
         await self._sync_task_rows(state.get("tasks") or [])
-        if errors:
-            self._set_status("refresh error: " + "; ".join(errors))
         self._highlight_selection()
         await self._render_detail()
         await self._sync_logos()
@@ -1960,6 +2172,26 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             text += "%s %d escalated" % (sep, escalated)
         return _clean(text)
 
+    def _updated_age_text(self):
+        """The top-line age label: ``updated 12s ago`` / ``updated -`` / stale.
+
+        ``updated -`` before the first successful load; after a failed
+        refresh the old timestamp is kept and marked ``stale``.
+        """
+        ts = self._updated_ts
+        if ts is None:
+            return "updated -"
+        try:
+            age = float(self._now()) - float(ts)
+        except (TypeError, ValueError):
+            age = 0.0
+        if age < 0.0:
+            age = 0.0
+        text = "updated %s" % _fmt_updated_age(age)
+        if self._updated_stale:
+            text += " (stale)"
+        return text
+
     def _render_summary(self) -> None:
         try:
             summary = self.query_one("#summary", Static)
@@ -1970,8 +2202,25 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             width = int(self.screen.size.width) - 8
         except Exception:
             width = 0
-        # one line only: never let the summary wrap or push the top bar
-        summary.update(Text(_truncate(text, width, self.ascii_only)))
+        sep = "|" if self.ascii_only else "·"
+        # One line only: never let the summary wrap or push the top bar.  The
+        # age always stays visible -- at narrow widths it is shortened to its
+        # short form ("12s ago") rather than dropped.
+        age = self._updated_age_text()
+        short_age = age[len("updated "):] if age.startswith("updated ") else age
+        line = None
+        for candidate in (age, short_age):
+            line = "%s %s %s" % (text, sep, candidate)
+            if width <= 0 or len(line) <= width:
+                break
+        else:
+            budget = width - 1 - len(sep) - len(short_age)
+            line = "%s %s %s" % (
+                _truncate(text, max(0, budget), self.ascii_only),
+                sep,
+                short_age,
+            )
+        summary.update(Text(_truncate(line, width, self.ascii_only)))
 
     def _render_footer(self) -> None:
         try:
@@ -1993,7 +2242,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
 
     async def set_project(self, name) -> None:
         self._active_project = str(name or "all")
-        await self._rebuild()
+        # Local only: re-derive from the raw data already in memory.
+        await self._refresh_local()
 
     async def select_task(self, task_id, widget_id=None) -> None:
         selection = {"kind": "task", "task_id": task_id, "widget_id": widget_id}
@@ -2027,10 +2277,16 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     async def _render_detail(self) -> None:
         # One label/value pair per line, every line clipped to the panel width
         # so nothing ever wraps mid-value (the Text is also set to no-wrap).
+        # The lines (which read the live log tail from disk) are computed in a
+        # worker thread so the UI thread never blocks on file I/O.
         width = self.detail_panel_width()
+        try:
+            lines = await asyncio.to_thread(self._detail_lines)
+        except Exception:
+            lines = []
         lines = [
             _truncate(_clean(line), width, self.ascii_only)
-            for line in self._detail_lines()
+            for line in (lines or [])
         ]
         text = "\n".join(lines)
         self._detail_plain = text
@@ -2293,7 +2549,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             projects.insert(0, self._active_project)
         index = projects.index(self._active_project)
         self._active_project = projects[(index + 1) % len(projects)]
-        await self._rebuild()
+        # Local only: no client call, the rows swap immediately.
+        await self._refresh_local()
 
     async def action_cycle_filter(self) -> None:
         # Deterministic cycle active -> recent -> all -> active: the state
@@ -2306,7 +2563,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             index = -1
         self._state_filter = cycle[(index + 1) % len(cycle)]
         self._render_footer()
-        await self._rebuild()
+        # Local only: re-derive the visible rows from the raw data already in
+        # memory (no client call) and repaint immediately.
+        await self._refresh_local()
 
     def action_show_logs(self) -> None:
         """Jump the details panel to the log tail of the selected task."""
@@ -2404,12 +2663,32 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             return "badges"
         return "logos"
 
+    def _build_logo_images(self, wanted):
+        """Render the provider logo images for ``wanted`` keys.
+
+        Runs in a worker thread (PIL work is file/image I/O-ish and must not
+        block the UI thread); returns ``{(runner, provider): renderable}``.
+        """
+        images = {}
+        for key in wanted:
+            runner, provider = key
+            try:
+                info = fleet_tui_model.provider_info(provider)
+                renderable = _logo_renderable(_provider_pil_image(info))
+                if renderable is not None:
+                    images[(str(runner), str(provider))] = renderable
+            except Exception:
+                continue
+        return images
+
     async def _sync_logos(self) -> None:
         """Best-effort provider logo widgets over the machine boxes.
 
         Never raises: when ``textual-image``, a graphics protocol or a usable
         widget API is missing, no logo is mounted and the single-cell badge
-        glyphs drawn by the canvas stay visible (the badge path).
+        glyphs drawn by the canvas stay visible (the badge path).  The logo
+        images themselves are rendered in a worker thread; only the widget
+        mounting happens here.
         """
         try:
             if self._images_mode() != "logos":
@@ -2440,16 +2719,17 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                         region.x + bx + 1 + offset,
                         region.y + yy,
                     )
+            # PIL image work off the UI thread.
+            images = await asyncio.to_thread(self._build_logo_images, wanted)
             keep = set()
             for key, (x, y) in wanted.items():
                 try:
+                    renderable = images.get(key)
+                    if renderable is None:
+                        continue
                     widget = self._logo_widgets.get(key)
                     if widget is None or not widget.is_mounted:
                         runner, provider = key
-                        info = fleet_tui_model.provider_info(provider)
-                        renderable = _logo_renderable(_provider_pil_image(info))
-                        if renderable is None:
-                            continue
                         widget = logo_cls(renderable, runner=runner, provider=provider)
                         styles = widget.styles
                         if not hasattr(styles, "offset_x") or not hasattr(styles, "offset_y"):
@@ -2640,6 +2920,7 @@ def run_tui(
     project="all",
     refresh=2.0,
     ascii_only=False,
+    cache_dir=None,
 ) -> int:
     """Run the interactive fleet TUI; returns 0 once the app exits."""
     app = FleetTuiApp(
@@ -2649,6 +2930,7 @@ def run_tui(
         project=project,
         refresh=refresh,
         ascii_only=ascii_only,
+        cache_dir=cache_dir,
     )
     app.run()
     return 0

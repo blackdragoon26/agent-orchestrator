@@ -2,6 +2,9 @@ import asyncio
 import importlib.util
 import os
 import sys
+import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -61,6 +64,7 @@ else:
     Offset = sys.modules["textual.geometry"].Offset
 
 import fleet_tui
+import fleet_tui_cache
 import fleet_tui_model
 
 
@@ -690,16 +694,24 @@ class TestFleetTuiLayout(unittest.TestCase):
                 clock=lambda: 2000.0,
             )
             async with app.run_test(size=(80, 24)) as pilot:
-                await pilot.pause(0.1)
+                # The sidebar mounts its rows across a few event-loop turns
+                # (the startup paint never blocks on one long mount), so wait
+                # for the whole list before sampling it.
                 sidebar = app.query_one("#sidebar", fleet_tui.Sidebar)
-                rows = list(sidebar.query(fleet_tui.ProjectRow))
+                deadline = time.monotonic() + 5.0
+                rows = []
+                while time.monotonic() < deadline:
+                    rows = list(sidebar.query(fleet_tui.ProjectRow))
+                    if len(rows) >= 45:
+                        break
+                    await pilot.pause(0.02)
                 self.assertGreater(len(rows), 20)
                 # focus the sidebar (clicking a row focuses it) and scroll to
                 # the end with the End key
                 await pilot.click(app.query_one("#proj-all"))
                 await pilot.pause(0.05)
                 await pilot.press("end")
-                await pilot.pause(0.1)
+                await pilot.pause(0.3)
                 self.assertGreater(
                     sidebar.scroll_offset.y, 0, "End did not scroll the sidebar"
                 )
@@ -1966,6 +1978,280 @@ class TestImagesFallback(unittest.TestCase):
                         await app2._sync_logos()
                         await pilot.pause(0.05)
                         self.assertEqual(app2._logo_widgets, {})
+
+        asyncio.run(_run())
+
+
+class _SlowClient:
+    """A fake queue client whose calls sleep ~``delay`` seconds and count
+    every call (per method), so tests can see exactly what the background
+    fetcher did and when."""
+
+    def __init__(self, now=2000.0, delay=0.5):
+        self._tasks, self._runners, self._projects = _sample_snapshot(now)
+        self.delay = float(delay)
+        self.fail = False
+        self._lock = threading.Lock()
+        self.calls = []
+
+    def _record(self, label):
+        with self._lock:
+            self.calls.append(label)
+        if self.fail:
+            raise RuntimeError("slow client failure: %s" % label)
+        time.sleep(self.delay)
+
+    def status(self):
+        self._record("status")
+        return list(self._tasks)
+
+    def list_runners(self):
+        self._record("runners")
+        return list(self._runners)
+
+    def list_projects(self):
+        self._record("projects")
+        return list(self._projects)
+
+    def count(self, label=None):
+        with self._lock:
+            if label is None:
+                return len(self.calls)
+            return list(self.calls).count(label)
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiBackgroundRefresh(unittest.TestCase):
+    """The UI thread never waits on the network: cache-first paint, one
+    single-flight background fetcher, local ``f``/``p``, no pileup, and a
+    ``stale`` age after a failed refresh."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.cache_dir = self._tmp.name
+        self._env = mock.patch.dict(
+            os.environ, {"FLEET_TUI_CACHE_DIR": self.cache_dir}
+        )
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        self._tmp.cleanup()
+
+    def _seed_cache(self, fetched_at=1988.0, now=2000.0):
+        tasks, runners, projects = _sample_snapshot(now)
+        self.assertTrue(
+            fleet_tui_cache.save_snapshot(
+                self.cache_dir, tasks, runners, projects, fetched_at
+            )
+        )
+        return tasks, runners, projects
+
+    def _summary_plain(self, app):
+        renderable = app.query_one("#summary").render()
+        return getattr(renderable, "plain", str(renderable))
+
+    def _app(self, client, **kwargs):
+        kwargs.setdefault("projects_file", "/tmp/projects.json")
+        kwargs.setdefault("refresh", 60.0)
+        kwargs.setdefault("clock", lambda: 2000.0)
+        kwargs.setdefault(
+            "log_reader", lambda tid, aid=None: ["tail line for %s" % tid]
+        )
+        return fleet_tui.FleetTuiApp(client=client, **kwargs)
+
+    async def _wait_until(self, pilot, predicate, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            await asyncio.sleep(0.01)
+            await pilot.pause(0.01)
+        return predicate()
+
+    def test_paints_from_cache_before_the_client_returns(self):
+        async def _run():
+            self._seed_cache(fetched_at=1988.0)
+            client = _SlowClient(delay=0.5)
+            app = self._app(client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.05)
+                # the first client call has started but is still sleeping
+                self.assertTrue(
+                    await self._wait_until(pilot, lambda: client.count("status") == 1)
+                )
+                # the cache paint happened in on_mount, before any network
+                # call returned
+                self.assertGreaterEqual(len(app.query(fleet_tui.TaskChip)), 1)
+                self.assertEqual(app._updated_ts, 1988.0)
+                self.assertIn("updated 12s ago", self._summary_plain(app))
+                self.assertLess(client.count(), 3)
+                await pilot.pause(2.5)
+                # the background fetch finished and replaced the cache view
+                self.assertEqual(client.count(), 3)
+                self.assertEqual(app._updated_ts, 2000.0)
+                self.assertGreaterEqual(len(app.query(fleet_tui.TaskChip)), 1)
+                self.assertIn("updated 0s ago", self._summary_plain(app))
+                # ... and the snapshot was rewritten with the fresh data
+                snapshot = fleet_tui_cache.load_snapshot(self.cache_dir)
+                self.assertIsNotNone(snapshot)
+                self.assertEqual(snapshot["fetched_at"], 2000.0)
+                self.assertEqual(len(snapshot["tasks"]), 3)
+
+        asyncio.run(_run())
+
+    def test_empty_cache_paints_empty_state_and_shows_updated_dash(self):
+        async def _run():
+            client = _SlowClient(delay=0.5)
+            app = self._app(client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.05)
+                # empty state painted immediately, before the first load
+                self.assertEqual(len(app.query(fleet_tui.TaskChip)), 0)
+                self.assertIsNone(app._updated_ts)
+                self.assertIn("updated -", self._summary_plain(app))
+                await pilot.pause(2.5)
+                self.assertGreaterEqual(len(app.query(fleet_tui.TaskChip)), 1)
+                self.assertEqual(app._updated_ts, 2000.0)
+                self.assertIn("updated 0s ago", self._summary_plain(app))
+
+        asyncio.run(_run())
+
+    def test_click_during_in_flight_fetch_updates_details_under_150ms(self):
+        async def _run():
+            self._seed_cache(fetched_at=1990.0)
+            client = _SlowClient(delay=0.5)
+            app = self._app(client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.05)
+                # the first client call is still sleeping
+                self.assertTrue(
+                    await self._wait_until(pilot, lambda: client.count("status") == 1)
+                )
+                self.assertLess(client.count(), 3)
+                row = app.query_one("#task-t-rev")
+                started = time.monotonic()
+                await pilot.click(row)
+                await self._wait_until(pilot, lambda: "t-rev" in app.detail_text())
+                elapsed = time.monotonic() - started
+                self.assertIn("t-rev", app.detail_text())
+                self.assertIn("tail line for t-rev", app.detail_text())
+                self.assertLess(elapsed, 0.15, "click-to-details took %.3fs" % elapsed)
+                # the fake client was still in its first (sleeping) call
+                self.assertLess(client.count(), 3)
+                await pilot.pause(2.5)
+
+        asyncio.run(_run())
+
+    def test_f_and_p_rederive_locally_without_any_client_call(self):
+        async def _run():
+            client = _SlowClient(delay=0.05)
+            app = self._app(client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(1.0)
+                self.assertEqual(client.count(), 3)  # the mount fetch finished
+                self.assertEqual(app.state_filter, "active")
+                self.assertEqual(len(app.query("#task-t-ready")), 0)
+                self.assertEqual(len(app.query(fleet_tui.TaskChip)), 2)
+
+                await pilot.press("f")
+                await pilot.pause(0.1)
+                self.assertEqual(app.state_filter, "recent")
+                self.assertEqual(client.count(), 3)  # no new client call
+
+                await pilot.press("f")
+                await pilot.pause(0.1)
+                self.assertEqual(app.state_filter, "all")
+                self.assertGreaterEqual(len(app.query("#task-t-ready")), 1)
+                self.assertEqual(len(app.query(fleet_tui.TaskChip)), 3)
+                self.assertEqual(client.count(), 3)
+
+                await pilot.press("p")
+                await pilot.pause(0.1)
+                self.assertEqual(app.active_project, "agent-orchestrator")
+                self.assertEqual(client.count(), 3)
+                # the project change really re-derived the rows locally
+                self.assertEqual(len(app.query("#task-t-ready")), 0)
+                self.assertGreaterEqual(len(app.query("#task-t-rev")), 1)
+
+        asyncio.run(_run())
+
+    def test_two_ticks_during_one_slow_fetch_produce_one_client_call(self):
+        async def _run():
+            client = _SlowClient(delay=0.5)
+            app = self._app(client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.05)
+                self.assertTrue(
+                    await self._wait_until(pilot, lambda: client.count("status") == 1)
+                )
+                # the mount fetch is in flight: two refresh ticks now
+                app._on_refresh_timer()
+                app._on_refresh_timer()
+                await pilot.pause(2.5)
+                # both ticks were dropped: exactly one fetch cycle ran, so
+                # status was called exactly once (no pileup)
+                self.assertEqual(client.count("status"), 1)
+                self.assertEqual(client.count(), 3)
+
+        asyncio.run(_run())
+
+    def test_failed_client_keeps_last_good_data_and_marks_age_stale(self):
+        async def _run():
+            client = _SlowClient(delay=0.05)
+            app = self._app(client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(1.0)
+                self.assertEqual(client.count(), 3)
+                self.assertEqual(app._updated_ts, 2000.0)
+                self.assertFalse(app._updated_stale)
+                rows_before = sorted(r.task_id for r in app.query(fleet_tui.TaskChip))
+
+                client.fail = True
+                await app._rebuild()
+                await pilot.pause(0.2)
+                # the last good data is still on screen ...
+                self.assertEqual(
+                    sorted(r.task_id for r in app.query(fleet_tui.TaskChip)),
+                    rows_before,
+                )
+                # ... the old timestamp is kept and marked stale ...
+                self.assertEqual(app._updated_ts, 2000.0)
+                self.assertTrue(app._updated_stale)
+                summary = self._summary_plain(app)
+                self.assertIn("updated", summary)
+                self.assertIn("stale", summary)
+                self.assertIn("refresh error", app._status_text)
+                # ... and the failed fetch ran exactly one cycle (all three
+                # calls), never an extra one on top of it
+                self.assertEqual(client.count(), 6)
+
+                # a later good refresh clears the stale mark
+                client.fail = False
+                await app._rebuild()
+                await pilot.pause(0.2)
+                self.assertFalse(app._updated_stale)
+                self.assertNotIn("stale", self._summary_plain(app))
+                self.assertEqual(client.count(), 9)
+
+        asyncio.run(_run())
+
+    def test_updated_age_visible_at_100x30_and_80x24(self):
+        async def _run():
+            self._seed_cache(fetched_at=1988.0)
+            client = _SlowClient(delay=0.5)
+            for size in ((100, 30), (80, 24)):
+                # the previous app's successful fetch rewrites the cache with
+                # "now", so seed the old timestamp again for every size
+                self._seed_cache(fetched_at=1988.0)
+                app = self._app(client)
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause(0.05)
+                    plain = self._summary_plain(app)
+                    self.assertIn("updated 12s ago", plain)
+                    # the age is the tail of the line, never dropped
+                    self.assertIn("12s ago", plain[-24:])
+                    await pilot.pause(2.5)
 
         asyncio.run(_run())
 
