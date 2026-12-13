@@ -627,6 +627,18 @@ class Runner:
                 self._auto_projects = auto_loaded
         self.projects = {**self._auto_projects, **self._manual_projects}
         self._last_sync = None
+        # Single-flight guard for the project-sync rebuild (sync_projects):
+        # one rebuild in flight at a time, under _rebuild_lock. Ticks that
+        # arrive while a rebuild is in flight (or inside SYNC_INTERVAL) are
+        # coalesced away and counted in _rebuild_skipped -- never silent --
+        # and a tick coalesced mid-flight marks _rebuild_pending so the
+        # newest input is applied once the in-flight rebuild ends. The count
+        # travels inside the health payload (see _health_payload).
+        self._rebuild_lock = threading.Lock()
+        self._rebuild_cv = threading.Condition(self._rebuild_lock)
+        self._rebuild_in_flight = False
+        self._rebuild_pending = False
+        self._rebuild_skipped = 0
         self._disallowed_logged = set()
         self._clone_failed_at = {}
         self._legacy_lease_until = None
@@ -841,14 +853,51 @@ class Runner:
 
     def sync_projects(self):
         """Sync projects registered in the queue at most once per 60 s,
-        only when --allowed-remotes is configured."""
+        only when --allowed-remotes is configured.
+
+        The sync is a rebuild of the local project clones from the queue's
+        project list, and it stays single-flight: while one rebuild is in
+        flight (under _rebuild_lock), a tick is coalesced away -- counted in
+        self._rebuild_skipped, never dropped silently -- and marked pending,
+        so the last input is applied once the in-flight rebuild ends and the
+        final local state always matches the newest queue list (no lost
+        update). Ticks coalesced by the 60 s interval are counted the same
+        way. The counter is exposed in the health payload (see
+        _health_payload), the chain the status/metrics views already read
+        counters from.
+        """
         if self.allowed_remotes is None:
             return
-        now = self.clock()
-        if self._last_sync is not None and (now - self._last_sync) < SYNC_INTERVAL:
-            return
-        self._last_sync = now
+        with self._rebuild_cv:
+            now = self.clock()
+            interval_ok = (self._last_sync is None
+                           or (now - self._last_sync) >= SYNC_INTERVAL)
+            if self._rebuild_in_flight:
+                # One rebuild in flight at a time: coalesce this tick, count
+                # it, and re-apply the newest input when it ends.
+                self._rebuild_skipped += 1
+                self._rebuild_pending = True
+                return
+            if not (interval_ok or self._rebuild_pending):
+                self._rebuild_skipped += 1
+                return
+            self._rebuild_in_flight = True
+            self._rebuild_pending = False
+        try:
+            while True:
+                self._last_sync = self.clock()
+                self._sync_projects_once()
+                with self._rebuild_cv:
+                    if not self._rebuild_pending:
+                        return
+                    # A tick was coalesced while the rebuild was in flight:
+                    # apply the last input now that the rebuild has ended.
+                    self._rebuild_pending = False
+        finally:
+            with self._rebuild_cv:
+                self._rebuild_in_flight = False
 
+    def _sync_projects_once(self):
         status, body = self.get("/v1/projects")
         if (status != 200 or not isinstance(body, dict)
                 or not isinstance(body.get("projects"), list)):
@@ -902,7 +951,11 @@ class Runner:
         return True
 
     def _health_payload(self, ok, **extra):
-        health = {"ok": bool(ok)}
+        # rebuild_skipped rides here by default: the coalesced ticks of the
+        # project-sync rebuild must be observable wherever the health payload
+        # goes (/v1/runners/health -> the runners row -> fleet runners), so
+        # the coalescing is never silent.
+        health = {"ok": bool(ok), "rebuild_skipped": self._rebuild_skipped}
         health.update(extra)
         payload = {
             "health": health,
