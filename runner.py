@@ -69,6 +69,7 @@ CLONE_TIMEOUT = 600
 CLONE_RETRY_INTERVAL = 600.0
 FETCH_TIMEOUT = 300
 LEGACY_LEASE_DURATION = 600.0
+HEALTH_POST_INTERVAL = 60.0
 
 
 def clean_git_env(environ=None):
@@ -624,6 +625,7 @@ class Runner:
         self._clone_failed_at = {}
         self._legacy_lease_until = None
         self._legacy_lease_level = 2
+        self._health_posted_at = 0.0
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirect())
         # attempt_id -> (repo, worktree) for worktrees this runner created.
@@ -900,6 +902,16 @@ class Runner:
             payload["arch"] = self.arch
         payload.update(_machine_load())
         return payload
+
+    def _post_health(self):
+        """Post the health payload (machine load included) at most once per
+        HEALTH_POST_INTERVAL, so an idle runner still feeds the dashboard bars.
+        Best effort: a failed post must never disturb the loop."""
+        now = self.clock()
+        if now - self._health_posted_at < HEALTH_POST_INTERVAL:
+            return
+        self._health_posted_at = now
+        self.post("/v1/runners/health", self._health_payload(True))
 
     def _lease_health(self):
         health = {"ok": True}
@@ -1821,6 +1833,7 @@ class Runner:
                     for fut in done:
                         fut.result()
                 else:
+                    self._post_health()
                     self.sleep(self.idle)
 
     def run(self, once):
@@ -1848,6 +1861,7 @@ class Runner:
                 code = 0  # no work
                 if once:
                     return code
+                self._post_health()
                 self.sleep(self.idle)
                 continue
             try:

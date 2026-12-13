@@ -994,6 +994,30 @@ class HealthPayloadTest(unittest.TestCase):
         if payload.get("cpu_count") is not None:
             self.assertIsInstance(payload["cpu_count"], int)
 
+    def test_idle_runner_posts_health_with_machine_load(self):
+        # An idle runner never posts a result, so the periodic health post is
+        # the only thing that feeds the dashboard's cpu/mem bars.
+        import runner as runner_module
+        r = self.make_runner()
+        posts = []
+        now = [1000.0]
+        r.clock = lambda: now[0]
+        r.post = lambda path, payload: (posts.append((path, payload)), (200, {}))[1]
+
+        r._post_health()
+        r._post_health()  # inside the interval: no second post
+        self.assertEqual([p for p, _ in posts], ["/v1/runners/health"])
+        payload = posts[0][1]
+        self.assertIs(payload["health"]["ok"], True)
+        if os.path.exists("/proc/meminfo"):
+            self.assertIsInstance(payload["mem_total_mb"], int)
+        if os.path.exists("/proc/loadavg"):
+            self.assertIsInstance(payload["load1"], float)
+
+        now[0] += runner_module.HEALTH_POST_INTERVAL + 1
+        r._post_health()
+        self.assertEqual(len(posts), 2)
+
 
 class MachineLoadReportTest(WithQueue):
     """The runner's /v1/runners/health posts carry the machine load, so the
