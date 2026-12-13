@@ -194,5 +194,98 @@ class TestFleetTuiModel(unittest.TestCase):
             self.assertEqual(tail[-1], "line 99")
 
 
+class TestStateAge(unittest.TestCase):
+    """``state_since`` / ``age_s``: the relative age of the task's current state.
+
+    ``state_since`` is the first set value in preference order: the last
+    attempt's ``ended``, the last attempt's ``started``, the task's
+    ``last_activity``, the task's ``created`` (missing/zero are skipped);
+    ``age_s = now - state_since`` is never negative.
+    """
+
+    NOW = 2000.0
+
+    def _summary(self, task, now=None):
+        state = model.build_graph_state(
+            [task], [], project="all", state_filter="all",
+            now=self.NOW if now is None else now,
+        )
+        return state["tasks"][0]
+
+    def test_ended_wins_over_started_last_activity_and_created(self):
+        task = {
+            "id": "t1", "status": "ready", "created": 100.0, "last_activity": 150.0,
+            "attempts": [
+                {"id": "w", "kind": "worker", "started": 1800.0, "ended": 1900.0},
+                {"id": "r", "kind": "review", "started": 1950.0, "ended": 1990.0},
+            ],
+        }
+        summary = self._summary(task)
+        self.assertEqual(summary["state_since"], 1990.0)
+        self.assertEqual(summary["age_s"], 10.0)
+
+    def test_started_used_when_last_attempt_has_no_ended(self):
+        task = {
+            "id": "t2", "status": "running", "created": 100.0, "last_activity": 150.0,
+            "attempts": [{"id": "w", "kind": "worker", "started": 1960.0, "ended": None}],
+        }
+        summary = self._summary(task)
+        self.assertEqual(summary["state_since"], 1960.0)
+        self.assertEqual(summary["age_s"], 40.0)
+
+    def test_zero_ended_is_skipped_for_started(self):
+        task = {
+            "id": "t3", "status": "running", "created": 100.0, "last_activity": 150.0,
+            "attempts": [{"id": "w", "kind": "worker", "started": 1700.0, "ended": 0}],
+        }
+        summary = self._summary(task)
+        self.assertEqual(summary["state_since"], 1700.0)
+        self.assertEqual(summary["age_s"], 300.0)
+
+    def test_last_activity_used_when_attempt_timestamps_are_zero(self):
+        task = {
+            "id": "t4", "status": "queued", "created": 100.0, "last_activity": 1800.0,
+            "attempts": [{"id": "w", "kind": "worker", "started": 0, "ended": 0}],
+        }
+        summary = self._summary(task)
+        self.assertEqual(summary["state_since"], 1800.0)
+        self.assertEqual(summary["age_s"], 200.0)
+
+    def test_created_alone_still_yields_an_age(self):
+        task = {"id": "t5", "status": "queued", "created": 1000.0, "attempts": []}
+        summary = self._summary(task)
+        self.assertEqual(summary["state_since"], 1000.0)
+        self.assertEqual(summary["age_s"], 1000.0)
+
+    def test_no_timestamp_at_all_yields_no_age(self):
+        summary = self._summary({"id": "t6", "status": "queued"})
+        self.assertIsNone(summary["state_since"])
+        self.assertIsNone(summary["age_s"])
+
+    def test_age_s_is_never_negative(self):
+        task = {
+            "id": "t7", "status": "running", "created": 100.0,
+            "attempts": [{"id": "w", "kind": "worker", "started": 2100.0, "ended": None}],
+        }
+        summary = self._summary(task)
+        self.assertEqual(summary["state_since"], 2100.0)
+        self.assertEqual(summary["age_s"], 0.0)
+
+    def test_attempt_durations_are_still_reported(self):
+        task = {
+            "id": "t8", "status": "reviewing", "created": 100.0,
+            "attempts": [
+                {"id": "w", "kind": "worker", "started": 1820.0, "ended": 1940.0},
+                {"id": "r", "kind": "review", "started": 1945.0, "ended": None},
+            ],
+        }
+        summary = self._summary(task)
+        self.assertEqual(summary["worker_duration_s"], 120.0)
+        self.assertEqual(summary["review_duration_s"], 55.0)
+        # the reviewing state began when the review attempt started
+        self.assertEqual(summary["state_since"], 1945.0)
+        self.assertEqual(summary["age_s"], 55.0)
+
+
 if __name__ == "__main__":
     unittest.main()

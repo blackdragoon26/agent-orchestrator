@@ -1,10 +1,66 @@
 import asyncio
+import importlib.util
+import sys
+import types
 import unittest
 from unittest import mock
 
-from textual.geometry import Offset
+
+def _module_missing(name):
+    if name in sys.modules:
+        return False
+    try:
+        return importlib.util.find_spec(name) is None
+    except (ImportError, ValueError):
+        return True
+
+
+def _stub_module(name):
+    """A module whose every attribute is a permissive stub class."""
+    mod = types.ModuleType(name)
+    mod.__path__ = []
+
+    def __getattr__(attr, _mod=mod):
+        cls = type(attr, (), {"__init__": lambda self, *args, **kwargs: None})
+        setattr(_mod, attr, cls)
+        return cls
+
+    mod.__getattr__ = __getattr__
+    return mod
+
+
+def _install_stub_package(name, submodules):
+    package = _stub_module(name)
+    for sub in submodules:
+        full = "%s.%s" % (name, sub)
+        mod = _stub_module(full)
+        sys.modules[full] = mod
+        setattr(package, sub, mod)
+    sys.modules[name] = package
+    return package
+
+
+# The dashboard widgets need textual (and rich); the pure rendering helpers
+# exercised below do not.  When the real package is absent, register a
+# stand-in module so this test module imports either way and a plain
+# ``import textual`` still succeeds for the CLI-level tests in
+# test_fleet_queue_cli / test_fleet_tui_cli.
+if _module_missing("rich"):
+    _install_stub_package("rich", ("text",))
+HAVE_TEXTUAL = not _module_missing("textual")
+if not HAVE_TEXTUAL:
+    _install_stub_package(
+        "textual",
+        ("events", "app", "binding", "containers", "widgets", "geometry"),
+    )
+
+if HAVE_TEXTUAL:
+    from textual.geometry import Offset
+else:
+    Offset = sys.modules["textual.geometry"].Offset
 
 import fleet_tui
+import fleet_tui_model
 
 
 def _sample_snapshot(now=2000.0):
@@ -236,6 +292,7 @@ async def _cycle_filter_to_all(pilot, app):
     assert app.state_filter == "all", app.state_filter
 
 
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TestFleetTuiPilot(unittest.TestCase):
     def test_pilot_clicks_tabs_boxes_arrows_tasks_and_keys(self):
         async def _run():
@@ -379,6 +436,7 @@ class TestFleetTuiPilot(unittest.TestCase):
         asyncio.run(_run())
 
 
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TestFleetTuiLayout(unittest.TestCase):
     """The redesigned screen: graph canvas hit-testing, task rows, filters."""
 
@@ -627,6 +685,7 @@ class TestFleetTuiLayout(unittest.TestCase):
         asyncio.run(_run())
 
 
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TestFleetTuiHardening(unittest.TestCase):
     def test_clean_helper_strips_terminal_control_characters(self):
         self.assertEqual(fleet_tui._clean(None), "")
@@ -868,6 +927,7 @@ class TestFleetTuiHardening(unittest.TestCase):
         asyncio.run(_run())
 
 
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TestFleetTuiPolish(unittest.TestCase):
     """The polished dashboard: deterministic filter cycle, refresh-safe
     interaction, one-line-per-field details, corridor-only arrows and
@@ -1068,6 +1128,7 @@ class TestFleetTuiPolish(unittest.TestCase):
         asyncio.run(_run())
 
 
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TestFleetTuiFooterAndSelfReviewArrows(unittest.TestCase):
     """The two last defects of the redesigned dashboard.
 
@@ -1272,6 +1333,253 @@ class TestFleetTuiFooterAndSelfReviewArrows(unittest.TestCase):
                 self.assertIn("t-self", app.detail_text())
 
         asyncio.run(_run())
+
+
+class TestFmtAgo(unittest.TestCase):
+    """``_fmt_ago``: the exact relative-age table, never wider than 8 cells."""
+
+    def test_exact_table_and_boundaries(self):
+        table = [
+            (None, "just now"),
+            (0, "just now"),
+            (9, "just now"),
+            (9.9, "just now"),
+            (10, "10s ago"),
+            (59, "59s ago"),
+            (59.9, "59s ago"),
+            (60, "1m ago"),
+            (3599, "59m ago"),
+            (3599.9, "59m ago"),
+            (3600, "1h ago"),
+            (86399, "23h ago"),
+            (86400, "1d ago"),
+            (2 * 86400, "2d ago"),
+            (30 * 86400, "30d ago"),
+        ]
+        for value, want in table:
+            self.assertEqual(fleet_tui._fmt_ago(value), want, repr(value))
+
+    def test_never_wider_than_eight_cells(self):
+        for value in (None, 0, 5, 10, 45, 300, 5400, 86399, 86400,
+                      10 ** 6, 10 ** 9, 10 ** 12):
+            text = fleet_tui._fmt_ago(value)
+            self.assertLessEqual(len(text), 8, (value, text))
+
+
+class TestTaskRowAge(unittest.TestCase):
+    """The row's right-aligned 8-cell age column says when the state began."""
+
+    NOW = 2000.0
+
+    @staticmethod
+    def _summary(task, now):
+        state = fleet_tui_model.build_graph_state(
+            [task], [], project="all", state_filter="all", now=now
+        )
+        return state["tasks"][0]
+
+    def _row_line(self, summary, width):
+        chip = object.__new__(fleet_tui.TaskChip)
+        chip.summary = summary
+        chip.ascii_only = False
+        columns = types.SimpleNamespace(ascii_only=False)
+        id_w, state_w, route_w = fleet_tui.FleetTuiApp._column_widths(
+            columns, [summary], width
+        )
+        return chip._render_line(width, id_w, state_w, route_w)
+
+    def test_row_shows_relative_age_at_80x24_without_wrapping(self):
+        now = self.NOW
+        task = {
+            "id": "t-write",
+            "project": "agent-orchestrator",
+            "status": "running",
+            "task": "Implement multi-slot runner pool",
+            "paths": "runner.py",
+            "acceptance": "python3 -m unittest test_runner",
+            "revisions": 0,
+            "last_feedback": "",
+            "created": 100.0,
+            "attempts": [
+                {
+                    "id": "worker_222222222222",
+                    "kind": "worker",
+                    "runner": "worker1",
+                    "provider": "vibe",
+                    "status": "launching",
+                    "started": now - 300.0,
+                    "ended": None,
+                    "verdict": None,
+                }
+            ],
+        }
+        summary = self._summary(task, now)
+        self.assertEqual(summary["age_s"], 300.0)
+        # the row width the app uses on an 80-column screen: the bottom task
+        # list is full width, task_row_width subtracts 2 padding cells
+        width = max(10, 80 - 2)
+        line = self._row_line(summary, width)
+        self.assertNotIn("\n", line)
+        self.assertEqual(len(line.splitlines()), 1)
+        self.assertLessEqual(len(line), width)
+        # the attempt duration used to sit in this column; now the relative
+        # age of the running state does
+        self.assertIn("5m ago", line)
+        self.assertEqual(line[-8:], "  5m ago", repr(line))
+
+    def test_row_age_of_finished_task_uses_the_attempt_end(self):
+        now = self.NOW
+        task = {
+            "id": "t-ready",
+            "project": "fleet-src",
+            "status": "ready",
+            "task": "Add cost guard counters to agent.py",
+            "paths": "agent.py",
+            "acceptance": "",
+            "revisions": 0,
+            "last_feedback": "",
+            "created": 100.0,
+            "last_activity": 150.0,
+            "attempts": [
+                {"id": "worker_b", "kind": "worker", "runner": "vivobook",
+                 "provider": "antigravity", "started": 1000.0, "ended": 1300.0},
+                {"id": "review_c", "kind": "review", "runner": "worker1",
+                 "provider": "vibe", "started": 1400.0, "ended": 1900.0,
+                 "verdict": {"verdict": "pass", "reason": "verified clean"}},
+            ],
+        }
+        summary = self._summary(task, now)
+        self.assertEqual(summary["state_since"], 1900.0)
+        width = max(10, 80 - 2)
+        line = self._row_line(summary, width)
+        self.assertNotIn("\n", line)
+        self.assertLessEqual(len(line), width)
+        self.assertIn("1m ago", line)
+        self.assertEqual(line[-8:], "  1m ago", repr(line))
+
+
+class TestDetailsAgeLines(unittest.TestCase):
+    """DETAILS: ``age`` is the state age; ``running`` only for a live attempt."""
+
+    NOW = 2000.0
+
+    def _lines(self, task, now=None):
+        now = self.NOW if now is None else now
+        state = fleet_tui_model.build_graph_state(
+            [task], [], project="all", state_filter="all", now=now
+        )
+        summary = state["tasks"][0]
+        fake = types.SimpleNamespace(
+            _all_summaries={summary["id"]: summary},
+            _tasks_raw=[],
+            _runners_raw=[],
+            _projects_raw=[],
+            _now=lambda: now,
+            detail_panel_width=lambda: fleet_tui.DETAILS_WIDTH - 2,
+            ascii_only=False,
+            _apply_result=None,
+            log_reader=None,
+            _log_lines=lambda task_id, attempt_id=None: [],
+        )
+        return fleet_tui.FleetTuiApp._task_lines(fake, summary["id"])
+
+    def test_live_worker_attempt_shows_age_and_running(self):
+        now = self.NOW
+        task = {
+            "id": "t-write",
+            "project": "agent-orchestrator",
+            "status": "running",
+            "task": "Implement multi-slot runner pool",
+            "paths": "runner.py",
+            "acceptance": "",
+            "revisions": 0,
+            "last_feedback": "",
+            "created": 100.0,
+            "attempts": [
+                {"id": "worker_222222222222", "kind": "worker", "runner": "worker1",
+                 "provider": "vibe", "status": "launching",
+                 "started": now - 240.0, "ended": None, "verdict": None},
+            ],
+        }
+        lines = self._lines(task)
+        age = [line for line in lines if line.startswith("age")]
+        running = [line for line in lines if line.startswith("running")]
+        self.assertEqual(age, [fleet_tui._kv("age", "4m ago")], age)
+        self.assertEqual(running, [fleet_tui._kv("running", "4m")], running)
+
+    def test_live_review_attempt_uses_the_review_duration(self):
+        now = self.NOW
+        task = {
+            "id": "t-rev",
+            "project": "agent-orchestrator",
+            "status": "reviewing",
+            "task": "Harden preflight memory check",
+            "paths": "preflight.py",
+            "acceptance": "",
+            "revisions": 0,
+            "last_feedback": "",
+            "created": 100.0,
+            "attempts": [
+                {"id": "worker_a", "kind": "worker", "runner": "worker1",
+                 "provider": "vibe", "status": "done",
+                 "started": now - 400.0, "ended": now - 310.0, "verdict": None},
+                {"id": "review_1", "kind": "review", "runner": "vivobook",
+                 "provider": "antigravity", "status": "launching",
+                 "started": now - 300.0, "ended": None, "verdict": None},
+            ],
+        }
+        lines = self._lines(task)
+        age = [line for line in lines if line.startswith("age")]
+        running = [line for line in lines if line.startswith("running")]
+        self.assertEqual(age, [fleet_tui._kv("age", "5m ago")], age)
+        self.assertEqual(running, [fleet_tui._kv("running", "5m")], running)
+
+    def test_finished_task_omits_the_running_line(self):
+        now = self.NOW
+        task = {
+            "id": "t-ready",
+            "project": "fleet-src",
+            "status": "ready",
+            "task": "Add cost guard counters to agent.py",
+            "paths": "agent.py",
+            "acceptance": "",
+            "revisions": 0,
+            "last_feedback": "",
+            "created": 100.0,
+            "last_activity": 150.0,
+            "attempts": [
+                {"id": "worker_b", "kind": "worker", "runner": "vivobook",
+                 "provider": "antigravity", "started": 1000.0, "ended": 1300.0},
+                {"id": "review_c", "kind": "review", "runner": "worker1",
+                 "provider": "vibe", "started": 1400.0, "ended": 1900.0,
+                 "verdict": {"verdict": "pass", "reason": "verified clean"}},
+            ],
+        }
+        lines = self._lines(task)
+        age = [line for line in lines if line.startswith("age")]
+        running = [line for line in lines if line.startswith("running")]
+        self.assertEqual(age, [fleet_tui._kv("age", "1m ago")], age)
+        self.assertEqual(running, [])
+
+    def test_queued_task_without_attempts_shows_only_the_state_age(self):
+        now = self.NOW
+        task = {
+            "id": "t-queued",
+            "project": "fleet-src",
+            "status": "queued",
+            "task": "waiting for a worker",
+            "paths": "x.py",
+            "acceptance": "",
+            "revisions": 0,
+            "last_feedback": "",
+            "created": 100.0,
+            "attempts": [],
+        }
+        lines = self._lines(task)
+        age = [line for line in lines if line.startswith("age")]
+        running = [line for line in lines if line.startswith("running")]
+        self.assertEqual(age, [fleet_tui._kv("age", "31m ago")], age)
+        self.assertEqual(running, [])
 
 
 if __name__ == "__main__":

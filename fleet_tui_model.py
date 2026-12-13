@@ -264,6 +264,35 @@ def _duration_s(attempt, now):
     return max(0.0, end - started)
 
 
+def _epoch(value):
+    """A set epoch-seconds value, or None (missing/zero values are skipped)."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if value else None
+
+
+def _state_since(task, attempts):
+    """When the task's current state began (epoch seconds), or None.
+
+    Preference order: the last attempt's ``ended`` (when set), the last
+    attempt's ``started``, the task's ``last_activity``, the task's
+    ``created``.  Missing/zero values are skipped.
+    """
+    attempt = _latest_attempt(attempts)
+    if attempt:
+        for key in ("ended", "started"):
+            value = _epoch(attempt.get(key))
+            if value is not None:
+                return value
+    for key in ("last_activity", "created"):
+        value = _epoch((task or {}).get(key))
+        if value is not None:
+            return value
+    return None
+
+
 def _task_summary(task, now):
     task = task or {}
     attempts = list(task.get("attempts") or [])
@@ -271,6 +300,7 @@ def _task_summary(task, now):
     review = _latest_attempt(attempts, "review")
     verdict = (review or {}).get("verdict")
     verdict = verdict if isinstance(verdict, dict) else {}
+    state_since = _state_since(task, attempts)
     return {
         "id": task.get("id"),
         "project": task.get("project"),
@@ -288,6 +318,8 @@ def _task_summary(task, now):
         "reviewer_attempt_id": (review or {}).get("id"),
         "worker_duration_s": _duration_s(worker, now),
         "review_duration_s": _duration_s(review, now),
+        "state_since": state_since,
+        "age_s": None if state_since is None else max(0.0, now - state_since),
         "verdict": verdict.get("verdict"),
         "verdict_reason": verdict.get("reason"),
         "attempts": attempts,

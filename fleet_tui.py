@@ -162,9 +162,72 @@ def _fmt_duration(seconds):
     return "%dm%02ds" % (minutes, int(seconds % 60))
 
 
+def _fmt_ago(seconds):
+    """Relative age of a state: "just now", "5s ago", "4m ago", "2h ago", "3d ago".
+
+    Never wider than 8 cells, so the fixed 8-cell age column never wraps.
+    """
+    if seconds is None:
+        return "just now"
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        return "just now"
+    if seconds < 10.0:
+        return "just now"
+    if seconds < 60.0:
+        return "%ds ago" % int(seconds)
+    if seconds < 3600.0:
+        return "%dm ago" % int(seconds // 60)
+    if seconds < 86400.0:
+        return "%dh ago" % int(seconds // 3600)
+    days = int(seconds // 86400)
+    text = "%dd ago" % days
+    if len(text) > 8:
+        text = "%dy ago" % (days // 365)
+    if len(text) > 8:
+        text = text[:8]
+    return text
+
+
+def _fmt_running(seconds):
+    """Live attempt duration in DETAILS: "30s", "4m" (whole minutes)."""
+    if seconds is None:
+        return "-"
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        return "-"
+    if seconds < 60.0:
+        return "%ds" % int(seconds)
+    return "%dm" % int(seconds // 60)
+
+
 def _kv(label, value):
     """One label/value line for the details panel (fixed left label column)."""
     return "%-11s%s" % (str(label), str(value))
+
+
+def _live_attempt_s(summary):
+    """Duration (s) of the status-relevant attempt while it is still live.
+
+    ``None`` when no attempt of that kind is running (not started, or
+    already ended).
+    """
+    summary = summary or {}
+    status = str(summary.get("status") or "?")
+    kind = "review" if status == "reviewing" else "worker"
+    attempts = [
+        attempt for attempt in summary.get("attempts") or []
+        if (attempt or {}).get("kind") == kind
+    ]
+    if not attempts:
+        return None
+    latest = max(attempts, key=lambda attempt: float((attempt or {}).get("started") or 0.0))
+    if latest.get("started") and not latest.get("ended"):
+        key = "review_duration_s" if kind == "review" else "worker_duration_s"
+        return summary.get(key)
+    return None
 
 
 def _agent_runner(agent):
@@ -298,10 +361,7 @@ class TaskChip(Static):
         # column, which is truncated with an ellipsis when it is too long.
         route = "%s %s %s" % (writer, arrow, _clean(str(reviewer)) if reviewer else "-")
         route = _truncate(route, route_w, self.ascii_only)
-        if status == "reviewing":
-            age = _fmt_duration(s.get("review_duration_s"))
-        else:
-            age = _fmt_duration(s.get("worker_duration_s"))
+        age = _fmt_ago(s.get("age_s"))
         line = "%s %-*s  %-*s  %-*s  %*s" % (
             marker, id_w, tid, state_w, status, route_w, route, 8, age,
         )
@@ -1810,10 +1870,7 @@ TaskChip.selected { background: $accent; }
             summary.get("reviewer_runner") or "-",
             summary.get("reviewer_provider") or "-",
         )
-        if status == "reviewing":
-            age = _fmt_duration(summary.get("review_duration_s"))
-        else:
-            age = _fmt_duration(summary.get("worker_duration_s"))
+        age = _fmt_ago(summary.get("age_s"))
         width = self.detail_panel_width()
         # One label/value pair per line; the task id is the first line and is
         # truncated with an ellipsis (by _render_detail) when it is too long.
@@ -1824,9 +1881,12 @@ TaskChip.selected { background: $accent; }
             _kv("reviewer", reviewer_desc),
             _kv("state", "%s (revisions %s)" % (status, summary.get("revisions") or 0)),
             _kv("age", age),
-            "",
-            "spec:",
         ]
+        running = _live_attempt_s(summary)
+        if running is not None:
+            # Only while an attempt is live: its running duration.
+            lines.append(_kv("running", _fmt_running(running)))
+        lines.extend(["", "spec:"])
         # The task spec is capped to ~4 lines with an ellipsis instead of
         # dumping the whole text.
         spec = str(summary.get("task") or "")
