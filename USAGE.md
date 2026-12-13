@@ -84,21 +84,27 @@ python3 fleet.py watch --since 3600 --backlog 8000
 
 ## fleet tui (interactive dashboard)
 
-`fleet tui` opens a full-screen Textual dashboard of the shared queue. The screen has four areas:
+`fleet tui` opens a full-screen Textual dashboard of the shared queue, laid out for reading at a glance:
 
-- **Top line** -- ` fleet ` plus one clickable tab per project (`[all]` and one per project name, the active one highlighted); on the right a one-line summary `N online · N writing · N reviewing · N stuck` (`stuck` counts `escalated` tasks).
-- **Graph (left)** -- one box per runner machine, drawn with box borders and the runner name in the top border. Each box lists its provider slots with the provider icon in its brand colour, the role it is doing (`writing`, `review`, `idle`) and the task id it holds. Every task that is being written or reviewed is a drawn line from the writer machine's box to the reviewer machine's box, with the task id on the line and an arrow head pointing writer -> reviewer; while the task is writing/reviewing a dot travels along the line. No line is drawn for a pair when nothing is happening.
-- **Details (right, ~28 columns)** -- for the selected task: task id, `project`, `writer` (runner + provider), `reviewer`, `state` (+ revisions), `age` (how long ago the task's current state began, e.g. `just now`, `12s ago`, `5m ago`, `3h ago`, `2d ago`; while an attempt is still running an extra `running  4m` line shows that attempt's duration), then the spec, verdict, last feedback and the live log tail, plus the key help (`enter: logs`, `a: apply`). For a selected machine: its runner, arch, health, roles, projects and its active task(s).
-- **Task list (bottom, full width)** -- one row per task, exactly one line tall, truncated with `…` when too wide: `● task-id  state  writer → reviewer  5m ago`. The last column is the age of the task's current state (the last attempt's end, else its start, else the task's last activity, else its creation), never wider than 8 cells. The header row shows the current filter (`ACTIVE`/`RECENT`/`ALL`) and the visible count; the list scrolls when there are more rows than fit and keeps at least six rows at small terminal sizes.
-- **Footer** -- `f: active/recent/all   p: project   click anything for details   q: quit`, showing the filter that is currently active.
+- **Top line** -- ` fleet ` plus one short summary: `<queue host> shared · N online · N writing · N reviewing` (plus `· N escalated` when any). No counts block.
+- **Project sidebar (left, scrollable)** -- one line per project (`all` plus every project name) with a small badge counting its active tasks (`queued`/`running`/`reviewing`/`review_pending`/`escalated`). Home/End/PgUp/PgDn and the mouse wheel scroll it; clicking a line selects that project. `p` still cycles projects, but the sidebar is the primary control.
+- **Graph (middle)** -- one box per runner machine, drawn with box borders and the runner name in the top border. Each provider slot is one line: a provider icon, a coloured state dot plus at most one word (`writing`, `reviewing`; idle slots show only the dot), and below the slots a cpu/mem bar line: `load1/cpu_count` and `(mem_total-mem_available)/mem_total` as 5-cell bars (`■` filled, `□` empty, grey when the runner reports no metrics). A live task (running/reviewing) is a drawn line from the writer's box to the reviewer's box, with a travelling dot while it runs; the line carries a short badge label -- the task's 1-based number in the list (or its id when the id is already short) -- never a truncated id.
+- **DETAILS (right, fixed width)** -- for the selected task: `#N <id>` (the same number the arrow badge shows), then one short line per field, no sentences, no wrapping: `project`, `writer` (runner + provider), `reviewer`, `state` (the one word), `revs`, `age` (how long ago the current state began, e.g. `5m ago`; `running` shows a live attempt's duration), `spec`, `paths`, `acceptance`, `verdict`, `feedback`, `apply`, `attempt`, and the log tail. For a selected machine: runner, arch, online/health/paused, `load`, `mem`, roles, projects and its active task(s); for an agent line: agent, model, role, status, task, attempt, elapsed plus its task.
+- **Task list (bottom, full width)** -- one row per task, exactly one line tall, never wrapped: `● 1 task-id  writing  worker1  5m ago` (state dot, 1-based number, id, state word, the current actor -- writer, or reviewer while reviewing, `-` when there is none, so rows always align -- and the right-aligned 8-cell age). Long ids truncate with `…` at a whole word, never mid-name.
+- **Footer** -- exactly one line: `?: help  f: filter [active]  p: project  q: quit`.
+- **Help overlay (`?`)** -- keys, the dot/colour legend (`●` ok, `◐` busy, `!` needs you, `○` idle/done; green ok, yellow in progress, red escalated/needs-you, grey done/idle), the provider badges, and the image fallback note. `?` or Esc closes it; the task list keeps its filter state across the toggle.
 
-Clicking a machine box (border, title or empty area), a drawn arrow, an agent line inside a box, or a task row all fill the details panel. Keys: `f` cycles the task filter `active -> recent -> all -> active` (`active` = `queued`, `running`, `reviewing`, `review_pending`, `escalated`; `recent` = tasks with activity in the last 24 h; `all` = everything), `p` cycles the project tab (project tabs filter the tasks to that project; `all` shows everything), `a` applies the selected `ready` task (two presses: the first arms and says what would be applied, the second confirms and runs it off the event loop), `enter` jumps to the log tail of the selected task, `q` quits. Colours: green = ok/ready, yellow = in progress (`queued`/`running`/`reviewing`/`review_pending`), red = `escalated`/`rejected` (needs you), grey = finished/cancelled.
+Clicking a machine box (border, title or empty area), a drawn arrow, an agent line inside a box, a sidebar project line or a task row all fill DETAILS. Keys: `f` cycles the task filter `active -> recent -> all -> active` (`active` = `queued`, `running`, `reviewing`, `review_pending`, `escalated`; `recent` = tasks with activity in the last 24 h; `all` = everything), `p` cycles the project, `a` applies the selected `ready` task (two presses: the first arms and says what would be applied, the second confirms and runs it off the event loop), `enter` jumps to the log tail of the selected task, `q` quits.
+
+**Provider icons.** Providers render as icons: with `textual-image` installed and a terminal that reports kitty graphics or iTerm2 inline images, the machine boxes show real provider logos; otherwise they fall back to coloured single-cell badge glyphs (`◆` mistral, `✦` gemini, `✳` claude, `?` unknown). `textual-image` is an optional import -- when the package or the graphics protocol is missing the badge path runs silently -- and `FLEET_TUI_IMAGES=0` forces the badge path (used by tests). The glyphs stay distinguishable on a 16-colour terminal.
 
 **TUI setup.** The dashboard needs `textual` 8.2.8 in a dedicated `uv` venv -- no pip, no sudo:
 
 ```sh
 uv venv ~/.local/share/fleet-tui-venv
 uv pip install --python ~/.local/share/fleet-tui-venv/bin/python textual==8.2.8
+# optional, for real provider logos in kitty/iTerm2 terminals:
+uv pip install --python ~/.local/share/fleet-tui-venv/bin/python textual-image
 ```
 
 `bin/fleet` runs the `tui` subcommand with `~/.local/share/fleet-tui-venv/bin/python` when that file exists and is executable, and with plain `python3` otherwise (every other subcommand always uses `python3`); if the TUI cannot start, `fleet_queue_cli.py` prints the actual failing import. Put `fleet` on your `PATH` with a symlink:
@@ -107,7 +113,7 @@ uv pip install --python ~/.local/share/fleet-tui-venv/bin/python textual==8.2.8
 ln -s ~/fleet-run/bin/fleet ~/.local/bin/fleet
 ```
 
-The screen is legible at 140x44 and usable at 100x30 and 80x24.
+The screen is legible at 140x44 and usable at 100x30 and 80x24. Set `FLEET_TUI_IMAGES=0` to force the badge-glyph provider icons (e.g. in a plain pty or for screenshots).
 
 ## The burner
 
@@ -241,6 +247,7 @@ python3 preflight.py codex /path/to/repo main
 | `FLEET_AUTH_BENCH` | Seconds a signed-out provider is benched (`limit.<name>.flag` with source `signed-out`) (default 1800; invalid or < 1 means 1800). |
 | `FLEET_EXCLUSIONS` | `exclusions.json` to read instead of `config/exclusions.json` beside `fleet.py`. |
 | `FLEET_MEMORY_DIR` | Memory root instead of `memory/` beside `fleet.py`. |
+| `FLEET_TUI_IMAGES` | `0` forces the badge-glyph provider icons in `fleet tui` (no `textual-image` logos), for terminals without kitty/iTerm2 graphics or for tests. |
 
 ## Which commands write state
 

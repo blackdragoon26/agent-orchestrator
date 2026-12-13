@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import os
 import sys
 import types
 import unittest
@@ -76,6 +77,10 @@ def _sample_snapshot(now=2000.0):
             "task_id": "t-rev",
             "attempt_id": "review_111111111111",
             "projects": {"agent-orchestrator": ["work", "review"], "Myprod": ["work", "review"]},
+            "load1": 3.2,
+            "cpu_count": 8,
+            "mem_available_mb": 8192,
+            "mem_total_mb": 32768,
         },
         {
             "runner": "worker1",
@@ -88,6 +93,10 @@ def _sample_snapshot(now=2000.0):
             "task_id": "t-write",
             "attempt_id": "worker_222222222222",
             "projects": {"agent-orchestrator": ["work", "review"], "fleet-src": ["work", "review"]},
+            "load1": 0.5,
+            "cpu_count": 4,
+            "mem_available_mb": 12288,
+            "mem_total_mb": 16384,
         },
         {
             "runner": "mac",
@@ -214,6 +223,32 @@ def _client_with(extra_tasks):
     return client
 
 
+def _long_id_task(now=2000.0, task_id=None):
+    """A running task with an id too long for the arrow label (-> number)."""
+    return {
+        "id": task_id or ("t-" + "verylongtaskid" * 4),
+        "project": "agent-orchestrator",
+        "status": "running",
+        "task": "a task with a very long id",
+        "paths": "x.py",
+        "acceptance": "",
+        "revisions": 0,
+        "last_feedback": "",
+        "attempts": [
+            {
+                "id": "worker_long",
+                "kind": "worker",
+                "runner": "worker1",
+                "provider": "vibe",
+                "status": "launching",
+                "started": now - 30.0,
+                "ended": None,
+                "verdict": None,
+            }
+        ],
+    }
+
+
 def _escalated_task():
     return {
         "id": "t-esc",
@@ -292,9 +327,19 @@ async def _cycle_filter_to_all(pilot, app):
     assert app.state_filter == "all", app.state_filter
 
 
+async def _press_help_key(pilot):
+    """Press ``?`` (the test falls back to the key name form if needed)."""
+    await pilot.press("?")
+    await pilot.pause(0.05)
+
+
+def _help_open(app):
+    return bool(app.screen.query(fleet_tui.HelpPanel))
+
+
 @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TestFleetTuiPilot(unittest.TestCase):
-    def test_pilot_clicks_tabs_boxes_arrows_tasks_and_keys(self):
+    def test_pilot_sidebar_boxes_arrows_rows_help_filter_and_keys(self):
         async def _run():
             applied = []
             app = fleet_tui.FleetTuiApp(
@@ -309,17 +354,21 @@ class TestFleetTuiPilot(unittest.TestCase):
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
 
-                # 1. Click a project tab -> switches active project and filters tasks
-                tab_ao = app.query_one("#tab-agent-orchestrator")
-                await pilot.click(tab_ao)
+                # 1. Click a sidebar project row -> switches the active project
+                row = app.query_one("#proj-agent-orchestrator")
+                await pilot.click(row)
                 await pilot.pause(0.05)
                 self.assertEqual(app.active_project, "agent-orchestrator")
-                # t-ready (fleet-src, ready) is not shown on the agent-orchestrator tab
+                # t-ready (fleet-src, ready) is not shown on this project
                 self.assertEqual(len(app.query("#task-t-ready")), 0)
                 self.assertGreaterEqual(len(app.query("#task-t-rev")), 1)
+                # the sidebar row is highlighted
+                self.assertTrue(row.has_class("active"))
+                # the badge counts the project's active tasks
+                self.assertEqual(app._badge_counts.get("agent-orchestrator"), 2)
 
-                # Switch back to "all" tab via click
-                await pilot.click(app.query_one("#tab-all"))
+                # Switch back to "all" via the sidebar
+                await pilot.click(app.query_one("#proj-all"))
                 await pilot.pause(0.05)
                 self.assertEqual(app.active_project, "all")
                 # The default filter is "active", so a ready task is hidden
@@ -341,22 +390,37 @@ class TestFleetTuiPilot(unittest.TestCase):
                 await pilot.pause(0.05)
                 detail = app.detail_text()
                 self.assertIn("t-rev", detail)
-                self.assertIn("Harden preflight memory check", detail)
+                self.assertIn("Harden preflight memory", detail)
                 self.assertIn("log line 1 for t-rev", detail)
+                # machine metrics are fields in DETAILS
+                self.assertIn("load", detail)
 
-                # 3. Click a drawn arrow -> opens the side detail panel for that edge's task
-                point = canvas.arrow_point("t-write")
+                # 3. Click a drawn arrow -> opens the side detail panel for that
+                #    edge's task; the arrow badge number matches DETAILS #N
+                long_task = _long_id_task()
+                app.client._tasks = list(app.client._tasks) + [long_task]
+                await app._rebuild()
+                await pilot.pause(0.05)
+                geometries = {g["task_id"]: g for g in canvas.arrow_geometries()}
+                self.assertIn(long_task["id"], geometries)
+                label = geometries[long_task["id"]]["label"]
+                # long id -> the label is the 1-based number, never a cut id
+                # (visible list under filter "all": t-write, t-rev, t-ready, long)
+                self.assertEqual(label, "4")
+                self.assertNotIn("…", label)
+                point = canvas.arrow_point(long_task["id"])
                 self.assertIsNotNone(point)
                 ok = await _click_canvas_for(
                     pilot, app, point,
                     lambda a: (a.selected or {}).get("kind") == "task"
-                    and (a.selected or {}).get("task_id") == "t-write",
+                    and (a.selected or {}).get("task_id") == long_task["id"],
                 )
-                self.assertTrue(ok, "clicking the t-write arrow did not select the task")
+                self.assertTrue(ok, "clicking the arrow did not select the task")
                 await pilot.pause(0.05)
                 detail = app.detail_text()
-                self.assertIn("t-write", detail)
-                self.assertIn("Implement multi-slot runner pool", detail)
+                first_line = detail.splitlines()[0]
+                self.assertTrue(first_line.startswith("#4 "), repr(first_line))
+                self.assertIn(long_task["id"][:20], first_line)
 
                 # 4. Click a task row -> opens side detail panel with verdict + timing
                 task_chip = app.query_one("#task-t-ready")
@@ -366,9 +430,9 @@ class TestFleetTuiPilot(unittest.TestCase):
                 self.assertIn("t-ready", detail)
                 self.assertIn("pass", detail.lower())
                 self.assertIn("verified clean", detail)
+                self.assertTrue(detail.splitlines()[0].startswith("#"))
 
-                # 5. A single 'a' on a ready task only ARMS the apply: apply_fn
-                #    must not be called yet and the status bar shows the hint.
+                # 5. A single 'a' on a ready task only ARMS the apply
                 await pilot.press("a")
                 await pilot.pause(0.05)
                 self.assertEqual(applied, [])
@@ -377,40 +441,81 @@ class TestFleetTuiPilot(unittest.TestCase):
                 self.assertIn("press a again to apply t-ready", app._status_text)
 
                 # 6. A second 'a' on the same armed task performs the apply
-                #    exactly once (off the event loop) and reports the result.
                 await pilot.press("a")
                 await pilot.pause(0.1)
                 self.assertEqual(applied, ["t-ready"])
                 self.assertIn("rc=0", app._status_text)
                 self.assertIn("rc=0", app.detail_text())
 
-                # 7. After a successful apply the arming is cleared, so another
-                #    'a' must not apply again.
+                # 7. After a successful apply the arming is cleared
                 await pilot.press("a")
                 await pilot.pause(0.1)
                 self.assertEqual(applied, ["t-ready"])
 
-                # 8. Press 'p' to cycle project tab and 'f' to cycle state filter
+                # 8. '?' toggles the help panel and the task list keeps its
+                #    filter state and rows across the toggle
+                rows_before = sorted(r.task_id for r in app.query(fleet_tui.TaskChip))
+                filter_before = app.state_filter
+                await _press_help_key(pilot)
+                if not _help_open(app):
+                    await pilot.press("question_mark")
+                    await pilot.pause(0.05)
+                self.assertTrue(_help_open(app), "? did not open the help panel")
+                help_render = app.query_one("#help-content", fleet_tui.Static).render()
+                help_plain = getattr(help_render, "plain", str(help_render))
+                self.assertIn("keys", help_plain)
+                self.assertIn("dots", help_plain)
+                self.assertIn("providers", help_plain)
+                self.assertIn("images:", help_plain)
+                # close with '?'
+                await _press_help_key(pilot)
+                if _help_open(app):
+                    await pilot.press("question_mark")
+                    await pilot.pause(0.05)
+                self.assertFalse(_help_open(app), "? did not close the help panel")
+                # open again, close with Esc
+                await _press_help_key(pilot)
+                if not _help_open(app):
+                    await pilot.press("question_mark")
+                    await pilot.pause(0.05)
+                self.assertTrue(_help_open(app))
+                await pilot.press("escape")
+                await pilot.pause(0.05)
+                self.assertFalse(_help_open(app), "Esc did not close the help panel")
+                # the task list is untouched by the toggles
+                self.assertEqual(app.state_filter, filter_before)
+                self.assertEqual(
+                    sorted(r.task_id for r in app.query(fleet_tui.TaskChip)),
+                    rows_before,
+                )
+
+                # 9. Press 'p' to cycle the project and 'f' x4 to cycle the
+                #    filter and wrap back to active
                 before_proj = app.active_project
                 await pilot.press("p")
                 await pilot.pause(0.05)
                 self.assertNotEqual(app.active_project, before_proj)
-
-                before_filter = app.state_filter
+                self.assertEqual(app.state_filter, "all")
                 await pilot.press("f")
                 await pilot.pause(0.05)
-                self.assertNotEqual(app.state_filter, before_filter)
-
-                # 9. Mouse scroll inside scrollable containers works without error
-                await pilot.click(app.query_one("#tab-all"))
+                self.assertEqual(app.state_filter, "active")
+                await pilot.press("f")
                 await pilot.pause(0.05)
+                self.assertEqual(app.state_filter, "recent")
+                await pilot.press("f")
+                await pilot.pause(0.05)
+                self.assertEqual(app.state_filter, "all")
+                await pilot.press("f")
+                await pilot.pause(0.05)
+                self.assertEqual(app.state_filter, "active")
+
+                # 10. Mouse scroll inside scrollable containers works without error
                 detail_scroll = app.query_one("#detail-scroll")
                 await pilot.mouse_down(detail_scroll)
                 await pilot.mouse_up(detail_scroll)
-                # Scroll down event on task list and detail log
                 detail_scroll.scroll_down(animate=False)
 
-                # 10. Press 'q' to quit cleanly
+                # 11. Press 'q' to quit cleanly
                 await pilot.press("q")
                 await pilot.pause(0.05)
 
@@ -438,7 +543,8 @@ class TestFleetTuiPilot(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TestFleetTuiLayout(unittest.TestCase):
-    """The redesigned screen: graph canvas hit-testing, task rows, filters."""
+    """The visual pass: sidebar, machine boxes with dots/badges/bars, numbered
+    arrows, dense rows, help overlay, footer."""
 
     def test_click_machine_box_selects_runner_and_fills_details(self):
         async def _run():
@@ -495,7 +601,7 @@ class TestFleetTuiLayout(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_click_drawn_arrow_selects_its_task(self):
+    def test_click_drawn_arrow_selects_its_task_and_number_matches(self):
         async def _run():
             app = fleet_tui.FleetTuiApp(
                 client=_FakeClient(),
@@ -518,8 +624,12 @@ class TestFleetTuiLayout(unittest.TestCase):
                 await pilot.pause(0.05)
                 detail = app.detail_text()
                 self.assertIn("t-rev", detail)
-                self.assertIn("Harden preflight memory check", detail)
+                self.assertIn("Harden preflight memory", detail)
                 self.assertIn("tail of t-rev", detail)
+                # the arrow label (short id here) and the DETAILS #N line match
+                geometry = [g for g in canvas.arrow_geometries() if g["task_id"] == "t-rev"][0]
+                self.assertEqual(geometry["label"], "t-rev")
+                self.assertTrue(detail.splitlines()[0].startswith("#2 "), repr(detail))
 
         asyncio.run(_run())
 
@@ -544,6 +654,67 @@ class TestFleetTuiLayout(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_sidebar_click_selects_project_and_p_key_cycles(self):
+        async def _run():
+            app = fleet_tui.FleetTuiApp(
+                client=_FakeClient(),
+                projects_file="/tmp/projects.json",
+                refresh=60.0,
+                clock=lambda: 2000.0,
+            )
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.click(app.query_one("#proj-fleet-src"))
+                await pilot.pause(0.05)
+                self.assertEqual(app.active_project, "fleet-src")
+                # only fleet-src tasks are listed (t-ready is ready -> hidden
+                # under the default active filter; cycle to all to see it)
+                self.assertEqual(len(app.query("#task-t-write")), 0)
+                await _cycle_filter_to_all(pilot, app)
+                self.assertEqual(len(app.query("#task-t-ready")), 1)
+                # p cycles projects (the sidebar is primary, p still works)
+                await pilot.press("p")
+                await pilot.pause(0.05)
+                self.assertNotEqual(app.active_project, "fleet-src")
+
+        asyncio.run(_run())
+
+    def test_sidebar_scroll_reveals_the_last_project(self):
+        async def _run():
+            client = _FakeClient()
+            client._projects = [{"name": "proj-%02d" % i} for i in range(40)]
+            app = fleet_tui.FleetTuiApp(
+                client=client,
+                projects_file="/tmp/projects.json",
+                refresh=60.0,
+                clock=lambda: 2000.0,
+            )
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                sidebar = app.query_one("#sidebar", fleet_tui.Sidebar)
+                rows = list(sidebar.query(fleet_tui.ProjectRow))
+                self.assertGreater(len(rows), 20)
+                # focus the sidebar (clicking a row focuses it) and scroll to
+                # the end with the End key
+                await pilot.click(app.query_one("#proj-all"))
+                await pilot.pause(0.05)
+                await pilot.press("end")
+                await pilot.pause(0.1)
+                self.assertGreater(
+                    sidebar.scroll_offset.y, 0, "End did not scroll the sidebar"
+                )
+                # the last project is now revealed and clickable
+                last = rows[-1]
+                await pilot.click(last)
+                await pilot.pause(0.05)
+                self.assertEqual(app.active_project, last.project_name)
+                # Home scrolls back to the top
+                await pilot.press("home")
+                await pilot.pause(0.1)
+                self.assertEqual(sidebar.scroll_offset.y, 0)
+
+        asyncio.run(_run())
+
     def test_filter_key_cycles_active_recent_all_and_changes_visible_rows(self):
         async def _run():
             app = fleet_tui.FleetTuiApp(
@@ -558,16 +729,16 @@ class TestFleetTuiLayout(unittest.TestCase):
                 self.assertEqual(app.state_filter, "active")
                 self.assertEqual(len(app.query("#task-t-esc")), 1)
                 self.assertEqual(len(app.query("#task-t-ready")), 0)
-                header = app.query_one("#task-header")
-                # Textual 8's Static has no ``renderable`` attribute: use the
-                # public rendering API instead.
-                header_render = header.render()
-                header_text = getattr(header_render, "plain", str(header_render))
-                self.assertIn("ACTIVE", header_text)
+                footer = app.query_one("#footer")
+                footer_render = footer.render()
+                footer_text = getattr(footer_render, "plain", str(footer_render))
+                self.assertIn("f: filter [active]", footer_text)
 
                 await pilot.press("f")
                 await pilot.pause(0.05)
                 self.assertEqual(app.state_filter, "recent")
+                footer_text = getattr(app.query_one("#footer").render(), "plain", "")
+                self.assertIn("f: filter [recent]", footer_text)
 
                 await pilot.press("f")
                 await pilot.pause(0.05)
@@ -575,10 +746,6 @@ class TestFleetTuiLayout(unittest.TestCase):
                 # "all" shows the ready task too ...
                 self.assertGreaterEqual(len(app.query("#task-t-ready")), 1)
                 self.assertEqual(len(app.query("#task-t-esc")), 1)
-                header = app.query_one("#task-header")
-                header_render = header.render()
-                header_text = getattr(header_render, "plain", str(header_render))
-                self.assertIn("ALL", header_text)
 
                 await pilot.press("f")
                 await pilot.pause(0.05)
@@ -589,31 +756,10 @@ class TestFleetTuiLayout(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_long_task_id_renders_into_one_truncated_line(self):
+    def test_long_task_id_truncates_at_a_whole_word_in_row(self):
         async def _run():
-            long_id = "t-" + "x" * 200
-            extra = {
-                "id": long_id,
-                "project": "fleet-src",
-                "status": "running",
-                "task": "very long task id",
-                "paths": "x.py",
-                "acceptance": "",
-                "revisions": 0,
-                "last_feedback": "",
-                "attempts": [
-                    {
-                        "id": "worker_long",
-                        "kind": "worker",
-                        "runner": "worker1",
-                        "provider": "vibe",
-                        "status": "launching",
-                        "started": 1990.0,
-                        "ended": None,
-                        "verdict": None,
-                    }
-                ],
-            }
+            long_id = "alpha-beta-gamma-delta-epsilon-zeta"
+            extra = _long_id_task(task_id=long_id)
             app = fleet_tui.FleetTuiApp(
                 client=_client_with([extra]),
                 projects_file="/tmp/projects.json",
@@ -625,16 +771,67 @@ class TestFleetTuiLayout(unittest.TestCase):
                 await app._rebuild()
                 await pilot.pause(0.05)
                 row = app.query_one("#task-" + fleet_tui.sanitize_id(long_id))
-                # Textual 8's Static has no ``renderable`` attribute: use the
-                # public rendering API instead.
                 row_render = row.render()
                 plain = getattr(row_render, "plain", str(row_render))
-                # exactly one line, never wider than the row, ellipsis at the end
+                # exactly one line, never wider than the row
                 self.assertNotIn("\n", plain)
                 self.assertEqual(len(plain.splitlines()), 1)
                 width = app.task_row_width()
                 self.assertLessEqual(len(plain), width)
-                self.assertTrue(plain.endswith("…"), repr(plain[-8:]))
+                # the id is cut at a whole word with an ellipsis, never mid-name
+                self.assertIn("…", plain)
+                head = plain.partition("…")[0]
+                self.assertTrue(head.rstrip().endswith("-"), repr(plain))
+                self.assertNotIn("…liad", plain)
+                # the age column is still the last column
+                self.assertTrue(plain[-8:].strip().endswith("ago"), repr(plain[-8:]))
+
+        asyncio.run(_run())
+
+    def test_row_without_a_reviewer_still_aligns(self):
+        async def _run():
+            no_reviewer = {
+                "id": "t-queueless",
+                "project": "fleet-src",
+                "status": "running",
+                "task": "running without any reviewer",
+                "paths": "x.py",
+                "acceptance": "",
+                "revisions": 0,
+                "last_feedback": "",
+                "attempts": [
+                    {
+                        "id": "worker_q",
+                        "kind": "worker",
+                        "runner": "worker1",
+                        "provider": "vibe",
+                        "status": "launching",
+                        "started": 1990.0,
+                        "ended": None,
+                        "verdict": None,
+                    }
+                ],
+            }
+            app = fleet_tui.FleetTuiApp(
+                client=_client_with([no_reviewer]),
+                projects_file="/tmp/projects.json",
+                refresh=60.0,
+                clock=lambda: 2000.0,
+            )
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                lines = []
+                for row in app.query(fleet_tui.TaskChip):
+                    renderable = row.render()
+                    lines.append(getattr(renderable, "plain", str(renderable)))
+                self.assertGreaterEqual(len(lines), 3)
+                # every row is exactly one line of the same length, so the
+                # age column lines up even for the row without a reviewer
+                for line in lines:
+                    self.assertNotIn("\n", line)
+                self.assertEqual(len({len(line) for line in lines}), 1, lines)
+                for line in lines:
+                    self.assertRegex(line[-8:], r"^\s*\S.*ago$|^\s*just now$")
 
         asyncio.run(_run())
 
@@ -681,6 +878,44 @@ class TestFleetTuiLayout(unittest.TestCase):
                 await pilot.pause(0.05)
                 self.assertEqual((app.selected or {}).get("task_id"), "t-rev")
                 self.assertIn("t-rev", app.detail_text())
+
+        asyncio.run(_run())
+
+    def test_machine_boxes_show_dot_badge_and_bars(self):
+        async def _run():
+            app = fleet_tui.FleetTuiApp(
+                client=_FakeClient(),
+                projects_file="/tmp/projects.json",
+                refresh=60.0,
+                clock=lambda: 2000.0,
+            )
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                canvas = app.query_one("#graph")
+                renderable = canvas.render()
+                plain = getattr(renderable, "plain", str(renderable))
+                # runner names in the box titles
+                self.assertIn("vivobook", plain)
+                self.assertIn("worker1", plain)
+                # provider badges, not provider names
+                self.assertIn("✦", plain)   # antigravity/gemini badge
+                self.assertIn("◆", plain)   # vibe/mistral badge
+                self.assertIn("✳", plain)   # claude badge
+                self.assertNotIn(" vibe ", plain)
+                # state dots and the one word
+                self.assertIn("◐", plain)
+                self.assertIn("●", plain)
+                self.assertIn("writing", plain)
+                self.assertIn("reviewing", plain)
+                # cpu/mem bars (vivobook and worker1 report metrics, mac not)
+                self.assertIn("■", plain)
+                self.assertIn("□", plain)
+                # the arrow carries its short label
+                geometries = canvas.arrow_geometries()
+                self.assertTrue(geometries)
+                for geometry in geometries:
+                    self.assertTrue(geometry["label"], geometry)
+                    self.assertNotIn("…", geometry["label"])
 
         asyncio.run(_run())
 
@@ -758,12 +993,12 @@ class TestFleetTuiHardening(unittest.TestCase):
                 self.assertNotIn("\x1b", detail)
                 self.assertNotIn("\x07", detail)
                 # The clean text around the payload is still shown.
-                self.assertIn("Guard ]52;c;ZXZpbA== counters [2J ok", detail)
-                self.assertIn("verified ]52;c;ZXZpbA== and [2J clean", detail)
+                self.assertIn("Guard ]52;c;ZXZpbA==", detail)
+                self.assertIn("verified ]52;c;ZXZpbA==", detail)
                 self.assertIn("fb ]52;c;ZXZpbA== tail", detail)
                 self.assertIn("live ]52;c;ZXZpbA== log line", detail)
                 self.assertIn("plain log line", detail)
-                # No rendered widget (graph canvas, tabs, task rows, header,
+                # No rendered widget (graph canvas, sidebar, task rows,
                 # summary, footer, detail panel) may contain a control character.
                 for widget in app.query(fleet_tui.Static):
                     renderable = getattr(widget, "renderable", None)
@@ -929,9 +1164,8 @@ class TestFleetTuiHardening(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TestFleetTuiPolish(unittest.TestCase):
-    """The polished dashboard: deterministic filter cycle, refresh-safe
-    interaction, one-line-per-field details, corridor-only arrows and
-    ellipsis truncation for long ids."""
+    """Deterministic filter cycle, refresh-safe interaction, one-line-per-field
+    details, corridor-only arrows with whole labels."""
 
     def test_filter_key_cycles_deterministically_under_rapid_presses(self):
         async def _run():
@@ -944,7 +1178,6 @@ class TestFleetTuiPolish(unittest.TestCase):
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
                 self.assertEqual(app.state_filter, "active")
-                labels = {"active": "ACTIVE", "recent": "RECENT", "all": "ALL"}
                 # Pressed back to back (no waiting for a refresh): the cycle
                 # active -> recent -> all -> active must be deterministic.
                 expected = ["recent", "all", "active", "recent"]
@@ -952,10 +1185,10 @@ class TestFleetTuiPolish(unittest.TestCase):
                     await pilot.press("f")
                     await pilot.pause(0.05)
                     self.assertEqual(app.state_filter, want)
-                    header = app.query_one("#task-header")
-                    header_render = header.render()
-                    header_text = getattr(header_render, "plain", str(header_render))
-                    self.assertIn("%s (" % labels[want], header_text)
+                    footer = app.query_one("#footer")
+                    footer_render = footer.render()
+                    footer_text = getattr(footer_render, "plain", str(footer_render))
+                    self.assertIn("f: filter [%s]" % want, footer_text)
 
         asyncio.run(_run())
 
@@ -1008,14 +1241,12 @@ class TestFleetTuiPolish(unittest.TestCase):
                 self.assertGreater(width, 0)
                 for line in detail.splitlines():
                     self.assertLessEqual(len(line), width, repr(line))
+                # the first line is ``#N <id>`` (the arrow badge number)
+                self.assertTrue(detail.splitlines()[0].startswith("#2 "), repr(detail))
                 for label in ("project", "writer", "reviewer", "state", "age"):
                     self.assertIn(label, detail)
-                # The key hints stay visible at the bottom of the panel.
-                hints = app.query_one("#detail-hints")
-                hints_render = hints.render()
-                hints_text = getattr(hints_render, "plain", str(hints_render))
-                self.assertIn("enter: logs", hints_text)
-                self.assertIn("a: apply", hints_text)
+                # the state word appears (once, in DETAILS only)
+                self.assertIn("reviewing", detail)
 
         asyncio.run(_run())
 
@@ -1077,28 +1308,7 @@ class TestFleetTuiPolish(unittest.TestCase):
     def test_long_task_id_truncates_with_ellipsis_in_details_and_row(self):
         async def _run():
             long_id = "t-" + "x" * 200
-            extra = {
-                "id": long_id,
-                "project": "fleet-src",
-                "status": "running",
-                "task": "very long task id",
-                "paths": "x.py",
-                "acceptance": "",
-                "revisions": 0,
-                "last_feedback": "",
-                "attempts": [
-                    {
-                        "id": "worker_long",
-                        "kind": "worker",
-                        "runner": "worker1",
-                        "provider": "vibe",
-                        "status": "launching",
-                        "started": 1990.0,
-                        "ended": None,
-                        "verdict": None,
-                    }
-                ],
-            }
+            extra = _long_id_task(task_id=long_id)
             app = fleet_tui.FleetTuiApp(
                 client=_client_with([extra]),
                 projects_file="/tmp/projects.json",
@@ -1109,34 +1319,31 @@ class TestFleetTuiPolish(unittest.TestCase):
                 await pilot.pause(0.1)
                 await app.select_task(long_id)
                 await pilot.pause(0.05)
-                # Details panel: the task id line is truncated with an ellipsis.
+                # Details panel: the ``#N <id>`` line is truncated with an ellipsis.
+                # (active filter: t-write, t-rev, long -> the long id is #3)
                 detail = app.detail_text()
                 first_line = detail.splitlines()[0]
                 width = app.detail_panel_width()
                 self.assertLessEqual(len(first_line), width)
+                self.assertTrue(first_line.startswith("#3 "), repr(first_line))
                 self.assertTrue(first_line.endswith("…"), repr(first_line[-8:]))
-                # Task row: exactly one line, never wider than the row, with
-                # the ellipsis at the end.
+                # Task row: exactly one line, never wider than the row.
                 row = app.query_one("#task-" + fleet_tui.sanitize_id(long_id))
                 row_render = row.render()
                 plain = getattr(row_render, "plain", str(row_render))
                 self.assertNotIn("\n", plain)
                 self.assertEqual(len(plain.splitlines()), 1)
                 self.assertLessEqual(len(plain), app.task_row_width())
-                self.assertTrue(plain.endswith("…"), repr(plain[-8:]))
+                self.assertIn("…", plain)
 
         asyncio.run(_run())
 
 
 @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TestFleetTuiFooterAndSelfReviewArrows(unittest.TestCase):
-    """The two last defects of the redesigned dashboard.
-
-    - the footer key-help line must be rendered at startup, after a filter
-      change and after a resize, and never be wider than the screen;
-    - a self-review arrow (``worker_runner == reviewer_runner``) must never
-      leave the graph canvas or reach into the details panel.
-    """
+    """The footer is exactly one key-help line (rendered at startup, after a
+    filter change and after a resize), and a self-review arrow never leaves
+    the graph canvas."""
 
     @staticmethod
     def _plain(widget):
@@ -1169,7 +1376,7 @@ class TestFleetTuiFooterAndSelfReviewArrows(unittest.TestCase):
             except TypeError:
                 continue
 
-    def test_footer_is_rendered_at_startup_after_filter_and_after_resize(self):
+    def test_footer_is_one_line_rendered_at_startup_after_filter_and_resize(self):
         async def _run():
             app = fleet_tui.FleetTuiApp(
                 client=_FakeClient(),
@@ -1182,6 +1389,8 @@ class TestFleetTuiFooterAndSelfReviewArrows(unittest.TestCase):
                 footer = app.query_one("#footer")
                 plain = self._plain(footer)
                 self.assertTrue(plain.strip(), "footer is empty at startup")
+                self.assertNotIn("\n", plain, "footer must be exactly one line")
+                self.assertIn("?: help", plain)
                 self.assertIn("f: filter [active]", plain)
                 self.assertIn("p: project", plain)
                 self.assertIn("q: quit", plain)
@@ -1193,15 +1402,16 @@ class TestFleetTuiFooterAndSelfReviewArrows(unittest.TestCase):
                 self.assertEqual(app.state_filter, "recent")
                 plain = self._plain(app.query_one("#footer"))
                 self.assertIn("f: filter [recent]", plain)
-                self.assertIn("q: quit", plain)
+                self.assertNotIn("\n", plain)
 
-                # resize to (100, 30): still non-empty, never wider than the screen
+                # resize to (100, 30): still one line, never wider than the screen
                 await self._resize(pilot, app, 100, 30)
                 await pilot.pause(0.2)
                 plain = self._plain(app.query_one("#footer"))
                 screen_w = app.screen.size.width
                 self.assertGreater(screen_w, 0)
                 self.assertTrue(plain.strip(), "footer is empty after the resize")
+                self.assertNotIn("\n", plain)
                 self.assertLessEqual(len(plain), screen_w)
 
                 # and to a narrow screen: the line is re-truncated to the new width
@@ -1210,6 +1420,7 @@ class TestFleetTuiFooterAndSelfReviewArrows(unittest.TestCase):
                 plain = self._plain(app.query_one("#footer"))
                 screen_w = app.screen.size.width
                 self.assertTrue(plain.strip(), "footer is empty after the narrow resize")
+                self.assertNotIn("\n", plain)
                 self.assertLessEqual(len(plain), screen_w)
 
         asyncio.run(_run())
@@ -1331,6 +1542,7 @@ class TestFleetTuiFooterAndSelfReviewArrows(unittest.TestCase):
                 self.assertTrue(ok, "clicking the self-review arrow did not select it")
                 await pilot.pause(0.05)
                 self.assertIn("t-self", app.detail_text())
+                self.assertTrue(app.detail_text().splitlines()[0].startswith("#1 "))
 
         asyncio.run(_run())
 
@@ -1366,6 +1578,30 @@ class TestFmtAgo(unittest.TestCase):
             self.assertLessEqual(len(text), 8, (value, text))
 
 
+class TestTruncateWord(unittest.TestCase):
+    """``_truncate_word``: ellipsis at a whole word, never mid-name."""
+
+    def test_fits_unchanged(self):
+        self.assertEqual(fleet_tui._truncate_word("short", 10), "short")
+        self.assertEqual(fleet_tui._truncate_word("exact8ch", 8), "exact8ch")
+
+    def test_cuts_at_a_word_boundary(self):
+        self.assertEqual(fleet_tui._truncate_word("alpha-beta-gamma", 8), "alpha-…")
+        self.assertEqual(fleet_tui._truncate_word("alpha-beta-gamma", 12), "alpha-beta-…")
+        self.assertEqual(fleet_tui._truncate_word("some_long_name", 10), "some_…")
+        self.assertNotIn("…liad", fleet_tui._truncate_word("unpaid-liability", 8))
+
+    def test_single_long_word_cuts_mid_word_only_as_last_resort(self):
+        text = fleet_tui._truncate_word("x" * 50, 10)
+        self.assertEqual(len(text), 10)
+        self.assertTrue(text.endswith("…"))
+
+    def test_ascii_and_degenerate_widths(self):
+        self.assertEqual(fleet_tui._truncate_word("alpha-beta", 6, ascii_only=True), "alp...")
+        self.assertEqual(fleet_tui._truncate_word("abc", 0), "")
+        self.assertEqual(fleet_tui._truncate_word("abc", 1), "…")
+
+
 class TestTaskRowAge(unittest.TestCase):
     """The row's right-aligned 8-cell age column says when the state began."""
 
@@ -1383,12 +1619,12 @@ class TestTaskRowAge(unittest.TestCase):
         chip.summary = summary
         chip.ascii_only = False
         columns = types.SimpleNamespace(ascii_only=False)
-        id_w, state_w, route_w = fleet_tui.FleetTuiApp._column_widths(
+        num_w, id_w, state_w, route_w = fleet_tui.FleetTuiApp._column_widths(
             columns, [summary], width
         )
-        return chip._render_line(width, id_w, state_w, route_w)
+        return chip._render_line(width, num_w, id_w, state_w, route_w)
 
-    def test_row_shows_relative_age_at_80x24_without_wrapping(self):
+    def test_row_shows_dot_number_word_actor_and_age_without_wrapping(self):
         now = self.NOW
         task = {
             "id": "t-write",
@@ -1415,15 +1651,14 @@ class TestTaskRowAge(unittest.TestCase):
         }
         summary = self._summary(task, now)
         self.assertEqual(summary["age_s"], 300.0)
-        # the row width the app uses on an 80-column screen: the bottom task
-        # list is full width, task_row_width subtracts 2 padding cells
+        self.assertEqual(summary["number"], 1)
         width = max(10, 80 - 2)
         line = self._row_line(summary, width)
         self.assertNotIn("\n", line)
         self.assertEqual(len(line.splitlines()), 1)
         self.assertLessEqual(len(line), width)
-        # the attempt duration used to sit in this column; now the relative
-        # age of the running state does
+        # dot, 1-based number, id, state word, actor, right-aligned age
+        self.assertTrue(line.startswith("● 1 t-write writing worker1"), repr(line))
         self.assertIn("5m ago", line)
         self.assertEqual(line[-8:], "  5m ago", repr(line))
 
@@ -1454,16 +1689,67 @@ class TestTaskRowAge(unittest.TestCase):
         line = self._row_line(summary, width)
         self.assertNotIn("\n", line)
         self.assertLessEqual(len(line), width)
+        self.assertTrue(line.startswith("● 1 t-ready ready"), repr(line))
         self.assertIn("1m ago", line)
         self.assertEqual(line[-8:], "  1m ago", repr(line))
 
+    def test_row_without_reviewer_keeps_the_columns_aligned(self):
+        now = self.NOW
+        with_rev = {
+            "id": "t-rev",
+            "project": "p",
+            "status": "reviewing",
+            "created": 100.0,
+            "attempts": [
+                {"id": "w", "kind": "worker", "runner": "worker1", "provider": "vibe",
+                 "started": 1900.0, "ended": 1950.0},
+                {"id": "r", "kind": "review", "runner": "vivobook", "provider": "antigravity",
+                 "started": 1960.0, "ended": None},
+            ],
+        }
+        without_rev = {
+            "id": "t-write",
+            "project": "p",
+            "status": "running",
+            "created": 100.0,
+            "attempts": [
+                {"id": "w2", "kind": "worker", "runner": "worker1", "provider": "vibe",
+                 "started": 1990.0, "ended": None},
+            ],
+        }
+        width = 78
+        summaries = [self._summary(with_rev, now), self._summary(without_rev, now)]
+        # one shared column layout, exactly like the app renders the list
+        columns = types.SimpleNamespace(ascii_only=False)
+        num_w, id_w, state_w, route_w = fleet_tui.FleetTuiApp._column_widths(
+            columns, summaries, width
+        )
+
+        def render(summary):
+            chip = object.__new__(fleet_tui.TaskChip)
+            chip.summary = summary
+            chip.ascii_only = False
+            return chip._render_line(width, num_w, id_w, state_w, route_w)
+
+        line_rev = render(summaries[0])
+        line_write = render(summaries[1])
+        # both rows are one line of the same length; the reviewing row shows
+        # the reviewer as the current actor, the writing row the writer
+        self.assertEqual(len(line_rev), len(line_write))
+        self.assertIn("vivobook", line_rev)
+        self.assertIn("worker1", line_write)
+        for line in (line_rev, line_write):
+            self.assertNotIn("\n", line)
+            self.assertRegex(line[-8:], r"^\s+\S.*ago$")
+
 
 class TestDetailsAgeLines(unittest.TestCase):
-    """DETAILS: ``age`` is the state age; ``running`` only for a live attempt."""
+    """DETAILS: ``#N <id>`` first line, ``age`` is the state age; ``running``
+    only for a live attempt."""
 
     NOW = 2000.0
 
-    def _lines(self, task, now=None):
+    def _lines(self, task, now=None, number=1):
         now = self.NOW if now is None else now
         state = fleet_tui_model.build_graph_state(
             [task], [], project="all", state_filter="all", now=now
@@ -1475,6 +1761,7 @@ class TestDetailsAgeLines(unittest.TestCase):
             _runners_raw=[],
             _projects_raw=[],
             _now=lambda: now,
+            _number_by_task={summary["id"]: number},
             detail_panel_width=lambda: fleet_tui.DETAILS_WIDTH - 2,
             ascii_only=False,
             _apply_result=None,
@@ -1482,6 +1769,29 @@ class TestDetailsAgeLines(unittest.TestCase):
             _log_lines=lambda task_id, attempt_id=None: [],
         )
         return fleet_tui.FleetTuiApp._task_lines(fake, summary["id"])
+
+    def test_first_line_is_number_plus_id(self):
+        now = self.NOW
+        task = {
+            "id": "t-write",
+            "project": "agent-orchestrator",
+            "status": "running",
+            "task": "Implement multi-slot runner pool",
+            "paths": "runner.py",
+            "acceptance": "",
+            "revisions": 0,
+            "last_feedback": "",
+            "created": 100.0,
+            "attempts": [
+                {"id": "worker_222222222222", "kind": "worker", "runner": "worker1",
+                 "provider": "vibe", "status": "launching",
+                 "started": now - 240.0, "ended": None, "verdict": None},
+            ],
+        }
+        lines = self._lines(task, number=3)
+        self.assertEqual(lines[0], "#3 t-write", repr(lines[0]))
+        state = [line for line in lines if line.startswith("state")]
+        self.assertEqual(state, [fleet_tui._kv("state", "writing")], state)
 
     def test_live_worker_attempt_shows_age_and_running(self):
         now = self.NOW
@@ -1580,6 +1890,84 @@ class TestDetailsAgeLines(unittest.TestCase):
         running = [line for line in lines if line.startswith("running")]
         self.assertEqual(age, [fleet_tui._kv("age", "31m ago")], age)
         self.assertEqual(running, [])
+
+
+class TestImagesFallback(unittest.TestCase):
+    """The optional textual-image path: env override, terminal detection, and
+    nothing ever raising when the package is missing."""
+
+    def test_fleet_tui_images_env_forces_badge_path(self):
+        with mock.patch.dict(os.environ, {"FLEET_TUI_IMAGES": "0"}):
+            self.assertTrue(fleet_tui._images_env_forced_off())
+        with mock.patch.dict(os.environ, {"FLEET_TUI_IMAGES": "1"}):
+            self.assertFalse(fleet_tui._images_env_forced_off())
+        with mock.patch.dict(os.environ):
+            os.environ.pop("FLEET_TUI_IMAGES", None)
+            self.assertFalse(fleet_tui._images_env_forced_off())
+
+    def test_terminal_graphics_detection(self):
+        with mock.patch.dict(os.environ, {"TERM": "xterm-kitty"}):
+            os.environ.pop("KITTY_WINDOW_ID", None)
+            self.assertTrue(fleet_tui._terminal_reports_graphics())
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "TERM_PROGRAM": "iTerm.app"}):
+            os.environ.pop("KITTY_WINDOW_ID", None)
+            self.assertTrue(fleet_tui._terminal_reports_graphics())
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "TERM_PROGRAM": "vscode"}):
+            os.environ.pop("KITTY_WINDOW_ID", None)
+            self.assertFalse(fleet_tui._terminal_reports_graphics())
+        with mock.patch.dict(os.environ, {"TERM": "xterm"}):
+            os.environ["KITTY_WINDOW_ID"] = "1"
+            self.assertTrue(fleet_tui._terminal_reports_graphics())
+
+    def test_logo_helpers_return_none_when_textual_image_missing(self):
+        with mock.patch.object(fleet_tui, "textual_image", None):
+            self.assertIsNone(fleet_tui._logo_widget_class())
+            self.assertIsNone(fleet_tui._logo_renderable(object()))
+            self.assertIsNone(fleet_tui._logo_renderable(None))
+
+    @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+    def test_images_mode_and_sync_logos_never_raise(self):
+        async def _run():
+            with mock.patch.dict(os.environ, {"FLEET_TUI_IMAGES": "0"}):
+                app = fleet_tui.FleetTuiApp(
+                    client=_FakeClient(),
+                    projects_file="/tmp/projects.json",
+                    refresh=60.0,
+                    clock=lambda: 2000.0,
+                )
+                async with app.run_test(size=(140, 44)) as pilot:
+                    await pilot.pause(0.1)
+                    # FLEET_TUI_IMAGES=0 forces the badge path
+                    self.assertEqual(app._images_mode(), "badges")
+                    await app._sync_logos()
+                    await pilot.pause(0.05)
+                    self.assertEqual(app._logo_widgets, {})
+                    # the help panel documents the image fallback
+                    help_text = app._help_text()
+                    self.assertIn("images:", help_text)
+                    self.assertIn("FLEET_TUI_IMAGES=0", help_text)
+                    # badges are drawn in the canvas, not images
+                    canvas = app.query_one("#graph")
+                    plain = getattr(canvas.render(), "plain", "")
+                    self.assertIn("◆", plain)
+
+            # even with a graphics terminal, a missing textual_image is badges
+            with mock.patch.dict(os.environ, {"TERM": "xterm-kitty"}):
+                with mock.patch.object(fleet_tui, "textual_image", None):
+                    app2 = fleet_tui.FleetTuiApp(
+                        client=_FakeClient(),
+                        projects_file="/tmp/projects.json",
+                        refresh=60.0,
+                        clock=lambda: 2000.0,
+                    )
+                    async with app2.run_test(size=(140, 44)) as pilot:
+                        await pilot.pause(0.1)
+                        self.assertEqual(app2._images_mode(), "badges")
+                        await app2._sync_logos()
+                        await pilot.pause(0.05)
+                        self.assertEqual(app2._logo_widgets, {})
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

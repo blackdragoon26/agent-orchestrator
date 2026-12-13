@@ -3,9 +3,11 @@
 
 Stdlib only, and side-effect free except for ``read_live_log_tail``, which
 only reads attempt logs.  The TUI layer renders whatever these functions
-return: provider brand styles, project tabs, state filters, the graph state
-(machines, provider slots, directed arrows), arrow animation frames and a
-live log tail reader.
+return: provider brand styles (nerd-font icon plus the single-cell badge
+glyph), state dots/words, the cpu/mem bars of a machine, project lists, state
+filters, the graph state (machines, provider slots, directed arrows numbered
+like the visible task list), arrow animation frames and a live log tail
+reader.
 """
 
 import os
@@ -38,18 +40,68 @@ COUNTED_STATUSES = (
     "cancelled",
 )
 
-# provider alias -> (brand, label, color, nerd font icon, ascii fallback)
+# provider alias -> (brand, label, color, nerd font icon, ascii fallback,
+#                    badge glyph, ascii badge)
 _PROVIDER_STYLES = {
-    "claude": ("anthropic", "Claude", "#d97757", "\uf0e7", "[C]"),
-    "anthropic": ("anthropic", "Claude", "#d97757", "\uf0e7", "[C]"),
-    "vibe": ("mistral", "Mistral", "#ff7000", "\uf06d", "[M]"),
-    "mistral": ("mistral", "Mistral", "#ff7000", "\uf06d", "[M]"),
-    "antigravity": ("gemini", "Gemini", "#4285f4", "\uf005", "[G]"),
-    "agy": ("gemini", "Gemini", "#4285f4", "\uf005", "[G]"),
-    "gemini": ("gemini", "Gemini", "#4285f4", "\uf005", "[G]"),
+    "claude": ("anthropic", "Claude", "#d97757", "\uf0e7", "[C]", "\u2733", "C"),
+    "anthropic": ("anthropic", "Claude", "#d97757", "\uf0e7", "[C]", "\u2733", "C"),
+    "vibe": ("mistral", "Mistral", "#ff7000", "\uf06d", "[M]", "\u25c6", "M"),
+    "mistral": ("mistral", "Mistral", "#ff7000", "\uf06d", "[M]", "\u25c6", "M"),
+    "antigravity": ("gemini", "Gemini", "#4285f4", "\uf005", "[G]", "\u2726", "G"),
+    "agy": ("gemini", "Gemini", "#4285f4", "\uf005", "[G]", "\u2726", "G"),
+    "gemini": ("gemini", "Gemini", "#4285f4", "\uf005", "[G]", "\u2726", "G"),
 }
 
-_OTHER_STYLE = ("other", "unknown", "#94a3b8", "\u25cf", "[?]")
+_OTHER_STYLE = ("other", "unknown", "#94a3b8", "\u25cf", "[?]", "?", "?")
+
+# State -> coloured dot (the word appears once, in DETAILS only):
+# green ok, yellow in progress, red needs-you, grey done/idle.
+STATE_DOTS = {
+    "running": "\u25cf",
+    "ready": "\u25cf",
+    "reviewing": "\u25d0",
+    "review_pending": "\u25d0",
+    "queued": "\u25d0",
+    "escalated": "!",
+    "rejected": "!",
+    "cancelled": "\u25cb",
+    "applied": "\u25cb",
+    "dropped": "\u25cb",
+    "done": "\u25cb",
+    "idle": "\u25cb",
+}
+STATE_DOTS_ASCII = {
+    "running": "*",
+    "ready": "*",
+    "reviewing": "%",
+    "review_pending": "%",
+    "queued": "%",
+    "escalated": "!",
+    "rejected": "!",
+    "cancelled": "o",
+    "applied": "o",
+    "dropped": "o",
+    "done": "o",
+    "idle": "o",
+}
+
+# State -> the one short word shown next to the dot / in the task list.
+STATE_WORDS = {
+    "running": "writing",
+    "reviewing": "reviewing",
+    "review_pending": "pending",
+    "queued": "queued",
+    "ready": "ready",
+    "escalated": "escalated",
+    "rejected": "rejected",
+    "cancelled": "cancelled",
+    "applied": "applied",
+    "dropped": "dropped",
+    "done": "done",
+}
+
+# Runner metric keys copied onto machine boxes (all optional).
+METRIC_KEYS = ("load1", "cpu_count", "mem_available_mb", "mem_total_mb")
 
 # Arrow animation tracks.
 _REVIEW_TRACK = ["·", "·", "·", "·", "·", "▸"]
@@ -69,20 +121,40 @@ _DEFAULT_HOMES = ("~/.fleet-runner", "~/.fleet")
 
 
 def provider_info(provider, ascii_only=False):
-    """Brand style for a provider name: ``{"brand", "label", "color", "icon"}``."""
+    """Brand style for a provider name.
+
+    Returns ``{"brand", "label", "color", "icon", "badge"}``: ``icon`` is the
+    nerd-font glyph, ``badge`` the single-cell glyph badge (``◆`` mistral,
+    ``✦`` gemini, ``✳`` claude, ``?`` unknown) used when no image logo is
+    rendered.  With ``ascii_only`` both glyphs are ASCII.
+    """
     key = str(provider or "").strip().lower()
     style = _PROVIDER_STYLES.get(key)
     if style is None:
-        brand, _, color, icon, fallback = _OTHER_STYLE
+        brand, _, color, icon, fallback, badge, ascii_badge = _OTHER_STYLE
         label = str(provider or "unknown")
     else:
-        brand, label, color, icon, fallback = style
+        brand, label, color, icon, fallback, badge, ascii_badge = style
     return {
         "brand": brand,
         "label": label,
         "color": color,
         "icon": fallback if ascii_only else icon,
+        "badge": ascii_badge if ascii_only else badge,
     }
+
+
+def state_dot(status, ascii_only=False):
+    """The coloured state dot for a status (``?`` when unknown)."""
+    status = str(status or "?")
+    dots = STATE_DOTS_ASCII if ascii_only else STATE_DOTS
+    return dots.get(status, "?")
+
+
+def state_word(status):
+    """The one short state word (``writing``, ``reviewing``, ...)."""
+    status = str(status or "?")
+    return STATE_WORDS.get(status, status)
 
 
 def extract_projects(tasks, runners, registered_projects=None):
@@ -148,8 +220,18 @@ def build_graph_state(tasks, runners, projects=None, project="all",
 
     visible = filter_tasks(tasks, project=project, state_filter=state_filter)
     summaries = [_task_summary(task, now) for task in visible]
+    for index, summary in enumerate(summaries):
+        # 1-based number in the visible list; arrows carry it as their badge so
+        # the DETAILS ``#N`` always matches the arrow label.
+        summary["number"] = index + 1
     machines = _machines(runners, project_tasks, now)
-    arrows = [edge for edge in (_arrow(summary) for summary in summaries) if edge]
+    arrows = []
+    for summary in summaries:
+        edge = _arrow(summary)
+        if edge:
+            edge["number"] = summary["number"]
+            edge["label"] = _short_label(summary.get("id"), summary["number"])
+            arrows.append(edge)
 
     return {
         "projects": project_names,
@@ -379,14 +461,23 @@ def _machines(runners, project_tasks, now):
             if current is not None:
                 slot.update(current)
             slots.append(slot)
-        machines.append({
+        machine = {
             "runner": name,
             "arch": runner.get("arch"),
             "online": bool(runner.get("online")),
             "paused": bool(runner.get("paused")),
             "health_ok": bool(health.get("ok")),
             "slots": slots,
-        })
+        }
+        # Machine load is optional: copy it when the runner reported it (the
+        # queue stores it top-level; older runners only sent it in health).
+        for key in METRIC_KEYS:
+            value = runner.get(key)
+            if value is None:
+                value = health.get(key)
+            if value is not None:
+                machine[key] = value
+        machines.append(machine)
     return machines
 
 
@@ -394,6 +485,69 @@ def _agent(runner, provider, fallback):
     if runner and provider:
         return "%s:%s" % (runner, provider)
     return str(runner or fallback)
+
+
+def _short_label(task_id, number):
+    """The short label carried by an arrow: the id when already short, else the number.
+
+    Never a truncated id: a long id would be cut mid-word on the line, so the
+    1-based list number is used instead (it matches ``#N`` in DETAILS).
+    """
+    task_id = str(task_id or "?")
+    if len(task_id) <= 8:
+        return task_id
+    return str(number if number is not None else "?")
+
+
+def _number(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    return value
+
+
+def metrics_bars(machine, cells=5):
+    """The cpu/mem bar state of one machine box.
+
+    Returns ``{"load": entry, "mem": entry}`` where each entry is ``None``
+    when the runner reported no such metric, else
+    ``{"filled": int, "cells": int, "frac": float}``: ``load`` is
+    ``load1 / cpu_count``, ``mem`` is ``(mem_total - mem_available) /
+    mem_total``.  Missing metrics render as grey empty cells.
+    """
+    machine = machine or {}
+    source = machine
+    if not any(machine.get(key) is not None for key in METRIC_KEYS):
+        health = machine.get("health") or {}
+        if any(health.get(key) is not None for key in METRIC_KEYS):
+            source = health
+
+    try:
+        cells = int(cells)
+    except (TypeError, ValueError):
+        cells = 5
+    if cells <= 0:
+        return {"load": None, "mem": None}
+
+    def entry(frac):
+        if frac is None:
+            return None
+        filled = int(round(frac * cells))
+        filled = max(0, min(cells, filled))
+        return {"filled": filled, "cells": cells, "frac": max(0.0, min(1.0, frac))}
+
+    load1 = _number(source.get("load1"))
+    cpu_count = _number(source.get("cpu_count"))
+    load_frac = load1 / cpu_count if (load1 is not None and cpu_count) else None
+    mem_total = _number(source.get("mem_total_mb"))
+    mem_available = _number(source.get("mem_available_mb"))
+    mem_frac = None
+    if mem_total and mem_available is not None:
+        mem_frac = (mem_total - mem_available) / mem_total
+    return {"load": entry(load_frac), "mem": entry(mem_frac)}
 
 
 def _arrow(task):

@@ -146,6 +146,110 @@ class TestFleetTuiModel(unittest.TestCase):
             self.assertTrue(all(ord(ch) < 128 for ch in plain["icon"]), plain)
             self.assertNotEqual(nerd["icon"], "")
 
+    def test_provider_info_badge_glyphs(self):
+        # single-cell badge glyphs: ◆ mistral, ✦ gemini, ✳ claude, ? unknown
+        badges = {
+            "vibe": "◆",
+            "mistral": "◆",
+            "antigravity": "✦",
+            "gemini": "✦",
+            "claude": "✳",
+            "anthropic": "✳",
+            "something-else": "?",
+            None: "?",
+        }
+        for raw, badge in badges.items():
+            info = model.provider_info(raw, ascii_only=False)
+            self.assertEqual(info["badge"], badge, raw)
+            self.assertEqual(len(info["badge"]), 1, raw)
+            plain = model.provider_info(raw, ascii_only=True)
+            self.assertTrue(all(ord(ch) < 128 for ch in plain["badge"]), plain)
+            self.assertEqual(len(plain["badge"]), 1, plain)
+
+    def test_state_dots_and_words(self):
+        self.assertEqual(model.state_dot("running"), "●")
+        self.assertEqual(model.state_dot("ready"), "●")
+        self.assertEqual(model.state_dot("reviewing"), "◐")
+        self.assertEqual(model.state_dot("queued"), "◐")
+        self.assertEqual(model.state_dot("review_pending"), "◐")
+        self.assertEqual(model.state_dot("escalated"), "!")
+        self.assertEqual(model.state_dot("rejected"), "!")
+        self.assertEqual(model.state_dot("cancelled"), "○")
+        self.assertEqual(model.state_dot("running", ascii_only=True), "*")
+        self.assertEqual(model.state_dot("reviewing", ascii_only=True), "%")
+        self.assertEqual(model.state_dot("escalated", ascii_only=True), "!")
+        self.assertEqual(model.state_dot("nope"), "?")
+        self.assertEqual(model.state_word("running"), "writing")
+        self.assertEqual(model.state_word("reviewing"), "reviewing")
+        self.assertEqual(model.state_word("review_pending"), "pending")
+        self.assertEqual(model.state_word("escalated"), "escalated")
+        self.assertEqual(model.state_word("weird"), "weird")
+
+    def test_metrics_bars_from_runner_metrics(self):
+        machine = {
+            "runner": "vivobook",
+            "load1": 2.0,
+            "cpu_count": 8,
+            "mem_available_mb": 2048,
+            "mem_total_mb": 16384,
+        }
+        bars = model.metrics_bars(machine, cells=5)
+        # load 2/8 = 0.25 -> 1 of 5 filled; mem used 14336/16384 = 0.875 -> 4 of 5
+        self.assertEqual(bars["load"], {"filled": 1, "cells": 5, "frac": 0.25})
+        self.assertEqual(bars["mem"]["filled"], 4)
+        self.assertEqual(bars["mem"]["cells"], 5)
+        self.assertAlmostEqual(bars["mem"]["frac"], 0.875)
+
+    def test_metrics_bars_missing_or_partial_metrics(self):
+        self.assertEqual(model.metrics_bars({}), {"load": None, "mem": None})
+        self.assertEqual(model.metrics_bars(None), {"load": None, "mem": None})
+        # load without cpu_count -> unknown load bar, mem still works
+        bars = model.metrics_bars({"load1": 3.0, "mem_total_mb": 1000, "mem_available_mb": 250})
+        self.assertIsNone(bars["load"])
+        self.assertEqual(bars["mem"]["filled"], 4)  # 750/1000 = 0.75 -> 3.75 -> 4
+        # health-dict fallback (older runners only sent it inside health)
+        bars = model.metrics_bars({"health": {"load1": 4.0, "cpu_count": 4}})
+        self.assertEqual(bars["load"]["filled"], 5)
+        self.assertIsNone(bars["mem"])
+
+    def test_machines_carry_runner_metrics(self):
+        tasks, runners = _sample_data()
+        runners[0]["load1"] = 1.5
+        runners[0]["cpu_count"] = 8
+        runners[0]["mem_available_mb"] = 4096
+        runners[0]["mem_total_mb"] = 32768
+        state = model.build_graph_state(tasks, runners, now=2000.0)
+        machine = [m for m in state["machines"] if m["runner"] == "vivobook"][0]
+        self.assertEqual(machine["load1"], 1.5)
+        self.assertEqual(machine["cpu_count"], 8)
+        self.assertEqual(machine["mem_available_mb"], 4096)
+        self.assertEqual(machine["mem_total_mb"], 32768)
+        bars = model.metrics_bars(machine)
+        self.assertEqual(bars["load"]["filled"], 1)  # 1.5/8 = 0.1875 -> 0.94 -> 1
+        self.assertEqual(bars["mem"]["filled"], 4)  # 28672/32768 = 0.875 -> 4.375 -> 4
+        # a runner without metrics has no keys and grey bars
+        machine2 = [m for m in state["machines"] if m["runner"] == "mac"][0]
+        self.assertNotIn("load1", machine2)
+        self.assertEqual(model.metrics_bars(machine2), {"load": None, "mem": None})
+
+    def test_visible_tasks_are_numbered_and_arrows_carry_labels(self):
+        tasks, runners = _sample_data()
+        state = model.build_graph_state(tasks, runners, project="all", now=2000.0)
+        self.assertEqual([t["number"] for t in state["tasks"]], [1, 2, 3])
+        arrows = {a["task_id"]: a for a in state["arrows"]}
+        # short ids label the arrow with the id itself; long ids with the number
+        self.assertEqual(arrows["t-write"]["number"], 1)
+        self.assertEqual(arrows["t-write"]["label"], "t-write")
+        self.assertEqual(arrows["t-rev"]["number"], 2)
+        self.assertEqual(arrows["t-rev"]["label"], "t-rev")
+        long_id = "t-" + "x" * 40
+        extra = dict(tasks[0])
+        extra["id"] = long_id
+        state2 = model.build_graph_state(tasks + [extra], runners, project="all", now=2000.0)
+        arrow = [a for a in state2["arrows"] if a["task_id"] == long_id][0]
+        self.assertEqual(arrow["number"], 4)
+        self.assertEqual(arrow["label"], "4")  # never a truncated id (…liad)
+
     def test_project_tabs_and_filtering(self):
         tasks, runners = _sample_data()
         projects = model.extract_projects(tasks, runners, [{"name": "proofinfer"}])
