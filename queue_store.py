@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS attempts (
     verdict TEXT,
     self_review INTEGER,
     arch_mismatch INTEGER,
-    require_arch TEXT
+    require_arch TEXT,
+    tags_mismatch INTEGER
 );
 CREATE TABLE IF NOT EXISTS patches (
     attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES attempts(id),
@@ -362,6 +363,10 @@ def _attempt_dict(row):
     # 1 = the reviewer's arch differs from the task's require_arch pin,
     # 0 = they match, NULL (worker attempts, or legacy rows) stays None.
     attempt["arch_mismatch"] = None if arch_mismatch is None else bool(arch_mismatch)
+    tags_mismatch = attempt.get("tags_mismatch")
+    # 1 = the reviewer's tags do not cover the task's require_tags pin,
+    # 0 = they cover them, NULL (worker attempts, or legacy rows) stays None.
+    attempt["tags_mismatch"] = None if tags_mismatch is None else bool(tags_mismatch)
     return attempt
 
 
@@ -377,7 +382,8 @@ def _current_attempt(db, attempt_id, runner, now):
     if _matches(_ATTEMPT_ID, attempt_id) and _matches(_NAME, runner):
         attempt = db.execute(
             """
-            SELECT a.task_id, a.kind, a.provider, t.base_sha, t.cancel_requested
+            SELECT a.task_id, a.kind, a.provider, t.base_sha, t.cancel_requested,
+                   a.arch_mismatch, a.tags_mismatch
             FROM attempts AS a JOIN tasks AS t ON t.id = a.task_id
             WHERE a.id = ? AND a.runner = ? AND a.status = 'launching'
               AND a.lease_expires >= ?
@@ -547,6 +553,8 @@ class QueueStore:
                     db.execute("ALTER TABLE attempts ADD COLUMN arch_mismatch INTEGER")
                 if "require_arch" not in columns:
                     db.execute("ALTER TABLE attempts ADD COLUMN require_arch TEXT")
+                if "tags_mismatch" not in columns:
+                    db.execute("ALTER TABLE attempts ADD COLUMN tags_mismatch INTEGER")
                 task_columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
                 if "cancel_confirmed" not in task_columns:
                     db.execute(
@@ -891,8 +899,9 @@ class QueueStore:
         the candidate is skipped for every runner, because "never review your
         own patch" cannot be checked against a writer that cannot be resolved.
         The task's require_arch / require_tags pin never blocks a review
-        lease; an arch mismatch is recorded on the attempt and in the lease
-        (arch_mismatch / require_arch) instead."""
+        lease; a mismatch against the pin is recorded on the attempt and in the
+        lease (arch_mismatch / require_arch, tags_mismatch / require_tags)
+        instead."""
         (providers, lease_seconds, projects, arch, tags,
          opt_in_tags, roles, health) = self._validate_lease_args(
             runner, providers, lease_seconds, projects,
@@ -968,6 +977,10 @@ class QueueStore:
                 pin_arch = candidate["require_arch"]
                 arch_mismatch = pin_arch is not None and effective_arch != pin_arch
                 task_tags = set(_parse_list(candidate["require_tags"]) or ())
+                # The reviewer's tags must cover the task's require_tags pin;
+                # when they do not, the acceptance the reviewer runs locally is
+                # just as meaningless as on an arch mismatch.
+                tags_mismatch = bool(task_tags) and not (task_tags <= set(effective_tags or ()))
                 if effective_opt_in_tags and not (set(effective_opt_in_tags) <= task_tags):
                     continue
                 worker_provider = candidate["worker_provider"]
@@ -987,14 +1000,15 @@ class QueueStore:
                         """
                         INSERT INTO attempts (id, task_id, kind, runner, provider,
                                               status, started, lease_expires, self_review,
-                                              arch_mismatch, require_arch)
-                        VALUES (?, ?, 'review', ?, ?, 'launching', ?, ?, ?, ?, ?)
+                                              arch_mismatch, require_arch, tags_mismatch)
+                        VALUES (?, ?, 'review', ?, ?, 'launching', ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(id) DO NOTHING
                         """,
                         (attempt_id, candidate["task_id"], runner, reviewer, now,
                          lease_expires, self_review,
                          1 if arch_mismatch else 0,
-                         pin_arch if arch_mismatch else None),
+                         pin_arch if arch_mismatch else None,
+                         1 if tags_mismatch else 0),
                     )
                     if inserted.rowcount:
                         break
@@ -1021,6 +1035,8 @@ class QueueStore:
                     "self_review": bool(self_review),
                     "arch_mismatch": arch_mismatch,
                     "require_arch": pin_arch if arch_mismatch else None,
+                    "tags_mismatch": tags_mismatch,
+                    "require_tags": sorted(task_tags) if tags_mismatch else None,
                     "lease_expires": lease_expires,
                 }
             return None
@@ -1140,6 +1156,19 @@ class QueueStore:
             ).fetchone()
             if patch is None or patch["tree_id"] != tree_id or patch["digest"] != digest:
                 raise ValueError("tree_id and digest must name the reviewed patch")
+            verdict_obj = {"verdict": verdict, "reason": reason}
+            pin_mismatch = None
+            if attempt["arch_mismatch"]:
+                pin_mismatch = "arch_mismatch"
+            elif attempt["tags_mismatch"]:
+                pin_mismatch = "tags_mismatch"
+            if pin_mismatch is not None:
+                # This review's acceptance ran on a reviewer that does not
+                # satisfy the task's pin, so its local result (pass or fail)
+                # is inconclusive for the pin: mark the verdict instead of
+                # letting a local failure read as a reject.
+                verdict_obj["acceptance_inconclusive"] = True
+                verdict_obj["acceptance_inconclusive_reason"] = pin_mismatch
             db.execute(
                 """
                 UPDATE attempts
@@ -1147,7 +1176,7 @@ class QueueStore:
                 WHERE id = ?
                 """,
                 ("cancelled" if cancelled else "done", now, tree_id, digest,
-                 json.dumps({"verdict": verdict, "reason": reason}), attempt_id),
+                 json.dumps(verdict_obj), attempt_id),
             )
             feedback = None
             if cancelled:

@@ -171,6 +171,31 @@ class TestAdapterHardening(unittest.TestCase):
                     self.assertIn(flag, argv, msg=f"{adapter}: {argv}")
                     self.assertEqual(argv[argv.index(flag) + 1], expected)
 
+    def test_review_adapter_sources_share_the_outside_paths_story(self):
+        # P1-b at source level: no review adapter declares the touched paths a
+        # prohibition or forbids reading beyond them; all three prompt builders
+        # carry the same outside-paths rule and caller/test read scope, and
+        # the caps are untouched. The stub reviewer has no prompt but keeps the
+        # one-JSON-verdict output contract.
+        for name in ("vibe_review.sh", "codex_review.sh", "antigravity_review.sh"):
+            src = (ROOT / "workers" / name).read_text(encoding="utf-8")
+            self.assertNotIn("may only touch these", src, name)
+            self.assertNotIn("Read ONLY the diff", src, name)
+            self.assertNotIn("Stop reading as soon as you can decide", src, name)
+            self.assertIn("expected to touch these", src, name)
+            self.assertIn("prohibition", src, name)
+            self.assertIn("must be justified by the", src, name)
+            self.assertIn("only when it is unrelated to the task", src, name)
+            self.assertIn("callers and tests", src, name)
+            self.assertIn("only as far as you need to decide", src, name)
+            self.assertIn("Do not explore the rest of the repo", src, name)
+            # the token/time caps are still in the sources
+            self.assertIn("ORCH_REVIEW_MAXTOKENS", src, name)
+            self.assertIn("ORCH_REVIEW_TIMELIMIT", src, name)
+        stub = (ROOT / "workers" / "stub_review.sh").read_text(encoding="utf-8")
+        self.assertIn('{"verdict":"pass"}', stub)
+        self.assertNotIn("may only touch", stub)
+
 
 if __name__ == "__main__":
     unittest.main()

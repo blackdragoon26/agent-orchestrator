@@ -157,9 +157,18 @@ class ReviewAdapterScriptTest(unittest.TestCase):
         self.assertIn("mod.py other.py extra.py", p)
         # a touched module's own test file is allowed
         self.assertIn("test_mod.py", p)
-        self.assertIn("Read ONLY the diff", p)
-        self.assertIn("Stop reading as soon as you can decide", p)
-        # no repo-wide exploration, no "read any file"
+        # the declared paths are what the change is expected to touch, not a
+        # prohibition; an outside edit must be justified by the task
+        self.assertIn("not a prohibition", p)
+        self.assertIn("must be justified by the task", p)
+        self.assertIn("only when it is unrelated to the task", p)
+        # callers/tests may be read only as far as needed to decide
+        self.assertIn("callers and tests", p)
+        self.assertIn("only as far as you need to decide", p)
+        # still no repo-wide exploration, no "read any file"
+        self.assertIn("Do not explore the rest of the repo", p)
+        self.assertNotIn("Read ONLY", p)
+        self.assertNotIn("may only touch", p)
         self.assertNotIn("any file", p)
         self.assertNotIn("DESIGN.md", p)
 
@@ -327,6 +336,77 @@ class ReviewAdapterScriptTest(unittest.TestCase):
         r, argv = self.run_adapter("vibe_review.sh", self.spec())
         self.assertNotIn("pinned to", self.prompt_of(argv))
 
+    def test_no_review_adapter_forbids_reading_callers_or_outside_edits(self):
+        # P1-b: every review adapter tells one consistent story: the declared
+        # paths are what the change is expected to touch (not a prohibition), an
+        # edit outside them is allowed but must be justified by the task and is
+        # grounds for a reject only when unrelated, and the reviewer may read
+        # the diff, the declared files, what they touch and their callers and
+        # tests only as far as needed to decide - then stop. The JSON output
+        # contract is identical in all four adapters.
+        for name, flag in (("vibe_review.sh", "-p"), ("codex_review.sh", None),
+                           ("antigravity_review.sh", "-p")):
+            with self.subTest(adapter=name):
+                self.log.unlink(missing_ok=True)
+                r, argv = self.run_adapter(name, self.spec())
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip().splitlines()[-1], '{"verdict":"pass"}')
+                p = argv[-1] if flag is None else self.prompt_of(argv, flag)
+                self.assertIn("expected to touch these", p)
+                self.assertIn("not a prohibition", p)
+                self.assertIn("must be justified by the task", p)
+                self.assertIn("only when it is unrelated to the task", p)
+                self.assertIn("callers and tests", p)
+                self.assertIn("only as far as you need to decide", p)
+                self.assertIn("Do not explore the rest of the repo", p)
+                self.assertNotIn("Read ONLY", p)
+                self.assertNotIn("may only touch", p)
+                self.assertNotIn("any file", p)
+        # the stub reviewer has no prompt but keeps the same output contract
+        r, _ = self.run_adapter("stub_review.sh", self.spec())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), '{"verdict":"pass"}')
+
+    def test_inconclusive_acceptance_failure_is_shown_to_the_reviewer(self):
+        # P1-a: when the local acceptance failed on a reviewer that does not
+        # satisfy the task's pin, every adapter's prompt shows the failure and
+        # its output and says the result is inconclusive (not a reject), so the
+        # reviewer can decide from the diff.
+        spec = self.spec(
+            acceptance="python3 -m unittest test_mod",
+            acceptance_result={"code": 3, "reason": "acceptance failed (exit 3): NOPE",
+                               "output_tail": "NOPE\nFAILED"},
+            acceptance_inconclusive=True,
+            acceptance_inconclusive_reason="arch_mismatch",
+            arch_pin={"require_arch": "amd64", "runner_arch": "arm64"})
+        for name, flag in (("vibe_review.sh", "-p"), ("codex_review.sh", None),
+                           ("antigravity_review.sh", "-p")):
+            with self.subTest(adapter=name):
+                self.log.unlink(missing_ok=True)
+                r, argv = self.run_adapter(name, spec)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip().splitlines()[-1], '{"verdict":"pass"}')
+                p = argv[-1] if flag is None else self.prompt_of(argv, flag)
+                self.assertIn("FAILED (exit 3)", p)
+                self.assertIn("INCONCLUSIVE (arch_mismatch)", p)
+                self.assertIn("not a reject here", p)
+                self.assertIn("NOPE", p)
+                self.assertIn("produced on arm64 for a task pinned to amd64", p)
+                self.assertNotIn("PASSED", p)
+
+    def test_tags_pin_note_is_in_the_prompt(self):
+        r, argv = self.run_adapter("vibe_review.sh", self.spec(
+            tags_pin={"require_tags": ["venv"], "runner_tags": ["gpu"]}))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        p = self.prompt_of(argv)
+        self.assertIn("do not cover the task's required tags", p)
+        self.assertIn("venv", p)
+        self.assertIn("gpu", p)
+        # no tags_pin in the spec -> no note
+        self.log.unlink(missing_ok=True)
+        r, argv = self.run_adapter("vibe_review.sh", self.spec())
+        self.assertNotIn("required tags", self.prompt_of(argv))
+
     def test_codex_and_agy_prompts_name_touched_paths_and_are_capped(self):
         for name, flag in (("codex_review.sh", None), ("antigravity_review.sh", "-p")):
             with self.subTest(adapter=name):
@@ -337,7 +417,9 @@ class ReviewAdapterScriptTest(unittest.TestCase):
                 p = argv[-1] if flag is None else self.prompt_of(argv, flag)
                 self.assertIn("mod.py other.py extra.py", p)
                 self.assertIn("test_mod.py", p)
-                self.assertIn("Read ONLY the diff", p)
+                self.assertIn("not a prohibition", p)
+                self.assertIn("callers and tests", p)
+                self.assertNotIn("Read ONLY", p)
                 self.assertNotIn("any file", p)
                 # the diff handed to the reviewer is trimmed to the token cap
                 # (default 120000 tokens * 4 chars)

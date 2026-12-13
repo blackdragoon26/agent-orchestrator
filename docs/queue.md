@@ -13,18 +13,37 @@ self-review rules, project review roles, benches, health, paused; a runner's
 own `opt_in_tags` floor still applies).
 
 Because the reviewer runs the task's acceptance command inside the review
-worktree, an arch mismatch can make that acceptance meaningless (a textual suite
-silently skips without the pinned venv, so it "passes"). So when the
-reviewer's arch differs from the pin, the mismatch is recorded instead of
-filtering the candidate out:
+worktree, a pin mismatch can make that acceptance meaningless (a textual suite
+silently skips without the pinned venv, so it "passes"; an amd64-only suite
+fails on arm64 for a correct patch). So when the reviewer does not satisfy the
+pin, the mismatch is recorded instead of filtering the candidate out:
 
 - the review attempt row and the lease dict gain `arch_mismatch: true` and
-  `require_arch: "<pin>"` (`false` / `null` when they match);
+  `require_arch: "<pin>"` (`false` / `null` when they match), and
+  `tags_mismatch: true` with `require_tags: [...]` when the reviewer's tags do
+  not cover the task's `require_tags` (`false` / `null` when they cover them);
 - `review_input.json` carries `"arch_pin": {"require_arch": ..., "runner_arch":
-  ...}` (absent when they match), and the reviewer prompt gets one line: the
-  acceptance result was produced on `<runner_arch>` for a task pinned to
-  `<require_arch>`, so a pass is not evidence about that arch — judge by reading
-  and say so in the verdict;
+  ...}` (absent when they match) and/or `"tags_pin": {"require_tags": [...],
+  "runner_tags": [...]}` (absent when covered), plus
+  `"acceptance_inconclusive": true` and `"acceptance_inconclusive_reason":
+  "arch_mismatch" | "tags_mismatch" whenever the pin is mismatched, and the
+  reviewer prompt gets one line per mismatch: the acceptance result was produced
+  on `<runner_arch>` / on a runner with tags `[...]` for a task pinned to
+  `<require_arch>` / requiring tags `[...]`, so a pass is not evidence about the
+  pin and a local failure is not a reject here — judge by reading and say so in
+  the verdict;
+- **a local acceptance failure is only an automatic reject when the reviewer
+  satisfies the pin.** On a pin mismatch the acceptance still runs and its
+  output (code, reason, tail) still goes to the reviewer in
+  `review_input.json`, but the failure is marked inconclusive and the reviewer
+  adapter decides from the diff. A matching reviewer keeps the old behaviour
+  exactly: acceptance failure is a reject with no reviewer involved. If the
+  reviewer also cannot decide it escalates, and the task ends up `escalated`
+  for a human — never silently `rejected`, never left in `review_pending`
+  without an attempt recorded;
+- the stored verdict of a pin-mismatched review attempt is marked
+  `"acceptance_inconclusive": true` with `"acceptance_inconclusive_reason":
+  "arch_mismatch" | "tags_mismatch"` in addition to `verdict`/`reason`;
 - the task view (`GET /v1/tasks/{id}`, `fleet status`) only gains keys on the
   review attempt; existing keys are unchanged.
 
@@ -35,9 +54,13 @@ The review adapters (`workers/vibe_review.sh`, `workers/codex_review.sh`,
 contract:
 
 - the prompt states the touched paths (the task's `paths`, whitespace
-  collapsed, at most 40) and instructs the reviewer to read **the diff and
-  those files only** — plus, when a touched file is a module, its own test
-  file — and to stop reading once it can decide. No repo-wide exploration.
+  collapsed, at most 40) as what the change is **expected** to touch, not a
+  prohibition: an edit outside them is allowed but must be justified by the
+  task, and is grounds for a reject only when it is unrelated to the task. The
+  reviewer may read the diff, the declared files and the files they touch, and
+  their callers and tests, only as far as needed to decide — then stop; plus,
+  when a touched file is a module, its own test file. No repo-wide
+  exploration.
 - a hard token cap and a tighter time cap, both overridable by env, in this
   order: `ORCH_REVIEW_TIMELIMIT` -> `ORCH_VIBE_TIMELIMIT` -> `ORCH_WORK_LIMIT`
   capped at 600 -> **600 s** (for review leases the runner sets

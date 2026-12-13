@@ -4,8 +4,11 @@
 # is used). $1 = worktree dir, $2 = review_input.json {task, acceptance, paths, base,
 #         optionally acceptance_result {"code": 0, "output_tail": "..."},
 #         optionally arch_pin {"require_arch": ..., "runner_arch": ...}}
-# Bounded like the other review adapters: the prompt names the touched paths and
-# the reviewer reads only the diff and those files, and the run is capped by
+# Bounded like the other review adapters: the prompt tells the reviewer that
+# the touched paths are what the change is expected to touch (not a
+# prohibition; an outside edit must be justified by the task) and that it may
+# read the diff, those files, the files they touch and their callers and tests
+# only as far as needed to decide, and the run is capped by
 # ORCH_REVIEW_MAXTOKENS (default 120000) / ORCH_REVIEW_TIMELIMIT (default
 # 600 s; then ORCH_VIBE_TIMELIMIT, then ORCH_WORK_LIMIT capped at 600). agy
 # takes the time cap as --print-timeout; it has no token flag, so the token
@@ -43,13 +46,29 @@ if isinstance(result, dict) and result.get("code") == 0:
     print("Output (last lines):")
     sys.stdout.write(tail)
     sys.stdout.write("\x01")
+elif isinstance(result, dict):
+    tail = result.get("output_tail")
+    tail = tail[-2000:] if isinstance(tail, str) else ""
+    reason = result.get("reason")
+    print("The acceptance check already ran on this exact tree and FAILED (exit %s)%s."
+          % (result.get("code"), ": " + reason if isinstance(reason, str) and reason else ""))
+    if spec.get("acceptance_inconclusive"):
+        print("That failure is INCONCLUSIVE (%s): the acceptance ran on a reviewer that does "
+              "not satisfy the task's pin, so it is not a reject here - judge by reading the "
+              "diff and say so in the verdict." % spec.get("acceptance_inconclusive_reason"))
+    print("Command: " + acc)
+    print("Output (last lines):")
+    sys.stdout.write(tail)
+    sys.stdout.write("\x01")
 PY
 )"
 SENTINEL=$'\x01'
 ACCEPTANCE_LINES="${ACCEPTANCE_LINES%"$SENTINEL"}"
 # Reading scope for the prompt, from the spec: the touched paths (whitespace
 # collapsed, at most 40), each touched module's own test file when one exists,
-# the read-only instruction, and the arch-pin note on an arch mismatch.
+# the outside-paths rule (expected, not prohibited; justified or unrelated),
+# the read scope (diff, declared files, what they touch, callers/tests, only as
+# far as needed to decide), and the pin notes on an arch/tags mismatch.
 SCOPE_LINES="$(python3 -I - "$SPEC" <<'PY'
 import json
 import os
@@ -60,7 +79,7 @@ lines = []
 all_paths = (spec.get("paths") or "").split()
 paths = all_paths[:40]
 if paths:
-    head = "Touched paths (this change may only touch these):"
+    head = "Touched paths (the change is expected to touch these):"
     if len(all_paths) > 40:
         head = "Touched paths (first 40 of %d):" % len(all_paths)
     lines.append(head + " " + " ".join(paths))
@@ -79,16 +98,29 @@ if paths:
     if tests:
         lines.append("When a touched file is a module you may also read its own test file: "
                      + " ".join(sorted(set(tests))))
-    lines.append("Read ONLY the diff, the touched paths above and those test files. "
-                 "Stop reading as soon as you can decide. Do not explore the rest of the repo.")
+    lines.append("The touched paths are what the change is expected to touch, not a "
+                 "prohibition: an edit outside them is allowed but must be justified by the "
+                 "task, and is grounds for a reject only when it is unrelated to the task.")
+    lines.append("You may read the diff, the touched paths and the files they touch, and "
+                 "their callers and tests, only as far as you need to decide - then stop. "
+                 "Do not explore the rest of the repo.")
 else:
-    lines.append("No touched paths were declared: read ONLY the diff. "
-                 "Stop reading as soon as you can decide. Do not explore the rest of the repo.")
+    lines.append("No touched paths were declared: read the diff and what it touches, and "
+                 "its callers and tests, only as far as you need to decide - then stop. "
+                 "Do not explore the rest of the repo.")
 pin = spec.get("arch_pin")
 if isinstance(pin, dict) and pin.get("require_arch"):
     lines.append("NOTE: the acceptance result was produced on %s for a task pinned to %s, "
-                 "so a pass is not evidence about that arch - judge by reading and say so in the verdict."
+                 "so a pass is not evidence about that arch and a local failure is not a "
+                 "reject here - judge by reading and say so in the verdict."
                  % (pin.get("runner_arch") or "an unknown arch", pin["require_arch"]))
+tpin = spec.get("tags_pin")
+if isinstance(tpin, dict) and tpin.get("require_tags"):
+    lines.append("NOTE: the acceptance result was produced on a runner with tags [%s] that "
+                 "do not cover the task's required tags [%s], so it is inconclusive here - "
+                 "judge by reading and say so in the verdict."
+                 % (", ".join(tpin.get("runner_tags") or []) or "none",
+                    ", ".join(tpin["require_tags"])))
 print("\n".join(lines))
 PY
 )"

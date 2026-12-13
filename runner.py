@@ -1767,9 +1767,21 @@ class Runner:
                 task_text += ("\n\nModified outside declared paths (judge whether "
                               "each change belongs to this task): " + ", ".join(outside))
 
+            # A pin mismatch -- the reviewer's arch does not satisfy the task's
+            # require_arch, or its tags do not cover require_tags -- makes the
+            # local acceptance result meaningless: a correct patch for the pinned
+            # arch can fail here, and a pass is no evidence for it.
+            pin_mismatch = None
+            if lease.get("arch_mismatch"):
+                pin_mismatch = "arch_mismatch"
+            elif lease.get("tags_mismatch"):
+                pin_mismatch = "tags_mismatch"
+
             # Acceptance runs before any reviewer adapter, in the worktree
             # with the candidate applied. A failure is a reject verdict and
-            # the review adapter is NOT run.
+            # the review adapter is NOT run -- unless the reviewer does not
+            # satisfy the task's pin: then the failure is inconclusive, its
+            # output still goes to the reviewer, and the reviewer decides.
             acceptance_result = None
             acceptance = lease["acceptance"]
             if acceptance.strip():
@@ -1796,18 +1808,31 @@ class Runner:
                 else:
                     acceptance_result = {"code": 0,
                                          "output_tail": redact.redact(acceptance_excerpt(aout))}
-                if acceptance_result is None:
+                if acceptance_result is None and pin_mismatch is None:
                     ok = self.report("/v1/attempts/%s/review" % attempt_id, {
                         "verdict": "reject", "reason": redact.redact(reason),
                         "tree_id": tree_id, "digest": digest,
                         "cancel_confirmed": False})
                     return 0 if ok else 1
+                if acceptance_result is None:
+                    # Inconclusive: the local acceptance failure is not an
+                    # automatic reject. The output still goes to the reviewer
+                    # (in review_input.json below) and the reviewer decides.
+                    acceptance_result = {"code": acode, "reason": reason,
+                                         "output_tail": redact.redact(acceptance_excerpt(aout))}
 
             spec = {"task": task_text, "acceptance": lease["acceptance"],
                     "paths": lease["paths"], "base": base_sha,
                     "outside_paths": outside}
             if acceptance_result is not None:
                 spec["acceptance_result"] = acceptance_result
+            if pin_mismatch is not None:
+                # The acceptance result above was produced on a reviewer that
+                # does not satisfy the task's pin, so it is inconclusive for
+                # the pin (a pass is not evidence, a failure is not a
+                # reject): mark it and let the reviewer decide from the diff.
+                spec["acceptance_inconclusive"] = True
+                spec["acceptance_inconclusive_reason"] = pin_mismatch
             if lease.get("arch_mismatch"):
                 # The reviewer's arch differs from the task's require_arch pin:
                 # the acceptance result above was produced on another arch, so
@@ -1815,6 +1840,11 @@ class Runner:
                 # turn it into a prompt line).
                 spec["arch_pin"] = {"require_arch": lease.get("require_arch"),
                                     "runner_arch": self.arch}
+            if lease.get("tags_mismatch"):
+                # Same for the tags pin: the reviewer's tags do not cover the
+                # task's require_tags.
+                spec["tags_pin"] = {"require_tags": lease.get("require_tags"),
+                                    "runner_tags": list(self.tags)}
             spec_path = os.path.join(attempt_dir, "review_input.json")
             with open(spec_path, "w", encoding="utf-8") as handle:
                 json.dump(spec, handle)

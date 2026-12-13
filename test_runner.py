@@ -702,6 +702,99 @@ class ReviewRunnerTest(WithQueue):
         spec = json.loads((self.tmp / "review_input.json").read_text())
         self.assertNotIn("arch_pin", spec)
 
+    def test_arch_mismatch_failing_acceptance_is_inconclusive_not_an_auto_reject(self):
+        # P1-a: the reviewer's arch does not satisfy the task's require_arch, so
+        # the local acceptance failure must not reject the task by itself: the
+        # output still goes to the reviewer, the attempt/verdict is marked
+        # acceptance_inconclusive (arch_mismatch), and the reviewer decides.
+        self.submit(require_arch="amd64", acceptance="echo NOPE; exit 3")
+        r = self.run_once(self.url, providers="codex", extra=["--arch", "amd64"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+        r = self.run_once(self.url, providers="vibe", extra=["--arch", "arm64"],
+                          token_file=self.reviewer_token_file)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        t = self.store().get_task("x")
+        # the reviewer ran and decided: no automatic reject happened
+        self.assertTrue(self.rmark.exists())
+        self.assertEqual(t["status"], "ready")
+        self.assertNotIn("acceptance failed", t["last_feedback"])
+        att = t["attempts"][-1]
+        self.assertEqual((att["kind"], att["arch_mismatch"], att["tags_mismatch"]),
+                         ("review", True, False))
+        self.assertEqual(att["verdict"]["verdict"], "pass")
+        self.assertIs(att["verdict"]["acceptance_inconclusive"], True)
+        self.assertEqual(att["verdict"]["acceptance_inconclusive_reason"], "arch_mismatch")
+        spec = json.loads((self.tmp / "review_input.json").read_text())
+        self.assertIs(spec["acceptance_inconclusive"], True)
+        self.assertEqual(spec["acceptance_inconclusive_reason"], "arch_mismatch")
+        self.assertEqual(spec["acceptance_result"]["code"], 3)
+        self.assertIn("acceptance failed", spec["acceptance_result"]["reason"])
+        self.assertIn("NOPE", spec["acceptance_result"]["output_tail"])
+        self.assertEqual(spec["arch_pin"], {"require_arch": "amd64", "runner_arch": "arm64"})
+
+    def test_matching_arch_still_auto_rejects_a_failing_acceptance(self):
+        # P1-a counterpart: a reviewer that satisfies the pin keeps today's
+        # behaviour exactly - the acceptance failure is a reject and the
+        # reviewer adapter never runs.
+        self.submit(require_arch="amd64", acceptance="echo NOPE; exit 3")
+        r = self.run_once(self.url, providers="codex", extra=["--arch", "amd64"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_once(self.url, providers="vibe", extra=["--arch", "amd64"],
+                          token_file=self.reviewer_token_file)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        t = self.store().get_task("x")
+        self.assertEqual((t["status"], t["revisions"]), ("queued", 1))
+        self.assertIn("acceptance failed", t["last_feedback"])
+        self.assertIn("NOPE", t["last_feedback"])
+        self.assertFalse(self.rmark.exists())
+        self.assertFalse((self.tmp / "review_input.json").exists())
+        att = t["attempts"][-1]
+        self.assertEqual((att["arch_mismatch"], att["require_arch"]), (False, None))
+        self.assertNotIn("acceptance_inconclusive", att["verdict"])
+
+    def test_tags_mismatch_failing_acceptance_is_inconclusive_not_an_auto_reject(self):
+        # P1-a, tags flavour: the reviewer's tags do not cover the task's
+        # require_tags, so the local acceptance failure is inconclusive too.
+        self.submit(require_tags=["venv"], acceptance="echo NOPE; exit 3")
+        r = self.run_once(self.url, providers="codex", extra=["--tags", "venv"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+        r = self.run_once(self.url, providers="vibe", extra=["--tags", "gpu"],
+                          token_file=self.reviewer_token_file)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        t = self.store().get_task("x")
+        self.assertTrue(self.rmark.exists())
+        self.assertEqual(t["status"], "ready")
+        self.assertNotIn("acceptance failed", t["last_feedback"])
+        att = t["attempts"][-1]
+        self.assertEqual((att["arch_mismatch"], att["tags_mismatch"]), (False, True))
+        self.assertEqual(att["verdict"]["verdict"], "pass")
+        self.assertEqual(att["verdict"]["acceptance_inconclusive_reason"], "tags_mismatch")
+        spec = json.loads((self.tmp / "review_input.json").read_text())
+        self.assertEqual(spec["acceptance_inconclusive_reason"], "tags_mismatch")
+        self.assertEqual(spec["tags_pin"],
+                         {"require_tags": ["venv"], "runner_tags": ["gpu"]})
+        self.assertEqual(spec["acceptance_result"]["code"], 3)
+        self.assertIn("NOPE", spec["acceptance_result"]["output_tail"])
+
+    def test_arch_mismatch_reviewer_escalating_ends_up_escalated_for_a_human(self):
+        # P1-a: if the reviewer also cannot decide from the diff, the task ends
+        # up escalated for a human - never silently rejected.
+        self.submit(require_arch="amd64", acceptance="echo NOPE; exit 3")
+        r = self.run_once(self.url, providers="codex", extra=["--arch", "amd64"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.set_review('echo \'{"verdict":"escalate","reason":"cannot judge from arm64"}\'')
+        r = self.run_once(self.url, providers="vibe", extra=["--arch", "arm64"],
+                          token_file=self.reviewer_token_file)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        t = self.store().get_task("x")
+        self.assertEqual(t["status"], "escalated")
+        self.assertIn("cannot judge from arm64", t["last_feedback"])
+        att = t["attempts"][-1]
+        self.assertEqual(att["verdict"]["verdict"], "escalate")
+        self.assertEqual(att["verdict"]["acceptance_inconclusive_reason"], "arch_mismatch")
+
 
 class HostileReviewLeaseTest(Base):
     lease = HostileQueueTest.lease
