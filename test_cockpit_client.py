@@ -10,6 +10,7 @@ import secrets
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -199,6 +200,44 @@ class CockpitClientTest(unittest.TestCase):
                     os.environ[name] = value
         self.addCleanup(restore)
         self.assertEqual(self.client.health(), {"ok": True, "version": 1})
+
+    def test_a_turn_outlives_the_default_http_timeout(self):
+        """A turn runs a whole Vibe session: create/messages must use the turn
+        timeout, not the 30 s HTTP one, or the client reports a failure for a
+        conversation the server did create."""
+        class Slow(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                body = b'{"ok": true, "version": 1}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _slow(self):
+                time.sleep(1.5)
+                body = b'{"conversation": {"id": "c1", "project": "p", "title": "t", "created": 1.0, "last_activity": 1.0, "message_count": 0}, "reply": null, "message": {"role": "assistant", "text": "late", "ts": 1.0, "stopped": false, "usage": null}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_POST = _slow
+
+        slow = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+        threading.Thread(target=slow.serve_forever, daemon=True).start()
+        self.addCleanup(slow.server_close)
+        self.addCleanup(slow.shutdown)
+        client = CockpitClient("http://127.0.0.1:%d" % slow.server_port,
+                               str(self.token_file), timeout=0.2)
+        with self.assertRaises(CockpitError):
+            client.list_projects()
+        self.assertEqual(client.create_conversation("p", "hi")["conversation"]["id"], "c1")
+        self.assertEqual(client.send_message("c1", "again")["message"]["text"], "late")
 
     def test_token_travels_only_as_bearer_header(self):
         seen = []

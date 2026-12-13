@@ -19,6 +19,9 @@ import urllib.parse
 import urllib.request
 
 HTTP_TIMEOUT = 30
+# A turn runs a whole Vibe session on the server, so it must outlive the
+# server's --turn-timeout (300 s by default) rather than the HTTP default.
+TURN_TIMEOUT = 320
 
 
 class CockpitError(Exception):
@@ -68,9 +71,10 @@ class CockpitClient:
     http://100.64.0.1:8788; token_file holds the raw chat/actions token and
     must be mode 0600-ish."""
 
-    def __init__(self, url, token_file, timeout=HTTP_TIMEOUT):
+    def __init__(self, url, token_file, timeout=HTTP_TIMEOUT, turn_timeout=TURN_TIMEOUT):
         self.url = str(url).rstrip("/")
         self._timeout = timeout
+        self._turn_timeout = turn_timeout
         self._token = _load_token(token_file)
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirect())
@@ -82,7 +86,7 @@ class CockpitClient:
             text = text.replace(self._token, "<redacted>")
         return text
 
-    def _request(self, method, path, body=None):
+    def _request(self, method, path, body=None, timeout=None):
         headers = {"Authorization": "Bearer " + self._token}
         data = None
         if body is not None:
@@ -91,7 +95,8 @@ class CockpitClient:
         req = urllib.request.Request(self.url + path, data=data, method=method,
                                      headers=headers)
         try:
-            with self._opener.open(req, timeout=self._timeout) as resp:
+            with self._opener.open(req, timeout=self._timeout if timeout is None
+                                   else timeout) as resp:
                 status = resp.status
                 raw = resp.read()
         except urllib.error.HTTPError as error:
@@ -167,7 +172,8 @@ class CockpitClient:
         """POST /v1/conversations {"project", "message": str|null} ->
         {"conversation": {...}, "reply": message|null}."""
         return self._request("POST", "/v1/conversations",
-                             {"project": project, "message": message})
+                             {"project": project, "message": message},
+                             timeout=self._turn_timeout)
 
     def get_conversation(self, conversation_id):
         """GET /v1/conversations/{id} -> {"conversation", "messages", "tasks"}."""
@@ -178,4 +184,5 @@ class CockpitClient:
         """POST /v1/conversations/{id}/messages {"text"} ->
         {"message": message, "conversation": {...}}."""
         path = "/v1/conversations/" + urllib.parse.quote(str(conversation_id), safe="") + "/messages"
-        return self._request("POST", path, {"text": text})
+        return self._request("POST", path, {"text": text},
+                             timeout=self._turn_timeout)

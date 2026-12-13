@@ -216,6 +216,8 @@ class VibeRunner:
         stopped_codes = STOPPED_EXIT_CODES + tuple(-s for s in STOPPED_SIGNALS)
         if returncode in stopped_codes:
             reason = last_stderr_line(stderr)
+            if reason.casefold().startswith("stopped:"):
+                reason = reason.split(":", 1)[1].strip()
             return TurnResult("stopped: " + reason if reason else "stopped",
                               True, read_usage(output_dir))
         if stdout and stdout.strip():
