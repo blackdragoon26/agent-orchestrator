@@ -55,7 +55,7 @@ HAVE_TEXTUAL = not _module_missing("textual")
 if not HAVE_TEXTUAL:
     _install_stub_package(
         "textual",
-        ("events", "app", "binding", "containers", "widgets", "geometry"),
+        ("events", "app", "binding", "containers", "widgets", "geometry", "screen"),
     )
 
 if HAVE_TEXTUAL:
@@ -2607,6 +2607,794 @@ class TestFleetTuiBackgroundRefresh(unittest.TestCase):
                     # the age is the tail of the line, never dropped
                     self.assertIn("12s ago", plain[-24:])
                     await pilot.pause(2.5)
+
+        asyncio.run(_run())
+
+
+# ----------------------------------------------------------------------
+# Cockpit fakes and helpers (conversations + chat screens)
+# ----------------------------------------------------------------------
+
+
+class _FakeCockpit:
+    """Programmable stand-in for ``fleet_cockpit_client.CockpitClient``.
+
+    The same seven methods, a recorded call list (each entry is
+    ``(name, args, thread_id)``), programmable errors per method, an optional
+    gate that blocks ``send_message`` until an ``asyncio.Event`` is set, and
+    canned replies.
+    """
+
+    def __init__(self, now=2000.0, projects=None):
+        self.now = float(now)
+        self.calls = []
+        if projects is None:
+            projects = [
+                {"name": "alpha", "repo": "alpha", "url": None, "kind": "git",
+                 "ready": True, "conversations": 0},
+                {"name": "beta", "repo": "beta", "url": None, "kind": "git",
+                 "ready": True, "conversations": 0},
+            ]
+        self.projects = [dict(p) for p in projects]
+        self.conversations = {}
+        self.messages = {}
+        self.tasks = {}
+        self.errors = {}
+        self.send_gate = None
+        self.send_replies = []
+        self._next_id = 1
+
+    def _record(self, name, args):
+        self.calls.append((name, tuple(args), threading.get_ident()))
+
+    def _maybe_raise(self, name):
+        error = self.errors.get(name)
+        if not error:
+            return
+        if isinstance(error, list):
+            if len(error) > 1:
+                raise error.pop(0)
+            raise error[0]
+        raise error
+
+    def calls_of(self, name):
+        return [call for call in self.calls if call[0] == name]
+
+    def add_conversation(self, conversation, messages=None, tasks=None):
+        cid = str(conversation.get("id"))
+        self.conversations[cid] = dict(conversation)
+        self.messages[cid] = [dict(m) for m in (messages or [])]
+        self.tasks[cid] = list(tasks or [])
+
+    def health(self):
+        self._record("health", ())
+        self._maybe_raise("health")
+        return {"ok": True}
+
+    def list_projects(self):
+        self._record("list_projects", ())
+        self._maybe_raise("list_projects")
+        return [dict(p) for p in self.projects]
+
+    def add_project(self, name, url=None):
+        self._record("add_project", (name, url))
+        self._maybe_raise("add_project")
+        project = {"name": str(name), "repo": str(name), "url": url, "kind": "git",
+                   "ready": True, "conversations": 0}
+        self.projects.append(dict(project))
+        return dict(project)
+
+    def list_conversations(self, project=None):
+        self._record("list_conversations", (project,))
+        self._maybe_raise("list_conversations")
+        return [
+            dict(conv) for conv in self.conversations.values()
+            if project is None or conv.get("project") == project
+        ]
+
+    def create_conversation(self, project, message=None):
+        self._record("create_conversation", (project, message))
+        self._maybe_raise("create_conversation")
+        cid = "c%d" % self._next_id
+        self._next_id += 1
+        messages = []
+        if message:
+            messages = [
+                {"role": "you", "text": str(message), "ts": self.now,
+                 "stopped": None, "usage": None},
+                {"role": "assistant", "text": "reply to: %s" % message,
+                 "ts": self.now, "stopped": None, "usage": None},
+            ]
+        conv = {
+            "id": cid,
+            "project": str(project),
+            "title": str(message or "new conversation")[:60],
+            "created": self.now,
+            "last_activity": self.now,
+            "message_count": len(messages),
+        }
+        self.conversations[cid] = conv
+        self.messages[cid] = messages
+        self.tasks[cid] = []
+        reply = dict(messages[-1]) if messages else None
+        return {"conversation": dict(conv), "reply": reply}
+
+    def get_conversation(self, conversation_id):
+        self._record("get_conversation", (conversation_id,))
+        self._maybe_raise("get_conversation")
+        cid = str(conversation_id)
+        conv = self.conversations.get(cid)
+        if conv is None:
+            raise fleet_tui.CockpitError(404, "no such conversation: %s" % cid)
+        return {
+            "conversation": dict(conv),
+            "messages": [dict(m) for m in self.messages.get(cid, [])],
+            "tasks": [dict(t) for t in self.tasks.get(cid, [])],
+        }
+
+    def send_message(self, conversation_id, text):
+        self._record("send_message", (conversation_id, text))
+        self._maybe_raise("send_message")
+        gate = self.send_gate
+        if gate is not None:
+            deadline = time.monotonic() + 5.0
+            while not gate.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+        cid = str(conversation_id)
+        conv = self.conversations.get(cid)
+        if conv is None:
+            raise fleet_tui.CockpitError(404, "no such conversation: %s" % cid)
+        if self.send_replies:
+            reply_text = self.send_replies.pop(0)
+        else:
+            reply_text = "pong: %s" % text
+        user_msg = {"role": "you", "text": str(text), "ts": self.now,
+                    "stopped": None, "usage": None}
+        reply = {"role": "assistant", "text": reply_text, "ts": self.now,
+                 "stopped": None, "usage": None}
+        self.messages.setdefault(cid, []).extend([user_msg, reply])
+        conv = dict(conv)
+        conv["message_count"] = len(self.messages[cid])
+        conv["last_activity"] = self.now
+        self.conversations[cid] = conv
+        return {"message": dict(reply), "conversation": conv}
+
+
+def _cockpit_conversation(cid, project, title, age_s, now=2000.0, message_count=1):
+    return {
+        "id": cid,
+        "project": project,
+        "title": title,
+        "created": now - age_s,
+        "last_activity": now - age_s,
+        "message_count": message_count,
+    }
+
+
+def _widget_plain(widget):
+    renderable = widget.render()
+    plain = getattr(renderable, "plain", None)
+    return plain if isinstance(plain, str) else str(renderable)
+
+
+async def _until(pilot, predicate, timeout=3.0):
+    """Poll ``predicate`` with short pauses until it holds (or the timeout)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        await pilot.pause(0.02)
+        try:
+            if predicate():
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            try:
+                return bool(predicate())
+            except Exception:
+                return False
+
+
+async def _until_sleep(predicate, timeout=3.0):
+    """Like ``_until``, but polls with plain sleeps.
+
+    Used while a ``pilot.press`` task is still blocked in the screen's message
+    queue (``pilot.pause`` would wait for that same queue and never return).
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        await asyncio.sleep(0.02)
+        try:
+            if predicate():
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            try:
+                return bool(predicate())
+            except Exception:
+                return False
+
+
+def _screen_plain(app):
+    parts = []
+    for widget in app.screen.query("*"):
+        try:
+            parts.append(_widget_plain(widget))
+        except Exception:
+            pass
+    return "\n".join(parts)
+
+
+def _chat_lines(app):
+    try:
+        log = app.screen.query_one("#chat-log")
+    except Exception:
+        return []
+    try:
+        return [_widget_plain(row) for row in log.query(".chat-msg")]
+    except Exception:
+        return []
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+def _painted_text(app):
+    """What the compositor would paint right now, not the widgets' own text."""
+    strips = app.screen._compositor.render_strips()
+    return "\n".join(strip.text for strip in strips)
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiCockpit(unittest.TestCase):
+    """The cockpit half of the TUI: ``c`` conversations, chat, the status line."""
+
+    @staticmethod
+    def _app(cockpit=None, project="all", **kwargs):
+        return fleet_tui.FleetTuiApp(
+            client=_FakeClient(),
+            projects_file="/tmp/projects.json",
+            refresh=60.0,
+            clock=lambda: 2000.0,
+            cockpit_client=cockpit,
+            project=project,
+            **kwargs,
+        )
+
+    async def _open_chat(self, pilot, app, cockpit, rows=1):
+        """Fleet view -> ``c`` -> the conversation list -> Enter -> ChatScreen."""
+        await pilot.press("c")
+        self.assertTrue(
+            await _until(pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen))
+        )
+        self.assertTrue(
+            await _until(
+                pilot, lambda: len(app.screen.query(fleet_tui.ConversationRow)) == rows
+            )
+        )
+        await pilot.press("enter")
+        self.assertTrue(
+            await _until(pilot, lambda: isinstance(app.screen, fleet_tui.ChatScreen))
+        )
+
+    def test_c_opens_conversations_rows_newest_first_with_ago(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c-old", "alpha", "older chat", 7200.0)
+            )
+            cockpit.add_conversation(
+                _cockpit_conversation("c-new", "beta", "newer chat", 60.0)
+            )
+            long_title = "a very long conversation title that will not fit in one row " + "x" * 20
+            cockpit.add_conversation(
+                _cockpit_conversation("c-long", "beta", long_title, 30.0)
+            )
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("c")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
+                    )
+                )
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: len(app.screen.query(fleet_tui.ConversationRow)) == 3
+                    )
+                )
+                screen = app.screen
+                self.assertIn("all projects", _widget_plain(screen.query_one("#conv-title")))
+                keys = _widget_plain(screen.query_one("#conv-keys"))
+                for fragment in ("n: new", "enter: open", "esc: back", "r: reload"):
+                    self.assertIn(fragment, keys)
+                rows = list(screen.query(fleet_tui.ConversationRow))
+                lines = [_widget_plain(row) for row in rows]
+                # newest first: title, project and an "ago" suffix on every row
+                self.assertIn("a very long conversation title", lines[0])
+                self.assertIn("beta", lines[0])
+                self.assertIn("30s ago", lines[0])
+                self.assertIn("newer chat", lines[1])
+                self.assertIn("beta", lines[1])
+                self.assertIn("1m ago", lines[1])
+                self.assertIn("older chat", lines[2])
+                self.assertIn("alpha", lines[2])
+                self.assertIn("2h ago", lines[2])
+                # the title column is capped at 60 columns at 140x44
+                self.assertNotIn(long_title, lines[0])
+                self.assertIn(long_title[:50], lines[0])
+                # the selected row is highlighted
+                self.assertTrue(rows[0].has_class("selected"))
+                self.assertFalse(rows[1].has_class("selected"))
+                # "all" passes project=None to the client
+                lists = cockpit.calls_of("list_conversations")
+                self.assertEqual(len(lists), 1)
+                self.assertEqual(lists[0][1], (None,))
+                # a specific project filter passes that project and filters rows
+                await pilot.press("escape")
+                await _until(
+                    pilot, lambda: not isinstance(app.screen, fleet_tui.ConversationsScreen)
+                )
+                await app.set_project("alpha")
+                await pilot.press("c")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
+                    )
+                )
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: len(app.screen.query(fleet_tui.ConversationRow)) == 1
+                    )
+                )
+                self.assertEqual(cockpit.calls_of("list_conversations")[-1][1], ("alpha",))
+                self.assertIn("alpha", _widget_plain(app.screen.query_one("#conv-title")))
+
+        asyncio.run(_run())
+
+    def test_n_creates_conversation_and_lands_in_chat(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit, project="alpha")
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("c")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
+                    )
+                )
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: "no conversations yet - press n" in _screen_plain(app)
+                    )
+                )
+                await pilot.press("n")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: isinstance(app.screen, fleet_tui.NewConversationScreen),
+                    )
+                )
+                self.assertIn(
+                    "project: alpha",
+                    _widget_plain(app.screen.query_one("#newconv-project")),
+                )
+                await pilot.press("h", "e", "l", "l", "o", "space", "t", "h", "e", "r", "e")
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: isinstance(app.screen, fleet_tui.ChatScreen))
+                )
+                creates = cockpit.calls_of("create_conversation")
+                self.assertEqual(len(creates), 1)
+                self.assertEqual(creates[0][1], ("alpha", "hello there"))
+                # the chat shows the user row and the reply row
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: any("reply to: hello there" in line for line in _chat_lines(app)),
+                    )
+                )
+                lines = _chat_lines(app)
+                self.assertTrue(any(line.startswith("You: hello there") for line in lines))
+                self.assertTrue(any("reply to: hello there" in line for line in lines))
+
+        asyncio.run(_run())
+
+    def test_chat_send_shows_thinking_then_reply_and_reenables_input(self):
+        async def _run():
+            gate = asyncio.Event()
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0),
+                messages=[{"role": "assistant", "text": "hi", "ts": 1999.0}],
+            )
+            cockpit.send_gate = gate
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._open_chat(pilot, app, cockpit)
+                self.assertTrue(
+                    await _until(pilot, lambda: any("hi" in line for line in _chat_lines(app)))
+                )
+                chat = app.screen
+                chat._retry_delay = 0
+                inp = chat.query_one("#chat-input")
+                await pilot.press(*list("ping"))
+                # press enter in the background: pilot.press waits for the
+                # screen queue, which stays busy while the fake is blocked
+                send_task = asyncio.create_task(pilot.press("enter"))
+                # send_message called exactly once, still blocked on the gate
+                self.assertTrue(
+                    await _until_sleep(lambda: len(cockpit.calls_of("send_message")) == 1)
+                )
+                sends = cockpit.calls_of("send_message")
+                self.assertEqual(sends[0][1], ("c1", "ping"))
+                # thinking... visible while blocked, input disabled, user row there
+                self.assertTrue(
+                    await _until_sleep(
+                        lambda: any("thinking..." in line for line in _chat_lines(app))
+                    )
+                )
+                self.assertTrue(inp.disabled)
+                self.assertTrue(
+                    any(line.startswith("You: ping") for line in _chat_lines(app))
+                )
+                gate.set()
+                self.assertTrue(
+                    await _until_sleep(
+                        lambda: any("pong: ping" in line for line in _chat_lines(app))
+                    )
+                )
+                await asyncio.wait_for(send_task, 5.0)
+                lines = _chat_lines(app)
+                self.assertFalse(any("thinking..." in line for line in lines))
+                self.assertTrue(any("pong: ping" in line for line in lines))
+                self.assertFalse(inp.disabled)
+                self.assertEqual(inp.value, "")
+                self.assertEqual(len(cockpit.calls_of("send_message")), 1)
+
+        asyncio.run(_run())
+
+    def test_chat_send_paints_thinking_before_the_reply(self):
+        """The rows must reach the compositor while the turn is still running.
+
+        A handler that awaits the turn keeps the screen's message pump from
+        going idle, and Textual only composites on idle, so the frame froze
+        until the reply landed (widget text alone does not catch that).
+        """
+        async def _run():
+            gate = asyncio.Event()
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0), messages=[]
+            )
+            cockpit.send_gate = gate
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._open_chat(pilot, app, cockpit)
+                await pilot.press(*list("ping"))
+                send_task = asyncio.create_task(pilot.press("enter"))
+                self.assertTrue(
+                    await _until_sleep(
+                        lambda: len(cockpit.calls_of("send_message")) == 1
+                    )
+                )
+                self.assertTrue(
+                    await _until_sleep(
+                        lambda: "You: ping" in _painted_text(app)
+                        and "thinking..." in _painted_text(app)
+                    ),
+                    "rows never reached the compositor while the turn was in flight",
+                )
+                gate.set()
+                self.assertTrue(
+                    await _until_sleep(lambda: "pong: ping" in _painted_text(app))
+                )
+                await asyncio.wait_for(send_task, 5.0)
+
+        asyncio.run(_run())
+
+    def test_a_stopped_message_keeps_its_text_instead_of_showing_the_flag(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0),
+                messages=[{"role": "assistant", "text": "stopped: token_limit",
+                           "ts": 1999.0, "stopped": True}],
+            )
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._open_chat(pilot, app, cockpit)
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: any("token_limit" in line for line in _chat_lines(app)),
+                    )
+                )
+                lines = _chat_lines(app)
+                self.assertFalse(any("stopped: True" in line for line in lines))
+
+        asyncio.run(_run())
+
+    def test_409_busy_retries_once_then_shows_busy(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0), messages=[]
+            )
+            cockpit.errors["send_message"] = [
+                fleet_tui.CockpitError(409, "busy"),
+                fleet_tui.CockpitError(409, "busy"),
+            ]
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._open_chat(pilot, app, cockpit)
+                chat = app.screen
+                chat._retry_delay = 0  # zero-delay retry in tests
+                await pilot.press(*list("ping"))
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: len(cockpit.calls_of("send_message")) == 2)
+                )
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: any("busy: still working" in line for line in _chat_lines(app)),
+                    )
+                )
+                lines = _chat_lines(app)
+                self.assertTrue(any("busy: still working" in line for line in lines))
+                self.assertFalse(any("thinking..." in line for line in lines))
+                self.assertFalse(app.screen.query_one("#chat-input").disabled)
+
+        asyncio.run(_run())
+
+    def test_other_cockpit_error_keeps_typed_text_and_shows_error(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0), messages=[]
+            )
+            cockpit.errors["send_message"] = fleet_tui.CockpitError(
+                0, "cannot reach cockpit"
+            )
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._open_chat(pilot, app, cockpit)
+                chat = app.screen
+                chat._retry_delay = 0
+                inp = chat.query_one("#chat-input")
+                await pilot.press(*list("keep me"))
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: any(
+                            "error: cannot reach cockpit" in line for line in _chat_lines(app)
+                        ),
+                    )
+                )
+                lines = _chat_lines(app)
+                self.assertTrue(
+                    any(
+                        "error: cannot reach cockpit - keep typing to retry" in line
+                        for line in lines
+                    )
+                )
+                self.assertFalse(any("thinking..." in line for line in lines))
+                self.assertEqual(len(cockpit.calls_of("send_message")), 1)
+                # the typed text is kept and the input is usable again
+                self.assertEqual(inp.value, "keep me")
+                self.assertFalse(inp.disabled)
+
+        asyncio.run(_run())
+
+    def test_escape_pops_chat_then_list_then_fleet(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0),
+                messages=[{"role": "assistant", "text": "hi", "ts": 1999.0}],
+            )
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._open_chat(pilot, app, cockpit)
+                self.assertTrue(
+                    await _until(pilot, lambda: any("hi" in line for line in _chat_lines(app)))
+                )
+                lists_before = len(cockpit.calls_of("list_conversations"))
+                await pilot.press("escape")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
+                    )
+                )
+                # the list reloaded when we returned to it
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: len(cockpit.calls_of("list_conversations")) > lists_before,
+                    )
+                )
+                await pilot.press("escape")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.ConversationsScreen),
+                    )
+                )
+                # the chat input is gone and keys reach the fleet view again
+                self.assertEqual(len(app.query("#chat-input")), 0)
+                await pilot.press("f")
+                await pilot.pause(0.05)
+                self.assertEqual(app.state_filter, "recent")
+
+        asyncio.run(_run())
+
+    def test_no_cockpit_url_shows_not_configured_and_fleet_still_refreshes(self):
+        async def _run():
+            # a missing or blank cockpit_url never raises
+            blank = fleet_tui.FleetTuiApp(client=_FakeClient(), cockpit_url="   ")
+            self.assertIsNone(blank.cockpit())
+            app = fleet_tui.FleetTuiApp(
+                client=_FakeClient(),
+                projects_file="/tmp/projects.json",
+                refresh=60.0,
+                clock=lambda: 2000.0,
+                cockpit_url=None,
+            )
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                self.assertIsNone(app.cockpit())
+                # the fleet view still refreshed from the queue client
+                self.assertIsNotNone(app._updated_ts)
+                self.assertTrue(app.graph_state.get("tasks"))
+                await pilot.press("c")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
+                    )
+                )
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: fleet_tui.COCKPIT_NOT_CONFIGURED in _screen_plain(app),
+                    )
+                )
+                self.assertIn('add "cockpit_url"', _screen_plain(app))
+                await pilot.press("escape")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.ConversationsScreen),
+                    )
+                )
+                # the fleet view still takes keys and reports status
+                await pilot.press("a")
+                await pilot.pause(0.05)
+                self.assertIn("apply", app._status_text)
+                self.assertIn("apply", _widget_plain(app.query_one("#status")))
+
+        asyncio.run(_run())
+
+    def test_cockpit_calls_run_off_the_event_loop(self):
+        async def _run():
+            main_tid = threading.get_ident()
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0),
+                messages=[{"role": "assistant", "text": "hi", "ts": 1999.0}],
+            )
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._open_chat(pilot, app, cockpit)
+                self.assertTrue(
+                    await _until(pilot, lambda: any("hi" in line for line in _chat_lines(app)))
+                )
+                await pilot.press(*list("ping"))
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: any("pong: ping" in line for line in _chat_lines(app))
+                    )
+                )
+                self.assertTrue(cockpit.calls)
+                for name, _args, tid in cockpit.calls:
+                    self.assertNotEqual(
+                        tid, main_tid, "%s ran on the event loop thread" % name
+                    )
+
+        asyncio.run(_run())
+
+    def test_status_line_renders_at_80x24_and_140x44(self):
+        async def _run():
+            for size in ((80, 24), (140, 44)):
+                app = self._app(_FakeCockpit())
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause(0.1)
+                    app._set_status("status line works")
+                    await pilot.pause(0.05)
+                    plain = _widget_plain(app.query_one("#status"))
+                    self.assertIn("status line works", plain)
+                    self.assertNotIn("\n", plain)
+                    footer = _widget_plain(app.query_one("#footer"))
+                    self.assertNotIn("\n", footer)
+                    self.assertIn("c: conversations", footer)
+                    self.assertLessEqual(len(footer), app.screen.size.width)
+
+        asyncio.run(_run())
+
+    def test_fleet_keys_still_work_and_screens_do_not_swallow_them_when_unmounted(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0), messages=[]
+            )
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                # enter / f / p / a / ? on the fleet view
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                self.assertIn("logs", app._status_text)
+                await pilot.press("f")
+                await pilot.pause(0.05)
+                self.assertEqual(app.state_filter, "recent")
+                await pilot.press("p")
+                await pilot.pause(0.05)
+                project_before = app.active_project
+                self.assertNotEqual(project_before, "all")
+                await pilot.press("a")
+                await pilot.pause(0.05)
+                self.assertIn("apply", app._status_text)
+                await pilot.press("?")
+                self.assertTrue(
+                    await _until(pilot, lambda: len(app.screen.query(fleet_tui.HelpPanel)) == 1)
+                )
+                help_plain = _widget_plain(app.screen.query_one("#help-content"))
+                self.assertIn("c      conversations", help_plain)
+                await pilot.press("escape")
+                self.assertTrue(
+                    await _until(pilot, lambda: len(app.screen.query(fleet_tui.HelpPanel)) == 0)
+                )
+                # c mounts the list, esc pops back, and the fleet keys still work
+                await pilot.press("c")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
+                    )
+                )
+                await pilot.press("escape")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.ConversationsScreen),
+                    )
+                )
+                self.assertEqual(app.state_filter, "recent")  # untouched while away
+                await pilot.press("f")
+                await pilot.pause(0.05)
+                self.assertEqual(app.state_filter, "all")
+                await pilot.press("p")
+                await pilot.pause(0.05)
+                self.assertNotEqual(app.active_project, project_before)
+                await pilot.press("?")
+                self.assertTrue(
+                    await _until(pilot, lambda: len(app.screen.query(fleet_tui.HelpPanel)) == 1)
+                )
+                await pilot.press("escape")
+                self.assertTrue(
+                    await _until(pilot, lambda: len(app.screen.query(fleet_tui.HelpPanel)) == 0)
+                )
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                self.assertIn("logs", app._status_text)
 
         asyncio.run(_run())
 

@@ -42,7 +42,8 @@ an ``updated Xs ago`` age recomputed by the 0.25 s animation timer.
 Public API:
 
 - ``run_tui(client, projects_file=None, settings=None, project='all',
-  refresh=2.0, ascii_only=False) -> int`` -- entry point used by
+  refresh=2.0, ascii_only=False, cockpit_url=None, cockpit_token_file=None,
+  cockpit_client=None) -> int`` -- entry point used by
   ``fleet_queue_cli._cmd_tui``.
 - ``FleetTuiApp`` -- the ``textual.app.App`` subclass.
 """
@@ -61,7 +62,8 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Static
+from textual.screen import Screen
+from textual.widgets import Button, Input, Static
 
 import fleet_tui_cache
 import fleet_tui_model
@@ -74,6 +76,38 @@ try:
 except Exception:
     textual_image = None
 
+# The cockpit client (``fleet_cockpit_client``) is provided by a separate
+# task; an older checkout without the file must still run the fleet view, so
+# the import is defensive and nothing below may require the module.
+try:
+    import fleet_cockpit_client
+except Exception:
+    fleet_cockpit_client = None
+
+if fleet_cockpit_client is not None and getattr(
+    fleet_cockpit_client, "CockpitError", None
+) is not None:
+    CockpitError = fleet_cockpit_client.CockpitError
+else:
+    class CockpitError(Exception):
+        """Stand-in for ``fleet_cockpit_client.CockpitError``.
+
+        Carries ``.status`` (HTTP-ish status, 0 when unknown) and ``.message``
+        exactly like the real class, so ``except CockpitError`` and the fake
+        clients in tests work whether or not the module is importable.
+        """
+
+        def __init__(self, status=0, message=""):
+            super().__init__(message)
+            self.status = status
+            self.message = message
+
+
+# Shown in the conversations screen when no cockpit url is configured.
+COCKPIT_NOT_CONFIGURED = (
+    'cockpit not configured: add "cockpit_url" to ~/.fleet-client/config.json'
+)
+
 __all__ = [
     "run_tui",
     "FleetTuiApp",
@@ -82,6 +116,12 @@ __all__ = [
     "Sidebar",
     "HelpPanel",
     "TaskChip",
+    "ConversationRow",
+    "ConversationsScreen",
+    "NewConversationScreen",
+    "ChatScreen",
+    "CockpitError",
+    "COCKPIT_NOT_CONFIGURED",
     "sanitize_id",
 ]
 
@@ -1546,6 +1586,787 @@ class GraphCanvas(Static):
         return {runner: tuple(box["rect"]) for runner, box in self._boxes.items()}
 
 
+# ----------------------------------------------------------------------
+# Cockpit: projects + conversations (``c`` from the fleet view)
+# ----------------------------------------------------------------------
+
+
+def _conversation_ts(conversation):
+    """The newest timestamp of a conversation (``last_activity``, else ``created``)."""
+    conversation = conversation or {}
+    for key in ("last_activity", "created"):
+        try:
+            value = float(conversation.get(key))
+        except (TypeError, ValueError):
+            continue
+        if value == value and value not in (float("inf"), float("-inf")):
+            return value
+    return 0.0
+
+
+def _sorted_conversations(conversations):
+    """Newest first (``last_activity``/``created`` descending, then id)."""
+    items = [dict(item or {}) for item in (conversations or [])]
+    items.sort(
+        key=lambda conv: (
+            _conversation_ts(conv),
+            _clean(str(conv.get("id") or "")),
+        ),
+        reverse=True,
+    )
+    return items
+
+
+def _cockpit_error_message(exc):
+    """The human message of a ``CockpitError`` (or any exception)."""
+    message = getattr(exc, "message", None)
+    if message is None:
+        message = str(exc)
+    return _clean(str(message))
+
+
+def _spawn(owner, coro):
+    """Run a screen's network call as a task instead of awaiting it in a handler.
+
+    A message handler that awaits keeps that screen's message pump from ever
+    going idle, and Textual only composites a frame on idle: the whole screen
+    would freeze until the call returned. The task is kept on ``owner`` so it
+    cannot be collected while in flight, and its exception is consumed there
+    (each coroutine already reports its own failures in the UI).
+    """
+    task = asyncio.get_running_loop().create_task(coro)
+    pending = getattr(owner, "_pending_tasks", None)
+    if pending is None:
+        pending = set()
+        owner._pending_tasks = pending
+    pending.add(task)
+
+    def _done(finished):
+        pending.discard(finished)
+        if not finished.cancelled():
+            finished.exception()
+
+    task.add_done_callback(_done)
+    return task
+
+
+class ConversationRow(Static):
+    """One conversation row in the list: ``<title>  <project>  <ago>``.
+
+    Rows are not focusable: the screen owns the cursor (up/down + enter),
+    and a click opens the row directly.
+    """
+
+    can_focus = False
+
+    def __init__(self, conversation, width=80, ascii_only=False, **kwargs):
+        self.conversation = dict(conversation or {})
+        self.ascii_only = bool(ascii_only)
+        super().__init__(Text(""), **kwargs)
+        self.render_row(width, False)
+
+    def conversation_id(self):
+        return str(self.conversation.get("id") or "")
+
+    def render_row(self, width, selected, now=None) -> None:
+        """Re-render this row in place (title clipped, project, right-aligned age)."""
+        conv = self.conversation
+        title = _clean(str(conv.get("title") or conv.get("id") or "?"))
+        project = _clean(str(conv.get("project") or "-"))
+        if now is None:
+            try:
+                now = self.app._now()
+            except Exception:
+                now = time.time()
+        try:
+            ago = _fmt_ago(max(0.0, float(now) - _conversation_ts(conv)))
+        except (TypeError, ValueError):
+            ago = "just now"
+        width = max(20, int(width))
+        proj_w = min(24, max(8, len(project)))
+        ago_w = 8
+        # The title gets up to 60 columns (140-wide screen), the rest of the row
+        # keeps the project and the right-aligned age visible.
+        title_w = min(60, max(10, width - proj_w - ago_w - 6))
+        line = "%-*s  %-*s  %*s" % (
+            title_w,
+            _truncate(title, title_w, self.ascii_only),
+            proj_w,
+            _truncate(project, proj_w, self.ascii_only),
+            ago_w,
+            ago,
+        )
+        text = Text(_truncate(_clean(line), width, self.ascii_only))
+        if selected:
+            text.stylize("bold")
+        try:
+            self.update(text)
+        except Exception:
+            self._pending_text = text
+        try:
+            self.set_class(bool(selected), "selected")
+        except Exception:
+            pass
+
+    async def on_click(self, event: events.Click) -> None:
+        app = self.app
+        open_chat = getattr(app, "open_chat", None)
+        if callable(open_chat):
+            open_chat(self.conversation)
+
+
+class ConversationsScreen(Screen):
+    """The conversation list (``c`` from the fleet view).
+
+    Header: the project name (or ``all projects``) plus a right-aligned key
+    line.  Body: one row per conversation, newest first; ``n`` starts a new
+    conversation, ``enter``/click opens one, ``r`` reloads, ``esc`` goes back.
+    """
+
+    CSS = """
+    ConversationsScreen { layout: vertical; }
+    #conv-header { height: 1; padding: 0 1; }
+    #conv-title { width: auto; height: 1; text-style: bold; }
+    #conv-keys { width: 1fr; height: 1; text-align: right; color: $text-muted; }
+    #conv-list { height: 1fr; }
+    ConversationRow { width: 1fr; height: 1; padding: 0 1; }
+    ConversationRow:hover { background: $boost; }
+    ConversationRow.selected { background: $accent; }
+    #conv-notice { width: 1fr; height: 1fr; text-align: center; content-align: center middle; color: $text-muted; }
+    """
+
+    BINDINGS = [
+        Binding("n", "new_conversation", "New", show=False),
+        Binding("r", "reload", "Reload", show=False),
+        Binding("enter", "open_selected", "Open", show=False),
+        Binding("up", "cursor_up", "Up", show=False),
+        Binding("down", "cursor_down", "Down", show=False),
+        Binding("escape", "back", "Back", show=False),
+    ]
+
+    def __init__(self, project="all", **kwargs):
+        super().__init__(**kwargs)
+        self.project = str(project or "all")
+        self._conversations = []
+        self._selected = 0
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="conv-header"):
+            yield Static(Text(""), id="conv-title")
+            yield Static(Text(""), id="conv-keys")
+        yield VerticalScroll(id="conv-list")
+
+    async def on_mount(self) -> None:
+        self._render_header()
+        await self.reload()
+
+    def on_resize(self, event) -> None:
+        self._render_header()
+        self._schedule_body_render()
+
+    # ------------------------------------------------------------------
+    # Rendering
+    # ------------------------------------------------------------------
+
+    def _render_header(self) -> None:
+        title = self.project if self.project and self.project != "all" else "all projects"
+        try:
+            self.query_one("#conv-title", Static).update(Text(_clean(title)))
+        except Exception:
+            pass
+        keys = _clean("n: new   enter: open   esc: back   r: reload")
+        try:
+            width = int(self.size.width) - 2
+        except Exception:
+            width = 0
+        try:
+            self.query_one("#conv-keys", Static).update(
+                Text(_truncate(keys, width, getattr(self.app, "ascii_only", False)))
+            )
+        except Exception:
+            pass
+
+    def _row_width(self) -> int:
+        width = 0
+        try:
+            width = int(self.query_one("#conv-list").content_region.width)
+        except Exception:
+            width = 0
+        if width <= 0:
+            try:
+                width = int(self.size.width)
+            except Exception:
+                width = 80
+        try:
+            if getattr(self.query_one("#conv-list"), "show_vertical_scrollbar", False):
+                width -= 2
+        except Exception:
+            pass
+        return max(20, width - 2)
+
+    def _schedule_body_render(self) -> None:
+        """Re-render the body (rows or notice) on the next loop turn."""
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._render_body())
+        except Exception:
+            pass
+
+    async def _clear_body(self) -> None:
+        try:
+            container = self.query_one("#conv-list")
+        except Exception:
+            return
+        for child in list(container.children):
+            await _remove_widget(child)
+
+    async def _render_body(self) -> None:
+        """Clear and re-mount the body: one row per conversation, or the notice."""
+        await self._clear_body()
+        conversations = self._conversations
+        if not conversations:
+            if self.app.cockpit() is None:
+                await self._show_notice(COCKPIT_NOT_CONFIGURED)
+            else:
+                await self._show_notice("no conversations yet - press n")
+            return
+        width = self._row_width()
+        ascii_only = bool(getattr(self.app, "ascii_only", False))
+        now = self.app._now()
+        container = self.query_one("#conv-list")
+        for index, conv in enumerate(conversations):
+            row = ConversationRow(
+                conv,
+                width=width,
+                ascii_only=ascii_only,
+                id="conv-%s" % sanitize_id(conv.get("id") or index),
+            )
+            row.render_row(width, index == self._selected, now=now)
+            result = container.mount(row)
+            if result is not None:
+                await result
+
+    async def _show_notice(self, text) -> None:
+        try:
+            container = self.query_one("#conv-list")
+            notice = Static(Text(_clean(text), style="dim"), id="conv-notice")
+            result = container.mount(notice)
+            if result is not None:
+                await result
+        except Exception:
+            pass
+
+    def _sync_selection(self) -> None:
+        now = self.app._now()
+        for index, row in enumerate(self.query(ConversationRow)):
+            row.render_row(self._row_width(), index == self._selected, now=now)
+
+    # ------------------------------------------------------------------
+    # Data
+    # ------------------------------------------------------------------
+
+    async def reload(self) -> None:
+        """Re-fetch the conversation list from the cockpit (off the event loop)."""
+        client = self.app.cockpit()
+        if client is None:
+            self._conversations = []
+            self._selected = 0
+            self._render_header()
+            await self._render_body()
+            return
+        project = None if self.project == "all" else self.project
+        try:
+            conversations = await asyncio.to_thread(
+                client.list_conversations, project
+            )
+        except CockpitError as exc:
+            message = _cockpit_error_message(exc)
+            self.app._set_status("cockpit: %s" % message)
+            self._conversations = []
+            self._selected = 0
+            await self._clear_body()
+            await self._show_notice("error: %s" % message)
+            return
+        except Exception as exc:
+            self.app._set_status("cockpit: %s" % (exc,))
+            self._conversations = []
+            self._selected = 0
+            await self._clear_body()
+            await self._show_notice("error: %s" % _clean(str(exc)))
+            return
+        self._conversations = _sorted_conversations(conversations)
+        self._selected = 0
+        await self._render_body()
+
+    # ------------------------------------------------------------------
+    # Actions
+    # ------------------------------------------------------------------
+
+    def action_new_conversation(self) -> None:
+        self.app.push_screen(NewConversationScreen(project=self.project))
+
+    async def action_reload(self) -> None:
+        await self.reload()
+
+    def action_open_selected(self) -> None:
+        if not self._conversations:
+            return
+        index = min(self._selected, len(self._conversations) - 1)
+        self.app.open_chat(self._conversations[index])
+
+    def action_cursor_up(self) -> None:
+        if self._conversations:
+            self._selected = max(0, self._selected - 1)
+        self._sync_selection()
+
+    def action_cursor_down(self) -> None:
+        if self._conversations:
+            self._selected = min(len(self._conversations) - 1, self._selected + 1)
+        self._sync_selection()
+
+    def action_back(self) -> None:
+        # Fire-and-forget: awaiting pop_screen() from a handler that runs on
+        # this screen's own pump would deadlock (the pop removes this screen).
+        self.app.pop_screen()
+
+
+class NewConversationScreen(Screen):
+    """One input for the first message of a new conversation.
+
+    Enter creates the conversation (and sends the message) and lands on the
+    chat screen for it; Esc cancels back to the list.
+    """
+
+    CSS = """
+    NewConversationScreen { layout: vertical; }
+    #newconv-root { height: 1fr; padding: 1 2; }
+    #newconv-project { height: 1; color: $text-muted; }
+    #newconv-input { width: 1fr; }
+    #newconv-error { height: 1; color: $error; }
+    """
+
+    BINDINGS = [Binding("escape", "back", "Cancel", show=False)]
+
+    def __init__(self, project="all", **kwargs):
+        super().__init__(**kwargs)
+        self.project = str(project or "all")
+        self._create_project = self.project
+        self._busy = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="newconv-root"):
+            yield Static(Text(""), id="newconv-project")
+            yield Input(placeholder="first message, enter to send", id="newconv-input")
+            yield Static(Text(""), id="newconv-error")
+
+    async def on_mount(self) -> None:
+        client = self.app.cockpit()
+        if self.project == "all" and client is not None:
+            # "all projects" has no single project to create in: pick the first
+            # project the cockpit knows (off the event loop).
+            try:
+                projects = await asyncio.to_thread(client.list_projects)
+                names = sorted(
+                    str(p.get("name"))
+                    for p in (projects or [])
+                    if isinstance(p, dict) and p.get("name")
+                )
+                if names:
+                    self._create_project = names[0]
+            except Exception:
+                pass
+        self._render_header()
+        try:
+            self.query_one("#newconv-input", Input).focus()
+        except Exception:
+            pass
+
+    def _render_header(self) -> None:
+        name = (
+            self._create_project
+            if self._create_project and self._create_project != "all"
+            else "all projects"
+        )
+        try:
+            self.query_one("#newconv-project", Static).update(
+                Text("project: %s" % _clean(name))
+            )
+        except Exception:
+            pass
+
+    def _set_error(self, text) -> None:
+        try:
+            self.query_one("#newconv-error", Static).update(Text(_clean(text)))
+        except Exception:
+            pass
+
+    async def on_input_submitted(self, event) -> None:
+        text = _clean(str(getattr(event, "value", "") or "")).strip()
+        if not text or self._busy:
+            return
+        self._busy = True
+        self._set_error("")
+        self._set_busy(True)
+        _spawn(self, self._create(self._create_project, text))
+
+    def _set_busy(self, busy) -> None:
+        """Disable the input while the create runs; re-enable it on failure."""
+        try:
+            self.query_one("#newconv-input", Input).disabled = bool(busy)
+        except Exception:
+            pass
+
+    async def _create(self, project, text) -> None:
+        client = self.app.cockpit()
+        if client is None:
+            self._busy = False
+            self._set_busy(False)
+            self.app._set_status(COCKPIT_NOT_CONFIGURED)
+            self._set_error(COCKPIT_NOT_CONFIGURED)
+            return
+        try:
+            result = await asyncio.to_thread(
+                client.create_conversation, project, text
+            )
+        except CockpitError as exc:
+            self._busy = False
+            self._set_busy(False)
+            message = _cockpit_error_message(exc)
+            self.app._set_status("cockpit: %s" % message)
+            self._set_error("error: %s" % message)
+            return
+        except Exception as exc:
+            self._busy = False
+            self._set_busy(False)
+            self.app._set_status("cockpit: %s" % (exc,))
+            self._set_error("error: %s" % _clean(str(exc)))
+            return
+        conversation = dict((result or {}).get("conversation") or {})
+        app = self.app
+        # Pop this screen and land on the chat for the new conversation.  The
+        # pop is fire-and-forget: awaiting it here would deadlock (the handler
+        # runs on this screen's own message pump, and the pop removes it).
+        app.pop_screen()
+        app.open_chat(conversation)
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+
+class ChatScreen(Screen):
+    """One conversation: the transcript plus an input line.
+
+    Every ``CockpitClient`` call goes through ``asyncio.to_thread`` so the
+    event loop never blocks.  ``esc`` pops back to the conversation list
+    (which reloads); the transcript itself is always re-fetched on mount.
+    """
+
+    CSS = """
+    ChatScreen { layout: vertical; }
+    #chat-header { height: 1; padding: 0 1; }
+    #chat-title { width: auto; height: 1; text-style: bold; }
+    #chat-keys { width: 1fr; height: 1; text-align: right; color: $text-muted; }
+    #chat-log { height: 1fr; padding: 0 1; }
+    .chat-msg { width: 1fr; height: auto; }
+    #chat-bar { height: 3; padding: 0 1; }
+    #chat-input { width: 1fr; }
+    #chat-send { width: auto; min-width: 8; height: 3; }
+    """
+
+    BINDINGS = [Binding("escape", "back", "Back", show=False)]
+
+    def __init__(self, conversation=None, **kwargs):
+        super().__init__(**kwargs)
+        self.conversation = dict(conversation or {})
+        self.conversation_id = str(self.conversation.get("id") or "")
+        self._sending = False
+        # Delay before the single retry after a 409 (busy); tests set it to 0.
+        self._retry_delay = 1.0
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="chat-header"):
+            yield Static(Text(""), id="chat-title")
+            yield Static(Text(""), id="chat-keys")
+        yield VerticalScroll(id="chat-log")
+        with Horizontal(id="chat-bar"):
+            yield Input(
+                placeholder="message the agent, enter to send", id="chat-input"
+            )
+            yield Button("send", id="chat-send")
+
+    async def on_mount(self) -> None:
+        self._render_header()
+        try:
+            self.query_one("#chat-input", Input).focus()
+        except Exception:
+            pass
+        _spawn(self, self._load_transcript())
+
+    def on_resize(self, event) -> None:
+        self._render_header()
+
+    # ------------------------------------------------------------------
+    # Rendering
+    # ------------------------------------------------------------------
+
+    def _render_header(self) -> None:
+        conv = self.conversation
+        title = _clean(str(conv.get("title") or conv.get("id") or "conversation"))
+        project = _clean(str(conv.get("project") or ""))
+        if project and project != title:
+            title = "%s (%s)" % (title, project)
+        try:
+            self.query_one("#chat-title", Static).update(Text(title))
+        except Exception:
+            pass
+        try:
+            width = int(self.size.width) - 2
+        except Exception:
+            width = 0
+        keys = _clean("esc: back")
+        try:
+            self.query_one("#chat-keys", Static).update(
+                Text(_truncate(keys, width, getattr(self.app, "ascii_only", False)))
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _message_style(message):
+        """``(text, style)`` for one message row."""
+        message = message or {}
+        stopped = message.get("stopped")
+        role = str(message.get("role") or "")
+        text = str(message.get("text") or "")
+        if stopped:
+            # "stopped" is a flag, not text: the stored reply already carries
+            # the reason ("stopped: timeout"), and a tool-only turn has none.
+            return (_clean(text) or "(stopped)", "dim italic")
+        if role in ("you", "user"):
+            return ("You: %s" % text, "bold cyan")
+        return (text, None)
+
+    def _append_row(self, text, style=None):
+        try:
+            log = self.query_one("#chat-log")
+        except Exception:
+            return None
+        row = Static(Text(_clean(text), style=style), classes="chat-msg")
+        result = log.mount(row)
+        if result is not None:
+            # fire-and-forget: the row paints on the next frame either way
+            pass
+        return row
+
+    def _append_message(self, message) -> None:
+        text, style = self._message_style(message)
+        self._append_row(text, style)
+
+    def _replace_row(self, row, text, style=None) -> None:
+        if row is None:
+            self._append_row(text, style)
+            return
+        try:
+            row.update(Text(_clean(text), style=style))
+        except Exception:
+            pass
+
+    def _scroll_end(self) -> None:
+        try:
+            log = self.query_one("#chat-log")
+            log.scroll_end(animate=False)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Transcript
+    # ------------------------------------------------------------------
+
+    async def _load_transcript(self) -> None:
+        """Re-fetch the whole conversation and render it (never local state)."""
+        try:
+            log = self.query_one("#chat-log")
+            for child in list(log.children):
+                await _remove_widget(child)
+        except Exception:
+            pass
+        client = self.app.cockpit()
+        if client is None:
+            self._append_row(COCKPIT_NOT_CONFIGURED, "dim")
+            return
+        try:
+            data = await asyncio.to_thread(
+                client.get_conversation, self.conversation_id
+            )
+        except CockpitError as exc:
+            message = _cockpit_error_message(exc)
+            self.app._set_status("cockpit: %s" % message)
+            self._append_row("error: %s" % message, "red")
+            return
+        except Exception as exc:
+            self.app._set_status("cockpit: %s" % (exc,))
+            self._append_row("error: %s" % _clean(str(exc)), "red")
+            return
+        data = data or {}
+        conversation = dict(data.get("conversation") or {})
+        if conversation:
+            self.conversation = conversation
+            if not self.conversation_id:
+                self.conversation_id = str(conversation.get("id") or "")
+            self._render_header()
+        for message in data.get("messages") or []:
+            self._append_message(message)
+        tasks = data.get("tasks") or []
+        if tasks:
+            # Step 2 lights this line up; it only renders when non-empty.
+            labels = []
+            for task in tasks:
+                if isinstance(task, dict):
+                    labels.append(
+                        str(task.get("id") or task.get("title") or task)
+                    )
+                else:
+                    labels.append(str(task))
+            self._append_row("tasks: %s" % ", ".join(labels), "dim")
+        self._scroll_end()
+
+    # ------------------------------------------------------------------
+    # Sending
+    # ------------------------------------------------------------------
+
+    async def on_input_submitted(self, event) -> None:
+        await self._send(getattr(event, "value", "") or "")
+
+    async def on_button_pressed(self, event) -> None:
+        button = getattr(event, "button", None)
+        if getattr(button, "id", None) != "chat-send":
+            return
+        try:
+            value = self.query_one("#chat-input", Input).value
+        except Exception:
+            value = ""
+        await self._send(value)
+
+    async def _send(self, text) -> None:
+        text = _clean(str(text or "")).strip()
+        if not text or self._sending:
+            return
+        client = self.app.cockpit()
+        if client is None:
+            self.app._set_status(COCKPIT_NOT_CONFIGURED)
+            self._append_row(COCKPIT_NOT_CONFIGURED, "dim")
+            self._scroll_end()
+            return
+        self._sending = True
+        try:
+            input_widget = self.query_one("#chat-input", Input)
+            input_widget.disabled = True
+        except Exception:
+            pass
+        # The user row appears immediately, then a dim "thinking..." row.
+        self._append_message({"role": "you", "text": text})
+        thinking = self._append_row("thinking...", "dim italic")
+        self._scroll_end()
+        _spawn(self, self._attempt(text, allow_retry=True, thinking=thinking))
+
+    async def _attempt(self, text, allow_retry, thinking) -> None:
+        client = self.app.cockpit()
+        try:
+            result = await asyncio.to_thread(
+                client.send_message, self.conversation_id, text
+            )
+        except CockpitError as exc:
+            status = 0
+            try:
+                status = int(getattr(exc, "status", 0) or 0)
+            except (TypeError, ValueError):
+                status = 0
+            message = _cockpit_error_message(exc)
+            if status == 409 and allow_retry:
+                # Busy: keep "thinking...", retry exactly once after the delay.
+                self._schedule_retry(text, thinking)
+                return
+            self._finish_send()
+            if status == 409:
+                self._replace_row(thinking, "busy: still working", "dim")
+            else:
+                self._replace_row(
+                    thinking, "error: %s - keep typing to retry" % message, "red"
+                )
+                self._keep_typed_text(text)
+            self.app._set_status("cockpit: %s" % message)
+            self._scroll_end()
+            return
+        except Exception as exc:
+            self._finish_send()
+            self._replace_row(
+                thinking, "error: %s - keep typing to retry" % _clean(str(exc)), "red"
+            )
+            self._keep_typed_text(text)
+            self.app._set_status("cockpit: %s" % (exc,))
+            self._scroll_end()
+            return
+        self._finish_send()
+        try:
+            self.query_one("#chat-input", Input).value = ""
+        except Exception:
+            pass
+        result = result or {}
+        message = dict(result.get("message") or {})
+        conversation = result.get("conversation")
+        if conversation:
+            self.conversation = dict(conversation)
+            self._render_header()
+        row_text, row_style = self._message_style(message)
+        self._replace_row(thinking, row_text, row_style)
+        self._scroll_end()
+
+    def _finish_send(self) -> None:
+        self._sending = False
+        try:
+            self.query_one("#chat-input", Input).disabled = False
+        except Exception:
+            pass
+
+    def _keep_typed_text(self, text) -> None:
+        try:
+            self.query_one("#chat-input", Input).value = text
+        except Exception:
+            pass
+
+    def _schedule_retry(self, text, thinking) -> None:
+        def fire():
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._attempt(text, False, thinking))
+            except Exception:
+                pass
+
+        try:
+            delay = float(getattr(self, "_retry_delay", 1.0) or 0.0)
+        except (TypeError, ValueError):
+            delay = 1.0
+        if delay > 0.0:
+            # Never schedule a timer with a non-positive interval.
+            self.set_timer(delay, fire)
+        else:
+            fire()
+
+    def action_back(self) -> None:
+        app = self.app
+        # Fire-and-forget pop (see NewConversationScreen.on_input_submitted).
+        app.pop_screen()
+        # The conversation list below reloads when we return to it.
+        screen = app.screen
+        reload = getattr(screen, "reload", None)
+        if callable(reload):
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(reload())
+            except Exception:
+                pass
+
+
 class FleetTuiApp(App):
     """Interactive fleet dashboard on top of ``fleet_tui_model``."""
 
@@ -1563,6 +2384,7 @@ class FleetTuiApp(App):
 #detail-content { width: 1fr; height: auto; text-wrap: nowrap; text-overflow: ellipsis; }
 #task-panel { height: 30%; min-height: 6; max-height: 17; border-top: solid $surface-lighten-2; }
 #task-list { height: 1fr; }
+#status { width: 1fr; height: 1; padding: 0 1; color: $text-muted; }
 #footer { width: 1fr; height: 1; padding: 0 1; color: $text-muted; }
 
 ProjectRow { width: 1fr; height: 1; padding: 0 1; }
@@ -1586,6 +2408,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
 
     BINDINGS = [
         Binding("q", "quit", "Quit", show=False),
+        Binding("c", "open_conversations", "Conversations", show=False),
         Binding("p", "cycle_project", "Project", show=False),
         Binding("f", "cycle_filter", "Filter", show=False),
         Binding("a", "apply_ready", "Apply", show=False),
@@ -1607,6 +2430,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         log_reader=None,
         clock=None,
         cache_dir=None,
+        cockpit_client=None,
+        cockpit_url=None,
+        cockpit_token_file=None,
     ):
         super().__init__()
         self.client = client
@@ -1678,6 +2504,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # Best-effort provider logo widgets over the machine boxes (empty when
         # the badge path is active).
         self._logo_widgets = {}
+        # Cockpit (conversations): an injected client (tests) wins; otherwise
+        # the client is built lazily from cockpit_url, so a missing/blank url
+        # never raises.
+        self._cockpit_client = cockpit_client
+        self._cockpit_client_ready = cockpit_client is not None
+        self._cockpit_url = str(cockpit_url or "")
+        self._cockpit_token_file = cockpit_token_file
 
     # ------------------------------------------------------------------
     # Public attributes
@@ -1766,6 +2599,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                             yield Static(Text(""), id="detail-content")
                 with Vertical(id="task-panel"):
                     yield VerticalScroll(id="task-list")
+            yield Static(Text(""), id="status")
             yield FooterBar(Text(""), id="footer")
 
     async def on_mount(self) -> None:
@@ -1815,6 +2649,45 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # The sidebar width depends on the screen width too (it must never
         # eat the graph on a small terminal), so re-apply it on resize.
         self._resize_sidebar()
+        self._render_status()
+
+    # ------------------------------------------------------------------
+    # Cockpit (conversations, ``c``)
+    # ------------------------------------------------------------------
+
+    def cockpit(self):
+        """The ``CockpitClient``, built lazily; ``None`` when not configured.
+
+        A missing/blank ``cockpit_url`` (or a missing ``fleet_cockpit_client``
+        module, or a failing constructor) simply means "no cockpit" -- this
+        never raises.
+        """
+        if not self._cockpit_client_ready:
+            self._cockpit_client_ready = True
+            client = None
+            url = str(self._cockpit_url or "").strip()
+            if url and fleet_cockpit_client is not None:
+                factory = getattr(fleet_cockpit_client, "CockpitClient", None)
+                if callable(factory):
+                    try:
+                        client = factory(url, token_file=self._cockpit_token_file)
+                    except TypeError:
+                        try:
+                            client = factory(url, self._cockpit_token_file)
+                        except Exception:
+                            client = None
+                    except Exception:
+                        client = None
+            self._cockpit_client = client
+        return self._cockpit_client
+
+    def action_open_conversations(self) -> None:
+        """``c``: push the conversation list for the current project filter."""
+        self.push_screen(ConversationsScreen(project=self._active_project))
+
+    def open_chat(self, conversation) -> None:
+        """Push the chat screen for one conversation."""
+        self.push_screen(ChatScreen(conversation=conversation))
 
     # ------------------------------------------------------------------
     # Timers
@@ -1881,7 +2754,20 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
 
     def _set_status(self, text) -> None:
         self._status_text = _clean(text)
+        self._render_status()
         self._render_footer()
+
+    def _render_status(self) -> None:
+        """Paint the stored status text into ``#status`` (one dim line)."""
+        try:
+            status = self.query_one("#status", Static)
+        except Exception:
+            return
+        try:
+            width = int(self.screen.size.width) - 2
+        except Exception:
+            width = 0
+        status.update(Text(_truncate(self._status_text, width, self.ascii_only)))
 
     async def _rebuild(self) -> None:
         """Await one full refresh (fetch + apply) that started at or after this
@@ -2498,9 +3384,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             footer = self.query_one("#footer", Static)
         except Exception:
             return
-        # Exactly one line of key help (plus the current filter); no debug
-        # status line.
-        keys = _clean("?: help  f: filter [%s]  p: project  q: quit" % self._state_filter)
+        # Exactly one line of key help (plus the current filter); the status
+        # line above it carries the messages.
+        keys = _clean(
+            "?: help  c: conversations  f: filter [%s]  p: project  q: quit"
+            % self._state_filter
+        )
         try:
             width = int(self.screen.size.width) - 2
         except Exception:
@@ -2884,6 +3773,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         lines = [
             "keys",
             "  ?/esc  close this help",
+            "  c      conversations (cockpit chat with a project agent)",
             "  f      filter active -> recent -> all",
             "  p      cycle project (sidebar is primary)",
             "  a      apply ready task (press twice)",
@@ -3178,6 +4068,9 @@ def run_tui(
     refresh=2.0,
     ascii_only=False,
     cache_dir=None,
+    cockpit_url=None,
+    cockpit_token_file=None,
+    cockpit_client=None,
 ) -> int:
     """Run the interactive fleet TUI; returns 0 once the app exits."""
     app = FleetTuiApp(
@@ -3188,6 +4081,9 @@ def run_tui(
         refresh=refresh,
         ascii_only=ascii_only,
         cache_dir=cache_dir,
+        cockpit_url=cockpit_url,
+        cockpit_token_file=cockpit_token_file,
+        cockpit_client=cockpit_client,
     )
     app.run()
     return 0

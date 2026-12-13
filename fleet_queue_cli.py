@@ -48,7 +48,13 @@ from queue_client import QueueClient, QueueError, _load_projects, task_from_flee
 DEFAULT_TOKEN_FILE = "~/.fleet-client/submit.token"
 DEFAULT_PROJECTS_FILE = "~/.fleet-client/projects.json"
 DEFAULT_CONFIG_FILE = "~/.fleet-client/config.json"
-CONFIG_KEYS = ("url", "token_file", "projects_file")
+CONFIG_KEYS = (
+    "url",
+    "token_file",
+    "projects_file",
+    "cockpit_url",
+    "cockpit_token_file",
+)
 CLOSABLE_STATUSES = ("queued", "review_pending", "ready", "escalated", "rejected")
 WAIT_POLL_INTERVAL = 10
 WAIT_DEFAULT_TIMEOUT = 600
@@ -112,7 +118,12 @@ def _load_config(path):
 
 
 def _resolve_settings():
-    """url / token file / projects file: env var > client config file > default."""
+    """url / token file / projects file / cockpit: env var > client config file > default.
+
+    ``cockpit_url`` has no default (None means "no cockpit"); the cockpit
+    token file defaults to the regular ``token_file``.  ``FLEET_COCKPIT_URL``
+    and ``FLEET_COCKPIT_TOKEN`` override their config keys, as with the others.
+    """
     path = _config_path()
     config = _load_config(path)
     url = os.environ.get("FLEET_QUEUE_URL") or config.get("url")
@@ -123,8 +134,13 @@ def _resolve_settings():
                   or DEFAULT_TOKEN_FILE)
     projects_file = (os.environ.get("FLEET_QUEUE_PROJECTS") or config.get("projects_file")
                      or DEFAULT_PROJECTS_FILE)
+    cockpit_url = os.environ.get("FLEET_COCKPIT_URL") or config.get("cockpit_url")
+    cockpit_token_file = (os.environ.get("FLEET_COCKPIT_TOKEN")
+                          or config.get("cockpit_token_file") or token_file)
     return SimpleNamespace(url=url, token_file=_expand(token_file),
-                           projects_file=_expand(projects_file))
+                           projects_file=_expand(projects_file),
+                           cockpit_url=_expand(cockpit_url) if cockpit_url else cockpit_url,
+                           cockpit_token_file=_expand(cockpit_token_file))
 
 
 def _rev_parse(repo, ref):
@@ -724,6 +740,8 @@ def _cmd_tui(args, client, projects_file, settings):
         project=args.project,
         refresh=args.refresh,
         ascii_only=args.ascii,
+        cockpit_url=getattr(settings, "cockpit_url", None),
+        cockpit_token_file=getattr(settings, "cockpit_token_file", None),
     )
 
 
