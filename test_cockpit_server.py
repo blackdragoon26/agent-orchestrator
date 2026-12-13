@@ -995,5 +995,68 @@ class StartupTest(unittest.TestCase):
         self.assertNotIn(h("c" * 32).encode(), err)
 
 
+    def test_refuses_a_wildcard_among_repeated_hosts(self):
+        proc = self.run_server(extra=["--host", "0.0.0.0"])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn(b"listening on", proc.stdout)
+
+    def test_binds_the_same_address_once(self):
+        self.assertEqual(cockpit_server.resolve_bind_hosts(["127.0.0.1", "127.0.0.1"]),
+                         ["127.0.0.1"])
+        self.assertEqual(cockpit_server.resolve_bind_hosts(["127.0.0.1", "::1", "127.0.0.1"]),
+                         ["127.0.0.1", "::1"])
+
+    def test_serves_every_requested_address(self):
+        argv = [sys.executable, str(ROOT / "cockpit_server.py"),
+                "--host", "127.0.0.1", "--host", "127.0.0.2", "--port", "0",
+                "--home", str(self.tmp / "home"), "--tokens", str(self.tokens)]
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL,
+                                env={k: v for k, v in os.environ.items()
+                                     if not k.lower().endswith("_proxy")})
+        bases = []
+        killer = threading.Timer(20, proc.kill)
+        killer.start()
+        try:
+            # Both "listening on" lines are written before the single flush, so
+            # two plain readlines are enough; the timer bounds a silent hang.
+            for _ in range(2):
+                line = proc.stdout.readline().decode().strip()
+                self.assertIn("listening on http://", line, line)
+                bases.append(line.split("//", 1)[1])
+            self.assertEqual(sorted(base.rsplit(":", 1)[0] for base in bases),
+                             ["127.0.0.1", "127.0.0.2"])
+            for base in bases:
+                status, _ = http_call("http://" + base, "GET", "/v1/health", token="c" * 32)
+                self.assertEqual(status, 200, base)
+                status, _ = http_call("http://" + base, "GET", "/v1/health")
+                self.assertEqual(status, 401, base)
+        finally:
+            killer.cancel()
+            proc.terminate()
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+
+    def test_route_table_is_the_vetted_set(self):
+        """Every mutating route that exists is vetting-visible: adding a
+        destructive one (cancel/requeue/pause) must fail this test until it is
+        covered by the prepare/confirm handshake test in TestConfirmHandshake."""
+        patterns = {(method, pattern) for method, pattern, _, _, _ in cockpit_server.ROUTES}
+        self.assertEqual(patterns, {
+            ("GET", "/v1/health"),
+            ("GET", "/v1/projects"),
+            ("POST", "/v1/projects"),
+            ("GET", "/v1/conversations"),
+            ("POST", "/v1/conversations"),
+            ("POST", "/v1/conversations/{id}/messages"),
+            ("GET", "/v1/conversations/{id}"),
+        })
+
+
 if __name__ == "__main__":
     unittest.main()

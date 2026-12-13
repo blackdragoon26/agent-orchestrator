@@ -95,6 +95,17 @@ def check_bind_host(host):
         if parsed.is_unspecified:
             fail("refusing to bind %r: it resolves to the unspecified address %s"
                  % (host, address))
+    return host
+
+
+def resolve_bind_hosts(names):
+    """Validate every --host entry and drop duplicates, keeping the order."""
+    hosts = []
+    for name in names:
+        check_bind_host(name)
+        if name not in hosts:
+            hosts.append(name)
+    return hosts
 
 
 # -- tokens ---------------------------------------------------------------
@@ -1174,8 +1185,9 @@ class Handler(BaseHTTPRequestHandler):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Cockpit server: projects and vibe conversations over HTTP")
-    parser.add_argument("--host", required=True,
-                        help="one specific address to bind (Tailscale IP), never a wildcard")
+    parser.add_argument("--host", required=True, action="append", metavar="ADDRESS",
+                        help="address to bind, repeatable (e.g. the Tailscale IP and "
+                             "127.0.0.1); every entry must be explicit, never a wildcard")
     parser.add_argument("--port", type=int, default=8788, help="TCP port to listen on")
     parser.add_argument("--home", default="~/.fleet-cockpit",
                         help="state directory (created 0700, files 0600)")
@@ -1232,7 +1244,7 @@ def main(argv=None):
         fail("--turn-timeout must be positive")
     if args.max_turns < 1 or args.max_tokens < 1 or args.time_limit < 1:
         fail("--max-turns, --max-tokens and --time-limit must be positive")
-    check_bind_host(args.host)
+    hosts = resolve_bind_hosts(args.host)
 
     home = os.path.abspath(os.path.expanduser(args.home))
     tokens_path = args.tokens or os.path.join(home, "tokens.json")
@@ -1279,16 +1291,23 @@ def main(argv=None):
                          runner_projects=args.runner_projects, queue=queue,
                          git_identity=git_identity,
                          queue_actions_token=queue_actions_token)
-    server = CockpitHTTPServer((args.host, args.port), Handler, state, token_entries,
-                               args.client_timeout, args.request_deadline)
-    sys.stdout.write("listening on http://%s:%d\n" % (args.host, server.server_address[1]))
+    servers = [CockpitHTTPServer((host, args.port), Handler, state, token_entries,
+                                 args.client_timeout, args.request_deadline)
+               for host in hosts]
+    for server in servers:
+        sys.stdout.write("listening on http://%s:%d\n"
+                         % (server.server_address[0], server.server_address[1]))
     sys.stdout.flush()
+    # The first address serves the foreground; every other one gets a thread.
+    for server in servers[1:]:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        server.serve_forever()
+        servers[0].serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
+        for server in servers:
+            server.server_close()
     return 0
 
 
