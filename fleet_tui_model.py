@@ -3,11 +3,12 @@
 
 Stdlib only, and side-effect free except for ``read_live_log_tail``, which
 only reads attempt logs.  The TUI layer renders whatever these functions
-return: provider brand styles (nerd-font icon plus the single-cell badge
-glyph), state dots/words, the cpu/mem bars of a machine, project lists, state
-filters, the graph state (machines, provider slots, directed arrows numbered
-like the visible task list), arrow animation frames and a live log tail
-reader.
+return: provider brand styles (nerd-font icon, the single-cell badge glyph
+and the short coloured text tag that replaces it when there is room), state
+dots/words, the human words of a machine's state line, the cpu/mem bars of a
+machine, the last finished tasks, project lists, state filters, the graph
+state (machines, provider slots, directed arrows numbered like the visible
+task list), arrow animation frames and a live log tail reader.
 """
 
 import os
@@ -29,6 +30,12 @@ STATE_FILTERS = (
 
 ACTIVE_STATES = frozenset({"running", "reviewing", "review_pending", "queued"})
 
+# Tasks that count as "finished" for the TUI's last-finished list:
+# applied/cancelled/dropped/rejected, and ready/done (never active states).
+FINISHED_STATES = frozenset(
+    {"applied", "cancelled", "dropped", "rejected", "ready", "done"}
+)
+
 COUNTED_STATUSES = (
     "queued",
     "running",
@@ -41,18 +48,18 @@ COUNTED_STATUSES = (
 )
 
 # provider alias -> (brand, label, color, nerd font icon, ascii fallback,
-#                    badge glyph, ascii badge)
+#                    badge glyph, ascii badge, tag)
 _PROVIDER_STYLES = {
-    "claude": ("anthropic", "Claude", "#d97757", "\uf0e7", "[C]", "\u2733", "C"),
-    "anthropic": ("anthropic", "Claude", "#d97757", "\uf0e7", "[C]", "\u2733", "C"),
-    "vibe": ("mistral", "Mistral", "#ff7000", "\uf06d", "[M]", "\u25c6", "M"),
-    "mistral": ("mistral", "Mistral", "#ff7000", "\uf06d", "[M]", "\u25c6", "M"),
-    "antigravity": ("gemini", "Gemini", "#4285f4", "\uf005", "[G]", "\u2726", "G"),
-    "agy": ("gemini", "Gemini", "#4285f4", "\uf005", "[G]", "\u2726", "G"),
-    "gemini": ("gemini", "Gemini", "#4285f4", "\uf005", "[G]", "\u2726", "G"),
+    "claude": ("anthropic", "Claude", "#d97757", "\uf0e7", "[C]", "\u2733", "C", "claude"),
+    "anthropic": ("anthropic", "Claude", "#d97757", "\uf0e7", "[C]", "\u2733", "C", "claude"),
+    "vibe": ("mistral", "Mistral", "#ff7000", "\uf06d", "[M]", "\u25c6", "M", "vibe"),
+    "mistral": ("mistral", "Mistral", "#ff7000", "\uf06d", "[M]", "\u25c6", "M", "vibe"),
+    "antigravity": ("gemini", "Gemini", "#4285f4", "\uf005", "[G]", "\u2726", "G", "gemini"),
+    "agy": ("gemini", "Gemini", "#4285f4", "\uf005", "[G]", "\u2726", "G", "gemini"),
+    "gemini": ("gemini", "Gemini", "#4285f4", "\uf005", "[G]", "\u2726", "G", "gemini"),
 }
 
-_OTHER_STYLE = ("other", "unknown", "#94a3b8", "\u25cf", "[?]", "?", "?")
+_OTHER_STYLE = ("other", "unknown", "#94a3b8", "\u25cf", "[?]", "?", "?", None)
 
 # State -> coloured dot (the word appears once, in DETAILS only):
 # green ok, yellow in progress, red needs-you, grey done/idle.
@@ -123,25 +130,96 @@ _DEFAULT_HOMES = ("~/.fleet-runner", "~/.fleet")
 def provider_info(provider, ascii_only=False):
     """Brand style for a provider name.
 
-    Returns ``{"brand", "label", "color", "icon", "badge"}``: ``icon`` is the
-    nerd-font glyph, ``badge`` the single-cell glyph badge (``◆`` mistral,
-    ``✦`` gemini, ``✳`` claude, ``?`` unknown) used when no image logo is
-    rendered.  With ``ascii_only`` both glyphs are ASCII.
+    Returns ``{"brand", "label", "color", "icon", "badge", "tag"}``:
+    ``icon`` is the nerd-font glyph, ``badge`` the single-cell glyph badge
+    (``◆`` mistral, ``✦`` gemini, ``✳`` claude, ``?`` unknown) used when no
+    image logo is rendered, and ``tag`` the short coloured text tag
+    (``vibe``/``gemini``/``claude``, or the raw provider lowercased and
+    clipped to 6 chars when unknown) that replaces the bare glyph whenever
+    there is room for it.  With ``ascii_only`` both glyphs are ASCII.
     """
     key = str(provider or "").strip().lower()
     style = _PROVIDER_STYLES.get(key)
     if style is None:
-        brand, _, color, icon, fallback, badge, ascii_badge = _OTHER_STYLE
+        brand, _, color, icon, fallback, badge, ascii_badge, tag = _OTHER_STYLE
         label = str(provider or "unknown")
+        if tag is None:
+            tag = (key[:6] or "?") if key else "?"
     else:
-        brand, label, color, icon, fallback, badge, ascii_badge = style
+        brand, label, color, icon, fallback, badge, ascii_badge, tag = style
     return {
         "brand": brand,
         "label": label,
         "color": color,
         "icon": fallback if ascii_only else icon,
         "badge": ascii_badge if ascii_only else badge,
+        "tag": tag,
     }
+
+
+def machine_state_words(machine, slot=None):
+    """The human words of a machine's DETAILS ``state`` line.
+
+    ``["offline"]`` when the machine is offline; otherwise ``online`` plus
+    ``healthy``/``degraded`` (from ``health_ok``), then ``paused`` when
+    paused, else the busy word (``writing``/``reviewing``) of a live slot,
+    else ``idle``.  ``slot`` picks one provider slot's role; without it the
+    first live slot of the machine is used.
+    """
+    machine = machine or {}
+    if not machine.get("online"):
+        return ["offline"]
+    words = ["online", "healthy" if machine.get("health_ok") else "degraded"]
+    if machine.get("paused"):
+        words.append("paused")
+        return words
+    role = None
+    if slot is not None:
+        role = (slot or {}).get("role")
+    else:
+        for candidate in machine.get("slots") or []:
+            candidate_role = (candidate or {}).get("role")
+            if candidate_role and candidate_role != "idle":
+                role = candidate_role
+                break
+    if role == "worker":
+        words.append("writing")
+    elif role == "review":
+        words.append("reviewing")
+    else:
+        words.append("idle")
+    return words
+
+
+def last_finished(summaries, limit=5):
+    """The last ``limit`` finished task summaries, newest first.
+
+    "Finished" means the status is in ``FINISHED_STATES`` (``applied``,
+    ``cancelled``, ``dropped``, ``rejected``, and ``ready``/``done`` which are
+    never active).  Newest first by the task's state age (``age_s``); tasks
+    without an age sort last.
+    """
+    finished = [
+        summary
+        for summary in (summaries or [])
+        if str((summary or {}).get("status")) in FINISHED_STATES
+    ]
+
+    def age_key(summary):
+        try:
+            age = float((summary or {}).get("age_s"))
+        except (TypeError, ValueError):
+            return (1, 0.0)
+        if age != age or age in (float("inf"), float("-inf")):
+            return (1, 0.0)
+        return (0, age)
+
+    finished.sort(key=age_key)
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 5
+    return finished[: max(0, limit)]
 
 
 def state_dot(status, ascii_only=False):

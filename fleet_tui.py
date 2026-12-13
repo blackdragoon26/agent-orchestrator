@@ -6,20 +6,26 @@ clickable, dense Textual dashboard:
 
 - a top line with the brand and one short summary (no counts block),
 - a scrollable project sidebar (one line per project, with an active-task
-  badge) replacing the old project tab row,
+  badge) replacing the old project tab row; its width is sized from the
+  longest project name currently listed,
 - a graph canvas (a single widget that owns the whole graph geometry) drawing
-  one box per runner machine -- provider badge, state dot plus one word, and
-  the cpu/mem bars -- plus the numbered task arrows between the boxes, and
-  hit-testing real click coordinates in its own ``on_click``,
-- a fixed-width DETAILS panel (``#N <id>`` plus one short line per field),
-- a full-width bottom task list with one stable row widget per task,
+  one box per runner machine -- provider tag, state dot plus one word, and
+  the labelled cpu/mem bars -- plus the numbered task arrows between the
+  boxes, and hit-testing real click coordinates in its own ``on_click``; when
+  no task is visible it shows a centred ``nothing running`` line,
+- a fixed-width DETAILS panel (``#N <id>`` plus one short line per field, in
+  human words -- no booleans),
+- a full-width bottom task list with one stable row widget per task (and, when
+  the visible list is empty, a ``last finished`` heading with the last five
+  finished tasks),
 - a one-line footer, and a ``?`` help overlay (keys, dot/colour legend,
   image fallback note).
 
 Provider logos are real images when ``textual-image`` and a graphics protocol
-(kitty / iTerm2 inline images) are available; otherwise the boxes fall
-back to coloured single-cell badge glyphs.  ``FLEET_TUI_IMAGES=0`` forces
-the badge path.
+(kitty / iTerm2 inline images) are available; otherwise the boxes show the
+provider's short coloured text tag (``vibe``/``gemini``/``claude``) -- a
+rendered logo may replace the tag only when the image path genuinely
+succeeded.  ``FLEET_TUI_IMAGES=0`` forces the tag path.
 
 Because nothing in the hot path is destroyed and remounted on refresh, a
 click whose press/release straddles a refresh still lands.
@@ -196,36 +202,76 @@ def _truncate_word(text, width, ascii_only=False):
     return head + ellipsis
 
 
-def _bar_cells(bars, ascii_only=False):
-    """Render the cpu/mem bars of a machine box as ``(char, style)`` pairs.
-
-    ``■`` filled / ``□`` empty (``#`` / ``.`` in ascii mode), coloured by how
-    full the bar is; grey empty cells when the runner reported no metrics.
-    """
+def _bar_group(entry, ascii_only=False):
+    """The bar cells of one metric: ``■`` filled / ``□`` empty (``#``/``.`` in
+    ascii mode), coloured by how full the bar is; grey empty cells when the
+    runner reported no such metric."""
     filled_ch = "#" if ascii_only else "■"
     empty_ch = "." if ascii_only else "□"
+    if entry is None:
+        return [(empty_ch, "#64748b") for _ in range(5)]
+    frac = float(entry.get("frac") or 0.0)
+    filled = int(entry.get("filled") or 0)
+    count = int(entry.get("cells") or 5)
+    if frac >= 1.0:
+        color = "#f87171"
+    elif frac >= 0.5:
+        color = "#facc15"
+    else:
+        color = "#4ade80"
     cells = []
-    for key in ("load", "mem"):
-        cells.append((" ", None))
-        entry = (bars or {}).get(key)
-        if entry is None:
-            cells.extend((empty_ch, "#64748b") for _ in range(5))
-            continue
-        frac = float(entry.get("frac") or 0.0)
-        filled = int(entry.get("filled") or 0)
-        count = int(entry.get("cells") or 5)
-        if frac >= 1.0:
-            color = "#f87171"
-        elif frac >= 0.5:
-            color = "#facc15"
+    for index in range(count):
+        if index < filled:
+            cells.append((filled_ch, color))
         else:
-            color = "#4ade80"
-        for index in range(count):
-            if index < filled:
-                cells.append((filled_ch, color))
-            else:
-                cells.append((empty_ch, "#475569"))
+            cells.append((empty_ch, "#475569"))
     return cells
+
+
+def _labelled_bar(entry, label, ascii_only=False):
+    """``cpu ■■□□□`` -- the label, one space, then the bar cells."""
+    cells = [(ch, None) for ch in label]
+    cells.append((" ", None))
+    cells.extend(_bar_group(entry, ascii_only))
+    return cells
+
+
+def _bar_cells(bars, ascii_only=False):
+    """One labelled bars line of a machine box as ``(char, style)`` pairs.
+
+    ``cpu ■■□□□  mem ■□□□□`` -- each bar carries its label, one space after
+    the label, two spaces between the groups (21 cells, within the 22-column
+    budget).  A runner that reports no metrics keeps the grey empty bar and
+    its label.
+    """
+    bars = bars or {}
+    cells = [(" ", None)]
+    cells.extend(_labelled_bar(bars.get("load"), "cpu", ascii_only))
+    cells.append((" ", None))
+    cells.append((" ", None))
+    cells.extend(_labelled_bar(bars.get("mem"), "mem", ascii_only))
+    return cells
+
+
+def _bar_lines(bars, inner_width=22, ascii_only=False):
+    """The bars line(s) of a machine box, given the box's inner width.
+
+    One line when the labelled ``cpu``/``mem`` line fits (``inner_width`` >=
+    21 cells); otherwise ``cpu`` and ``mem`` go on two lines, each with its
+    own label and bar.
+    """
+    bars = bars or {}
+    single = _bar_cells(bars, ascii_only)
+    try:
+        inner_width = int(inner_width)
+    except (TypeError, ValueError):
+        inner_width = 22
+    if inner_width >= len(single):
+        return [single]
+    return [
+        [(" ", None)] + _labelled_bar(bars.get("load"), "cpu", ascii_only),
+        [(" ", None)] + _labelled_bar(bars.get("mem"), "mem", ascii_only),
+    ]
 
 
 # ----------------------------------------------------------------------
@@ -421,6 +467,46 @@ def _kv(label, value):
     """
     flat = " ".join(str(value).split())
     return "%-11s%s" % (str(label), flat)
+
+
+def _metric_number(machine, raw, key):
+    """A runner metric as float, or None (machine first, raw runner second)."""
+    value = (machine or {}).get(key)
+    if value is None:
+        value = (raw or {}).get(key)
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    return value
+
+
+def _load_value(machine, raw):
+    """``0.42/4 (11%)`` -- load1/cpu_count with its percentage when known."""
+    load1 = _metric_number(machine, raw, "load1")
+    cpu_count = _metric_number(machine, raw, "cpu_count")
+    left = "%.2f" % load1 if load1 is not None else "?"
+    right = "%d" % int(cpu_count) if cpu_count else "?"
+    value = "%s/%s" % (left, right)
+    if load1 is not None and cpu_count:
+        value += " (%d%%)" % int(round(100.0 * load1 / cpu_count))
+    return value
+
+
+def _mem_value(machine, raw):
+    """``1.2/5.7 GB (21%)`` -- used/total memory in GB with its percentage."""
+    total = _metric_number(machine, raw, "mem_total_mb")
+    available = _metric_number(machine, raw, "mem_available_mb")
+    if total is None:
+        return "?"
+    used = total - available if available is not None else None
+    left = "%.1f" % (used / 1024.0) if used is not None else "?"
+    value = "%s/%.1f GB" % (left, total / 1024.0)
+    if used is not None and total:
+        value += " (%d%%)" % int(round(100.0 * used / total))
+    return value
 
 
 def _live_attempt_s(summary):
@@ -710,15 +796,35 @@ class GraphCanvas(Static):
         self._arrow_layouts = []
         self._hit_arrows = {}
         self._selection = None
+        # Centred empty-state lines ("nothing running" + optional filter hint),
+        # drawn when the visible task list is empty.
+        self._empty_lines = []
+        # Whether provider slots draw the coloured text tag (default) or the
+        # single-cell badge glyph (logos mode: the rendered logo replaces it).
+        self._provider_tags = True
 
     # ------------------------------------------------------------------
     # Data in, drawing out (always in place)
     # ------------------------------------------------------------------
 
-    def set_data(self, machines, arrows, ascii_only=False) -> None:
+    def set_data(self, machines, arrows, ascii_only=False, provider_tags=None) -> None:
         self._machines = list(machines or [])
         self._arrows = list(arrows or [])
         self._ascii = bool(ascii_only)
+        if provider_tags is not None:
+            self._provider_tags = bool(provider_tags)
+        self._draw()
+
+    def set_provider_tags(self, enabled) -> None:
+        """Switch provider slot lines between the text tag and the badge glyph."""
+        enabled = bool(enabled)
+        if enabled != self._provider_tags:
+            self._provider_tags = enabled
+            self._draw()
+
+    def set_empty(self, lines) -> None:
+        """Set the centred empty-state lines (``[]``/None clears them)."""
+        self._empty_lines = [str(line) for line in (lines or []) if str(line)]
         self._draw()
 
     def set_selection(self, selection) -> None:
@@ -761,7 +867,26 @@ class GraphCanvas(Static):
         self._draw_arrows(cells, boxes, w, h)
         self._draw_boxes(cells, boxes)
         self._draw_dots(cells, boxes)
+        self._draw_empty(cells)
         self.update(self._to_text(cells, w, h))
+
+    def _draw_empty(self, cells) -> None:
+        """The centred empty-state lines, drawn last so they stay readable."""
+        lines = self._empty_lines
+        if not lines:
+            return
+        h = len(cells)
+        w = len(cells[0]) if h else 0
+        if w <= 0 or h <= 0:
+            return
+        y0 = (h - len(lines)) // 2
+        for index, line in enumerate(lines):
+            y = y0 + index
+            if not (0 <= y < h):
+                continue
+            x = max(0, (w - len(line)) // 2)
+            style = "bold #94a3b8" if index == 0 else "#64748b"
+            self._put(cells, x, y, line, style)
 
     def _put(self, cells, x, y, text, style) -> None:
         h = len(cells)
@@ -802,16 +927,20 @@ class GraphCanvas(Static):
     # ------------------------------------------------------------------
 
     def _box_shape(self, machine, width):
-        """One machine box: title row, one line per provider slot, a bars line.
+        """One machine box: title row, one line per provider slot, bars lines.
 
-        Each slot line is ``<state dot> <provider badge> <one word at most>``
-        as ``(char, style)`` cells; the last line carries the cpu/mem bars.
-        Returns ``(bw, bh, lines)`` where each line is
-        ``{"cells": [(ch, style)], "port": provider-or-None, "y": None}``.
+        Each slot line is ``<state dot> <provider tag> <one word at most>``
+        as ``(char, style)`` cells -- the provider's short coloured text tag
+        (``vibe``/``gemini``/``claude``) replaces the bare badge glyph whenever
+        there is room for it; the single-cell badge is the last resort only
+        where even the tag cannot fit.  The last line(s) carry the labelled
+        cpu/mem bars (``cpu ■■□□□  mem ■□□□□`` on one line when the box is wide
+        enough, else one bar per line).  Returns ``(bw, bh, lines)`` where each
+        line is ``{"cells": [(ch, style)], "port": provider-or-None, "y": None}``.
         """
         machine = machine or {}
         name = _clean(str(machine.get("runner") or "?"))
-        lines = []
+        slot_lines = []
         longest = len(name) + 2
         for slot in machine.get("slots") or []:
             slot = slot or {}
@@ -836,23 +965,50 @@ class GraphCanvas(Static):
                 color = "#facc15"
             else:
                 color = "#64748b"
-            badge = info["badge"]
-            cells = [
-                (dot, "bold " + color),
-                (" ", None),
-                (badge, info["color"]),
-            ]
+            head = [(dot, "bold " + color), (" ", None)]
+            tag_cells = [(ch, info["color"]) for ch in info["tag"]]
+            badge_cells = [(info["badge"], info["color"])]
+            primary = head + (tag_cells if self._provider_tags else badge_cells)
+            secondary = head + badge_cells
+            # Fit priority: tag+word, tag alone, badge+word, badge alone,
+            # dot alone -- the tag is never dropped while it fits.
+            variants = []
             if word:
-                cells.append((" ", None))
-                cells.append((word, color))
-            lines.append({"cells": cells, "port": provider, "y": None})
-            longest = max(longest, 1 + sum(len(ch) for ch, _style in cells))
-        bar_cells = _bar_cells(fleet_tui_model.metrics_bars(machine), self._ascii)
-        if bar_cells:
-            lines.append({"cells": bar_cells, "port": None, "y": None})
-            longest = max(longest, 1 + len(bar_cells))
+                variants.append(primary + [(" ", None), (word, color)])
+            variants.append(primary)
+            if self._provider_tags:
+                if word:
+                    variants.append(secondary + [(" ", None), (word, color)])
+                variants.append(secondary)
+            variants.append([(dot, "bold " + color)])
+            cells = variants[0]
+            slot_lines.append(
+                {"cells": cells, "variants": variants, "port": provider, "y": None}
+            )
+            longest = max(longest, 1 + len(cells))
+        # Bars: size the box for the single labelled line when the canvas
+        # allows it (21 content cells), else fall back to two bar lines.
+        bars = fleet_tui_model.metrics_bars(machine)
+        single = _bar_cells(bars, self._ascii)
+        bw = min(max(max(longest, 1 + len(single)) + 2, 14), 30)
+        bw = min(bw, max(int(width), 14))
+        bar_lines = _bar_lines(bars, bw - 2, self._ascii)
+        lines = list(slot_lines)
+        for bar_line in bar_lines:
+            lines.append({"cells": bar_line, "port": None, "y": None})
+            longest = max(longest, 1 + len(bar_line))
         bw = min(max(longest + 2, 14), 30)
         bw = min(bw, max(int(width), 14))
+        inner = bw - 2
+        # Downgrade slot lines that do not fit the final inner width (only
+        # possible when the canvas itself is very narrow).
+        for line in slot_lines:
+            for variant in line["variants"]:
+                if 1 + len(variant) <= inner:
+                    line["cells"] = variant
+                    break
+            else:
+                line["cells"] = line["variants"][-1]
         bh = len(lines) + 2
         return bw, bh, lines
 
@@ -1517,6 +1673,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._number_by_task = {}
         # Per-project active-task badge counts for the sidebar.
         self._badge_counts = {}
+        # Project names the sidebar was last sized from (drives its width).
+        self._sidebar_names = ["all"]
         # Best-effort provider logo widgets over the machine boxes (empty when
         # the badge path is active).
         self._logo_widgets = {}
@@ -1654,6 +1812,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             except Exception:
                 pass
         self._render_footer()
+        # The sidebar width depends on the screen width too (it must never
+        # eat the graph on a small terminal), so re-apply it on resize.
+        self._resize_sidebar()
 
     # ------------------------------------------------------------------
     # Timers
@@ -1935,17 +2096,43 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         await self._sync_sidebar(view.get("names") or ["all"])
         self._render_summary()
         canvas = self._canvas()
+        visible = list(state.get("tasks") or [])
+        # Empty state: with no visible rows the bottom panel shows the last
+        # finished tasks (from the full list, ignoring the project filter)
+        # and the graph shows a centred "nothing running" line.
+        finished = (
+            [] if visible else fleet_tui_model.last_finished(self._all_summaries.values(), 5)
+        )
         if canvas is not None:
+            # The tag is the default; a rendered logo may replace it only on
+            # the genuine image path, where the canvas draws the badge glyph.
+            canvas.set_provider_tags(self._images_mode() != "logos")
             canvas.set_data(
                 state.get("machines"), state.get("arrows"), self.ascii_only
             )
             canvas.set_selection(self.selected)
-        await self._sync_task_rows(state.get("tasks") or [])
+            canvas.set_empty(self._empty_lines_for(visible))
+        await self._sync_task_rows(visible, finished)
         self._highlight_selection()
         await self._render_detail()
         await self._sync_logos()
         # Every input of the footer (filter, screen width) can change here.
         self._render_footer()
+
+    def _empty_lines_for(self, visible):
+        """The centred graph lines when the visible task list is empty."""
+        if visible:
+            return []
+        lines = ["nothing running"]
+        if self._all_summaries and (
+            self._state_filter != "all" or self._active_project != "all"
+        ):
+            # A filter (or the project tab) is hiding the rows that exist.
+            if self._state_filter != "all":
+                lines.append("filter: %s" % self._state_filter)
+            else:
+                lines.append("project: %s" % self._active_project)
+        return lines
 
     # ------------------------------------------------------------------
     # Stable widget syncing (update in place; mount/remove only the diff)
@@ -1979,12 +2166,64 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._taken_ids.add(candidate)
         return candidate
 
+    def _sidebar_metrics(self, names=None):
+        """``(css_width, inner)`` of the sidebar for the given project names.
+
+        The inner width is the longest project name plus the badge column,
+        clamped to ``[12, 30]``; the CSS width adds the border and padding the
+        default ``SIDEBAR_WIDTH`` (16) assumes.  On a narrow screen the CSS
+        width is capped so the graph keeps its columns (at 80x24 the sidebar
+        stays at the default and never eats the graph).  The result is a pure
+        function of the name list and the screen width: the same list never
+        jitters between refreshes, and a filter change never resizes it.
+        """
+        if names is None:
+            names = self._sidebar_names or ["all"]
+        longest = 0
+        for name in names:
+            longest = max(longest, len(str(name)))
+        inner = max(SIDEBAR_WIDTH - 4, min(longest + 3, 30))
+        css = inner + 4
+        try:
+            screen_w = int(self.screen.size.width)
+        except Exception:
+            screen_w = 0
+        if screen_w > 0:
+            cap = screen_w - 2 - DETAILS_WIDTH - 24
+            css = min(css, max(SIDEBAR_WIDTH, cap))
+        return css, max(4, css - 4)
+
+    def _resize_sidebar(self) -> None:
+        """Re-apply the sidebar width (and row widths) after a screen resize."""
+        try:
+            sidebar = self.query_one("#sidebar", Sidebar)
+        except Exception:
+            return
+        css_width, inner = self._sidebar_metrics()
+        try:
+            sidebar.styles.width = css_width
+        except Exception:
+            pass
+        for row in sidebar.query(ProjectRow):
+            row.update_row(
+                self._badge_counts.get(row.project_name, 0),
+                row.project_name == self._active_project,
+                inner,
+            )
+
     async def _sync_sidebar(self, names) -> None:
         """Update the project sidebar rows in place (mount/remove only the diff)."""
         try:
             sidebar = self.query_one("#sidebar", Sidebar)
         except Exception:
             return
+        names = [str(name) for name in (names or ["all"])]
+        self._sidebar_names = names
+        css_width, inner = self._sidebar_metrics(names)
+        try:
+            sidebar.styles.width = css_width
+        except Exception:
+            pass
         existing = {row.project_name: row for row in sidebar.query(ProjectRow)}
         name_set = set(names)
         doomed = [row for name, row in existing.items() if name not in name_set]
@@ -1997,7 +2236,6 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         for row in doomed:
             await _remove_widget(row)
             existing.pop(row.project_name, None)
-        inner = max(4, SIDEBAR_WIDTH - 4)
         for name in names:
             row = existing.get(name)
             if row is None:
@@ -2074,15 +2312,28 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         id_w = min(id_w, 28, max(6, width - fixed))
         return num_w, id_w, state_w, route_w
 
-    async def _sync_task_rows(self, summaries) -> None:
+    async def _sync_task_rows(self, summaries, finished=None) -> None:
         try:
             container = self.query_one("#task-list")
         except Exception:
             return
+        summaries = list(summaries or [])
+        if summaries:
+            wanted = summaries
+            finished = []
+        else:
+            # Empty visible list: show the last finished tasks (already taken
+            # from the full list, ignoring the project filter) newest first.
+            finished = list(finished or [])
+            wanted = []
+            for index, summary in enumerate(finished):
+                summary = dict(summary or {})
+                summary["number"] = index + 1
+                wanted.append(summary)
         rows = {}
         for row in list(container.query(TaskChip)):
             rows[row.task_id] = row
-        wanted_set = set(str((s or {}).get("id")) for s in summaries)
+        wanted_set = set(str((s or {}).get("id")) for s in wanted)
         doomed = [rows[tid] for tid in rows if tid not in wanted_set]
         if doomed:
             # Only unmount rows whose task is no longer visible, and never
@@ -2094,9 +2345,29 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         for row in doomed:
             await _remove_widget(row)
             rows.pop(row.task_id, None)
+        # The "last finished" heading while the visible list is empty.
+        try:
+            heading = container.query_one("#last-finished", Static)
+        except Exception:
+            heading = None
+        if finished:
+            text = Text("last finished", style="#64748b")
+            if heading is None:
+                heading = Static(text, id="last-finished")
+                anchor = None
+                for child in container.children:
+                    anchor = child
+                    break
+                result = container.mount(heading, before=anchor)
+                if result is not None:
+                    await result
+            else:
+                heading.update(text)
+        elif heading is not None:
+            await _remove_widget(heading)
         width = self.task_row_width()
-        num_w, id_w, state_w, route_w = self._column_widths(summaries, width)
-        for index, summary in enumerate(summaries):
+        num_w, id_w, state_w, route_w = self._column_widths(wanted, width)
+        for index, summary in enumerate(wanted):
             tid = str((summary or {}).get("id"))
             row = rows.get(tid)
             if row is not None:
@@ -2111,7 +2382,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             )
             row.update_summary(summary, width, num_w, id_w, state_w, route_w)
             anchor = None
-            for later in summaries[index + 1:]:
+            for later in wanted[index + 1:]:
                 later_id = str((later or {}).get("id"))
                 if later_id in rows:
                     anchor = rows[later_id]
@@ -2318,6 +2589,16 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # names): strip terminal control characters before rendering.
         return [_clean(line) for line in lines]
 
+    def _machine_state_line(self, machine, slot=None):
+        """The human ``state`` line: ``state    online · healthy · writing``.
+
+        The label column is 9 (not ``_kv``'s 11) so the longest word line
+        (``online · healthy · reviewing``) still fits the 40-column panel.
+        """
+        words = fleet_tui_model.machine_state_words(machine, slot=slot)
+        sep = "|" if self.ascii_only else "·"
+        return "%-9s%s" % ("state", (" %s " % sep).join(words))
+
     def _runner_lines(self, runner):
         machine = None
         for candidate in self._all_machines:
@@ -2343,27 +2624,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         lines = [
             _kv("runner", runner),
             _kv("arch", machine.get("arch") or "?"),
-            _kv(
-                "online",
-                "%s health=%s paused=%s"
-                % (
-                    bool(machine.get("online")),
-                    bool(machine.get("health_ok")),
-                    bool(machine.get("paused")),
-                ),
-            ),
+            self._machine_state_line(machine),
+            # the precise numbers behind the glance bars
+            _kv("load", _load_value(machine, raw)),
+            _kv("mem", _mem_value(machine, raw)),
         ]
-        load1 = raw.get("load1")
-        cpu_count = raw.get("cpu_count")
-        if load1 is not None and cpu_count:
-            lines.append(_kv("load", "%.2f/%d" % (float(load1), int(cpu_count))))
-        mem_total = raw.get("mem_total_mb")
-        mem_available = raw.get("mem_available_mb")
-        if mem_total is not None:
-            used = mem_total - mem_available if mem_available is not None else None
-            lines.append(
-                _kv("mem", "%s/%d MB" % (used if used is not None else "?", int(mem_total)))
-            )
         lines.extend(
             [
                 _kv("roles", ", ".join(sorted(roles)) or "-"),
@@ -2409,15 +2674,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             _kv("agent", "%s:%s" % (runner, provider)),
             _kv("model", "%s (%s)" % (info["label"], info["brand"])),
             _kv("arch", machine.get("arch") or "?"),
-            _kv(
-                "online",
-                "%s paused=%s health=%s"
-                % (
-                    bool(machine.get("online")),
-                    bool(machine.get("paused")),
-                    bool(machine.get("health_ok")),
-                ),
-            ),
+            self._machine_state_line(machine, slot),
             _kv("role", slot.get("role") or "idle"),
             _kv("status", slot.get("status") or "-"),
             _kv("task", slot.get("task_id") or "-"),
@@ -2616,14 +2873,14 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     def _help_text(self) -> str:
         """The help panel body: keys, dot/colour legend, image fallback note."""
         dot = lambda status: fleet_tui_model.state_dot(status, self.ascii_only)
-        badge = lambda provider: fleet_tui_model.provider_info(
+        tag = lambda provider: fleet_tui_model.provider_info(
             provider, ascii_only=self.ascii_only
-        )["badge"]
+        )["tag"]
         sep = "|" if self.ascii_only else "·"
         if self._images_mode() == "logos":
-            images = "logos via textual-image (kitty/iTerm2)"
+            images = "logos via textual-image (kitty/iTerm2) replace the tags"
         else:
-            images = "badges (no graphics protocol or FLEET_TUI_IMAGES=0)"
+            images = "coloured text tags (no graphics protocol or FLEET_TUI_IMAGES=0)"
         lines = [
             "keys",
             "  ?/esc  close this help",
@@ -2643,8 +2900,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             % (sep, sep, sep),
             "",
             "providers",
-            "  %s mistral  %s gemini  %s claude  %s unknown"
-            % (badge("vibe"), badge("antigravity"), badge("claude"), badge("other")),
+            "  %s vibe/mistral  %s gemini  %s claude  %s unknown"
+            % (tag("vibe"), tag("antigravity"), tag("claude"), tag("other")),
             "  images: " + images,
         ]
         return "\n".join(_clean(line) for line in lines)

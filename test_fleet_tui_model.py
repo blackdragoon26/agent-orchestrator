@@ -166,6 +166,89 @@ class TestFleetTuiModel(unittest.TestCase):
             self.assertTrue(all(ord(ch) < 128 for ch in plain["badge"]), plain)
             self.assertEqual(len(plain["badge"]), 1, plain)
 
+    def test_provider_info_tags(self):
+        # the readable tag: canonical short name per brand, else the raw
+        # provider lowercased and clipped to 6 chars
+        tags = {
+            "vibe": "vibe",
+            "mistral": "vibe",
+            "antigravity": "gemini",
+            "agy": "gemini",
+            "gemini": "gemini",
+            "claude": "claude",
+            "anthropic": "claude",
+            "Something-Else": "someth",
+            "zed": "zed",
+            None: "?",
+            "": "?",
+        }
+        for raw, expected in tags.items():
+            info = model.provider_info(raw, ascii_only=False)
+            self.assertEqual(info["tag"], expected, raw)
+            self.assertLessEqual(len(info["tag"]), 6, raw)
+            self.assertTrue(all(ord(ch) < 128 for ch in info["tag"]), raw)
+            plain = model.provider_info(raw, ascii_only=True)
+            self.assertEqual(plain["tag"], expected, raw)
+            # the pre-existing keys are untouched
+            for key in ("brand", "label", "color", "icon", "badge"):
+                self.assertIn(key, info)
+
+    def test_machine_state_words(self):
+        self.assertEqual(model.machine_state_words(None), ["offline"])
+        self.assertEqual(model.machine_state_words({"online": False}), ["offline"])
+        self.assertEqual(
+            model.machine_state_words({"online": True, "health_ok": True}),
+            ["online", "healthy", "idle"],
+        )
+        self.assertEqual(
+            model.machine_state_words({"online": True, "health_ok": False, "paused": True}),
+            ["online", "degraded", "paused"],
+        )
+        machine = {
+            "online": True,
+            "health_ok": True,
+            "slots": [{"role": "idle"}, {"role": "worker"}],
+        }
+        self.assertEqual(model.machine_state_words(machine), ["online", "healthy", "writing"])
+        machine2 = {"online": True, "health_ok": True, "slots": [{"role": "review"}]}
+        self.assertEqual(model.machine_state_words(machine2), ["online", "healthy", "reviewing"])
+        # an explicit slot picks that slot's role
+        self.assertEqual(
+            model.machine_state_words(machine2, slot={"role": "worker"}),
+            ["online", "healthy", "writing"],
+        )
+        self.assertEqual(
+            model.machine_state_words(machine2, slot={"role": "idle"}),
+            ["online", "healthy", "idle"],
+        )
+
+    def test_last_finished_newest_first_and_limited(self):
+        def summary(tid, status, age):
+            return {"id": tid, "status": status, "age_s": age}
+
+        summaries = [
+            summary("a", "running", 10),
+            summary("b", "cancelled", 700),
+            summary("c", "applied", 300),
+            summary("d", "ready", 100),
+            summary("e", "dropped", 50),
+            summary("f", "rejected", 200),
+            summary("g", "done", 400),
+            summary("h", "queued", 5),
+            summary("i", "cancelled", None),
+        ]
+        got = model.last_finished(summaries, 5)
+        self.assertEqual([t["id"] for t in got], ["e", "d", "f", "c", "g"])
+        self.assertEqual([t["id"] for t in model.last_finished(summaries, 3)], ["e", "d", "f"])
+        self.assertEqual(model.last_finished(summaries, 0), [])
+        self.assertEqual(model.last_finished([], 5), [])
+        self.assertEqual(model.last_finished(None), [])
+        # tasks without an age sort last
+        self.assertEqual(model.last_finished(summaries, 99)[-1]["id"], "i")
+        # active states are never "finished"
+        self.assertNotIn("a", [t["id"] for t in model.last_finished(summaries, 99)])
+        self.assertNotIn("h", [t["id"] for t in model.last_finished(summaries, 99)])
+
     def test_state_dots_and_words(self):
         self.assertEqual(model.state_dot("running"), "●")
         self.assertEqual(model.state_dot("ready"), "●")
