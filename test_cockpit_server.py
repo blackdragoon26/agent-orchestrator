@@ -8,6 +8,7 @@ Run from the repo root: python3 -m unittest -q test_cockpit_server
 import hashlib
 import json
 import os
+import re
 import select
 import shutil
 import secrets
@@ -30,6 +31,7 @@ ROOT = Path(os.getcwd())
 sys.path.insert(0, str(ROOT))
 
 import cockpit_server
+from fleet_cockpit_pending import PendingStore, is_pending_id
 from fleet_cockpit_store import CockpitStore, CorruptState, UnknownProject
 
 STUB = r'''#!/usr/bin/env python3
@@ -184,25 +186,25 @@ class FakeQueueHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def do_POST(self):
+    def _mode(self):
+        qhome = Path(self.qhome)
+        try:
+            return (qhome / "queue_mode").read_text().strip() or "ok"
+        except OSError:
+            return "ok"
+
+    def _record(self):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
         qhome = Path(self.qhome)
-        mode = "ok"
-        try:
-            mode = (qhome / "queue_mode").read_text().strip() or "ok"
-        except OSError:
-            pass
         with (qhome / "queue_calls.jsonl").open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"path": self.path,
+            fh.write(json.dumps({"method": self.command,
+                                 "path": self.path,
                                  "authorization": self.headers.get("Authorization"),
                                  "body": raw.decode("utf-8", "replace")}) + "\n")
-        if self.path == "/v1/projects" and mode == "conflict":
-            status, payload = 409, {"error": "project conflict"}
-        elif self.path == "/v1/projects":
-            status, payload = 201, json.loads(raw.decode("utf-8") or "{}")
-        else:
-            status, payload = 404, {"error": "not found"}
+        return raw
+
+    def _reply(self, status, payload):
         data = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -210,18 +212,115 @@ class FakeQueueHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _task(self, task_id):
+        path = Path(self.qhome) / "tasks.json"
+        if not path.exists():
+            return None
+        try:
+            doc = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
+        task = doc.get(task_id) if isinstance(doc, dict) else None
+        return task if isinstance(task, dict) else None
+
+    def do_POST(self):
+        raw = self._record()
+        mode = self._mode()
+        path = self.path
+        if path == "/v1/projects" and mode == "conflict":
+            self._reply(409, {"error": "project conflict"})
+        elif path == "/v1/projects":
+            self._reply(201, json.loads(raw.decode("utf-8") or "{}"))
+        elif path == "/v1/tasks":
+            if mode == "fail_submit":
+                self._reply(500, {"error": "submit refused"})
+            else:
+                try:
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                except ValueError:
+                    body = {}
+                self._reply(201, {"id": body.get("id") or "t_new"})
+        elif re.fullmatch(r"/v1/tasks/[^/]+/cancel", path):
+            if mode == "fail_actions":
+                self._reply(500, {"error": "cancel refused"})
+            else:
+                self._reply(200, {"ok": True})
+        elif re.fullmatch(r"/v1/tasks/[^/]+/requeue", path):
+            if mode == "fail_actions":
+                self._reply(500, {"error": "requeue refused"})
+            else:
+                self._reply(200, {"ok": True})
+        elif path == "/v1/actions":
+            self._reply(200, {"ok": True})
+        else:
+            self._reply(404, {"error": "not found"})
+
+    def do_GET(self):
+        self._record()
+        mode = self._mode()
+        path = self.path
+        found = re.fullmatch(r"/v1/tasks/([^/]+)/log", path)
+        if found:
+            task = self._task(found.group(1))
+            if task is None:
+                self._reply(404, {"error": "unknown task"})
+            elif mode == "big_log":
+                self._reply(200, {"log": "x" * (300 * 1024)})
+            else:
+                self._reply(200, {"log": "log line 1 for %s\nlog line 2 for %s"
+                                  % (found.group(1), found.group(1))})
+            return
+        found = re.fullmatch(r"/v1/tasks/([^/]+)", path)
+        if found:
+            task = self._task(found.group(1))
+            if task is None:
+                self._reply(404, {"error": "unknown task"})
+            else:
+                self._reply(200, task)
+            return
+        self._reply(404, {"error": "not found"})
+
+
+FIXTURE_TASK = {
+    "id": "fixture-1",
+    "project": "seeded",
+    "base_sha": "0123456789abcdef0123456789abcdef01234567",
+    "task": "Fix the cockpit fixture task",
+    "paths": "cockpit_server.py",
+    "acceptance": "python3 -m unittest discover -q",
+    "work_limit": 1800,
+    "status": "escalated",
+    "revisions": 2,
+    "priority": 0,
+    "created": 1.0,
+    "last_feedback": "stuck",
+    "cancel_requested": False,
+    "cancel_confirmed": False,
+    "writer": None,
+    "require_arch": None,
+    "require_tags": None,
+    "attempts": [],
+}
+
 
 class FakeQueue:
     def __init__(self, qhome):
         self.qhome = Path(qhome)
         self.qhome.mkdir(parents=True, exist_ok=True)
         FakeQueueHandler.qhome = str(self.qhome)
+        (self.qhome / "tasks.json").write_text(json.dumps({"fixture-1": FIXTURE_TASK}))
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeQueueHandler)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.url = "http://127.0.0.1:%d" % self.httpd.server_address[1]
 
     def set_mode(self, mode):
         (self.qhome / "queue_mode").write_text(mode)
+
+    def set_task(self, task_id, task):
+        path = self.qhome / "tasks.json"
+        doc = json.loads(path.read_text()) if path.exists() else {}
+        doc[task_id] = task
+        path.write_text(json.dumps(doc))
 
     def calls(self):
         path = self.qhome / "queue_calls.jsonl"
@@ -1043,9 +1142,10 @@ class StartupTest(unittest.TestCase):
             proc.stderr.close()
 
     def test_route_table_is_the_vetted_set(self):
-        """Every mutating route that exists is vetting-visible: adding a
-        destructive one (cancel/requeue/pause) must fail this test until it is
-        covered by the prepare/confirm handshake test in TestConfirmHandshake."""
+        """Every route that exists is vetting-visible, and the only mutating
+        task routes are the prepare/confirm/abort trio from the handshake
+        (covered by TestConfirmHandshake): an accidental new mutating route
+        fails this test."""
         patterns = {(method, pattern) for method, pattern, _, _, _ in cockpit_server.ROUTES}
         self.assertEqual(patterns, {
             ("GET", "/v1/health"),
@@ -1055,7 +1155,367 @@ class StartupTest(unittest.TestCase):
             ("POST", "/v1/conversations"),
             ("POST", "/v1/conversations/{id}/messages"),
             ("GET", "/v1/conversations/{id}"),
+            ("POST", "/v1/tasks/{id}/action"),
+            ("POST", "/v1/tasks/{id}/confirm"),
+            ("POST", "/v1/tasks/{id}/abort"),
+            ("GET", "/v1/tasks/{id}/log"),
         })
+
+
+class _StubQueueActions:
+    """In-process stand-in for cockpit_server.QueueActions: records calls."""
+
+    def __init__(self, task=None):
+        self.calls = []
+        self.task_doc = dict(task or FIXTURE_TASK)
+
+    def cancel(self, task_id):
+        self.calls.append(("cancel", task_id))
+
+    def requeue(self, task_id):
+        self.calls.append(("requeue", task_id))
+
+    def task(self, task_id):
+        self.calls.append(("task", task_id))
+        return dict(self.task_doc)
+
+    def task_log(self, task_id):
+        self.calls.append(("log", task_id))
+        return ("stub log for %s" % task_id, False)
+
+    def submit_task(self, task):
+        self.calls.append(("submit", dict(task)))
+        return task["id"]
+
+
+class _FakeClock:
+    def __init__(self, start=1000.0):
+        self.value = float(start)
+
+    def __call__(self):
+        return self.value
+
+    def advance(self, seconds):
+        self.value += float(seconds)
+
+
+class TestConfirmHandshake(unittest.TestCase):
+    """The prepare/confirm handshake over HTTP: a subprocess cockpit server
+    in front of a fake queue that counts every request it receives."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.fake_queue = FakeQueue(tmp / "qhome")
+        cls.srv = Cockpit(tmp / "handshake", queue_url=cls.fake_queue.url, remotes=())
+        cls.srv.wait_listening()
+        cls.srv.set_stub_mode("ok")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.fake_queue.stop()
+        cls._tmp.cleanup()
+
+    def calls(self):
+        return self.fake_queue.calls()
+
+    # -- the safety property ---------------------------------------------------
+
+    def test_prepare_makes_zero_queue_calls_confirm_exactly_one_abort_none(self):
+        s = self.srv
+        n0 = len(self.calls())
+        status, doc = s.call("POST", "/v1/tasks/fixture-1/action", token=s.chat,
+                             body={"action": "cancel"})
+        self.assertEqual(status, 201, doc)
+        self.assertTrue(is_pending_id(doc["pending"]))
+        self.assertEqual(doc["expires_in"], 120)
+        self.assertEqual(doc["summary"], "cancel fixture-1")
+        self.assertEqual(len(self.calls()), n0)  # prepare: ZERO queue requests
+        status, done = s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                              body={"pending": doc["pending"]})
+        self.assertEqual(status, 200, done)
+        self.assertEqual(done["ok"], True)
+        self.assertEqual(done["action"], "cancel")
+        self.assertEqual(done["task_id"], "fixture-1")
+        self.assertEqual(done["result"], {"cancelled": "fixture-1"})
+        calls = self.calls()[n0:]
+        self.assertEqual(len(calls), 1)  # confirm: exactly one queue request
+        self.assertEqual(calls[0]["method"], "POST")
+        self.assertEqual(calls[0]["path"], "/v1/tasks/fixture-1/cancel")
+        self.assertEqual(calls[0]["authorization"], "Bearer " + s.queue_actions_token)
+        # abort: prepare again, then abort -> still no queue call
+        n1 = len(self.calls())
+        status, doc = s.call("POST", "/v1/tasks/fixture-1/action", token=s.chat,
+                             body={"action": "requeue"})
+        self.assertEqual(status, 201)
+        self.assertEqual(len(self.calls()), n1)
+        status, aborted = s.call("POST", "/v1/tasks/fixture-1/abort", token=s.chat,
+                                 body={"pending": doc["pending"]})
+        self.assertEqual((status, aborted), (200, {"ok": True}))
+        self.assertEqual(len(self.calls()), n1)
+        # the aborted pending can no longer confirm
+        status, _ = s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                           body={"pending": doc["pending"]})
+        self.assertEqual(status, 409)
+        self.assertEqual(len(self.calls()), n1)
+
+    def test_replay_of_a_used_pending_is_409_and_makes_no_second_queue_call(self):
+        s = self.srv
+        n0 = len(self.calls())
+        status, doc = s.call("POST", "/v1/tasks/fixture-1/action", token=s.chat,
+                             body={"action": "cancel"})
+        pending = doc["pending"]
+        status, _ = s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                           body={"pending": pending})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.calls()) - n0, 1)
+        status, replay = s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                                body={"pending": pending})
+        self.assertEqual(status, 409)
+        self.assertEqual(replay["error"], "unknown or expired pending action")
+        self.assertNotIn(pending, json.dumps(replay))  # the id is never echoed
+        self.assertEqual(len(self.calls()) - n0, 1)  # no second queue call
+
+    def test_confirm_with_a_different_task_id_409s_and_the_right_pair_still_works(self):
+        s = self.srv
+        n0 = len(self.calls())
+        status, doc = s.call("POST", "/v1/tasks/fixture-1/action", token=s.chat,
+                             body={"action": "cancel"})
+        pending = doc["pending"]
+        status, wrong = s.call("POST", "/v1/tasks/other-task/confirm", token=s.chat,
+                               body={"pending": pending})
+        self.assertEqual(status, 409)
+        self.assertEqual(wrong["error"], "unknown or expired pending action")
+        self.assertNotIn(pending, json.dumps(wrong))
+        self.assertEqual(len(self.calls()), n0)  # no queue call on the mismatch
+        # the correct pair still works afterwards
+        status, done = s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                              body={"pending": pending})
+        self.assertEqual(status, 200, done)
+        self.assertEqual(done["task_id"], "fixture-1")
+        self.assertEqual(len(self.calls()) - n0, 1)
+        self.assertEqual(self.calls()[n0]["path"], "/v1/tasks/fixture-1/cancel")
+
+    def test_unknown_malformed_and_missing_pending_are_409_or_400_without_queue_calls(self):
+        s = self.srv
+        n0 = len(self.calls())
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                               body={"pending": "0" * 64})[0], 409)
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                               body={"pending": "garbage"})[0], 409)
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                               body={})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                               body={"pending": 5})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                               body={"pending": "0" * 64, "extra": 1})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/abort", token=s.chat,
+                               body={"pending": "0" * 64})[0], 409)
+        self.assertEqual(len(self.calls()), n0)
+
+    def test_a_new_prepare_replaces_the_live_one_for_the_same_task_and_action(self):
+        s = self.srv
+        n0 = len(self.calls())
+        _, first = s.call("POST", "/v1/tasks/fixture-1/action", token=s.chat,
+                          body={"action": "cancel"})
+        _, second = s.call("POST", "/v1/tasks/fixture-1/action", token=s.chat,
+                           body={"action": "cancel"})
+        self.assertNotEqual(first["pending"], second["pending"])
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                                body={"pending": first["pending"]})[0], 409)
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                                body={"pending": second["pending"]})[0], 200)
+        self.assertEqual(len(self.calls()) - n0, 1)
+
+    # -- validation -------------------------------------------------------------
+
+    def test_action_body_validation_and_zero_queue_calls(self):
+        s = self.srv
+        t = s.chat
+        n0 = len(self.calls())
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/action", token=t,
+                               body={"action": "destroy"})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/action", token=t,
+                               body={})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/action", token=t,
+                               body={"action": "cancel", "extra": 1})[0], 400)
+        # note must be absent/null for cancel and requeue
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/action", token=t,
+                               body={"action": "cancel", "note": "x"})[0], 400)
+        status, doc = s.call("POST", "/v1/tasks/fixture-1/action", token=t,
+                             body={"action": "requeue", "note": None})
+        self.assertEqual(status, 201)
+        # note is required for note-requeue, 1..4000 chars
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/action", token=t,
+                               body={"action": "note-requeue"})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/action", token=t,
+                               body={"action": "note-requeue", "note": None})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/action", token=t,
+                               body={"action": "note-requeue", "note": ""})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/action", token=t,
+                               body={"action": "note-requeue", "note": "n" * 4001})[0], 400)
+        status, doc = s.call("POST", "/v1/tasks/fixture-1/action", token=t,
+                             body={"action": "note-requeue", "note": "n" * 4000})
+        self.assertEqual(status, 201)
+        self.assertTrue(is_pending_id(doc["pending"]))
+        self.assertEqual(len(self.calls()), n0)  # prepares never touch the queue
+
+    def test_actions_role_token_can_run_the_whole_flow(self):
+        s = self.srv
+        n0 = len(self.calls())
+        status, doc = s.call("POST", "/v1/tasks/fixture-1/action", token=s.actions,
+                             body={"action": "requeue"})
+        self.assertEqual(status, 201)
+        status, done = s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.actions,
+                              body={"pending": doc["pending"]})
+        self.assertEqual(status, 200, done)
+        self.assertEqual(done["result"], {"requeued": "fixture-1"})
+        calls = self.calls()[n0:]
+        self.assertEqual([c["path"] for c in calls], ["/v1/tasks/fixture-1/requeue"])
+        self.assertEqual(calls[0]["authorization"], "Bearer " + s.queue_actions_token)
+        # the new routes need auth like the old ones
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/action",
+                                body={"action": "cancel"})[0], 401)
+        self.assertEqual(s.call("GET", "/v1/tasks/fixture-1/log")[0], 401)
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/confirm",
+                               body={"pending": "0" * 64})[0], 401)
+        self.assertEqual(s.call("POST", "/v1/tasks/fixture-1/abort",
+                               body={"pending": "0" * 64})[0], 401)
+
+    # -- note-requeue -----------------------------------------------------------
+
+    def test_note_requeue_submits_the_derived_brief_then_cancels_in_order(self):
+        s = self.srv
+        note = "please retry,\n  with more memory   this time"
+        n0 = len(self.calls())
+        status, doc = s.call("POST", "/v1/tasks/fixture-1/action", token=s.chat,
+                             body={"action": "note-requeue", "note": note})
+        self.assertEqual(status, 201)
+        # the summary is one plain line with the whitespace-collapsed note
+        self.assertEqual(
+            doc["summary"],
+            "note-requeue fixture-1 with note: please retry, with more memory this time")
+        self.assertEqual(len(self.calls()), n0)
+        status, done = s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                              body={"pending": doc["pending"]})
+        self.assertEqual(status, 200, done)
+        self.assertEqual(done["action"], "note-requeue")
+        self.assertEqual(done["result"],
+                         {"submitted": "fixture-1-r3", "cancelled": "fixture-1"})
+        calls = self.calls()[n0:]
+        self.assertEqual([c["method"] for c in calls], ["GET", "POST", "POST"])
+        self.assertEqual([c["path"] for c in calls],
+                         ["/v1/tasks/fixture-1", "/v1/tasks",
+                          "/v1/tasks/fixture-1/cancel"])
+        self.assertEqual(calls[0]["authorization"], "Bearer " + s.queue_actions_token)
+        self.assertEqual(calls[1]["authorization"], "Bearer " + s.queue_token)
+        self.assertEqual(calls[2]["authorization"], "Bearer " + s.queue_actions_token)
+        submitted = json.loads(calls[1]["body"])
+        self.assertEqual(submitted["id"], "fixture-1-r3")
+        self.assertEqual(submitted["project"], FIXTURE_TASK["project"])
+        self.assertEqual(submitted["base_sha"], FIXTURE_TASK["base_sha"])
+        self.assertEqual(submitted["paths"], FIXTURE_TASK["paths"])
+        self.assertEqual(submitted["acceptance"], FIXTURE_TASK["acceptance"])
+        # the note is verbatim inside a ## Feedback section of the old brief
+        self.assertEqual(submitted["task"],
+                         FIXTURE_TASK["task"] + "\n\n## Feedback\n\n" + note)
+
+    def test_note_requeue_with_a_failing_submit_cancels_nothing(self):
+        s = self.srv
+        q = self.fake_queue
+        q.set_mode("fail_submit")
+        self.addCleanup(q.set_mode, "ok")
+        n0 = len(self.calls())
+        status, doc = s.call("POST", "/v1/tasks/fixture-1/action", token=s.chat,
+                             body={"action": "note-requeue", "note": "try again"})
+        self.assertEqual(status, 201)
+        status, done = s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                              body={"pending": doc["pending"]})
+        self.assertEqual(status, 502)
+        self.assertEqual(done["error"], "queue action failed")
+        self.assertEqual(done["result"], {"submitted": None, "cancelled": None})
+        self.assertNotIn(doc["pending"], json.dumps(done))
+        calls = self.calls()[n0:]
+        self.assertEqual([c["path"] for c in calls],
+                         ["/v1/tasks/fixture-1", "/v1/tasks"])  # no cancel call
+
+    # -- log route ---------------------------------------------------------------
+
+    def test_log_route_reads_the_queue_with_the_actions_token_and_never_logs_the_body(self):
+        s = self.srv
+        n0 = len(self.calls())
+        status, doc = s.call("GET", "/v1/tasks/fixture-1/log", token=s.chat)
+        self.assertEqual(status, 200)
+        self.assertEqual(doc["log"], "log line 1 for fixture-1\nlog line 2 for fixture-1")
+        self.assertFalse(doc["truncated"])
+        calls = self.calls()[n0:]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["method"], "GET")
+        self.assertEqual(calls[0]["path"], "/v1/tasks/fixture-1/log")
+        self.assertEqual(calls[0]["authorization"], "Bearer " + s.queue_actions_token)
+        status, doc = s.call("GET", "/v1/tasks/no-such-task/log", token=s.chat)
+        self.assertEqual(status, 404)
+        self.assertEqual(doc["error"], "unknown task")
+        self.assertNotIn("log line 1", s.logs())
+
+    def test_log_route_caps_at_256kb(self):
+        s = self.srv
+        q = self.fake_queue
+        q.set_mode("big_log")
+        self.addCleanup(q.set_mode, "ok")
+        status, doc = s.call("GET", "/v1/tasks/fixture-1/log", token=s.chat)
+        self.assertEqual(status, 200)
+        self.assertTrue(doc["truncated"])
+        self.assertEqual(len(doc["log"].encode("utf-8")), 256 * 1024)
+
+
+class TestPendingExpiryInProcess(unittest.TestCase):
+    """The pending TTL is lazy and the clock is injectable: an expired pending
+    answers 409 with zero queue calls (in-process server, no sleeps)."""
+
+    def test_expired_pending_409s_without_touching_the_queue(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        clock = _FakeClock()
+        stub = _StubQueueActions()
+        store = CockpitStore(root / "home")
+        state = cockpit_server.CockpitState(
+            store=store, vibe=None, projects_root=str(root / "projects"),
+            turns_dir=str(root / "turns"), queue_actions=stub,
+            pending=PendingStore(ttl=5.0, clock=clock))
+        entries = [(h("tok-chat"), "chat")]
+        srv = cockpit_server.CockpitHTTPServer(("127.0.0.1", 0), cockpit_server.Handler,
+                                               state, entries, 30.0, 60.0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+
+        status, doc = http_call(base, "POST", "/v1/tasks/fixture-1/action",
+                                token="tok-chat", body={"action": "cancel"})
+        self.assertEqual(status, 201)
+        pending = doc["pending"]
+        self.assertEqual(doc["expires_in"], 5)
+        self.assertEqual(stub.calls, [])
+        clock.advance(6.0)  # past the TTL: no sleep, no background thread
+        status, expired = http_call(base, "POST", "/v1/tasks/fixture-1/confirm",
+                                    token="tok-chat", body={"pending": pending})
+        self.assertEqual(status, 409)
+        self.assertEqual(expired["error"], "unknown or expired pending action")
+        self.assertNotIn(pending, json.dumps(expired))
+        self.assertEqual(stub.calls, [])  # expired: no queue call
+        # a fresh prepare still works and confirms with exactly one call
+        status, doc = http_call(base, "POST", "/v1/tasks/fixture-1/action",
+                                token="tok-chat", body={"action": "cancel"})
+        self.assertEqual(status, 201)
+        status, done = http_call(base, "POST", "/v1/tasks/fixture-1/confirm",
+                                 token="tok-chat", body={"pending": doc["pending"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(done["result"], {"cancelled": "fixture-1"})
+        self.assertEqual(stub.calls, [("cancel", "fixture-1")])
 
 
 if __name__ == "__main__":

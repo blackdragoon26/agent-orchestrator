@@ -29,6 +29,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
 
+from fleet_cockpit_pending import PendingStore, is_pending_id
 from fleet_cockpit_store import (
     CorruptState,
     ProjectConflict,
@@ -45,9 +46,12 @@ from fleet_cockpit_vibe import VibeFailure, VibeRunner, tail
 MAX_BODY = 1024 * 1024
 DRAIN_CAP = 16 * 1024 * 1024
 MAX_MESSAGE_CHARS = 20000
+MAX_NOTE_CHARS = 4000
+LOG_CAP_BYTES = 256 * 1024
 CLONE_TIMEOUT = 600
 GIT_TIMEOUT = 15
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_TASK_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _WILDCARD_HOSTS = ("", "0.0.0.0", "::", "*")
 _METHODS = {"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"}
 _GIT_REPO_OVERRIDE_VARS = (
@@ -523,6 +527,286 @@ def load_queue_token(path):
     return token or None
 
 
+# -- task actions on the queue (prepare/confirm handshake) -------------------
+
+
+class QueueActions:
+    """Read one task and run destructive task actions on the shared queue,
+    using only the server-held tokens: the actions token for
+    cancel/requeue/log/task reads, the submit token for the derived task of a
+    note-requeue. A token from a request body or header is never used, never
+    logged, and redacted from any queue error message.
+
+    The per-task paths (``/v1/tasks/{id}/cancel`` etc.) are primary; a queue
+    that answers 404 for them falls back to the typed ``POST /v1/actions``
+    route, and the log falls back to ``GET /v1/tasks/{id}`` rendered as text.
+    """
+
+    def __init__(self, url, actions_token, submit_token=None, timeout=10.0):
+        self.url = str(url).rstrip("/")
+        self._actions_token = actions_token
+        self._submit_token = submit_token
+        self._timeout = timeout
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect())
+
+    def _clean(self, text, token):
+        text = " ".join(str(text).split())
+        if token and token in text:
+            text = text.replace(token, "<redacted>")
+        return text
+
+    def _request(self, method, path, body, token):
+        """One queue request; returns (status, raw bytes). Raises
+        QueueRejected(status, message) on any non-2xx and QueueUnreachable
+        when the queue cannot be reached."""
+        if not token:
+            raise QueueUnreachable("the queue token is not configured")
+        data = None
+        headers = {"Authorization": "Bearer " + token}
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers=headers)
+        try:
+            with self._opener.open(req, timeout=self._timeout) as resp:
+                status = resp.status
+                raw = resp.read()
+        except urllib.error.HTTPError as error:
+            status = error.code
+            try:
+                raw = error.read()
+            except Exception:
+                raw = b""
+            finally:
+                try:
+                    error.close()
+                except Exception:
+                    pass
+            message = "HTTP %d" % status
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+                if isinstance(doc, dict) and isinstance(doc.get("error"), str):
+                    message = doc["error"]
+            except (UnicodeDecodeError, ValueError):
+                pass
+            raise QueueRejected(status, self._clean(message, token))
+        except (urllib.error.URLError, OSError) as error:
+            raise QueueUnreachable(
+                self._clean(str(getattr(error, "reason", error)), token)) from None
+        return status, raw
+
+    def _task_path(self, task_id, suffix=""):
+        return "/v1/tasks/" + urllib.parse.quote(str(task_id), safe="") + suffix
+
+    def _post_task_verb(self, task_id, verb):
+        """POST /v1/tasks/{id}/{verb} with the actions token; on a 404 from a
+        queue without the per-task route, POST /v1/actions instead."""
+        try:
+            self._request("POST", self._task_path(task_id, "/" + verb), {},
+                          self._actions_token)
+        except QueueRejected as error:
+            if error.status != 404:
+                raise
+            self._request("POST", "/v1/actions",
+                          {"action": verb, "task_id": task_id}, self._actions_token)
+
+    def cancel(self, task_id):
+        self._post_task_verb(task_id, "cancel")
+
+    def requeue(self, task_id):
+        self._post_task_verb(task_id, "requeue")
+
+    def task(self, task_id):
+        """GET /v1/tasks/{id} with the actions token -> the task dict."""
+        _status, raw = self._request("GET", self._task_path(task_id), None,
+                                     self._actions_token)
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise QueueRejected(0, "malformed answer from the queue") from None
+        if not isinstance(doc, dict):
+            raise QueueRejected(0, "malformed answer from the queue")
+        return doc
+
+    def submit_task(self, task):
+        """POST /v1/tasks with the submit token -> the new task id."""
+        _status, raw = self._request("POST", "/v1/tasks", task, self._submit_token)
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise QueueRejected(0, "malformed answer from the queue") from None
+        if not isinstance(doc, dict) or not isinstance(doc.get("id"), str):
+            raise QueueRejected(0, "malformed answer from the queue")
+        return doc["id"]
+
+    def task_log(self, task_id, cap=LOG_CAP_BYTES):
+        """GET /v1/tasks/{id}/log with the actions token -> (text, truncated).
+
+        A queue without the log route falls back to GET /v1/tasks/{id}, which
+        is rendered as a text log. The result is capped at ``cap`` bytes of
+        UTF-8; ``truncated`` is True when the cap cut it. The body is never
+        logged.
+        """
+        try:
+            _status, raw = self._request("GET", self._task_path(task_id, "/log"),
+                                         None, self._actions_token)
+            text, truncated = _log_text_from_body(raw)
+        except QueueRejected as error:
+            if error.status != 404:
+                raise
+            _status, raw = self._request("GET", self._task_path(task_id), None,
+                                         self._actions_token)
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                doc = None
+            text = _task_log_text(doc if isinstance(doc, dict) else {})
+            truncated = False
+        capped, capped_flag = _cap_utf8(text, cap)
+        return capped, capped_flag or truncated
+
+
+def _log_text_from_body(raw):
+    """(text, truncated) from a queue log body: {"log": str, ...} when the
+    queue answers JSON with a log field, the raw body otherwise."""
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return raw.decode("utf-8", "replace"), False
+    if isinstance(doc, dict) and isinstance(doc.get("log"), str):
+        return doc["log"], bool(doc.get("truncated"))
+    if isinstance(doc, dict):
+        return json.dumps(doc, indent=2, sort_keys=True, default=str), bool(
+            doc.get("truncated"))
+    return raw.decode("utf-8", "replace"), False
+
+
+def _task_log_text(task):
+    """Render one task dict (the queue's GET /v1/tasks/{id}) as a plain text
+    log: one line per field, then one line per attempt."""
+    lines = [
+        "task %s" % (task.get("id") or "?"),
+        "project %s" % (task.get("project") or "?"),
+        "status %s" % (task.get("status") or "?"),
+        "revisions %s" % (task.get("revisions") or 0),
+        "base_sha %s" % (task.get("base_sha") or "?"),
+        "paths %s" % (task.get("paths") or ""),
+        "acceptance %s" % (task.get("acceptance") or ""),
+        "last_feedback %s" % (task.get("last_feedback") or ""),
+        "task %s" % (task.get("task") or ""),
+        "attempts:",
+    ]
+    for attempt in task.get("attempts") or []:
+        if not isinstance(attempt, dict):
+            continue
+        lines.append("  %s %s %s %s verdict=%s exit=%s" % (
+            attempt.get("id") or "?",
+            attempt.get("kind") or "?",
+            attempt.get("runner") or "?",
+            attempt.get("status") or "?",
+            attempt.get("verdict") or "-",
+            attempt.get("exit_code") if attempt.get("exit_code") is not None else "-",
+        ))
+    return "\n".join(lines)
+
+
+def _cap_utf8(text, cap):
+    """Cap text at ``cap`` bytes of UTF-8 -> (text, truncated). A cut inside a
+    multi-byte sequence is trimmed so the result still decodes cleanly."""
+    data = text.encode("utf-8")
+    if len(data) <= cap:
+        return text, False
+    data = data[:cap]
+    while data and (data[-1] & 0xC0) == 0x80:
+        data = data[:-1]
+    return data.decode("utf-8", "replace"), True
+
+
+class ActionFailed(Exception):
+    """A confirmed action whose queue steps failed partway; carries the
+    result JSON recording what did happen (answered as 502)."""
+
+    def __init__(self, result):
+        super().__init__("queue action failed")
+        self.result = result
+
+
+ACTIONS = ("cancel", "requeue", "note-requeue")
+
+
+def action_summary(action, task_id, note):
+    """One plain line naming exactly what a confirm will do. Built without
+    any queue call (a prepare never touches the queue)."""
+    if action == "cancel":
+        return "cancel %s" % task_id
+    if action == "requeue":
+        return "requeue %s" % task_id
+    collapsed = " ".join(str(note).split())
+    return "note-requeue %s with note: %s" % (task_id, collapsed)
+
+
+def execute_task_action(state, task_id, action, note):
+    """Run one confirmed action through the server-held queue tokens. Only a
+    confirm that matched a fresh prepare gets here. Returns the result dict;
+    raises HttpError (404/502) or ActionFailed (502 with the partial result)."""
+    queue = state.queue_actions
+    if queue is None:
+        raise HttpError(502, "the queue is not configured")
+    try:
+        if action == "cancel":
+            queue.cancel(task_id)
+            return {"cancelled": task_id}
+        if action == "requeue":
+            queue.requeue(task_id)
+            return {"requeued": task_id}
+        # note-requeue: the queue cannot carry feedback on a requeue, so derive
+        # a new task through the submit path, then cancel the old one.
+        try:
+            task = queue.task(task_id)
+        except QueueRejected as error:
+            if error.status == 404:
+                raise HttpError(404, "unknown task")
+            raise
+        try:
+            revisions = int(task.get("revisions") or 0)
+        except (TypeError, ValueError):
+            revisions = 0
+        new_id = "%s-r%d" % (task_id, revisions + 1)
+        brief = "%s\n\n## Feedback\n\n%s" % (str(task.get("task") or ""), note)
+        derived = {
+            "id": new_id,
+            "project": task.get("project"),
+            "base_sha": task.get("base_sha"),
+            "task": brief,
+            "paths": task.get("paths") or "",
+            "acceptance": task.get("acceptance") or "",
+        }
+        for key in ("work_limit", "priority", "writer", "require_arch", "require_tags"):
+            if task.get(key) is not None:
+                derived[key] = task[key]
+        result = {"submitted": None, "cancelled": None}
+        try:
+            queue.submit_task(derived)
+            result["submitted"] = new_id
+        except (QueueRejected, QueueUnreachable):
+            # The submit failed: nothing was cancelled.
+            raise ActionFailed(result) from None
+        try:
+            queue.cancel(task_id)
+            result["cancelled"] = task_id
+        except (QueueRejected, QueueUnreachable):
+            raise ActionFailed(result) from None
+        return result
+    except QueueRejected as error:
+        if error.status == 404:
+            raise HttpError(404, "unknown task")
+        raise HttpError(502, "the queue rejected the action")
+    except QueueUnreachable:
+        raise HttpError(502, "the queue is unreachable")
+
+
 # -- state -------------------------------------------------------------------
 
 
@@ -533,7 +817,7 @@ class CockpitState:
 
     def __init__(self, store, vibe, projects_root, turns_dir, allowed_prefixes=(),
                  runner_projects=None, queue=None, git_identity=("", ""),
-                 queue_actions_token=None):
+                 queue_actions_token=None, queue_actions=None, pending=None):
         self.store = store
         self.vibe = vibe
         self.projects_root = projects_root
@@ -542,8 +826,13 @@ class CockpitState:
         self.runner_projects = runner_projects
         self.queue = queue
         self.git_identity = git_identity
-        # Accepted and stored for step 2; unused and never logged in this step.
+        # Accepted and stored; never logged. Step 2 executes task actions
+        # through queue_actions (which holds the actions/submit tokens).
         self.queue_actions_token = queue_actions_token
+        self.queue_actions = queue_actions
+        # The prepare/confirm pending store (one lock inside; no background
+        # thread, expiry is lazy plus pruned on prepare).
+        self.pending = pending if pending is not None else PendingStore()
         self.projects_lock = threading.Lock()
         self._locks_guard = threading.Lock()
         self._conversation_locks = {}
@@ -853,6 +1142,98 @@ def get_conversation(handler, body, role, groups):
                          "messages": messages, "tasks": []})
 
 
+# -- task actions: prepare / confirm / abort / log ---------------------------
+#
+# A prepare NEVER touches the queue: it only records (task_id, action, note)
+# in the pending store and answers with a random single-use id. Only a
+# confirm that matches a fresh prepare executes, and it runs through the
+# server-held queue tokens (never a token from the request).
+
+
+def _route_task_id(handler, groups):
+    task_id = groups[0]
+    if not _TASK_ID.fullmatch(task_id):
+        raise HttpError(404, "unknown task")
+    return task_id
+
+
+@route("POST", "/v1/tasks/{id}/action", r"/v1/tasks/([^/]+)/action", {"chat", "actions"})
+def task_action(handler, body, role, groups):
+    error = require_keys(body, {"action", "note"}, {"action"})
+    if error:
+        raise HttpError(400, error)
+    task_id = _route_task_id(handler, groups)
+    action = body["action"]
+    note = body.get("note")
+    if not isinstance(action, str) or action not in ACTIONS:
+        raise HttpError(400, "unknown action")
+    if action == "note-requeue":
+        if not isinstance(note, str):
+            raise HttpError(400, "note must be a string for note-requeue")
+        if not 1 <= len(note) <= MAX_NOTE_CHARS:
+            raise HttpError(400, "note must be 1..%d characters" % MAX_NOTE_CHARS)
+    elif note is not None:
+        raise HttpError(400, "note must be absent or null for this action")
+    state = handler.server.state
+    pending_id, expires_in = state.pending.prepare(task_id, action, note)
+    handler._reply(201, {
+        "pending": pending_id,
+        "expires_in": expires_in,
+        "summary": action_summary(action, task_id, note),
+    })
+
+
+@route("POST", "/v1/tasks/{id}/confirm", r"/v1/tasks/([^/]+)/confirm", {"chat", "actions"})
+def task_confirm(handler, body, role, groups):
+    error = require_keys(body, {"pending"}, {"pending"})
+    if error:
+        raise HttpError(400, error)
+    task_id = _route_task_id(handler, groups)
+    pending = body["pending"]
+    if not isinstance(pending, str):
+        raise HttpError(400, "pending must be a string")
+    state = handler.server.state
+    entry = state.pending.take(pending, task_id)
+    if entry is None:
+        # Generic body: never echo the id.
+        raise HttpError(409, "unknown or expired pending action")
+    result = execute_task_action(state, task_id, entry["action"], entry["note"])
+    handler._reply(200, {"ok": True, "action": entry["action"], "task_id": task_id,
+                         "result": result})
+
+
+@route("POST", "/v1/tasks/{id}/abort", r"/v1/tasks/([^/]+)/abort", {"chat", "actions"})
+def task_abort(handler, body, role, groups):
+    error = require_keys(body, {"pending"}, {"pending"})
+    if error:
+        raise HttpError(400, error)
+    task_id = _route_task_id(handler, groups)
+    pending = body["pending"]
+    if not isinstance(pending, str):
+        raise HttpError(400, "pending must be a string")
+    state = handler.server.state
+    if not state.pending.abort(pending, task_id):
+        raise HttpError(409, "unknown or expired pending action")
+    handler._reply(200, {"ok": True})
+
+
+@route("GET", "/v1/tasks/{id}/log", r"/v1/tasks/([^/]+)/log", {"chat", "actions"})
+def task_log(handler, body, role, groups):
+    task_id = _route_task_id(handler, groups)
+    state = handler.server.state
+    if state.queue_actions is None:
+        raise HttpError(502, "the queue is not configured")
+    try:
+        text, truncated = state.queue_actions.task_log(task_id)
+    except QueueRejected as error:
+        if error.status == 404:
+            raise HttpError(404, "unknown task")
+        raise HttpError(502, "the queue rejected the log request")
+    except QueueUnreachable:
+        raise HttpError(502, "the queue is unreachable")
+    handler._reply(200, {"log": text, "truncated": truncated})
+
+
 # -- HTTP plumbing (same discipline as queue_server.py) ---------------------
 
 
@@ -1100,6 +1481,10 @@ class Handler(BaseHTTPRequestHandler):
             self._safe_reply(404, {"error": "unknown project"})
         except ProjectConflict:
             self._safe_reply(409, {"error": "project conflict"})
+        except ActionFailed as error:
+            # Generic error; the result JSON records what did happen.
+            self._safe_reply(502, {"error": "queue action failed",
+                                   "result": error.result})
         except (CorruptState, StoreError):
             self._safe_reply(500, {"error": "internal error"})
         except ValueError as error:
@@ -1201,8 +1586,12 @@ def main(argv=None):
                         help="token file used to register projects on the queue; when "
                              "unset/unusable, registration is skipped with a warning")
     parser.add_argument("--queue-actions-token", default=None,
-                        help="actions token file for the queue; accepted and stored, "
-                             "unused in this step, never logged")
+                        help="actions token file for the queue; task actions "
+                             "(cancel/requeue/log) go through this token, never a "
+                             "request token, and it is never logged")
+    parser.add_argument("--pending-ttl", type=float, default=120.0,
+                        help="seconds a prepared (pending) task action stays "
+                             "confirmable; must be positive (default 120)")
     parser.add_argument("--vibe-home", default="~/.vibe-cockpit",
                         help="VIBE_HOME passed to every vibe subprocess (deploy-side config)")
     parser.add_argument("--vibe-cmd", default="vibe",
@@ -1242,6 +1631,8 @@ def main(argv=None):
         fail("--request-deadline must be positive")
     if args.turn_timeout <= 0:
         fail("--turn-timeout must be positive")
+    if args.pending_ttl <= 0:
+        fail("--pending-ttl must be positive")
     if args.max_turns < 1 or args.max_tokens < 1 or args.time_limit < 1:
         fail("--max-turns, --max-tokens and --time-limit must be positive")
     hosts = resolve_bind_hosts(args.host)
@@ -1277,6 +1668,13 @@ def main(argv=None):
                          "project registration is skipped\n")
         sys.stderr.flush()
     queue_actions_token = load_queue_token(args.queue_actions_token)
+    queue_actions = None
+    if args.queue and queue_actions_token:
+        queue_actions = QueueActions(args.queue, queue_actions_token, submit_token)
+    elif args.queue:
+        sys.stderr.write("cockpit_server: --queue given but no usable "
+                         "--queue-actions-token; task actions answer 502\n")
+        sys.stderr.flush()
 
     vibe_home = os.path.abspath(os.path.expanduser(args.vibe_home))
     if not os.path.isdir(vibe_home):
@@ -1290,7 +1688,9 @@ def main(argv=None):
                          turns_dir=turns_dir, allowed_prefixes=prefixes,
                          runner_projects=args.runner_projects, queue=queue,
                          git_identity=git_identity,
-                         queue_actions_token=queue_actions_token)
+                         queue_actions_token=queue_actions_token,
+                         queue_actions=queue_actions,
+                         pending=PendingStore(ttl=args.pending_ttl))
     servers = [CockpitHTTPServer((host, args.port), Handler, state, token_entries,
                                  args.client_timeout, args.request_deadline)
                for host in hosts]

@@ -8,8 +8,9 @@ module next to `fleet.py`, which it does not import or change.
 
 | File | Role |
 |---|---|
-| `cockpit_server.py` | argparse CLI + threaded HTTP server (stdlib `http.server`), routes, git clone/init, queue registration |
+| `cockpit_server.py` | argparse CLI + threaded HTTP server (stdlib `http.server`), routes, git clone/init, queue registration, task-action execution |
 | `fleet_cockpit_store.py` | on-disk state: projects, conversations, message transcripts (atomic writes, 0700 dirs / 0600 files) |
+| `fleet_cockpit_pending.py` | the prepare/confirm pending store: one `threading.Lock`, injectable clock, lazy TTL, cap 64 (stdlib only, unit-tested without a server) |
 | `fleet_cockpit_vibe.py` | the vibe subprocess wrapper: create/resume one session per conversation, argv builder, JSON parsing, timeouts |
 | `fleet_cockpit_client.py` | `CockpitClient`, the client the TUI imports (urllib, same conventions as `queue_client.py`) |
 | `test_cockpit_*.py` | unittest suites, no network, temp dirs only |
@@ -65,6 +66,10 @@ secret).
 | POST | `/v1/conversations` | `{"project", "message": str\|null}` | `{"conversation", "reply": message\|null}` 201 |
 | GET | `/v1/conversations/{id}` | — | `{"conversation", "messages": [...], "tasks": []}` |
 | POST | `/v1/conversations/{id}/messages` | `{"text"}` | `{"message", "conversation"}` (409 `{"error": "busy"}` while a turn is held) |
+| POST | `/v1/tasks/{id}/action` | `{"action", "note": str\|null}` | `{"pending", "expires_in", "summary"}` 201 |
+| POST | `/v1/tasks/{id}/confirm` | `{"pending"}` | `{"ok", "action", "task_id", "result"}` 200; 409 on any mismatch |
+| POST | `/v1/tasks/{id}/abort` | `{"pending"}` | `{"ok": true}` 200; 409 on unknown/expired/used |
+| GET | `/v1/tasks/{id}/log` | — | `{"log": str, "truncated": bool}` 200; 404 unknown task |
 
 Shapes:
 
@@ -78,6 +83,76 @@ message      {role: "user"|"assistant"|"system", text, ts, stopped: bool,
 `created`, `last_activity`, `ts` are epoch seconds (UTC). `tasks` stays empty in
 this step. Unknown body keys are a 400 (equal-key-set check); a message text
 longer than 20000 characters is a 400.
+
+## Task actions: the prepare/confirm handshake
+
+The Mac's token is a **chat** token, and a chat token must be able to drive the
+whole flow — but it must never be able to destroy anything with one request:
+a submit-token holder cannot cancel, requeue or note a task with one request: the server only executes a confirm that matches a fresh prepare.
+Every destructive action is therefore two requests, and the queue tokens
+(`--queue-actions-token`, `--queue-submit-token`) exist only inside this
+server — never in a request body, never in a header, never logged:
+
+- `POST /v1/tasks/{id}/action` **prepares only**: it makes **zero** requests to
+  the queue. Body `{"action": "cancel"|"requeue"|"note-requeue", "note":
+  str|null}` — `note` is required for `note-requeue` (1..4000 characters,
+  UTF-8 encodable) and must be absent or null for the other two. Reply 201
+  `{"pending": "<64 hex>", "expires_in": <int seconds>, "summary": "<one plain
+  line naming exactly what will happen>"}` (`summary` collapses the note's
+  whitespace for display; the note itself is stored verbatim). 400 on an
+  unknown action, a missing/oversized note, a note on the other actions,
+  unknown keys or a bad task id; 401/403 like every route.
+- `POST /v1/tasks/{id}/confirm` is the **only** request that executes. Body
+  `{"pending": "<64 hex>"}`. Reply 200 `{"ok": true, "action": ...,
+  "task_id": ..., "result": {...}}`. Any mismatch — missing, unknown,
+  expired, already-used id, or a pending prepared for a different task — is
+  409 `{"error": "unknown or expired pending action"}` with **no queue call**,
+  and the body never echoes the id. A confirm that names a different task id
+  does not consume the right pair's pending.
+- `POST /v1/tasks/{id}/abort` drops a prepare without executing: body
+  `{"pending"}`, reply 200 `{"ok": true}`; unknown/expired/used/mismatched
+  ids are 409 with no queue call.
+- `GET /v1/tasks/{id}/log` is read-only: the queue's
+  `/v1/tasks/{id}/log` with the actions token (a queue without it falls back
+  to `GET /v1/tasks/{id}` rendered as text), capped at 256 KB — reply 200
+  `{"log": str, "truncated": bool}` (`truncated: true` when the cap cut it);
+  404 `{"error": "unknown task"}`. The body is never written to the server
+  log.
+
+The pending store (`fleet_cockpit_pending.py`, stdlib only, one
+`threading.Lock`, injectable clock for tests) holds at most one live pending
+per `(task_id, action)` — a new prepare replaces the old one — and at most 64
+live entries (the oldest is evicted), so a leaking client cannot grow it.
+Each pending id is 32 random bytes from `secrets.token_hex(32)`, compared with
+`hmac.compare_digest`, single use, and bound to `(task_id, action, note)`: a
+note cannot be swapped between prepare and confirm. TTL is `--pending-ttl`
+seconds (default 120, must be positive); expiry is lazy (checked on use) plus
+pruned on every prepare — no background thread, no timer, no sleep in a
+request.
+
+Execution on confirm, all through the server-held tokens:
+
+- `cancel` → queue `POST /v1/tasks/{id}/cancel` with the actions token (a
+  queue without the per-task route answers the typed `POST /v1/actions`).
+- `requeue` → queue `POST /v1/tasks/{id}/requeue` with the actions token.
+- `note-requeue` → the queue cannot carry feedback on a requeue, so the
+  server derives a new task through the submit path: id `<id>-r<revisions+1>`,
+  same project, same `paths`/`acceptance`/`base_sha`, brief = the old brief
+  plus a `## Feedback` section holding the note verbatim — then cancels the
+  old task, in that order. If either step fails the reply is 502
+  `{"error": "queue action failed", "result": {...}}` and the `result` JSON
+  records what did happen (a failing submit cancels nothing).
+- Queue failures on cancel/requeue map to 502 with a generic error; an unknown
+  task is 404.
+
+The TUI drives this with two presses: `c` cancel, `r` requeue, `e` note +
+requeue (a one-line note input; Enter prepares), `l` the full log in a
+`LogScreen`. The first press shows one status line built from the server's
+`summary` (`c again to cancel <id>  (Esc cancels)`); the second press of the
+same key on the same task confirms. Any other key, a selection change, a
+filter change or Esc aborts (best-effort `abort`, errors ignored), and a
+pending action never survives 30 s of idle client-side either. Conversations
+moved to `v` so `c` can mean cancel.
 
 `POST /v1/projects` with a url clones `git clone --quiet -- <url>
 <projects-root>/<name>` (only after the url passes the same shape rules as
@@ -107,10 +182,12 @@ python3 cockpit_server.py --host 100.64.0.1 --port 8788 --home ~/.fleet-cockpit 
 
 `--host` refuses wildcard/unresolvable addresses. `--tokens` must be 0600-ish
 with `[0-9a-f]{64}` digests. `--queue-submit-token` / `--queue-actions-token`
-may be unset or nonexistent (registration is then skipped with a warning; the
-actions token is accepted and stored but unused in this step and never logged).
-If `--vibe-home` is missing the server logs one line and still serves; the first
-turn then fails loudly. `python3 cockpit_server.py --help` documents every flag.
+may be unset or nonexistent (registration is then skipped with a warning; task
+actions and the log then answer 502, and the tokens are never logged).
+`--pending-ttl` (default 120 s, must be positive) sets how long a prepared
+pending action stays confirmable. If `--vibe-home` is missing the server logs
+one line and still serves; the first turn then fails loudly.
+`python3 cockpit_server.py --help` documents every flag.
 
 ### systemd user unit
 
@@ -179,7 +256,7 @@ with the raw tail kept in the server log only.
 ## Tests
 
 ```sh
-python3 -m unittest test_cockpit_store test_cockpit_vibe test_cockpit_server test_cockpit_client -v
+python3 -m unittest test_cockpit_store test_cockpit_vibe test_cockpit_server test_cockpit_client test_cockpit_pending -v
 python3 -m unittest discover -q
 ```
 

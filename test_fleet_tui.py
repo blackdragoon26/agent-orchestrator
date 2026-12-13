@@ -2643,6 +2643,8 @@ class _FakeCockpit:
         self.errors = {}
         self.send_gate = None
         self.send_replies = []
+        self.pending_actions = {}
+        self._next_pending = 0
         self._next_id = 1
 
     def _record(self, name, args):
@@ -2760,6 +2762,46 @@ class _FakeCockpit:
         self.conversations[cid] = conv
         return {"message": dict(reply), "conversation": conv}
 
+    # -- task actions (prepare / confirm / abort / log) -----------------------
+
+    def prepare_action(self, task_id, action, note=None):
+        self._record("prepare_action", (task_id, action, note))
+        self._maybe_raise("prepare_action")
+        self._next_pending += 1
+        pending = "%064x" % self._next_pending
+        if action == "note-requeue":
+            summary = "note-requeue %s with note: %s" % (
+                task_id, " ".join(str(note or "").split()))
+        else:
+            summary = "%s %s" % (action, task_id)
+        self.pending_actions[pending] = (str(task_id), action, note)
+        return {"pending": pending, "expires_in": 120, "summary": summary}
+
+    def confirm_action(self, task_id, pending):
+        self._record("confirm_action", (task_id, pending))
+        self._maybe_raise("confirm_action")
+        entry = self.pending_actions.get(pending)
+        if entry is None or entry[0] != str(task_id):
+            raise fleet_tui.CockpitError(409, "unknown or expired pending action")
+        del self.pending_actions[pending]
+        action = entry[1]
+        result = ({"cancelled": task_id} if action == "cancel"
+                  else {"requeued": task_id} if action == "requeue"
+                  else {"submitted": "%s-r3" % task_id, "cancelled": task_id})
+        return {"ok": True, "action": action, "task_id": task_id, "result": result}
+
+    def abort_action(self, task_id, pending):
+        self._record("abort_action", (task_id, pending))
+        self._maybe_raise("abort_action")
+        self.pending_actions.pop(pending, None)
+        return {"ok": True}
+
+    def task_log(self, task_id):
+        self._record("task_log", (task_id,))
+        self._maybe_raise("task_log")
+        return {"log": "log line A for %s\nlog line B for %s" % (task_id, task_id),
+                "truncated": False}
+
 
 def _cockpit_conversation(cid, project, title, age_s, now=2000.0, message_count=1):
     return {
@@ -2861,8 +2903,8 @@ class TestFleetTuiCockpit(unittest.TestCase):
         )
 
     async def _open_chat(self, pilot, app, cockpit, rows=1):
-        """Fleet view -> ``c`` -> the conversation list -> Enter -> ChatScreen."""
-        await pilot.press("c")
+        """Fleet view -> ``v`` -> the conversation list -> Enter -> ChatScreen."""
+        await pilot.press("v")
         self.assertTrue(
             await _until(pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen))
         )
@@ -2892,7 +2934,7 @@ class TestFleetTuiCockpit(unittest.TestCase):
             app = self._app(cockpit)
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
-                await pilot.press("c")
+                await pilot.press("v")
                 self.assertTrue(
                     await _until(
                         pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
@@ -2936,7 +2978,7 @@ class TestFleetTuiCockpit(unittest.TestCase):
                     pilot, lambda: not isinstance(app.screen, fleet_tui.ConversationsScreen)
                 )
                 await app.set_project("alpha")
-                await pilot.press("c")
+                await pilot.press("v")
                 self.assertTrue(
                     await _until(
                         pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
@@ -2958,7 +3000,7 @@ class TestFleetTuiCockpit(unittest.TestCase):
             app = self._app(cockpit, project="alpha")
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
-                await pilot.press("c")
+                await pilot.press("v")
                 self.assertTrue(
                     await _until(
                         pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
@@ -3255,7 +3297,7 @@ class TestFleetTuiCockpit(unittest.TestCase):
                 # the fleet view still refreshed from the queue client
                 self.assertIsNotNone(app._updated_ts)
                 self.assertTrue(app.graph_state.get("tasks"))
-                await pilot.press("c")
+                await pilot.press("v")
                 self.assertTrue(
                     await _until(
                         pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
@@ -3326,7 +3368,8 @@ class TestFleetTuiCockpit(unittest.TestCase):
                     self.assertNotIn("\n", plain)
                     footer = _widget_plain(app.query_one("#footer"))
                     self.assertNotIn("\n", footer)
-                    self.assertIn("c: conversations", footer)
+                    self.assertIn("v: chat", footer)
+                    self.assertIn("c/r/e: task", footer)
                     self.assertLessEqual(len(footer), app.screen.size.width)
 
         asyncio.run(_run())
@@ -3359,13 +3402,13 @@ class TestFleetTuiCockpit(unittest.TestCase):
                     await _until(pilot, lambda: len(app.screen.query(fleet_tui.HelpPanel)) == 1)
                 )
                 help_plain = _widget_plain(app.screen.query_one("#help-content"))
-                self.assertIn("c      conversations", help_plain)
+                self.assertIn("v      conversations", help_plain)
                 await pilot.press("escape")
                 self.assertTrue(
                     await _until(pilot, lambda: len(app.screen.query(fleet_tui.HelpPanel)) == 0)
                 )
-                # c mounts the list, esc pops back, and the fleet keys still work
-                await pilot.press("c")
+                # v mounts the list, esc pops back, and the fleet keys still work
+                await pilot.press("v")
                 self.assertTrue(
                     await _until(
                         pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
@@ -3396,6 +3439,286 @@ class TestFleetTuiCockpit(unittest.TestCase):
                 await pilot.press("enter")
                 await pilot.pause(0.05)
                 self.assertIn("logs", app._status_text)
+
+        asyncio.run(_run())
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiTaskActions(unittest.TestCase):
+    """Task actions on the main screen: ``c``/``r``/``e`` two-press, ``l`` log,
+    and every abort path (other key, Esc, selection/filter change, 30 s idle)."""
+
+    @staticmethod
+    def _app(cockpit=None, clock=None):
+        return fleet_tui.FleetTuiApp(
+            client=_client_with([_escalated_task()]),
+            projects_file="/tmp/projects.json",
+            refresh=60.0,
+            clock=clock or (lambda: 2000.0),
+            cockpit_client=cockpit,
+        )
+
+    async def _select(self, pilot, app, task_id):
+        if app.state_filter != "all":
+            await _cycle_filter_to_all(pilot, app)
+        chip = app.query_one("#task-%s" % sanitize(task_id))
+        await pilot.click(chip)
+        await pilot.pause(0.05)
+        assert (app.selected or {}).get("task_id") == task_id, app.selected
+
+    def test_one_press_prepares_only_and_the_second_press_confirms(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select(pilot, app, "t-ready")
+                await pilot.press("c")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                self.assertEqual(len(cockpit.calls_of("prepare_action")), 1)
+                self.assertEqual(cockpit.calls_of("prepare_action")[0][1],
+                                 ("t-ready", "cancel", None))
+                # one press = no confirm call, ever
+                self.assertEqual(cockpit.calls_of("confirm_action"), [])
+                self.assertIn("c again to cancel t-ready", app._status_text)
+                self.assertIn("(Esc cancels)", app._status_text)
+                # second press on the same task confirms
+                await pilot.press("c")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("confirm_action")) == 1))
+                await pilot.pause(0.05)
+                self.assertIsNone(app._pending_action)
+                self.assertEqual(cockpit.calls_of("confirm_action")[0][1][0], "t-ready")
+                self.assertIn("cancel t-ready", app._status_text)
+                # r works the same way
+                await pilot.press("r")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("prepare_action")) == 2))
+                self.assertEqual(cockpit.calls_of("prepare_action")[1][1],
+                                 ("t-ready", "requeue", None))
+                self.assertIn("r again to requeue t-ready", app._status_text)
+                await pilot.press("r")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("confirm_action")) == 2))
+
+        asyncio.run(_run())
+
+    def test_esc_and_any_other_key_abort_the_pending_action(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select(pilot, app, "t-ready")
+                await pilot.press("c")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                await pilot.press("escape")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("abort_action")) == 1))
+                await pilot.pause(0.05)
+                self.assertIsNone(app._pending_action)
+                self.assertEqual(cockpit.calls_of("confirm_action"), [])
+                # arm again, then any other key aborts
+                await pilot.press("c")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                await pilot.press("enter")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("abort_action")) == 2))
+                await pilot.pause(0.05)
+                self.assertIsNone(app._pending_action)
+                self.assertEqual(cockpit.calls_of("confirm_action"), [])
+
+        asyncio.run(_run())
+
+    def test_selection_change_and_filter_change_drop_the_pending_action(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select(pilot, app, "t-ready")
+                await pilot.press("c")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                # a selection change aborts (best-effort abort call)
+                await pilot.click(app.query_one("#task-t-rev"))
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is None))
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("abort_action")) == 1))
+                self.assertEqual(cockpit.calls_of("confirm_action"), [])
+                # arm for t-rev, then a filter change drops it
+                await pilot.press("c")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                await pilot.press("f")
+                await pilot.pause(0.05)
+                self.assertIsNone(app._pending_action)
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("abort_action")) == 2))
+                self.assertEqual(cockpit.calls_of("confirm_action"), [])
+
+        asyncio.run(_run())
+
+    def test_a_pending_action_never_survives_30s_of_idle(self):
+        async def _run():
+            state = {"t": 2000.0}
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit, clock=lambda: state["t"])
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select(pilot, app, "t-ready")
+                await pilot.press("c")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                self.assertEqual(app._pending_action["armed_at"], 2000.0)
+                state["t"] = 2031.0  # 31 s idle: expired client-side
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is None,
+                                             timeout=3.0))
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("abort_action")) == 1))
+                self.assertEqual(app._status_text, "")  # the status line is dropped
+                self.assertEqual(cockpit.calls_of("confirm_action"), [])
+                # and a later press starts a fresh prepare, not a confirm
+                await pilot.press("c")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("prepare_action")) == 2))
+                self.assertEqual(cockpit.calls_of("confirm_action"), [])
+
+        asyncio.run(_run())
+
+    def test_l_opens_the_log_screen_and_esc_returns(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select(pilot, app, "t-ready")
+                await pilot.press("l")
+                self.assertTrue(await _until(
+                    pilot, lambda: isinstance(app.screen, fleet_tui.LogScreen)))
+                self.assertEqual(len(cockpit.calls_of("task_log")), 1)
+                self.assertEqual(cockpit.calls_of("task_log")[0][1], ("t-ready",))
+                text = _widget_plain(app.screen.query_one("#log-text"))
+                self.assertIn("log line A for t-ready", text)
+                self.assertIn("log line B for t-ready", text)
+                title = _widget_plain(app.screen.query_one("#log-title"))
+                self.assertIn("t-ready", title)
+                await pilot.press("escape")
+                self.assertTrue(await _until(
+                    pilot, lambda: not isinstance(app.screen, fleet_tui.LogScreen)))
+                self.assertEqual(cockpit.calls_of("task_log")[0][1], ("t-ready",))
+
+        asyncio.run(_run())
+
+    def test_e_requires_a_note_then_prepares_and_a_second_e_confirms(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select(pilot, app, "t-esc")
+                await pilot.press("e")
+                self.assertTrue(await _until(
+                    pilot, lambda: isinstance(app.screen, fleet_tui.NoteScreen)))
+                # an empty note is refused: no prepare call
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                self.assertEqual(cockpit.calls_of("prepare_action"), [])
+                error = _widget_plain(app.screen.query_one("#note-error"))
+                self.assertIn("a note is required", error)
+                # type the note and press enter: prepare note-requeue
+                app.screen.query_one("#note-input").value = "more memory please"
+                await pilot.press("enter")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("prepare_action")) == 1))
+                self.assertEqual(cockpit.calls_of("prepare_action")[0][1],
+                                 ("t-esc", "note-requeue", "more memory please"))
+                self.assertTrue(await _until(
+                    pilot, lambda: not isinstance(app.screen, fleet_tui.NoteScreen)))
+                self.assertIsNotNone(app._pending_action)
+                self.assertEqual(app._pending_action["key"], "e")
+                # the returned summary is shown before confirming
+                self.assertIn("e again to note-requeue t-esc with note: more memory please",
+                              app._status_text)
+                self.assertEqual(cockpit.calls_of("confirm_action"), [])
+                # a second e confirms
+                await pilot.press("e")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("confirm_action")) == 1))
+                self.assertEqual(cockpit.calls_of("confirm_action")[0][1][0], "t-esc")
+                self.assertIsNone(app._pending_action)
+                self.assertIn("note-requeue t-esc", app._status_text)
+
+        asyncio.run(_run())
+
+    def test_a_failed_action_keeps_the_detail_and_carries_the_error_in_the_status(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.errors["confirm_action"] = fleet_tui.CockpitError(
+                409, "unknown or expired pending action")
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select(pilot, app, "t-ready")
+                detail_before = app.detail_text()
+                await pilot.press("c")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                await pilot.press("c")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("confirm_action")) == 1))
+                self.assertTrue(await _until(
+                    pilot, lambda: "unknown or expired pending action" in app._status_text))
+                self.assertIn("cockpit:", app._status_text)
+                self.assertIsNone(app._pending_action)
+                # the transcript/detail on screen was not lost
+                self.assertIn("t-ready", app.detail_text())
+                self.assertEqual(detail_before.splitlines()[0],
+                                 app.detail_text().splitlines()[0])
+
+        asyncio.run(_run())
+
+    def test_a_failed_prepare_is_reported_in_the_status_line(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.errors["prepare_action"] = fleet_tui.CockpitError(400, "unknown action")
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select(pilot, app, "t-ready")
+                await pilot.press("c")
+                self.assertTrue(await _until(
+                    pilot, lambda: "unknown action" in app._status_text))
+                self.assertIsNone(app._pending_action)
+                self.assertEqual(cockpit.calls_of("confirm_action"), [])
+
+        asyncio.run(_run())
+
+    def test_task_keys_need_a_cockpit_and_stay_inert_off_the_main_screen(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select(pilot, app, "t-ready")
+                # on a pushed screen the task keys do nothing
+                await pilot.press("v")
+                self.assertTrue(await _until(
+                    pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)))
+                await pilot.press("c")
+                await pilot.pause(0.1)
+                self.assertEqual(cockpit.calls_of("prepare_action"), [])
+                await pilot.press("escape")
+                self.assertTrue(await _until(
+                    pilot, lambda: not isinstance(app.screen, fleet_tui.ConversationsScreen)))
+                await pilot.press("c")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("prepare_action")) == 1))
+            # without a cockpit the key reports it instead of raising
+            app2 = self._app(None)
+            async with app2.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select(pilot, app2, "t-ready")
+                await pilot.press("c")
+                self.assertTrue(await _until(
+                    pilot, lambda: "cockpit not configured" in app2._status_text))
+                self.assertIsNone(app2._pending_action)
 
         asyncio.run(_run())
 

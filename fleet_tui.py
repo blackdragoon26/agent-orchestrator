@@ -120,6 +120,8 @@ __all__ = [
     "ConversationsScreen",
     "NewConversationScreen",
     "ChatScreen",
+    "LogScreen",
+    "NoteScreen",
     "CockpitError",
     "COCKPIT_NOT_CONFIGURED",
     "sanitize_id",
@@ -2509,6 +2511,148 @@ class ChatScreen(Screen):
                 pass
 
 
+class LogScreen(Screen):
+    """The full log of one task (``l`` on the main screen).
+
+    Wrapped, scrollable, Esc back. The log is fetched off the event loop
+    (``_spawn``) before this screen is pushed, so no message handler ever
+    awaits network I/O.
+    """
+
+    CSS = """
+    LogScreen { layout: vertical; }
+    #log-header { height: 1; padding: 0 1; }
+    #log-title { width: auto; height: 1; text-style: bold; }
+    #log-keys { width: 1fr; height: 1; text-align: right; color: $text-muted; }
+    #log-body { height: 1fr; padding: 0 1; }
+    #log-text { width: 1fr; height: auto; text-wrap: wrap; }
+    """
+
+    BINDINGS = [Binding("escape", "back", "Back", show=False)]
+
+    def __init__(self, task_id, log_text="", truncated=False, **kwargs):
+        super().__init__(**kwargs)
+        self.task_id = str(task_id or "")
+        self.log_text = str(log_text or "")
+        self.truncated = bool(truncated)
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="log-header"):
+            yield Static(Text(""), id="log-title")
+            yield Static(Text(""), id="log-keys")
+        with VerticalScroll(id="log-body"):
+            yield Static(Text(self.log_text or "(empty log)"), id="log-text")
+
+    def on_mount(self) -> None:
+        self._render_header()
+
+    def on_resize(self, event) -> None:
+        self._render_header()
+
+    def _render_header(self) -> None:
+        suffix = " (truncated)" if self.truncated else ""
+        try:
+            self.query_one("#log-title", Static).update(
+                Text("log: %s%s" % (_clean(self.task_id), suffix))
+            )
+        except Exception:
+            pass
+        try:
+            width = int(self.size.width) - 2
+        except Exception:
+            width = 0
+        keys = _clean("esc: back")
+        try:
+            self.query_one("#log-keys", Static).update(
+                Text(_truncate(keys, width, getattr(self.app, "ascii_only", False)))
+            )
+        except Exception:
+            pass
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+
+class NoteScreen(Screen):
+    """The one-line note input for ``e`` (note + requeue a task).
+
+    Enter prepares a ``note-requeue`` with the typed note: the prepare answer
+    (pending id + summary) is armed on the app, this screen pops, and the
+    main status line shows the summary before a second ``e`` confirms. Esc
+    backs out without preparing anything. An empty note is refused.
+    """
+
+    CSS = """
+    NoteScreen { layout: vertical; }
+    #note-root { height: 1fr; padding: 1 2; }
+    #note-task { height: 1; color: $text-muted; }
+    #note-input { width: 1fr; }
+    #note-error { height: 1; color: $error; }
+    """
+
+    BINDINGS = [Binding("escape", "back", "Cancel", show=False)]
+
+    def __init__(self, task_id, **kwargs):
+        super().__init__(**kwargs)
+        self.task_id = str(task_id or "")
+        self._busy = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="note-root"):
+            yield Static(Text("note + requeue: %s" % _clean(self.task_id)), id="note-task")
+            yield Input(
+                placeholder="note for the requeued task, enter to prepare",
+                id="note-input",
+            )
+            yield Static(Text(""), id="note-error")
+
+    async def on_mount(self) -> None:
+        try:
+            self.query_one("#note-input", Input).focus()
+        except Exception:
+            pass
+
+    def _set_error(self, text) -> None:
+        try:
+            self.query_one("#note-error", Static).update(Text(_clean(text)))
+        except Exception:
+            pass
+
+    async def on_input_submitted(self, event) -> None:
+        text = _clean(str(getattr(event, "value", "") or "")).strip()
+        if not text:
+            self._set_error("a note is required (esc to back out)")
+            return
+        if self._busy:
+            return
+        self._busy = True
+        self._set_error("")
+        try:
+            self.query_one("#note-input", Input).disabled = True
+        except Exception:
+            pass
+        _spawn(self, self._prepare(text))
+
+    async def _prepare(self, note) -> None:
+        app = self.app
+        armed = await app._prepare_task_action("e", self.task_id, "note-requeue", note)
+        self._busy = False
+        if armed:
+            # The summary is now in the main status line; a second ``e``
+            # there confirms. Pop fire-and-forget (this screen's own pump
+            # would deadlock if awaited here).
+            app.pop_screen()
+        else:
+            try:
+                self.query_one("#note-input", Input).disabled = False
+            except Exception:
+                pass
+            self._set_error("prepare failed; see the status line")
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+
 class FleetTuiApp(App):
     """Interactive fleet dashboard on top of ``fleet_tui_model``."""
 
@@ -2550,7 +2694,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
 
     BINDINGS = [
         Binding("q", "quit", "Quit", show=False),
-        Binding("c", "open_conversations", "Conversations", show=False),
+        Binding("v", "open_conversations", "Conversations", show=False),
+        Binding("c", "task_cancel", "Cancel task", show=False),
+        Binding("r", "task_requeue", "Requeue task", show=False),
+        Binding("e", "task_note_requeue", "Note+requeue", show=False),
+        Binding("l", "task_log", "Task log", show=False),
         Binding("p", "cycle_project", "Project", show=False),
         Binding("f", "cycle_filter", "Filter", show=False),
         Binding("a", "apply_ready", "Apply", show=False),
@@ -2660,6 +2808,15 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._cockpit_client_ready = cockpit_client is not None
         self._cockpit_url = str(cockpit_url or "")
         self._cockpit_token_file = cockpit_token_file
+        # The two-press task-action pending (c/r/e): {"key", "task_id",
+        # "action", "pending", "summary", "armed_at"} or None. Armed by a
+        # prepare answer, confirmed only by a second press of the same key on
+        # the same task; aborted by any other key, a selection/filter change,
+        # Esc, or 30 s of idle (client-side expiry).
+        self._pending_action = None
+        # The default (main) screen, captured on mount: the task-action keys
+        # only act there, never over a pushed screen.
+        self._main_screen = None
 
     # ------------------------------------------------------------------
     # Public attributes
@@ -2752,6 +2909,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             yield FooterBar(Text(""), id="footer")
 
     async def on_mount(self) -> None:
+        self._main_screen = self.screen
         try:
             self.query_one("#sidebar").border_title = "PROJECTS"
         except Exception:
@@ -2800,6 +2958,22 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._resize_sidebar()
         self._render_status()
 
+    async def on_event(self, event) -> None:
+        # Any key other than the armed one aborts a pending task action
+        # before the key is dispatched (Esc included: key "escape" != the
+        # armed key), so no other keystroke can ever confirm by accident.
+        # The armed key itself passes through to its action, which confirms.
+        if (isinstance(event, events.Key)
+                and not getattr(event, "is_forwarded", False)
+                and self._pending_action is not None
+                and self._is_main_screen()):
+            if getattr(event, "key", "") != self._pending_action.get("key"):
+                try:
+                    self._abort_pending_action()
+                except Exception:
+                    self._pending_action = None
+        await super().on_event(event)
+
     # ------------------------------------------------------------------
     # Cockpit (conversations, ``c``)
     # ------------------------------------------------------------------
@@ -2831,7 +3005,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         return self._cockpit_client
 
     def action_open_conversations(self) -> None:
-        """``c``: push the conversation list for the current project filter."""
+        """``v``: push the conversation list for the current project filter."""
         self.push_screen(ConversationsScreen(project=self._active_project))
 
     def open_chat(self, conversation) -> None:
@@ -2862,6 +3036,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # The "updated Xs ago" age on the top line is recomputed from
         # self._updated_ts here -- never a network call.
         self._render_summary()
+        # A pending task action never survives a 30 s idle: expire it
+        # client-side too (best-effort abort) and drop the status line.
+        if self._pending_action is not None and not self._pending_fresh():
+            try:
+                self._abort_pending_action(drop_status=True)
+            except Exception:
+                self._pending_action = None
 
     def _canvas(self):
         try:
@@ -3571,7 +3752,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # Exactly one line of key help (plus the current filter); the status
         # line above it carries the messages.
         keys = _clean(
-            "?: help  c: conversations  f: filter [%s]  p: project  q: quit"
+            "?: help  v: chat  c/r/e: task  l: log  f: filter [%s]  p: project  a: apply  q: quit"
             % self._state_filter
         )
         try:
@@ -3586,6 +3767,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
 
     async def set_project(self, name) -> None:
         self._active_project = str(name or "all")
+        # A project change aborts any pending task action.
+        self._abort_pending_action()
         # Local only: re-derive from the raw data already in memory.
         await self._refresh_local()
 
@@ -3593,6 +3776,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         selection = {"kind": "task", "task_id": task_id, "widget_id": widget_id}
         if selection != self.selected:
             self._disarm_apply()
+            # A selection change aborts any pending task action.
+            self._abort_pending_action()
         self.selected = selection
         self._highlight_selection()
         await self._render_detail()
@@ -3606,6 +3791,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         }
         if selection != self.selected:
             self._disarm_apply()
+            self._abort_pending_action()
         self.selected = selection
         self._highlight_selection()
         await self._render_detail()
@@ -3614,6 +3800,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         selection = {"kind": "runner", "runner": runner, "widget_id": widget_id}
         if selection != self.selected:
             self._disarm_apply()
+            self._abort_pending_action()
         self.selected = selection
         self._highlight_selection()
         await self._render_detail()
@@ -3886,6 +4073,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self.exit(0)
 
     async def action_cycle_project(self) -> None:
+        # A project change aborts any pending task action.
+        self._abort_pending_action()
         projects = list((self.graph_state or {}).get("projects") or ["all"])
         if not projects:
             projects = ["all"]
@@ -3901,6 +4090,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # change and the footer update happen synchronously, before any
         # await, so rapid presses can never be dropped or reordered.
         cycle = FILTER_CYCLE
+        # A filter change aborts any pending task action.
+        self._abort_pending_action()
         try:
             index = cycle.index(self._state_filter)
         except ValueError:
@@ -3919,6 +4110,224 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         except Exception:
             pass
         self._set_status("logs: showing the tail of the selected task")
+
+    # ------------------------------------------------------------------
+    # Task actions (c/r/e/l): the prepare/confirm two-press handshake
+    # ------------------------------------------------------------------
+    # Every network call below runs through _spawn + asyncio.to_thread, so
+    # no message handler ever awaits network I/O. The first press only
+    # prepares (the server executes nothing on a prepare); the second press
+    # of the same key on the same task confirms. Any other key, a selection
+    # or filter change, Esc, or 30 s idle aborts the pending action.
+
+    def _is_main_screen(self) -> bool:
+        main = getattr(self, "_main_screen", None)
+        try:
+            return main is None or self.screen is main
+        except Exception:
+            return True
+
+    def _selected_task_id(self):
+        """The task id of the current selection (a task row, or the task a
+        selected runner/agent slot is working on)."""
+        selected = self.selected or {}
+        if selected.get("kind") == "task":
+            return selected.get("task_id")
+        runner = selected.get("runner")
+        provider = selected.get("provider")
+        if runner:
+            for machine in self._all_machines:
+                if machine.get("runner") == runner:
+                    for slot in machine.get("slots") or []:
+                        if provider is None or slot.get("provider") == provider:
+                            if slot.get("task_id"):
+                                return slot.get("task_id")
+        return None
+
+    def _pending_fresh(self) -> bool:
+        """True while the armed pending action is inside its 30 s window."""
+        pending = self._pending_action
+        if pending is None:
+            return False
+        try:
+            return self._now() - float(pending.get("armed_at") or 0.0) <= 30.0
+        except (TypeError, ValueError):
+            return False
+
+    def _arm_pending_action(self, key, task_id, action, result) -> None:
+        """Arm the two-press pending from a prepare answer and show the
+        server's summary in one status line."""
+        pending_id = (result or {}).get("pending") if isinstance(result, dict) else None
+        summary = str((result or {}).get("summary") or "") if isinstance(result, dict) else ""
+        if not isinstance(pending_id, str) or not pending_id:
+            self._set_status("cockpit: malformed prepare answer")
+            return
+        self._pending_action = {
+            "key": key,
+            "task_id": task_id,
+            "action": action,
+            "pending": pending_id,
+            "summary": summary,
+            "armed_at": self._now(),
+        }
+        self._set_status("%s again to %s  (Esc cancels)" % (key, summary or action))
+
+    def _abort_pending_action(self, drop_status=False) -> None:
+        """Abort the armed pending action: clear it locally at once, then
+        call abort best-effort off the event loop (errors ignored)."""
+        pending = self._pending_action
+        if pending is None:
+            return
+        self._pending_action = None
+        if drop_status:
+            self._set_status("")
+        else:
+            try:
+                self._set_status("pending %s aborted" % (pending.get("action") or "?"))
+            except Exception:
+                pass
+        task_id = pending.get("task_id")
+        pending_id = pending.get("pending")
+        if task_id and pending_id:
+            _spawn(self, self._abort_task_action(task_id, pending_id))
+
+    async def _abort_task_action(self, task_id, pending_id) -> None:
+        client = self.cockpit()
+        if client is None:
+            return
+        try:
+            await asyncio.to_thread(client.abort_action, task_id, pending_id)
+        except Exception:
+            pass  # best-effort: abort errors are ignored
+
+    async def _prepare_task_action(self, key, task_id, action, note) -> bool:
+        """Spawned task: prepare only (the server executes nothing here) and
+        arm the pending. Returns True when armed."""
+        client = self.cockpit()
+        if client is None:
+            self._set_status(COCKPIT_NOT_CONFIGURED)
+            return False
+        try:
+            result = await asyncio.to_thread(client.prepare_action, task_id, action, note)
+        except CockpitError as exc:
+            self._set_status("cockpit: %s" % _cockpit_error_message(exc))
+            return False
+        except Exception as exc:
+            self._set_status("cockpit: %s" % _clean(str(exc)))
+            return False
+        self._arm_pending_action(key, task_id, action, result)
+        return self._pending_action is not None
+
+    async def _confirm_task_action(self, task_id, pending) -> None:
+        """Spawned task: the second press — the only request that executes."""
+        client = self.cockpit()
+        if client is None:
+            self._set_status(COCKPIT_NOT_CONFIGURED)
+            return
+        try:
+            result = await asyncio.to_thread(
+                client.confirm_action, task_id, pending["pending"]
+            )
+        except CockpitError as exc:
+            self._set_status("cockpit: %s" % _cockpit_error_message(exc))
+            return
+        except Exception as exc:
+            self._set_status("cockpit: %s" % _clean(str(exc)))
+            return
+        result = result if isinstance(result, dict) else {}
+        action = str(result.get("action") or pending.get("action") or "")
+        detail = ""
+        inner = result.get("result")
+        if isinstance(inner, dict) and inner.get("submitted"):
+            detail = " (new task %s)" % inner["submitted"]
+        self._set_status("%s %s -> ok%s" % (action, task_id, detail))
+        # Refresh so the task list shows the new state.
+        self._on_refresh_timer()
+
+    def _confirm_pending(self, task_id) -> None:
+        """Second press of the armed key on the same task: confirm."""
+        pending = self._pending_action
+        if pending is None:
+            return
+        # Single use: clear locally first, then fire the confirm.
+        self._pending_action = None
+        self._set_status("%s %s ..." % (pending.get("action") or "?", task_id))
+        _spawn(self, self._confirm_task_action(task_id, pending))
+
+    def _simple_task_action(self, key, action) -> None:
+        """``c``/``r``: first press prepares, second press on the same task
+        confirms."""
+        if not self._is_main_screen():
+            return
+        task_id = self._selected_task_id()
+        if not task_id:
+            self._abort_pending_action(drop_status=True)
+            self._set_status("%s: no task selected" % key)
+            return
+        pending = self._pending_action
+        if (pending is not None and pending.get("key") == key
+                and pending.get("task_id") == task_id and self._pending_fresh()):
+            self._confirm_pending(task_id)
+            return
+        if pending is not None:
+            self._abort_pending_action()
+        _spawn(self, self._prepare_task_action(key, task_id, action, None))
+
+    def action_task_cancel(self) -> None:
+        """``c``: cancel the selected task — press twice to confirm."""
+        self._simple_task_action("c", "cancel")
+
+    def action_task_requeue(self) -> None:
+        """``r``: requeue the selected task — press twice to confirm."""
+        self._simple_task_action("r", "requeue")
+
+    def action_task_note_requeue(self) -> None:
+        """``e``: note + requeue — opens the one-line note input; Enter
+        prepares, a second ``e`` confirms."""
+        if not self._is_main_screen():
+            return
+        task_id = self._selected_task_id()
+        if not task_id:
+            self._abort_pending_action(drop_status=True)
+            self._set_status("e: no task selected")
+            return
+        pending = self._pending_action
+        if (pending is not None and pending.get("key") == "e"
+                and pending.get("task_id") == task_id and self._pending_fresh()):
+            self._confirm_pending(task_id)
+            return
+        if pending is not None:
+            self._abort_pending_action()
+        self.push_screen(NoteScreen(task_id))
+
+    def action_task_log(self) -> None:
+        """``l``: the full log of the selected task in a LogScreen."""
+        if not self._is_main_screen():
+            return
+        task_id = self._selected_task_id()
+        if not task_id:
+            self._abort_pending_action(drop_status=True)
+            self._set_status("l: no task selected")
+            return
+        _spawn(self, self._open_task_log(task_id))
+
+    async def _open_task_log(self, task_id) -> None:
+        client = self.cockpit()
+        if client is None:
+            self._set_status(COCKPIT_NOT_CONFIGURED)
+            return
+        try:
+            result = await asyncio.to_thread(client.task_log, task_id)
+        except CockpitError as exc:
+            self._set_status("cockpit: %s" % _cockpit_error_message(exc))
+            return
+        except Exception as exc:
+            self._set_status("cockpit: %s" % _clean(str(exc)))
+            return
+        result = result if isinstance(result, dict) else {}
+        log_text = str(result.get("log") or "")
+        truncated = bool(result.get("truncated"))
+        self.push_screen(LogScreen(task_id, log_text, truncated))
 
     # ------------------------------------------------------------------
     # Help overlay (``?`` / Esc)
@@ -3971,7 +4380,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         lines = [
             "keys",
             "  ?/esc  close this help",
-            "  c      conversations (cockpit chat with a project agent)",
+            "  v      conversations (cockpit chat with a project agent)",
+            "  c      cancel selected task (press twice)",
+            "  r      requeue selected task (press twice)",
+            "  e      note + requeue selected task (press twice)",
+            "  l      full log of the selected task",
             "  f      filter active -> recent -> all",
             "  p      cycle project (sidebar is primary)",
             "  a      apply ready task (press twice)",

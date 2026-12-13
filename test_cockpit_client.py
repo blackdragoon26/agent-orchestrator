@@ -19,7 +19,7 @@ ROOT = Path(os.getcwd())
 sys.path.insert(0, str(ROOT))
 
 from fleet_cockpit_client import CockpitClient, CockpitError
-from test_cockpit_server import Cockpit, h
+from test_cockpit_server import Cockpit, FakeQueue, h
 
 
 class CockpitClientTest(unittest.TestCase):
@@ -268,6 +268,98 @@ class CockpitClientTest(unittest.TestCase):
         for name, value in headers.items():
             if name.lower() != "authorization":
                 self.assertNotIn(self.srv.chat, str(value))
+
+
+class CockpitClientActionsTest(unittest.TestCase):
+    """The task-action methods (prepare/confirm/abort/log) against a real
+    cockpit_server.py subprocess with a fake queue that counts requests."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.fake_queue = FakeQueue(tmp / "qhome")
+        cls.srv = Cockpit(tmp / "srv", queue_url=cls.fake_queue.url, remotes=())
+        cls.srv.wait_listening()
+        cls.srv.set_stub_mode("ok")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.fake_queue.stop()
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        self.token_file = self.srv.tmp / "client.token"
+        self.token_file.write_text(self.srv.chat + "\n")
+        os.chmod(self.token_file, 0o600)
+        self.client = CockpitClient(self.srv.base, str(self.token_file))
+
+    def test_prepare_confirm_abort_log_happy_path(self):
+        q = self.fake_queue
+        n0 = len(q.calls())
+        prepared = self.client.prepare_action("fixture-1", "cancel")
+        self.assertEqual(set(prepared), {"pending", "expires_in", "summary"})
+        self.assertEqual(len(prepared["pending"]), 64)
+        self.assertEqual(prepared["expires_in"], 120)
+        self.assertEqual(prepared["summary"], "cancel fixture-1")
+        self.assertEqual(len(q.calls()), n0)  # a prepare sends nothing to the queue
+        confirmed = self.client.confirm_action("fixture-1", prepared["pending"])
+        self.assertEqual(confirmed["ok"], True)
+        self.assertEqual(confirmed["action"], "cancel")
+        self.assertEqual(confirmed["task_id"], "fixture-1")
+        self.assertEqual(confirmed["result"], {"cancelled": "fixture-1"})
+        calls = q.calls()[n0:]
+        self.assertEqual([c["path"] for c in calls], ["/v1/tasks/fixture-1/cancel"])
+        # abort path
+        n1 = len(q.calls())
+        prepared = self.client.prepare_action("fixture-1", "requeue")
+        self.assertEqual(self.client.abort_action("fixture-1", prepared["pending"]),
+                         {"ok": True})
+        self.assertEqual(len(q.calls()), n1)  # abort sends nothing either
+        # log
+        log = self.client.task_log("fixture-1")
+        self.assertEqual(log["log"], "log line 1 for fixture-1\nlog line 2 for fixture-1")
+        self.assertFalse(log["truncated"])
+        self.assertEqual(q.calls()[-1]["path"], "/v1/tasks/fixture-1/log")
+
+    def test_note_requeue_through_the_client(self):
+        q = self.fake_queue
+        n0 = len(q.calls())
+        note = "retry with  \n more memory"
+        prepared = self.client.prepare_action("fixture-1", "note-requeue", note)
+        self.assertEqual(
+            prepared["summary"],
+            "note-requeue fixture-1 with note: retry with more memory")
+        confirmed = self.client.confirm_action("fixture-1", prepared["pending"])
+        self.assertEqual(confirmed["result"],
+                         {"submitted": "fixture-1-r3", "cancelled": "fixture-1"})
+        calls = q.calls()[n0:]
+        self.assertEqual([c["path"] for c in calls],
+                         ["/v1/tasks/fixture-1", "/v1/tasks",
+                          "/v1/tasks/fixture-1/cancel"])
+        submitted = json.loads(calls[1]["body"])
+        self.assertIn("## Feedback\n\n" + note, submitted["task"])
+
+    def test_a_409_surfaces_as_a_readable_cockpit_error(self):
+        prepared = self.client.prepare_action("fixture-1", "cancel")
+        self.client.confirm_action("fixture-1", prepared["pending"])  # used now
+        with self.assertRaises(CockpitError) as cm:
+            self.client.confirm_action("fixture-1", prepared["pending"])
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(cm.exception.message, "unknown or expired pending action")
+        self.assertIn("cockpit error 409", str(cm.exception))
+        self.assertNotIn(prepared["pending"], str(cm.exception))
+        self.assertNotIn(self.srv.chat, str(cm.exception))
+        with self.assertRaises(CockpitError) as cm:
+            self.client.confirm_action("other-task", prepared["pending"])
+        self.assertEqual(cm.exception.status, 409)
+        with self.assertRaises(CockpitError) as cm:
+            self.client.task_log("no-such-task")
+        self.assertEqual(cm.exception.status, 404)
+        with self.assertRaises(CockpitError) as cm:
+            self.client.prepare_action("fixture-1", "note-requeue")  # note required
+        self.assertEqual(cm.exception.status, 400)
 
 
 if __name__ == "__main__":

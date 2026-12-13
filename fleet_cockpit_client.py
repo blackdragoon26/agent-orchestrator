@@ -186,3 +186,38 @@ class CockpitClient:
         path = "/v1/conversations/" + urllib.parse.quote(str(conversation_id), safe="") + "/messages"
         return self._request("POST", path, {"text": text},
                              timeout=self._turn_timeout)
+
+    # -- task actions (prepare / confirm / abort / log) -----------------------
+
+    def _task_path(self, task_id, suffix=""):
+        return "/v1/tasks/" + urllib.parse.quote(str(task_id), safe="") + suffix
+
+    def prepare_action(self, task_id, action, note=None):
+        """POST /v1/tasks/{id}/action {"action", "note": str|null} ->
+        {"pending": "<64 hex>", "expires_in": int, "summary": str} (201).
+
+        A prepare never executes anything on the server; only
+        confirm_action does. A 409/400 surfaces as CockpitError with a
+        readable one-line message."""
+        body = {"action": action}
+        if note is not None:
+            body["note"] = note
+        return self._request("POST", self._task_path(task_id, "/action"), body)
+
+    def confirm_action(self, task_id, pending):
+        """POST /v1/tasks/{id}/confirm {"pending"} ->
+        {"ok": true, "action", "task_id", "result"}. A used, unknown, expired
+        or mismatched pending raises CockpitError(409, ...) with a generic
+        message (the id is never echoed)."""
+        return self._request("POST", self._task_path(task_id, "/confirm"),
+                             {"pending": pending})
+
+    def abort_action(self, task_id, pending):
+        """POST /v1/tasks/{id}/abort {"pending"} -> {"ok": true}; best-effort,
+        the same 409 mapping as confirm."""
+        return self._request("POST", self._task_path(task_id, "/abort"),
+                             {"pending": pending})
+
+    def task_log(self, task_id):
+        """GET /v1/tasks/{id}/log -> {"log": str, "truncated": bool}."""
+        return self._request("GET", self._task_path(task_id, "/log"))
