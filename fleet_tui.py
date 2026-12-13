@@ -306,12 +306,21 @@ def _bar_lines(bars, inner_width=22, ascii_only=False):
         inner_width = int(inner_width)
     except (TypeError, ValueError):
         inner_width = 22
-    if inner_width >= len(single):
+    if inner_width >= _cells_width(single):
         return [single]
     return [
         [(" ", None)] + _labelled_bar(bars.get("load"), "cpu", ascii_only),
         [(" ", None)] + _labelled_bar(bars.get("mem"), "mem", ascii_only),
     ]
+
+
+def _cells_width(cells):
+    """Column width of a ``(char, style)`` cell list.
+
+    A cell's char may be a multi-char word (the slot's state word), so the
+    width is the sum of the char lengths, not the number of cells.
+    """
+    return sum(len(str(ch)) for ch, _style in (cells or []))
 
 
 # ----------------------------------------------------------------------
@@ -768,7 +777,10 @@ class TaskChip(Static):
         s = self.summary
         status = str(s.get("status") or "?")
         dot = fleet_tui_model.state_dot(status, self.ascii_only)
-        word = fleet_tui_model.state_word(status)
+        # A cancelled task whose patch was applied (the applied ledger) reads
+        # "done", not "cancelled".
+        applied_ids = {str(s.get("id"))} if s.get("applied") else None
+        word = fleet_tui_model.state_word(status, s.get("id"), applied_ids)
         number = s.get("number")
         num = _clean(str(number)) if number is not None else ""
         tid = _truncate_word(_clean(str(s.get("id") or "?")), id_w, self.ascii_only)
@@ -842,39 +854,71 @@ class GraphCanvas(Static):
         # Whether provider slots draw the coloured text tag (default) or the
         # single-cell badge glyph (logos mode: the rendered logo replaces it).
         self._provider_tags = True
+        # Paint scheduling: setters mark the canvas dirty (and paint
+        # immediately unless told otherwise); ``tick`` only repaints when
+        # something can actually move or an input changed.
+        self._dirty = True
 
     # ------------------------------------------------------------------
     # Data in, drawing out (always in place)
     # ------------------------------------------------------------------
 
-    def set_data(self, machines, arrows, ascii_only=False, provider_tags=None) -> None:
+    def set_data(self, machines, arrows, ascii_only=False, provider_tags=None, paint=True) -> None:
         self._machines = list(machines or [])
         self._arrows = list(arrows or [])
         self._ascii = bool(ascii_only)
         if provider_tags is not None:
             self._provider_tags = bool(provider_tags)
-        self._draw()
+        self._dirty = True
+        if paint:
+            self._draw()
 
-    def set_provider_tags(self, enabled) -> None:
+    def set_provider_tags(self, enabled, paint=True) -> None:
         """Switch provider slot lines between the text tag and the badge glyph."""
         enabled = bool(enabled)
         if enabled != self._provider_tags:
             self._provider_tags = enabled
+            self._dirty = True
+            if paint:
+                self._draw()
+
+    def set_empty(self, lines, paint=True) -> None:
+        """Set the empty-state lines (``[]``/None clears them)."""
+        self._empty_lines = [str(line) for line in (lines or []) if str(line)]
+        self._dirty = True
+        if paint:
             self._draw()
 
-    def set_empty(self, lines) -> None:
-        """Set the centred empty-state lines (``[]``/None clears them)."""
-        self._empty_lines = [str(line) for line in (lines or []) if str(line)]
-        self._draw()
-
-    def set_selection(self, selection) -> None:
+    def set_selection(self, selection, paint=True) -> None:
+        if selection == self._selection and not self._dirty:
+            # Unchanged selection on a clean canvas: nothing to paint.
+            return
         self._selection = selection
+        self._dirty = True
+        if paint:
+            self._draw()
+
+    def paint(self) -> None:
+        """Draw once now (used to collapse several setters into one paint)."""
         self._draw()
 
     def tick(self) -> None:
-        """Advance the traveling-dot animation and redraw in place."""
+        """Advance the traveling-dot animation and redraw in place.
+
+        Early-returns without painting when nothing can move: no drawn
+        running/reviewing arrow and no changed input since the last paint.
+        """
+        if not self._dirty and not self._has_live_arrows():
+            return
         self._frame += 1
         self._draw()
+
+    def _has_live_arrows(self):
+        """True when a drawn arrow can animate (running/reviewing)."""
+        return any(
+            str(layout.get("status")) in LIVE_STATUSES
+            for layout in self._arrow_layouts
+        )
 
     def glyphs(self):
         return _GLYPHS_ASCII if self._ascii else _GLYPHS
@@ -909,9 +953,16 @@ class GraphCanvas(Static):
         self._draw_dots(cells, boxes)
         self._draw_empty(cells)
         self.update(self._to_text(cells, w, h))
+        self._dirty = False
 
     def _draw_empty(self, cells) -> None:
-        """The centred empty-state lines, drawn last so they stay readable."""
+        """The empty-state lines, drawn where they cannot overlap anything.
+
+        With machine boxes on the canvas the text goes into the free band
+        below the boxes (centred in that band); with no boxes at all it keeps
+        the whole-canvas centred position.  A line never paints over a box
+        or an arrow cell.
+        """
         lines = self._empty_lines
         if not lines:
             return
@@ -919,14 +970,71 @@ class GraphCanvas(Static):
         w = len(cells[0]) if h else 0
         if w <= 0 or h <= 0:
             return
-        y0 = (h - len(lines)) // 2
-        for index, line in enumerate(lines):
-            y = y0 + index
-            if not (0 <= y < h):
-                continue
-            x = max(0, (w - len(line)) // 2)
+        rects = [box["rect"] for box in self._boxes.values()]
+        arrow_cells = set()
+        for layout in self._arrow_layouts:
+            for cell in layout.get("path") or []:
+                arrow_cells.add((cell[0], cell[1]))
+            for cell in layout.get("label_cells") or []:
+                arrow_cells.add((cell[0], cell[1]))
+
+        def inside_box(x, y):
+            for (bx, by, bw, bh) in rects:
+                if bx <= x < bx + bw and by <= y < by + bh:
+                    return True
+            return False
+
+        span = len(lines)
+        if rects:
+            band_top = max(by + _bh for (_x, by, _bw, _bh) in rects)
+        else:
+            band_top = 0
+        band_bottom = h
+        # Candidate top rows: centred in the band first, then every row of
+        # the band, so a free spot is found whenever one exists.
+        candidates = []
+        if band_bottom - band_top >= span:
+            candidates.append(band_top + (band_bottom - band_top - span) // 2)
+        for y0 in range(band_top, band_bottom - span + 1):
+            if y0 not in candidates:
+                candidates.append(y0)
+
+        def placed_at(y0):
+            placed = []
+            for index, line in enumerate(lines):
+                y = y0 + index
+                if not (0 <= y < h):
+                    return None
+                x = max(0, (w - len(line)) // 2)
+                placed.append((index, x, y, line))
+            return placed
+
+        def collides(placed):
+            for (_index, x, y, line) in placed:
+                for i in range(len(line)):
+                    xx, yy = x + i, y
+                    if (xx, yy) in arrow_cells or inside_box(xx, yy):
+                        return True
+            return False
+
+        chosen = None
+        for candidate in candidates:
+            placed = placed_at(candidate)
+            if placed is not None and not collides(placed):
+                chosen = placed
+                break
+        if chosen is None:
+            y0 = band_top + max(0, (band_bottom - band_top - span) // 2)
+            chosen = placed_at(y0) or []
+        for (index, x, y, line) in chosen:
             style = "bold #94a3b8" if index == 0 else "#64748b"
-            self._put(cells, x, y, line, style)
+            for i, ch in enumerate(line):
+                xx, yy = x + i, y
+                if 0 <= xx < w and 0 <= yy < h:
+                    if (xx, yy) in arrow_cells or inside_box(xx, yy):
+                        # Never overlap a box or an arrow.
+                        continue
+                    cells[yy][xx] = (ch, style)
 
     def _put(self, cells, x, y, text, style) -> None:
         h = len(cells)
@@ -970,16 +1078,23 @@ class GraphCanvas(Static):
         """One machine box: title row, one line per provider slot, bars lines.
 
         Each slot line is ``<state dot> <provider tag> <one word at most>``
-        as ``(char, style)`` cells -- the provider's short coloured text tag
-        (``vibe``/``gemini``/``claude``) replaces the bare badge glyph whenever
-        there is room for it; the single-cell badge is the last resort only
-        where even the tag cannot fit.  The last line(s) carry the labelled
-        cpu/mem bars (``cpu ■■□□□  mem ■□□□□`` on one line when the box is wide
-        enough, else one bar per line).  Returns ``(bw, bh, lines)`` where each
-        line is ``{"cells": [(ch, style)], "port": provider-or-None, "y": None}``.
+        as ``(char, style)`` cells.  The provider's short coloured text tag
+        (``vibe``/``gemini``/``claude``) always wins the space fight over the
+        bare badge glyph: the box widens up to the canvas limit, the bars
+        line drops to its two-line form, and the trailing state word is
+        trimmed, before a slot line ever degrades to a bare glyph -- which
+        is only possible when the canvas cannot fit even the tag.  The last
+        line(s) carry the labelled cpu/mem bars (``cpu ■■□□□  mem ■□□□□`` on
+        one line when the box is wide enough, else one bar per line).
+        Returns ``(bw, bh, lines)`` where each line is
+        ``{"cells": [(ch, style)], "port": provider-or-None, "y": None}``.
         """
         machine = machine or {}
         name = _clean(str(machine.get("runner") or "?"))
+        try:
+            width = int(width)
+        except (TypeError, ValueError):
+            width = 80
         slot_lines = []
         longest = len(name) + 2
         for slot in machine.get("slots") or []:
@@ -1008,49 +1123,76 @@ class GraphCanvas(Static):
             head = [(dot, "bold " + color), (" ", None)]
             tag_cells = [(ch, info["color"]) for ch in info["tag"]]
             badge_cells = [(info["badge"], info["color"])]
+            # The provider word (tag) is the primary head; the single-cell
+            # badge glyph is the fallback head (logos mode: the rendered logo
+            # replaces it).
             primary = head + (tag_cells if self._provider_tags else badge_cells)
             secondary = head + badge_cells
-            # Fit priority: tag+word, tag alone, badge+word, badge alone,
-            # dot alone -- the tag is never dropped while it fits.
-            variants = []
-            if word:
-                variants.append(primary + [(" ", None), (word, color)])
-            variants.append(primary)
-            if self._provider_tags:
-                if word:
-                    variants.append(secondary + [(" ", None), (word, color)])
-                variants.append(secondary)
-            variants.append([(dot, "bold " + color)])
-            cells = variants[0]
+            cells = primary + ([(" ", None), (word, color)] if word else [])
             slot_lines.append(
-                {"cells": cells, "variants": variants, "port": provider, "y": None}
+                {
+                    "cells": cells,
+                    "head": primary,
+                    "alt_head": secondary if self._provider_tags else None,
+                    "word": word,
+                    "word_color": color,
+                    "dot": dot,
+                    "dot_style": "bold " + color,
+                    "port": provider,
+                    "y": None,
+                }
             )
-            longest = max(longest, 1 + len(cells))
+            longest = max(longest, 1 + _cells_width(cells))
         # Bars: size the box for the single labelled line when the canvas
-        # allows it (21 content cells), else fall back to two bar lines.
+        # allows it (21 content cells); the slot lines above drive the width
+        # first and the bars fall back to two lines when it is too narrow.
         bars = fleet_tui_model.metrics_bars(machine)
         single = _bar_cells(bars, self._ascii)
-        bw = min(max(max(longest, 1 + len(single)) + 2, 14), 30)
-        bw = min(bw, max(int(width), 14))
+        bw = min(max(max(longest, 1 + _cells_width(single)) + 2, 14), 30)
+        bw = min(bw, max(width, 14))
         bar_lines = _bar_lines(bars, bw - 2, self._ascii)
         lines = list(slot_lines)
         for bar_line in bar_lines:
             lines.append({"cells": bar_line, "port": None, "y": None})
-            longest = max(longest, 1 + len(bar_line))
+            longest = max(longest, 1 + _cells_width(bar_line))
         bw = min(max(longest + 2, 14), 30)
-        bw = min(bw, max(int(width), 14))
+        bw = min(bw, max(width, 14))
         inner = bw - 2
-        # Downgrade slot lines that do not fit the final inner width (only
-        # possible when the canvas itself is very narrow).
+        # Fit each slot line into the final inner width (column widths, not
+        # cell counts): tag+word, then tag with the trailing word trimmed,
+        # then the tag alone, then the badge forms -- a bare glyph only when
+        # even the tag cannot fit, and the bare dot as the very last resort.
         for line in slot_lines:
-            for variant in line["variants"]:
-                if 1 + len(variant) <= inner:
-                    line["cells"] = variant
-                    break
-            else:
-                line["cells"] = line["variants"][-1]
+            line["cells"] = self._fit_slot_line(line, inner)
         bh = len(lines) + 2
         return bw, bh, lines
+
+    def _fit_slot_line(self, line, inner):
+        """Pick the widest variant of one slot line that fits ``inner`` columns.
+
+        Ladder per head (the provider tag first, the badge glyph only when
+        tags are off or the tag cannot fit): ``head+word``, ``head+trimmed
+        word``, ``head``; the bare dot last.
+        """
+        heads = [line["head"]]
+        if line.get("alt_head") is not None:
+            heads.append(line["alt_head"])
+        word = line.get("word") or ""
+        for head in heads:
+            if word:
+                full = head + [(" ", None), (word, line["word_color"])]
+                if 1 + _cells_width(full) <= inner:
+                    return full
+                # Trim the trailing word before dropping to a bare glyph.
+                avail = inner - 1 - _cells_width(head) - 1
+                if avail >= 1:
+                    trimmed = _truncate(word, avail, self._ascii)
+                    cand = head + [(" ", None), (trimmed, line["word_color"])]
+                    if 1 + _cells_width(cand) <= inner:
+                        return cand
+            if 1 + _cells_width(head) <= inner:
+                return head
+        return [(line["dot"], line["dot_style"])]
 
     def _layout_boxes(self, width):
         boxes = {}
@@ -2491,6 +2633,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._apply_in_flight_task = None
         self._detail_plain = ""
         self._status_text = ""
+        # Task ids whose patch was applied (the applied ledger, read once per
+        # refresh off the UI thread): a cancelled task in this set is shown
+        # as "done" instead of "cancelled".
+        self._applied_ids = set()
+        # Last summary line actually painted (memoized: identical text is
+        # not pushed to the widget again).
+        self._summary_rendered = None
         # Stable widget ids so rows/tabs are updated in place, never remounted.
         self._row_ids = {}
         self._proj_ids = {}
@@ -2841,11 +2990,16 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             return {"errors": errors, "cache_ok": True}
         if not projects:
             projects = self._read_projects_file()
-        full = self._derive_full(tasks, runners, projects, now)
+        # The applied ledger is read once per refresh, here in the worker
+        # thread (same thread rules as the detail lines), never on the UI
+        # thread; a missing/corrupt ledger reads as empty.
+        applied_ids = fleet_tui_model.read_applied_ids()
+        full = self._derive_full(tasks, runners, projects, now, applied_ids)
         view = dict(full)
         view.update(
             self._derive_visible(
-                tasks, runners, projects, full["names"], project, state_filter, now
+                tasks, runners, projects, full["names"], project, state_filter, now,
+                applied_ids,
             )
         )
         cache_ok = fleet_tui_cache.save_snapshot(
@@ -2861,6 +3015,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "state_filter": state_filter,
             "errors": [],
             "cache_ok": cache_ok,
+            "applied_ids": applied_ids,
         }
 
     async def _apply_payload(self, payload) -> None:
@@ -2877,6 +3032,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._tasks_raw = list(payload.get("tasks") or [])
         self._runners_raw = list(payload.get("runners") or [])
         self._projects_raw = list(payload.get("projects") or [])
+        applied = payload.get("applied_ids")
+        if applied is not None:
+            try:
+                self._applied_ids = {str(task_id) for task_id in applied}
+            except TypeError:
+                pass
         try:
             self._updated_ts = float(payload.get("fetched_at"))
         except (TypeError, ValueError):
@@ -2898,6 +3059,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                     self._active_project,
                     self._state_filter,
                     self._now(),
+                    self._applied_ids,
                 )
             )
         await self._apply_view(view)
@@ -2908,10 +3070,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     # Derivation (pure; runs in the fetch thread or locally on the UI thread)
     # ------------------------------------------------------------------
 
-    def _derive_full(self, tasks, runners, projects, now):
+    def _derive_full(self, tasks, runners, projects, now, applied_ids=None):
         """The filter-independent picture: summaries, machines, names, badges."""
         all_state = fleet_tui_model.build_graph_state(
-            tasks, runners, projects, project="all", state_filter="all", now=now
+            tasks, runners, projects, project="all", state_filter="all", now=now,
+            applied_ids=applied_ids,
         )
         all_summaries = {
             summary.get("id"): summary for summary in all_state.get("tasks") or []
@@ -2934,11 +3097,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "badges": badges,
         }
 
-    def _derive_visible(self, tasks, runners, projects, names, project, state_filter, now):
+    def _derive_visible(self, tasks, runners, projects, names, project, state_filter, now,
+                        applied_ids=None):
         """The currently visible slice (project + state filter) and its numbers."""
         visible = _visible_tasks(tasks, project, state_filter, now)
         state = fleet_tui_model.build_graph_state(
-            visible, runners, projects, project="all", state_filter="all", now=now
+            visible, runners, projects, project="all", state_filter="all", now=now,
+            applied_ids=applied_ids,
         )
         state["projects"] = names
         state["active_project"] = project
@@ -2961,12 +3126,15 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             self._runners_raw,
             self._projects_raw,
         )
-        full = self._derive_full(tasks, runners, projects, now)
+        # Local re-derive (filter/project change): no client call, and the
+        # applied ledger is not re-read here -- it is read once per refresh.
+        full = self._derive_full(tasks, runners, projects, now, self._applied_ids)
         view = dict(full)
         view.update(
             self._derive_visible(
                 tasks, runners, projects, full["names"],
                 self._active_project, self._state_filter, now,
+                self._applied_ids,
             )
         )
         await self._apply_view(view)
@@ -2992,12 +3160,15 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         if canvas is not None:
             # The tag is the default; a rendered logo may replace it only on
             # the genuine image path, where the canvas draws the badge glyph.
-            canvas.set_provider_tags(self._images_mode() != "logos")
+            # One paint for the whole view: the setters only mark dirty here,
+            # then paint() draws exactly once.
+            canvas.set_provider_tags(self._images_mode() != "logos", paint=False)
             canvas.set_data(
-                state.get("machines"), state.get("arrows"), self.ascii_only
+                state.get("machines"), state.get("arrows"), self.ascii_only, paint=False
             )
-            canvas.set_selection(self.selected)
-            canvas.set_empty(self._empty_lines_for(visible))
+            canvas.set_selection(self.selected, paint=False)
+            canvas.set_empty(self._empty_lines_for(visible), paint=False)
+            canvas.paint()
         await self._sync_task_rows(visible, finished)
         self._highlight_selection()
         await self._render_detail()
@@ -3184,7 +3355,14 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             num_w = max(num_w, len(str(number)) if number is not None else 0)
             id_w = max(id_w, len(str(summary.get("id") or "")))
             status = str(summary.get("status") or "?")
-            state_w = max(state_w, len(fleet_tui_model.state_word(status)))
+            state_w = max(
+                state_w,
+                len(
+                    fleet_tui_model.state_word(
+                        status, summary.get("id"), getattr(self, "_applied_ids", None)
+                    )
+                ),
+            )
             if status == "reviewing":
                 actor = summary.get("reviewer_runner") or "-"
             else:
@@ -3377,7 +3555,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 sep,
                 short_age,
             )
-        summary.update(Text(_truncate(line, width, self.ascii_only)))
+        final = _truncate(line, width, self.ascii_only)
+        # Memoized: an identical rendered line (the "updated Xs ago" string
+        # only changes about once a second) is not pushed again.
+        if final == self._summary_rendered:
+            return
+        self._summary_rendered = final
+        summary.update(Text(final))
 
     def _render_footer(self) -> None:
         try:
@@ -3595,10 +3779,18 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 project="all",
                 state_filter="all",
                 now=self._now(),
+                applied_ids=self._applied_ids,
             )
             summaries = state.get("tasks") or []
             summary = summaries[0] if summaries else {}
         status = str(summary.get("status") or "?")
+        applied_ids = getattr(self, "_applied_ids", None)
+        applied = bool(summary.get("applied")) or (
+            summary.get("id") is not None
+            and applied_ids is not None
+            and str(summary.get("id")) in applied_ids
+        )
+        state_word = fleet_tui_model.state_word(status, summary.get("id"), applied_ids)
         writer_desc = "%s (%s)" % (
             summary.get("worker_runner") or "-",
             summary.get("worker_provider") or "-",
@@ -3619,12 +3811,18 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             head = "#%s %s" % (number, head)
         # One label/value pair per line; the id line is truncated with an
         # ellipsis (by _render_detail) when it is too long.
+        if applied and status == "cancelled":
+            # The patch was applied (ledger) and only then cancelled in the
+            # queue: both facts stay visible.
+            state_value = "done %s (applied, cancelled in the queue)" % age
+        else:
+            state_value = state_word
         lines = [
             head,
             _kv("project", summary.get("project") or "-"),
             _kv("writer", writer_desc),
             _kv("reviewer", reviewer_desc),
-            _kv("state", fleet_tui_model.state_word(status)),
+            _kv("state", state_value),
             _kv("revs", summary.get("revisions") or 0),
             _kv("age", age),
         ]

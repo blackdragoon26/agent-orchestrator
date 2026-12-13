@@ -911,6 +911,110 @@ class QueueApplyTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn(self.token, res.stdout + res.stderr)
 
+    # 14. The applied ledger: a successful apply (rc 0, including --onto-head)
+    #     is recorded once in $FLEET_QUEUE_APPLIED_LEDGER (default
+    #     ~/.cache/fleet-queue/applied.json) as {"applied": {id: {...}}} with
+    #     dir 0700 / file 0600 and an atomic write; a failed apply records
+    #     nothing; a corrupt ledger never breaks the apply.
+    def test_14_applied_ledger(self):
+        ledger = self.tmp / "ledgers" / "applied.json"
+        env = {queue_apply.APPLIED_LEDGER_ENV: str(ledger)}
+        with _env(env):
+            # A failed apply records nothing (refusal, exit 2: no ledger file).
+            div = self._clone_repo("ledger-diverged")
+            _git(div, "checkout", "--orphan", "other-root")
+            _git(div, "rm", "-rfq", ".")
+            (div / "x.txt").write_text("x\n", encoding="utf-8")
+            _git(div, "add", "x.txt")
+            _git(div, "commit", "-qm", "orphan")
+            rc, _, _ = self._run_apply(repo=str(div))
+            self.assertEqual(rc, 2)
+            self.assertFalse(ledger.exists())
+
+            # A failing test command (undo, exit 1) also records nothing.
+            bad_test = self._write_projects(
+                [{"name": "sandbox", "path": str(self.repo), "test": "false"}],
+                path=self.tmp / "bad_test_proj.json",
+            )
+            rc, _, _ = self._run_apply(projects=str(bad_test))
+            self.assertEqual(rc, 1)
+            self.assertFalse(ledger.exists())
+
+            # Success at base sha: rc 0, one ledger entry with the right shape.
+            repo_ok = self._clone_repo("ledger-ok")
+            rc, _, err = self._run_apply(repo=str(repo_ok))
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(ledger.exists())
+            data = json.loads(ledger.read_text(encoding="utf-8"))
+            self.assertIn("applied", data)
+            entry = data["applied"]["task-1"]
+            self.assertEqual(entry["task_id"], "task-1")
+            self.assertEqual(entry["rc"], 0)
+            self.assertEqual(entry["repo"], os.path.abspath(str(repo_ok)))
+            self.assertIsInstance(entry["at"], float)
+            self.assertGreater(entry["at"], 0)
+            # dir 0700, file 0600
+            self.assertEqual(stat.S_IMODE(os.stat(ledger.parent).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.stat(ledger).st_mode), 0o600)
+
+            # A second successful apply keeps the first entry and updates
+            # this one (still exactly one write point: apply() success path).
+            repo_ok2 = self._clone_repo("ledger-ok2")
+            rc, _, _ = self._run_apply(repo=str(repo_ok2))
+            self.assertEqual(rc, 0)
+            data2 = json.loads(ledger.read_text(encoding="utf-8"))
+            self.assertEqual(set(data2["applied"].keys()), {"task-1"})
+            self.assertEqual(data2["applied"]["task-1"]["repo"],
+                             os.path.abspath(str(repo_ok2)))
+
+            # --onto-head success is recorded too (rc 0 via the 3-way path).
+            ahead = self._clone_repo("ledger-ahead")
+            (ahead / "unrelated.txt").write_text("other\n", encoding="utf-8")
+            _git(ahead, "add", "unrelated.txt")
+            _git(ahead, "commit", "-qm", "advance head")
+            rc, _, err = self._run_apply(repo=str(ahead), onto_head=True)
+            self.assertEqual(rc, 0, err)
+            data3 = json.loads(ledger.read_text(encoding="utf-8"))
+            self.assertEqual(data3["applied"]["task-1"]["repo"],
+                             os.path.abspath(str(ahead)))
+
+            # A corrupt pre-existing ledger is replaced, never fatal.
+            ledger.write_text("{oops", encoding="utf-8")
+            repo_ok3 = self._clone_repo("ledger-ok3")
+            rc, _, err = self._run_apply(repo=str(repo_ok3))
+            self.assertEqual(rc, 0, err)
+            data4 = json.loads(ledger.read_text(encoding="utf-8"))
+            self.assertEqual(data4["applied"]["task-1"]["repo"],
+                             os.path.abspath(str(repo_ok3)))
+
+        # Without the env override the default path is used.
+        default_ledger = Path(os.path.expanduser("~/.cache/fleet-queue/applied.json"))
+        self.assertEqual(
+            queue_apply.applied_ledger_path(), str(default_ledger)
+        )
+
+
+class _env:
+    """Temporarily set environment variables (restored on exit)."""
+
+    def __init__(self, mapping):
+        self.mapping = mapping
+        self.saved = {}
+
+    def __enter__(self):
+        for key, value in self.mapping.items():
+            self.saved[key] = os.environ.get(key)
+            os.environ[key] = value
+        return self
+
+    def __exit__(self, *exc):
+        for key in self.mapping:
+            if self.saved[key] is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = self.saved[key]
+        return False
+
 
 if __name__ == "__main__":
     unittest.main()

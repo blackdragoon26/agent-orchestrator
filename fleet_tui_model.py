@@ -11,6 +11,7 @@ state (machines, provider slots, directed arrows numbered like the visible
 task list), arrow animation frames and a live log tail reader.
 """
 
+import json
 import os
 import time
 from pathlib import Path
@@ -229,10 +230,57 @@ def state_dot(status, ascii_only=False):
     return dots.get(status, "?")
 
 
-def state_word(status):
-    """The one short state word (``writing``, ``reviewing``, ...)."""
+def state_word(status, task_id=None, applied_ids=None):
+    """The one short state word (``writing``, ``reviewing``, ...).
+
+    A ``cancelled`` task whose id is in ``applied_ids`` (the applied ledger
+    read from ``~/.cache/fleet-queue/applied.json``) reads ``done``: its
+    patch was applied and only then cancelled in the queue.
+    """
     status = str(status or "?")
+    if status == "cancelled" and task_id is not None and applied_ids:
+        try:
+            if str(task_id) in applied_ids:
+                return "done"
+        except TypeError:
+            pass
     return STATE_WORDS.get(status, status)
+
+
+# The applied ledger written by ``queue_apply.apply`` on every successful
+# apply; tests override the path with this env var.
+APPLIED_LEDGER_ENV = "FLEET_QUEUE_APPLIED_LEDGER"
+APPLIED_LEDGER_DEFAULT = "~/.cache/fleet-queue/applied.json"
+
+
+def applied_ledger_path():
+    """The applied-ledger file: ``$FLEET_QUEUE_APPLIED_LEDGER`` or the default."""
+    override = os.environ.get(APPLIED_LEDGER_ENV)
+    if override and str(override).strip():
+        return os.path.expanduser(str(override))
+    return os.path.expanduser(APPLIED_LEDGER_DEFAULT)
+
+
+def read_applied_ids(path=None):
+    """The set of task ids recorded in the applied ledger (never raises).
+
+    A missing or corrupt ledger is simply empty: it must never break the
+    view.  Read once per refresh, off the UI thread (same rules as the
+    detail lines).
+    """
+    if path is None:
+        path = applied_ledger_path()
+    try:
+        with open(os.path.expanduser(str(path)), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    applied = data.get("applied")
+    if not isinstance(applied, dict):
+        return set()
+    return {str(task_id) for task_id in applied.keys()}
 
 
 def extract_projects(tasks, runners, registered_projects=None):
@@ -273,12 +321,14 @@ def filter_tasks(tasks, project="all", state_filter="all"):
 
 
 def build_graph_state(tasks, runners, projects=None, project="all",
-                      state_filter="all", now=None):
+                      state_filter="all", now=None, applied_ids=None):
     """Normalized graph state for the TUI.
 
     Returns projects (tabs), active project/state filter, per-status counts
     for the active project, runner machines with provider slots, directed
     arrows for the visible tasks, normalized task summaries and ``now``.
+    ``applied_ids`` (the applied-ledger ids) stamps each summary with
+    ``applied`` so a cancelled-but-applied task can be labelled ``done``.
     """
     now = time.time() if now is None else float(now)
     tasks = list(tasks or [])
@@ -297,7 +347,7 @@ def build_graph_state(tasks, runners, projects=None, project="all",
         counts[status] = counts.get(status, 0) + 1
 
     visible = filter_tasks(tasks, project=project, state_filter=state_filter)
-    summaries = [_task_summary(task, now) for task in visible]
+    summaries = [_task_summary(task, now, applied_ids) for task in visible]
     for index, summary in enumerate(summaries):
         # 1-based number in the visible list; arrows carry it as their badge so
         # the DETAILS ``#N`` always matches the arrow label.
@@ -453,7 +503,7 @@ def _state_since(task, attempts):
     return None
 
 
-def _task_summary(task, now):
+def _task_summary(task, now, applied_ids=None):
     task = task or {}
     attempts = list(task.get("attempts") or [])
     worker = _latest_attempt(attempts, "worker")
@@ -461,8 +511,13 @@ def _task_summary(task, now):
     verdict = (review or {}).get("verdict")
     verdict = verdict if isinstance(verdict, dict) else {}
     state_since = _state_since(task, attempts)
+    task_id = task.get("id")
+    applied = bool(
+        applied_ids is not None and task_id is not None and str(task_id) in applied_ids
+    )
     return {
-        "id": task.get("id"),
+        "id": task_id,
+        "applied": applied,
         "project": task.get("project"),
         "status": task.get("status"),
         "task": task.get("task") or "",

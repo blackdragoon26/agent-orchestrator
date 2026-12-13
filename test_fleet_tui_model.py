@@ -1,3 +1,5 @@
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -472,6 +474,91 @@ class TestStateAge(unittest.TestCase):
         # the reviewing state began when the review attempt started
         self.assertEqual(summary["state_since"], 1945.0)
         self.assertEqual(summary["age_s"], 55.0)
+
+
+class TestAppliedLedger(unittest.TestCase):
+    """The applied ledger: ``state_word`` flips a ledgered cancelled task to
+    ``done``, and ``read_applied_ids`` never breaks on a missing/corrupt file."""
+
+    def test_state_word_done_for_ledgered_cancelled_task(self):
+        self.assertEqual(model.state_word("cancelled"), "cancelled")
+        self.assertEqual(model.state_word("cancelled", "t-1"), "cancelled")
+        self.assertEqual(model.state_word("cancelled", "t-2", {"t-1"}), "cancelled")
+        self.assertEqual(model.state_word("cancelled", "t-1", {"t-1"}), "done")
+        self.assertEqual(model.state_word("cancelled", "t-1", {"t-1", "t-2"}), "done")
+        # every other status keeps its current word, ledgered or not
+        for status in ("running", "reviewing", "queued", "ready", "escalated",
+                       "rejected", "dropped", "done", "applied", "weird"):
+            self.assertEqual(
+                model.state_word(status, "t-1", {"t-1"}),
+                model.state_word(status),
+            )
+        self.assertEqual(model.state_word("running", "t-1", {"t-1"}), "writing")
+
+    def test_read_applied_ids_missing_corrupt_and_valid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "nope.json"
+            self.assertEqual(model.read_applied_ids(missing), set())
+            corrupt = Path(tmp) / "corrupt.json"
+            corrupt.write_text("{not json", encoding="utf-8")
+            self.assertEqual(model.read_applied_ids(corrupt), set())
+            wrong = Path(tmp) / "wrong.json"
+            wrong.write_text('{"applied": [1, 2]}', encoding="utf-8")
+            self.assertEqual(model.read_applied_ids(wrong), set())
+            good = Path(tmp) / "applied.json"
+            good.write_text(
+                json.dumps({"applied": {"t-1": {"task_id": "t-1", "at": 1.0, "rc": 0,
+                                                "repo": "/x"}}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(model.read_applied_ids(good), {"t-1"})
+
+    def test_applied_ledger_path_env_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            custom = Path(tmp) / "custom-ledger.json"
+            with _patch_env({model.APPLIED_LEDGER_ENV: str(custom)}):
+                self.assertEqual(model.applied_ledger_path(), str(custom))
+            with _patch_env({model.APPLIED_LEDGER_ENV: ""}):
+                self.assertTrue(
+                    model.applied_ledger_path().endswith("applied.json")
+                )
+
+    def test_build_graph_state_stamps_applied(self):
+        tasks, runners = _sample_data()
+        cancelled = dict(tasks[0])
+        cancelled["id"] = "t-cancelled"
+        cancelled["status"] = "cancelled"
+        state = model.build_graph_state(
+            tasks + [cancelled], runners, now=2000.0, applied_ids={"t-cancelled"}
+        )
+        by_id = {t["id"]: t for t in state["tasks"]}
+        self.assertTrue(by_id["t-cancelled"]["applied"])
+        self.assertFalse(by_id["t-write"]["applied"])
+        state2 = model.build_graph_state(tasks + [cancelled], runners, now=2000.0)
+        by_id2 = {t["id"]: t for t in state2["tasks"]}
+        self.assertFalse(by_id2["t-cancelled"]["applied"])
+
+
+class _patch_env:
+    """Minimal os.environ patcher (unittest.mock is imported lazily above)."""
+
+    def __init__(self, mapping):
+        self.mapping = mapping
+        self.saved = {}
+
+    def __enter__(self):
+        for key, value in self.mapping.items():
+            self.saved[key] = os.environ.get(key)
+            os.environ[key] = value
+        return self
+
+    def __exit__(self, *exc):
+        for key in self.mapping:
+            if self.saved[key] is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = self.saved[key]
+        return False
 
 
 if __name__ == "__main__":

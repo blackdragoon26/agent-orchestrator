@@ -31,6 +31,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,6 +50,12 @@ from queue_export import (
 DEFAULT_TOKEN_FILE = "~/.fleet-client/submit.token"
 DEFAULT_PROJECTS_FILE = "~/.fleet-client/projects.json"
 DEFAULT_TEST_TIMEOUT = 3600
+
+# Best-effort ledger of successfully applied tasks, read by the fleet TUI to
+# label a cancelled-in-the-queue task "done" when its patch was applied.
+# Tests override the path with this env var.
+APPLIED_LEDGER_ENV = "FLEET_QUEUE_APPLIED_LEDGER"
+APPLIED_LEDGER_DEFAULT = "~/.cache/fleet-queue/applied.json"
 
 _GIT_REPO_OVERRIDE_VARS = (
     "GIT_DIR",
@@ -90,6 +97,73 @@ def _write(stream, text, token=None):
 
 def _err(stderr, msg, token=None):
     _write(stderr, "queue_apply: %s\n" % msg, token=token)
+
+
+def applied_ledger_path():
+    """The applied-ledger file: ``$FLEET_QUEUE_APPLIED_LEDGER`` or the default."""
+    override = os.environ.get(APPLIED_LEDGER_ENV)
+    if override and str(override).strip():
+        return os.path.expanduser(str(override))
+    return os.path.expanduser(APPLIED_LEDGER_DEFAULT)
+
+
+def record_applied(task_id, repo_path):
+    """Record one successful apply in the applied ledger (never raises).
+
+    Appends ``{"task_id", "at", "rc": 0, "repo"}`` under ``{"applied":
+    {task_id: ...}}`` at ``~/.cache/fleet-queue/applied.json`` (env override
+    ``FLEET_QUEUE_APPLIED_LEDGER``).  The directory is created 0700, the
+    file is written 0600 via a temp file + ``os.replace`` (atomic), and any
+    error is swallowed: the ledger is bookkeeping for the TUI's "done
+    (applied)" label, never a reason to fail an apply.
+    """
+    try:
+        task_id = str(task_id)
+        path = applied_ledger_path()
+        entry = {
+            "task_id": task_id,
+            "at": time.time(),
+            "rc": 0,
+            "repo": os.path.abspath(str(repo_path)),
+        }
+        data = {"applied": {}}
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            if isinstance(loaded, dict) and isinstance(loaded.get("applied"), dict):
+                data = loaded
+        except (OSError, ValueError):
+            # Missing or corrupt ledger: start fresh, never fail the apply.
+            pass
+        applied = data.get("applied")
+        if not isinstance(applied, dict):
+            applied = {}
+            data["applied"] = applied
+        applied[task_id] = entry
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, exist_ok=True)
+        try:
+            os.chmod(directory, 0o700)
+        except OSError:
+            pass
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".applied-", suffix=".tmp", dir=directory
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+    except Exception:
+        pass
 
 
 def _git_env(preserve_identity=False):
@@ -879,6 +953,10 @@ def apply(
             )
             return 4
 
+    # The apply succeeded (rc 0, including the --onto-head path above): record
+    # it in the applied ledger so the TUI can label the task "done" even after
+    # it is cancelled in the queue.  Best-effort, never raises.
+    record_applied(task_id, repo_path)
     return 0
 
 

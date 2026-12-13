@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -3396,6 +3397,418 @@ class TestFleetTuiCockpit(unittest.TestCase):
                 await pilot.pause(0.05)
                 self.assertIn("logs", app._status_text)
 
+        asyncio.run(_run())
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestStep1cFixes(unittest.TestCase):
+    """The four "on the way" fixes: provider word wins the box space fight,
+    the empty state never overlaps a box/arrow, a ledgered applied task reads
+    "done", and an idle TUI stops repainting 4x a second."""
+
+    # ------------------------------------------------------------------
+    # Fix 1: the provider word (vibe/gemini/claude) must win the space fight
+    # ------------------------------------------------------------------
+
+    def _canvas(self):
+        canvas = fleet_tui.GraphCanvas.__new__(fleet_tui.GraphCanvas)
+        canvas._machines = []
+        canvas._arrows = []
+        canvas._ascii = False
+        canvas._frame = 0
+        canvas._canvas_size = (80, 24)
+        canvas._boxes = {}
+        canvas._arrow_layouts = []
+        canvas._hit_arrows = {}
+        canvas._selection = None
+        canvas._empty_lines = []
+        canvas._provider_tags = True
+        canvas._dirty = False
+        return canvas
+
+    def _machine(self, runner, provider, role):
+        return {
+            "runner": runner,
+            "online": True,
+            "health_ok": True,
+            "paused": False,
+            "slots": [{"provider": provider, "role": role, "status": role}],
+            "load1": 0.5,
+            "cpu_count": 4,
+            "mem_available_mb": 12288,
+            "mem_total_mb": 16384,
+        }
+
+    def test_box_slot_lines_keep_the_provider_word_and_fit_the_box(self):
+        canvas = self._canvas()
+        machines = [
+            self._machine("oracle-main", "vibe", "idle"),
+            self._machine("vivobook", "antigravity", "worker"),
+            self._machine("worker1", "claude", "review"),
+        ]
+        badges = {"\u25c6", "\u2726", "\u2733", "?"}
+        for width in (73, 40, 33, 24, 22, 20, 17, 16, 14):
+            for machine in machines:
+                bw, bh, lines = canvas._box_shape(machine, width)
+                inner = bw - 2
+                self.assertLessEqual(bw, max(width, 14))
+                for line in lines:
+                    if not line.get("port"):
+                        continue  # bars line
+                    text = "".join(ch for ch, _style in line["cells"])
+                    width_cells = fleet_tui._cells_width(line["cells"])
+                    # the line fits inside the box borders
+                    self.assertLessEqual(
+                        1 + width_cells, inner,
+                        "slot line %r overflows a %d-wide box at width %d"
+                        % (text, bw, width),
+                    )
+                    # the provider word is there, never a bare badge glyph:
+                    # a marker-glyphs-only slot line is only allowed when the
+                    # canvas cannot fit even the tag (asserted below to be
+                    # impossible for every width >= 14 in tags mode).
+                    info = fleet_tui_model.provider_info(line["port"])
+                    self.assertIn(info["tag"], text, repr((text, width)))
+                    self.assertFalse(
+                        set(text) <= badges | {" "},
+                        "marker-glyphs-only slot line %r at width %d" % (text, width),
+                    )
+
+    def test_box_word_trimmed_before_any_bare_glyph(self):
+        canvas = self._canvas()
+        machine = self._machine("vivobook", "antigravity", "review")  # gemini + reviewing
+        # wide: full tag+word
+        bw, _bh, lines = canvas._box_shape(machine, 73)
+        slot = [l for l in lines if l.get("port")][0]
+        self.assertEqual("".join(ch for ch, _ in slot["cells"]), "\u25d0 gemini reviewing")
+        # tight: the trailing word is trimmed, the provider word stays
+        bw, _bh, lines = canvas._box_shape(machine, 20)
+        slot = [l for l in lines if l.get("port")][0]
+        text = "".join(ch for ch, _ in slot["cells"])
+        self.assertIn("gemini", text)
+        self.assertLess(len(text), len("\u25d0 gemini reviewing"))
+        self.assertLessEqual(1 + fleet_tui._cells_width(slot["cells"]), bw - 2)
+        # narrowest real canvas (80x24 -> canvas >= 14): the tag still fits,
+        # so a bare badge must never appear in tags mode
+        for width in (22, 16, 14):
+            bw, _bh, lines = canvas._box_shape(machine, width)
+            slot = [l for l in lines if l.get("port")][0]
+            text = "".join(ch for ch, _ in slot["cells"])
+            self.assertIn("gemini", text, "width %d: %r" % (width, text))
+
+    def test_box_slot_lines_never_marker_only_at_140x44_and_80x24(self):
+        async def _run():
+            for size in ((140, 44), (80, 24)):
+                app = fleet_tui.FleetTuiApp(
+                    client=_FakeClient(),
+                    projects_file="/tmp/projects.json",
+                    refresh=60.0,
+                    clock=lambda: 2000.0,
+                )
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause(0.15)
+                    canvas = app.query_one("#graph")
+                    plain = getattr(canvas.render(), "plain", "")
+                    # no badge glyphs at all in tags mode (the pty runs with
+                    # FLEET_TUI_IMAGES unset but no graphics terminal -> tags)
+                    for glyph in ("\u25c6", "\u2726", "\u2733"):
+                        self.assertNotIn(glyph, plain)
+                    # every slot line carries its provider word and fits its box
+                    for runner, box in canvas._boxes.items():
+                        bx, _by, bw, _bh = box["rect"]
+                        for line in box["lines"]:
+                            if not line.get("port"):
+                                continue
+                            text = "".join(ch for ch, _ in line["cells"])
+                            info = fleet_tui_model.provider_info(line["port"])
+                            self.assertIn(info["tag"], text, repr((size, runner, text)))
+                            self.assertLessEqual(
+                                fleet_tui._cells_width(line["cells"]) + 1, bw - 2,
+                                repr((size, runner, text, bw)),
+                            )
+        asyncio.run(_run())
+
+    # ------------------------------------------------------------------
+    # Fix 2: the empty state sits in the free band below the boxes
+    # ------------------------------------------------------------------
+
+    def test_empty_state_below_boxes_never_overlapping(self):
+        async def _run():
+            client = _FakeClient()
+            client._tasks = [
+                _finished_task("f-new1", "cancelled", 50.0),
+                _finished_task("f-old1", "done", 500.0),
+            ]
+            app = fleet_tui.FleetTuiApp(
+                client=client,
+                projects_file="/tmp/projects.json",
+                refresh=60.0,
+                clock=lambda: 2000.0,
+            )
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.2)
+                canvas = app.query_one("#graph")
+                plain = getattr(canvas.render(), "plain", "")
+                self.assertIn("nothing running", plain)
+                rows = plain.splitlines()
+                empty_row = next(
+                    i for i, line in enumerate(rows) if "nothing running" in line
+                )
+                # machine boxes exist: the text is below every box ...
+                self.assertTrue(canvas._boxes)
+                lowest = max(y + bh for (_x, y, _w, bh) in canvas.box_rects().values())
+                self.assertGreaterEqual(empty_row, lowest)
+                # ... and on no arrow cell (arrows are routed outside boxes,
+                # the empty text must not touch them either)
+                arrow_cells = set()
+                for layout in canvas._arrow_layouts:
+                    arrow_cells.update((c[0], c[1]) for c in layout["path"])
+                    arrow_cells.update((c[0], c[1]) for c in layout["label_cells"])
+                line = rows[empty_row]
+                x0 = line.find("nothing running")
+                for i in range(len("nothing running")):
+                    self.assertNotIn((x0 + i, empty_row), arrow_cells)
+
+            # no boxes at all: the old whole-canvas centred position is kept
+            client2 = _FakeClient()
+            client2._tasks = []
+            client2._runners = []
+            app2 = fleet_tui.FleetTuiApp(
+                client=client2,
+                projects_file="/tmp/projects.json",
+                refresh=60.0,
+                clock=lambda: 2000.0,
+            )
+            async with app2.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.2)
+                canvas2 = app2.query_one("#graph")
+                plain2 = getattr(canvas2.render(), "plain", "")
+                self.assertIn("nothing running", plain2)
+                self.assertEqual(canvas2._boxes, {})
+                rows2 = plain2.splitlines()
+                empty_row2 = next(
+                    i for i, line in enumerate(rows2) if "nothing running" in line
+                )
+                h = len(rows2)
+                self.assertEqual(empty_row2, (h - 1) // 2)
+        asyncio.run(_run())
+
+    # ------------------------------------------------------------------
+    # Fix 3: a ledgered applied task reads "done" in the TUI
+    # ------------------------------------------------------------------
+
+    def test_ledgered_cancelled_task_shows_done(self):
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                ledger = os.path.join(tmp, "applied.json")
+                with open(ledger, "w", encoding="utf-8") as handle:
+                    json.dump(
+                        {"applied": {"f-new1": {"task_id": "f-new1", "at": 1.0,
+                                               "rc": 0, "repo": "/tmp"}}},
+                        handle,
+                    )
+                client = _FakeClient()
+                client._tasks = [
+                    _finished_task("f-new1", "cancelled", 50.0),
+                    _finished_task("f-old1", "cancelled", 500.0),
+                ]
+                old_env = os.environ.get("FLEET_QUEUE_APPLIED_LEDGER")
+                os.environ["FLEET_QUEUE_APPLIED_LEDGER"] = ledger
+                try:
+                    app = fleet_tui.FleetTuiApp(
+                        client=client,
+                        projects_file="/tmp/projects.json",
+                        refresh=60.0,
+                        clock=lambda: 2000.0,
+                    )
+                    async with app.run_test(size=(140, 44)) as pilot:
+                        await pilot.pause(0.1)
+                        await app._rebuild()  # one fetch cycle reads the ledger
+                        await pilot.pause(0.1)
+                        self.assertIn("f-new1", app._applied_ids)
+                        # the task row reads "done", not "cancelled"
+                        row = app.query_one("#task-f-new1", fleet_tui.TaskChip)
+                        text = getattr(row.render(), "plain", "")
+                        self.assertIn("done", text)
+                        self.assertNotIn("cancelled", text)
+                        # DETAILS says done <ago> (applied, cancelled in the queue)
+                        await app.select_task("f-new1")
+                        await pilot.pause(0.1)
+                        detail = app.detail_text()
+                        # the panel clips long values like every other field,
+                        # but the visible prefix carries the honest label
+                        self.assertIn("done", detail)
+                        self.assertIn("(applied", detail)
+                        # the full state line (before clipping) says exactly:
+                        full_lines = app._task_lines("f-new1")
+                        state_line = [
+                            l for l in full_lines if l.startswith("state")
+                        ][0]
+                        self.assertIn(
+                            "done 50s ago (applied, cancelled in the queue)",
+                            state_line,
+                            repr(state_line),
+                        )
+                        # the other cancelled task keeps its word
+                        self.assertNotIn("f-old1", app._applied_ids)
+                finally:
+                    if old_env is None:
+                        os.environ.pop("FLEET_QUEUE_APPLIED_LEDGER", None)
+                    else:
+                        os.environ["FLEET_QUEUE_APPLIED_LEDGER"] = old_env
+        asyncio.run(_run())
+
+    def test_corrupt_ledger_never_breaks_the_view(self):
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp:
+                ledger = os.path.join(tmp, "applied.json")
+                with open(ledger, "w", encoding="utf-8") as handle:
+                    handle.write("{corrupt")
+                client = _FakeClient()
+                client._tasks = [_finished_task("f-new1", "cancelled", 50.0)]
+                old_env = os.environ.get("FLEET_QUEUE_APPLIED_LEDGER")
+                os.environ["FLEET_QUEUE_APPLIED_LEDGER"] = ledger
+                try:
+                    app = fleet_tui.FleetTuiApp(
+                        client=client,
+                        projects_file="/tmp/projects.json",
+                        refresh=60.0,
+                        clock=lambda: 2000.0,
+                    )
+                    async with app.run_test(size=(140, 44)) as pilot:
+                        await pilot.pause(0.1)
+                        await app._rebuild()
+                        await pilot.pause(0.1)
+                        self.assertEqual(app._applied_ids, set())
+                        row = app.query_one("#task-f-new1", fleet_tui.TaskChip)
+                        text = getattr(row.render(), "plain", "")
+                        self.assertIn("cancelled", text)
+                finally:
+                    if old_env is None:
+                        os.environ.pop("FLEET_QUEUE_APPLIED_LEDGER", None)
+                    else:
+                        os.environ["FLEET_QUEUE_APPLIED_LEDGER"] = old_env
+        asyncio.run(_run())
+
+    # ------------------------------------------------------------------
+    # Fix 4: idle tick early-returns; one paint per view; memoized summary
+    # ------------------------------------------------------------------
+
+    def test_tick_early_returns_when_nothing_can_move(self):
+        async def _run():
+            client = _FakeClient()
+            client._tasks = [_finished_task("f-1", "cancelled", 50.0)]
+            app = fleet_tui.FleetTuiApp(
+                client=client,
+                projects_file="/tmp/projects.json",
+                refresh=60.0,
+                clock=lambda: 2000.0,
+            )
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.2)
+                canvas = app.query_one("#graph")
+                # no running/reviewing attempt -> no live arrow layouts
+                self.assertFalse(canvas._has_live_arrows())
+                frame0 = canvas._frame
+                draws = []
+                orig_draw = canvas._draw
+                canvas._draw = lambda: (draws.append(1), orig_draw())[1]
+                for _ in range(8):
+                    canvas.tick()
+                self.assertEqual(canvas._frame, frame0)  # frame did not advance
+                self.assertEqual(draws, [])               # and nothing painted
+                # a changed input (set_data with paint=False) makes the next
+                # tick paint exactly once, then it settles again
+                canvas.set_data(canvas._machines, canvas._arrows, paint=False)
+                canvas.tick()
+                self.assertEqual(len(draws), 1)
+                self.assertGreater(canvas._frame, frame0)
+                canvas.tick()
+                self.assertEqual(len(draws), 1)  # already clean: early-return
+        asyncio.run(_run())
+
+    def test_tick_still_animates_for_a_running_task(self):
+        async def _run():
+            app = fleet_tui.FleetTuiApp(
+                client=_FakeClient(),  # t-write running, t-rev reviewing
+                projects_file="/tmp/projects.json",
+                refresh=60.0,
+                clock=lambda: 2000.0,
+            )
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.2)
+                canvas = app.query_one("#graph")
+                self.assertTrue(canvas._has_live_arrows())
+                frame0 = canvas._frame
+                draws = []
+                orig_draw = canvas._draw
+                canvas._draw = lambda: (draws.append(1), orig_draw())[1]
+                for _ in range(4):
+                    canvas.tick()
+                self.assertEqual(canvas._frame, frame0 + 4)
+                self.assertEqual(len(draws), 4)  # animates exactly as before
+        asyncio.run(_run())
+
+    def test_apply_view_paints_the_canvas_once(self):
+        async def _run():
+            client = _FakeClient()
+            # nothing running: the animation tick early-returns, so every
+            # canvas paint counted here comes from the view itself
+            client._tasks = [_finished_task("f-1", "cancelled", 50.0)]
+            app = fleet_tui.FleetTuiApp(
+                client=client,
+                projects_file="/tmp/projects.json",
+                refresh=60.0,
+                clock=lambda: 2000.0,
+            )
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.2)
+                canvas = app.query_one("#graph")
+                draws = []
+                orig_draw = canvas._draw
+                canvas._draw = lambda: (draws.append(1), orig_draw())[1]
+                # isolate _apply_view: resize paints are measured separately
+                orig_resize = canvas.on_resize
+                canvas.on_resize = lambda event: None
+                await app._refresh_local()
+                await pilot.pause(0.1)
+                # one refresh view == one canvas paint (was four)
+                self.assertEqual(len(draws), 1, draws)
+                canvas.on_resize = orig_resize
+                # a resize still paints immediately
+                canvas.on_resize(None)
+                self.assertEqual(len(draws), 2, draws)
+                # selection changes still paint immediately
+                await app.select_task("t-rev")
+                await pilot.pause(0.1)
+                self.assertGreaterEqual(len(draws), 3)
+        asyncio.run(_run())
+
+    def test_summary_update_is_memoized(self):
+        async def _run():
+            app = fleet_tui.FleetTuiApp(
+                client=_FakeClient(),
+                projects_file="/tmp/projects.json",
+                refresh=60.0,
+                clock=lambda: 2000.0,  # fixed clock: identical summary text
+            )
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.2)
+                summary = app.query_one("#summary", fleet_tui.Static)
+                calls = []
+                orig_update = summary.update
+                summary.update = lambda *a, **k: (calls.append(1), orig_update(*a, **k))[1]
+                app._summary_rendered = None  # force one fresh paint
+                app._render_summary()
+                self.assertEqual(len(calls), 1)
+                app._render_summary()
+                app._render_summary()
+                # identical rendered text is not pushed again
+                self.assertEqual(len(calls), 1)
+                # a changed text (stale marker) is pushed again
+                app._updated_stale = True
+                app._render_summary()
+                self.assertEqual(len(calls), 2)
         asyncio.run(_run())
 
 
