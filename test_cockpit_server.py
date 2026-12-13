@@ -1,0 +1,999 @@
+"""Behavioral tests for cockpit_server.py. The server runs as a subprocess on
+127.0.0.1 with --port 0 in temp dirs; vibe is a stub script, the queue is a
+fake HTTP server in-process, and git "clones" of the allowed https prefixes
+stay on disk through a url.<dir>.insteadOf rule in the server's HOME, so the
+suite never touches the network.
+Run from the repo root: python3 -m unittest -q test_cockpit_server
+"""
+import hashlib
+import json
+import os
+import select
+import shutil
+import secrets
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import http.client
+import urllib.error
+import urllib.request
+from types import SimpleNamespace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(os.getcwd())
+sys.path.insert(0, str(ROOT))
+
+import cockpit_server
+from fleet_cockpit_store import CockpitStore, CorruptState, UnknownProject
+
+STUB = r'''#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+
+home = os.environ.get("STUB_HOME") or os.path.dirname(os.path.abspath(__file__))
+mode = "ok"
+try:
+    with open(os.path.join(home, "mode"), "r", encoding="utf-8") as fh:
+        mode = fh.read().strip() or "ok"
+except OSError:
+    pass
+
+argv = sys.argv[1:]
+record = {"argv": argv, "cwd": os.getcwd(), "vibe_home": os.environ.get("VIBE_HOME")}
+with open(os.path.join(home, "calls.jsonl"), "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record) + "\n")
+
+def output_dir():
+    return argv[argv.index("--output-dir") + 1]
+
+def write_export():
+    os.makedirs(output_dir(), exist_ok=True)
+    with open(os.path.join(output_dir(), "export.json"), "w", encoding="utf-8") as fh:
+        json.dump({"usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}, fh)
+
+entries = [
+    {"type": "user", "role": "user", "content": [{"type": "text", "text": "hi"}]},
+    {"type": "message", "role": "assistant", "content": [{"type": "text", "text": "draft"}]},
+    {"type": "message", "role": "assistant", "content": [
+        {"type": "text", "text": "Hello "},
+        {"type": "text", "text": "world"},
+    ]},
+]
+
+if mode == "sleep":
+    with open(os.path.join(home, "child.pid"), "w") as fh:
+        fh.write(str(os.getpid()))
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    with open(os.path.join(home, "grandchild.pid"), "w") as fh:
+        fh.write(str(child.pid))
+    time.sleep(60)
+    sys.exit(0)
+
+if mode == "slow":
+    open(os.path.join(home, "started"), "w").close()
+    deadline = time.time() + 30
+    while not os.path.exists(os.path.join(home, "release")) and time.time() < deadline:
+        time.sleep(0.05)
+
+if mode == "exit3":
+    sys.stderr.write("noise line\nrun interrupted by the time limit\n")
+    write_export()
+    sys.exit(3)
+
+if mode == "sigterm":
+    os.kill(os.getpid(), signal.SIGTERM)
+
+if mode == "notjson":
+    sys.stdout.write("definitely not json\n")
+    sys.exit(0)
+
+if mode == "flag":
+    sys.stderr.write("error: unexpected argument '--bogus' found\n\nUsage: vibe [OPTIONS]\n")
+    sys.exit(1)
+
+if mode == "denied":
+    sys.stderr.write("Tool call denied: run rm -rf /\n")
+
+sys.stdout.write(json.dumps(entries) + "\n")
+if mode != "nousage":
+    write_export()
+sys.exit(0)
+'''
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+ALLOWED_PREFIX = "https://github.com/blackdragoon26/"
+
+
+def h(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def clean_env(home, stub_home):
+    env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+    env["HOME"] = str(home)
+    env["STUB_HOME"] = str(stub_home)
+    return env
+
+
+def git_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    return env
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=str(cwd), env=git_env(), check=True,
+                          capture_output=True).stdout
+
+
+def make_bare(bare_path, name):
+    src = bare_path.parent / ("src-" + name)
+    if not src.exists():
+        src.mkdir(parents=True)
+        git(src, "init", "-q", "-b", "main")
+        (src / "README.md").write_text("remote %s\n" % name)
+        git(src, "add", "-A")
+        git(src, "commit", "-qm", "init")
+    subprocess.run(["git", "clone", "--quiet", "--bare", str(src), str(bare_path)],
+                   check=True, capture_output=True, env=git_env())
+
+
+def http_call(base, method, path, token=None, body=None, raw=None, auth=None):
+    data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+    req = urllib.request.Request(base + path, data=data, method=method)
+    if auth is not None:
+        req.add_header("Authorization", auth)
+    elif token is not None:
+        req.add_header("Authorization", "Bearer " + token)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with _OPENER.open(req, timeout=30) as resp:
+            text = resp.read().decode()
+            return resp.status, (json.loads(text) if text else None)
+    except urllib.error.HTTPError as error:
+        text = error.read().decode()
+        try:
+            return error.code, json.loads(text)
+        except ValueError:
+            return error.code, text
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        with open("/proc/%d/stat" % pid, "r", encoding="utf-8") as handle:
+            fields = handle.read().rsplit(")", 1)[1].split()
+        return fields[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+class FakeQueueHandler(BaseHTTPRequestHandler):
+    qhome = None
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        qhome = Path(self.qhome)
+        mode = "ok"
+        try:
+            mode = (qhome / "queue_mode").read_text().strip() or "ok"
+        except OSError:
+            pass
+        with (qhome / "queue_calls.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"path": self.path,
+                                 "authorization": self.headers.get("Authorization"),
+                                 "body": raw.decode("utf-8", "replace")}) + "\n")
+        if self.path == "/v1/projects" and mode == "conflict":
+            status, payload = 409, {"error": "project conflict"}
+        elif self.path == "/v1/projects":
+            status, payload = 201, json.loads(raw.decode("utf-8") or "{}")
+        else:
+            status, payload = 404, {"error": "not found"}
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class FakeQueue:
+    def __init__(self, qhome):
+        self.qhome = Path(qhome)
+        self.qhome.mkdir(parents=True, exist_ok=True)
+        FakeQueueHandler.qhome = str(self.qhome)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), FakeQueueHandler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.httpd.server_address[1]
+
+    def set_mode(self, mode):
+        (self.qhome / "queue_mode").write_text(mode)
+
+    def calls(self):
+        path = self.qhome / "queue_calls.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class Cockpit:
+    """cockpit_server.py as a subprocess on 127.0.0.1:0, fully sandboxed in
+    tmp: its own HOME (with the insteadOf gitconfig), stub vibe, tokens, queue
+    token files, projects root and runner-projects file."""
+
+    def __init__(self, tmp, queue_url=None, turn_timeout=30.0, remotes=(), seed=True,
+                 request_deadline=None):
+        self.tmp = Path(tmp)
+        self.tmp.mkdir(parents=True, exist_ok=True)
+        self.stub_home = self.tmp / "stubhome"
+        self.stub_home.mkdir(exist_ok=True)
+        self.stub = self.tmp / "vibe-stub"
+        self.stub.write_text(STUB)
+        self.stub.chmod(0o755)
+        self.home = self.tmp / "home"
+        self.tokens = self.tmp / "tokens.json"
+        self.chat = "chat-" + secrets.token_hex(16)
+        self.actions = "actions-" + secrets.token_hex(16)
+        self.tokens.write_text(json.dumps({"chat": [h(self.chat)], "actions": [h(self.actions)]}))
+        os.chmod(self.tokens, 0o600)
+        self.queue_token = "qsubmit-" + secrets.token_hex(16)
+        self.queue_token_file = self.tmp / "queue-submit.token"
+        self.queue_token_file.write_text(self.queue_token + "\n")
+        os.chmod(self.queue_token_file, 0o600)
+        self.queue_actions_token = "qactions-" + secrets.token_hex(16)
+        self.queue_actions_file = self.tmp / "queue-actions.token"
+        self.queue_actions_file.write_text(self.queue_actions_token + "\n")
+        os.chmod(self.queue_actions_file, 0o600)
+        self.projects_root = self.tmp / "projects"
+        self.allowed = self.tmp / "allowed.json"
+        self.allowed.write_text(json.dumps({"prefixes": [ALLOWED_PREFIX]}))
+        self.runner_projects = self.tmp / "runner-projects.json"
+        if seed:
+            seed_repo = self.tmp / "seed-repo"
+            seed_repo.mkdir(exist_ok=True)
+            git(seed_repo, "init", "-q", "-b", "main")
+            (seed_repo / "README.md").write_text("seed\n")
+            git(seed_repo, "add", "-A")
+            git(seed_repo, "commit", "-qm", "init")
+            self.runner_projects.write_text(json.dumps({"projects": [
+                {"name": "seeded", "path": str(seed_repo)},
+                {"name": "ghost", "path": str(self.tmp / "does-not-exist")},
+            ]}))
+        else:
+            self.runner_projects.write_text(json.dumps({"projects": []}))
+        os.chmod(self.runner_projects, 0o600)
+        self.fake_home = self.tmp / "fakehome"
+        self.fake_home.mkdir(exist_ok=True)
+        remotes_dir = self.tmp / "remotes"
+        remotes_dir.mkdir(exist_ok=True)
+        for name in remotes:
+            make_bare(remotes_dir / name, name)
+        (self.fake_home / ".gitconfig").write_text(
+            '[url "%s/"]\n\tinsteadOf = %s\n' % (remotes_dir, ALLOWED_PREFIX))
+        self.vibe_home = self.tmp / "vibe-home"
+        self.vibe_home.mkdir(exist_ok=True)
+        self.out = self.tmp / "server.out"
+        self.err = self.tmp / "server.err"
+        argv = [sys.executable, str(ROOT / "cockpit_server.py"), "--host", "127.0.0.1",
+                "--port", "0", "--home", str(self.home), "--tokens", str(self.tokens),
+                "--vibe-home", str(self.vibe_home), "--vibe-cmd", str(self.stub),
+                "--projects-root", str(self.projects_root),
+                "--runner-projects", str(self.runner_projects),
+                "--allowed-remotes", str(self.allowed),
+                "--queue-submit-token", str(self.queue_token_file),
+                "--queue-actions-token", str(self.queue_actions_file),
+                "--turn-timeout", str(turn_timeout),
+                "--git-identity", "Test Runner <runner@example.com>"]
+        if request_deadline is not None:
+            argv += ["--request-deadline", str(request_deadline)]
+        if queue_url:
+            argv += ["--queue", queue_url]
+        self._out_fh = self.out.open("w")
+        self._err_fh = self.err.open("w")
+        self.proc = subprocess.Popen(argv, stdout=self._out_fh, stderr=self._err_fh,
+                                     stdin=subprocess.DEVNULL,
+                                     env=clean_env(self.fake_home, self.stub_home))
+        self.base = None
+
+    def wait_listening(self):
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            match = re_search_listening(self.out.read_text())
+            if match:
+                self.base = match
+                return
+            if self.proc.poll() is not None:
+                raise AssertionError("server exited: " + self.err.read_text())
+            time.sleep(0.05)
+        raise AssertionError("server never printed its address: " + self.err.read_text())
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        for fh in (getattr(self, "_out_fh", None), getattr(self, "_err_fh", None)):
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+    def logs(self):
+        return self.out.read_text() + self.err.read_text()
+
+    def set_stub_mode(self, mode):
+        (self.stub_home / "mode").write_text(mode)
+
+    def stub_calls(self):
+        path = self.stub_home / "calls.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def call(self, method, path, token=None, body=None, raw=None, auth=None):
+        return http_call(self.base, method, path, token=token, body=body, raw=raw, auth=auth)
+
+
+def re_search_listening(text):
+    import re
+    match = re.search(r"listening on (http://127\.0\.0\.1:\d+)", text)
+    return match.group(1) if match else None
+
+
+class CockpitServerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.fake_queue = FakeQueue(tmp / "qhome")
+        cls.srv = Cockpit(tmp / "main", queue_url=cls.fake_queue.url,
+                          remotes=("remoteproj", "conflictproj"))
+        cls.srv.wait_listening()
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        cls.closed_port = sock.getsockname()[1]
+        sock.close()
+        cls.srv2 = Cockpit(tmp / "second",
+                           queue_url="http://127.0.0.1:%d" % cls.closed_port,
+                           turn_timeout=0.3, remotes=("offlineproj",))
+        cls.srv2.wait_listening()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.srv2.stop()
+        cls.fake_queue.stop()
+        cls._tmp.cleanup()
+
+    # -- status / auth matrix -------------------------------------------------
+
+    def test_health(self):
+        status, doc = self.srv.call("GET", "/v1/health", token=self.srv.chat)
+        self.assertEqual((status, doc), (200, {"ok": True, "version": 1}))
+
+    def test_auth_matrix(self):
+        s = self.srv
+        self.assertEqual(s.call("GET", "/v1/health")[0], 401)                    # no header
+        self.assertEqual(s.call("GET", "/v1/health", token="wrong-token")[0], 401)
+        self.assertEqual(s.call("GET", "/v1/health", auth="Basic abc")[0], 401)   # wrong scheme
+        self.assertEqual(s.call("GET", "/v1/health", auth="Bearer")[0], 401)
+        self.assertEqual(s.call("GET", "/v1/health?token=" + s.chat)[0], 401)     # query is never auth
+        self.assertEqual(s.call("GET", "/v1/health", token=s.chat)[0], 200)
+        self.assertEqual(s.call("GET", "/v1/health", token=s.actions)[0], 200)    # actions role too
+
+    def test_404_and_405(self):
+        s = self.srv
+        t = s.chat
+        self.assertEqual(s.call("GET", "/v1/nope", token=t)[0], 404)
+        self.assertEqual(s.call("POST", "/v1/nope", token=t, body={})[0], 404)
+        self.assertEqual(s.call("PUT", "/v1/projects", token=t, body={})[0], 405)
+        self.assertEqual(s.call("DELETE", "/v1/health", token=t)[0], 405)
+        self.assertEqual(s.call("PUT", "/v1/projects")[0], 401)  # auth before method
+
+    def test_403_for_known_token_without_the_role(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        store = CockpitStore(root / "home")
+        state = cockpit_server.CockpitState(store=store, vibe=None,
+                                            projects_root=str(root / "projects"),
+                                            turns_dir=str(root / "turns"))
+        entries = [(h("guest-token"), "guest")]
+        srv = cockpit_server.CockpitHTTPServer(("127.0.0.1", 0), cockpit_server.Handler,
+                                               state, entries, 30.0, 60.0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        status, doc = http_call(base, "GET", "/v1/health", token="guest-token")
+        self.assertEqual(status, 403)
+        self.assertEqual(doc["error"], "forbidden")
+        status, _ = http_call(base, "GET", "/v1/health", token="nobody")
+        self.assertEqual(status, 401)
+
+    def test_400_matrix(self):
+        s = self.srv
+        t = s.chat
+        self.assertEqual(s.call("POST", "/v1/projects", token=t, raw=b"{not json")[0], 400)
+        self.assertEqual(s.call("POST", "/v1/projects", token=t, raw=b"[1, 2]")[0], 400)
+        self.assertEqual(s.call("POST", "/v1/projects", token=t,
+                                body={"name": "x", "url": None, "extra": 1})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/projects", token=t, body={"name": "x"})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/projects", token=t,
+                                body={"name": "Bad Name", "url": None})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/projects", token=t, body={"name": "n", "url": 5})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/projects", token=t,
+                                body={"name": "httpproj", "url": "http://github.com/blackdragoon26/x"})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/projects", token=t,
+                                body={"name": "userproj", "url": "https://user@github.com/blackdragoon26/x"})[0], 400)
+        status, doc = s.call("POST", "/v1/projects", token=t,
+                             body={"name": "gitlabproj", "url": "https://gitlab.com/blackdragoon26/x"})
+        self.assertEqual(status, 400)
+        self.assertIn(ALLOWED_PREFIX, doc["error"])
+        self.assertEqual(s.call("POST", "/v1/conversations", token=t,
+                                body={"project": "no-such-project", "message": None})[0], 404)
+        self.assertEqual(s.call("POST", "/v1/conversations", token=t,
+                                body={"project": "seeded", "message": 5})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/conversations", token=t,
+                                body={"project": "seeded"})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/conversations", token=t,
+                                body={"project": "seeded", "message": "x" * 20001})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/conversations/aaaaaaaaaaaa/messages", token=t,
+                                body={"text": "hi", "extra": 1})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/conversations/aaaaaaaaaaaa/messages", token=t,
+                                body={"text": "y" * 20001})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/conversations/aaaaaaaaaaaa/messages", token=t,
+                                body={"text": "hi"})[0], 404)
+        self.assertEqual(s.call("GET", "/v1/conversations/aaaaaaaaaaaa", token=t)[0], 404)
+        self.assertEqual(s.call("GET", "/v1/conversations?bogus=1", token=t)[0], 400)
+        status, _ = s.call("POST", "/v1/projects", token=t,
+                           raw=b'{"name": "' + b"a" * (1024 * 1024) + b'"}')
+        self.assertEqual(status, 413)
+
+    # -- projects -------------------------------------------------------------
+
+    def ensure_local_project(self, name):
+        status, doc = self.srv.call("POST", "/v1/projects", token=self.srv.chat,
+                                    body={"name": name, "url": None})
+        self.assertIn(status, (200, 201), doc)
+        return doc["project"]
+
+    def test_seeded_projects_from_runner_file(self):
+        status, doc = self.srv.call("GET", "/v1/projects", token=self.srv.chat)
+        self.assertEqual(status, 200)
+        by_name = {p["name"]: p for p in doc["projects"]}
+        self.assertIn("seeded", by_name)
+        self.assertIn("ghost", by_name)
+        seeded = by_name["seeded"]
+        self.assertEqual(set(seeded), {"name", "repo", "url", "kind", "ready", "conversations"})
+        self.assertEqual(seeded["kind"], "local")
+        self.assertIsNone(seeded["url"])
+        self.assertTrue(seeded["ready"])
+        self.assertEqual(seeded["conversations"], 0)
+        self.assertFalse(by_name["ghost"]["ready"])
+
+    def test_add_remote_project_with_allowed_prefix(self):
+        s = self.srv
+        s.set_stub_mode("ok")
+        url = ALLOWED_PREFIX + "remoteproj"
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "remoteproj", "url": url})
+        self.assertEqual(status, 201)
+        project = doc["project"]
+        self.assertEqual(project["kind"], "remote")
+        self.assertEqual(project["url"], url)
+        self.assertTrue(project["ready"])
+        self.assertTrue(project["registered"])
+        self.assertEqual(project["conversations"], 0)
+        repo = s.projects_root / "remoteproj"
+        self.assertTrue((repo / ".git").is_dir())
+        self.assertEqual(subprocess.run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
+                                        capture_output=True, env=git_env()).stdout.strip(), b"true")
+        calls = self.fake_queue.calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["path"], "/v1/projects")
+        self.assertEqual(calls[0]["authorization"], "Bearer " + s.queue_token)
+        self.assertEqual(json.loads(calls[0]["body"]), {"name": "remoteproj", "url": url})
+        # same name + url again → 200, no re-registration
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "remoteproj", "url": url})
+        self.assertEqual(status, 200)
+        self.assertEqual(doc["project"]["name"], "remoteproj")
+        self.assertEqual(len(self.fake_queue.calls()), 1)
+        # same name, different url → 409
+        status, _ = s.call("POST", "/v1/projects", token=s.chat,
+                           body={"name": "remoteproj", "url": ALLOWED_PREFIX + "other"})
+        self.assertEqual(status, 409)
+
+    def test_queue_conflict_removes_the_clone(self):
+        s = self.srv
+        self.fake_queue.set_mode("conflict")
+        try:
+            status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                                 body={"name": "conflictproj", "url": ALLOWED_PREFIX + "conflictproj"})
+        finally:
+            self.fake_queue.set_mode("ok")
+        self.assertEqual(status, 409)
+        self.assertEqual(doc["error"], "project conflict")
+        self.assertFalse(os.path.exists(s.projects_root / "conflictproj"))
+        names = [p["name"] for p in s.call("GET", "/v1/projects", token=s.chat)[1]["projects"]]
+        self.assertNotIn("conflictproj", names)
+
+    def test_clone_failure_is_500_and_cleans_up(self):
+        s = self.srv
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "missingproj", "url": ALLOWED_PREFIX + "missingproj"})
+        self.assertEqual(status, 500)
+        self.assertIn("git clone failed", doc["error"])
+        self.assertFalse(os.path.exists(s.projects_root / "missingproj"))
+        names = [p["name"] for p in s.call("GET", "/v1/projects", token=s.chat)[1]["projects"]]
+        self.assertNotIn("missingproj", names)
+
+    def test_add_local_project_url_null(self):
+        s = self.srv
+        before = json.loads(s.runner_projects.read_text())
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "localproj", "url": None})
+        self.assertEqual(status, 201)
+        project = doc["project"]
+        self.assertEqual(project["kind"], "local")
+        self.assertIsNone(project["url"])
+        self.assertFalse(project["registered"])
+        self.assertTrue(project["ready"])
+        repo = s.projects_root / "localproj"
+        self.assertEqual((repo / "README.md").read_text(), "# localproj\n")
+        self.assertEqual((repo / ".gitignore").read_text(), ".venv/\n__pycache__/\n*.pyc\n")
+        log = subprocess.run(["git", "-C", str(repo), "log", "--oneline"], capture_output=True,
+                             env=git_env()).stdout.decode().strip().splitlines()
+        self.assertEqual(len(log), 1)
+        self.assertIn("chore: start localproj", log[0])
+        branch = subprocess.run(["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+                                capture_output=True, env=git_env()).stdout.decode().strip()
+        self.assertEqual(branch, "main")
+        # the runner projects file got the entry appended, mode preserved 0600
+        after = json.loads(s.runner_projects.read_text())
+        self.assertEqual(len(after["projects"]), len(before["projects"]) + 1)
+        entry = [e for e in after["projects"] if e["name"] == "localproj"][0]
+        self.assertEqual(os.path.realpath(entry["path"]), os.path.realpath(str(repo)))
+        self.assertEqual(stat.S_IMODE(s.runner_projects.stat().st_mode), 0o600)
+        # duplicate local add → 200 with the existing project
+        status, doc2 = s.call("POST", "/v1/projects", token=s.chat,
+                              body={"name": "localproj", "url": None})
+        self.assertEqual(status, 200)
+        self.assertEqual(doc2["project"]["repo"], project["repo"])
+        # same name with a url → 409
+        status, _ = s.call("POST", "/v1/projects", token=s.chat,
+                           body={"name": "localproj", "url": ALLOWED_PREFIX + "remoteproj"})
+        self.assertEqual(status, 409)
+
+    def test_queue_unreachable_still_creates_the_project(self):
+        s = self.srv2
+        s.set_stub_mode("ok")
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "offlineproj", "url": ALLOWED_PREFIX + "offlineproj"})
+        self.assertEqual(status, 201)
+        self.assertFalse(doc["project"]["registered"])
+        self.assertTrue(doc["project"]["ready"])
+        self.assertEqual(doc["project"]["kind"], "remote")
+        self.assertIn("queue unreachable", s.logs())
+
+    def test_local_project_survives_a_corrupt_runner_projects_file(self):
+        """The runner's registry belongs to the runner: a file we cannot parse is
+        refused, never replaced, and does not stop the project being created."""
+        s = self.srv
+        s.runner_projects.write_text("{not json at all")
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "runnerless", "url": None})
+        self.assertEqual(status, 201)
+        self.assertTrue(doc["project"]["ready"])
+        self.assertTrue((s.projects_root / "runnerless" / "README.md").exists())
+        self.assertEqual(s.runner_projects.read_text(), "{not json at all")
+        self.assertIn("not added to the runner projects file", s.logs())
+
+    def test_keep_alive_deadline_is_per_request_not_per_connection(self):
+        """A kept-alive connection must not go deaf at a fixed age: a request at
+        0.5 s and one at 1.2 s both get an answer, although 1.2 s is past the 1 s
+        connection age at which the old per-connection deadline dropped it."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        s = Cockpit(tmp / "deadline", request_deadline=1.0)
+        try:
+            s.wait_listening()
+            host, port = s.base.split("//", 1)[1].split(":")
+
+            def one_request(sock):
+                req = ("GET /v1/health HTTP/1.1\r\nHost: %s\r\n"
+                       "Authorization: Bearer %s\r\n\r\n" % (host, s.chat))
+                sock.sendall(req.encode())
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        return None
+                    data += chunk
+                head, _, rest = data.partition(b"\r\n\r\n")
+                length = 0
+                for line in head.split(b"\r\n"):
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":", 1)[1].strip())
+                while len(rest) < length:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    rest += chunk
+                return head.split(b"\r\n")[0]
+
+            sock = socket.create_connection((host, int(port)), timeout=10)
+            try:
+                time.sleep(0.5)
+                self.assertIn(b" 200 ", one_request(sock) or b"")
+                time.sleep(0.7)
+                self.assertIn(b" 200 ", one_request(sock) or b"")
+            finally:
+                sock.close()
+        finally:
+            s.stop()
+
+    # -- conversations ----------------------------------------------------------
+
+    def test_conversation_create_message_get_and_send(self):
+        s = self.srv
+        s.set_stub_mode("ok")
+        self.ensure_local_project("convproj")
+        n0 = len(s.stub_calls())
+        text = "hello   world\n\nfirst message here"
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "convproj", "message": text})
+        self.assertEqual(status, 201)
+        conv = doc["conversation"]
+        self.assertEqual(set(conv), {"id", "project", "title", "created", "last_activity",
+                                     "message_count"})
+        self.assertEqual(conv["project"], "convproj")
+        self.assertEqual(len(conv["id"]), 12)
+        int(conv["id"], 16)
+        self.assertEqual(conv["message_count"], 2)
+        self.assertEqual(conv["title"], "hello world first message here")
+        reply = doc["reply"]
+        self.assertEqual(reply["role"], "assistant")
+        self.assertEqual(reply["text"], "Hello world")
+        self.assertFalse(reply["stopped"])
+        self.assertEqual(reply["usage"], {"input_tokens": 10, "output_tokens": 5,
+                                          "total_tokens": 15})
+        self.assertIsInstance(reply["ts"], float)
+        conv_id = conv["id"]
+
+        status, got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)
+        self.assertEqual(status, 200)
+        self.assertEqual(got["tasks"], [])
+        messages = got["messages"]
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0]["role"], "user")
+        self.assertEqual(messages[0]["text"], text)  # exactly what was sent, no preamble
+        self.assertIsNone(messages[0]["usage"])
+        self.assertEqual(messages[1]["role"], "assistant")
+        self.assertEqual(messages[1]["text"], "Hello world")
+
+        calls = s.stub_calls()[n0:]
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]["argv"]
+        self.assertIn("--session-id", argv)
+        self.assertEqual(argv[argv.index("--workdir") + 1],
+                         os.path.realpath(str(s.projects_root / "convproj")))
+        self.assertEqual(argv[argv.index("--model") + 1], "mistral-large-4")
+        self.assertEqual(calls[0]["cwd"], os.path.realpath(str(s.projects_root / "convproj")))
+        prompt = argv[argv.index("-p") + 1]
+        self.assertTrue(prompt.endswith("\n\n" + text))
+        preamble = prompt[:-(len(text) + 2)]
+        self.assertLessEqual(len(preamble.splitlines()), 15)
+        self.assertIn("Project: convproj", preamble)
+        self.assertIn("Repository: ", preamble)
+        self.assertIn("Branch: main", preamble)
+        self.assertIn("Top-level:", preamble)
+        self.assertIn("README.md", preamble)      # names only
+        self.assertNotIn("# convproj", preamble)  # no file contents
+        self.assertIn("fleet queue", preamble)
+
+        status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id, token=s.chat,
+                             body={"text": "second message"})
+        self.assertEqual(status, 200)
+        self.assertEqual(doc["message"]["role"], "assistant")
+        self.assertEqual(doc["message"]["text"], "Hello world")
+        self.assertEqual(doc["conversation"]["message_count"], 4)
+        calls = s.stub_calls()[n0:]
+        self.assertEqual(len(calls), 2)
+        argv = calls[1]["argv"]
+        self.assertIn("--resume", argv)
+        self.assertNotIn("--workdir", argv)
+        self.assertNotIn("--model", argv)
+        self.assertNotIn("--session-id", argv)
+        self.assertEqual(argv[argv.index("--resume") + 1],
+                         calls[0]["argv"][calls[0]["argv"].index("--session-id") + 1])
+        self.assertEqual(argv[argv.index("-p") + 1], "second message")  # no preamble later
+
+        status, doc = s.call("GET", "/v1/conversations", token=s.chat)
+        self.assertIn(conv_id, [c["id"] for c in doc["conversations"]])
+        status, doc = s.call("GET", "/v1/conversations?project=convproj", token=s.chat)
+        self.assertIn(conv_id, [c["id"] for c in doc["conversations"]])
+        status, doc = s.call("GET", "/v1/conversations?project=ghost", token=s.chat)
+        self.assertEqual(doc["conversations"], [])
+        projects = {p["name"]: p for p in s.call("GET", "/v1/projects", token=s.chat)[1]["projects"]}
+        self.assertEqual(projects["convproj"]["conversations"], 1)
+        status, got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)
+        self.assertEqual(len(got["messages"]), 4)
+
+    def test_create_conversation_without_message_then_first_send_has_preamble(self):
+        s = self.srv
+        s.set_stub_mode("ok")
+        self.ensure_local_project("preambleproj")
+        n0 = len(s.stub_calls())
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "preambleproj", "message": None})
+        self.assertEqual(status, 201)
+        self.assertIsNone(doc["reply"])
+        conv = doc["conversation"]
+        self.assertEqual(conv["message_count"], 0)
+        self.assertEqual(conv["title"], "new conversation")
+        self.assertEqual(len(s.stub_calls()), n0)  # no turn ran
+        status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv["id"], token=s.chat,
+                             body={"text": "the very first message"})
+        self.assertEqual(status, 200)
+        self.assertEqual(doc["conversation"]["title"], "the very first message")
+        calls = s.stub_calls()[n0:]
+        self.assertEqual(len(calls), 1)
+        prompt = calls[-1]["argv"][calls[-1]["argv"].index("-p") + 1]
+        tail = "the very first message"
+        self.assertTrue(prompt.endswith("\n\n" + tail))
+        preamble = prompt[:-(len(tail) + 2)]
+        self.assertIn("Project: preambleproj", preamble)
+        self.assertIn("--session-id", calls[-1]["argv"])  # still the create call
+
+    def test_busy_409_while_a_turn_is_held(self):
+        s = self.srv
+        s.set_stub_mode("ok")
+        self.ensure_local_project("busyproj")
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "busyproj", "message": "busy setup"})
+        conv_id = doc["conversation"]["id"]
+        s.set_stub_mode("slow")
+        for name in ("started", "release"):
+            path = s.stub_home / name
+            if path.exists():
+                path.unlink()
+        result = {}
+
+        def worker():
+            result["resp"] = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                                    token=s.chat, body={"text": "while busy"})
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        deadline = time.time() + 5
+        while not (s.stub_home / "started").exists() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue((s.stub_home / "started").exists())
+        status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id, token=s.chat,
+                             body={"text": "second"})
+        self.assertEqual(status, 409)
+        self.assertEqual(doc["error"], "busy")
+        (s.stub_home / "release").write_text("go")
+        thread.join(15)
+        self.assertEqual(result["resp"][0], 200)
+        s.set_stub_mode("ok")
+
+    def test_vibe_failure_modes(self):
+        s = self.srv
+        s.set_stub_mode("ok")
+        self.ensure_local_project("failproj")
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "failproj", "message": "start"})
+        conv_id = doc["conversation"]["id"]
+        messages_url = "/v1/conversations/%s/messages" % conv_id
+
+        s.set_stub_mode("flag")
+        status, doc = s.call("POST", messages_url, token=s.chat, body={"text": "boom"})
+        self.assertEqual(status, 500)
+        self.assertIn("unexpected argument", doc["error"])
+        got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)[1]
+        self.assertEqual(len(got["messages"]), 2)  # nothing new stored
+
+        s.set_stub_mode("notjson")
+        status, doc = s.call("POST", messages_url, token=s.chat, body={"text": "junk"})
+        self.assertEqual(status, 500)
+        self.assertEqual(doc["error"], "vibe output unreadable")
+
+        s.set_stub_mode("exit3")
+        status, doc = s.call("POST", messages_url, token=s.chat, body={"text": "stop please"})
+        self.assertEqual(status, 200)
+        self.assertTrue(doc["message"]["stopped"])
+        self.assertEqual(doc["message"]["text"], "stopped: run interrupted by the time limit")
+
+        s.set_stub_mode("denied")
+        status, doc = s.call("POST", messages_url, token=s.chat, body={"text": "denied call"})
+        self.assertEqual(status, 200)
+        self.assertEqual(doc["message"]["text"], "Hello world")
+        self.assertFalse(doc["message"]["stopped"])
+
+        # a failing first turn → 500 and the conversation is not left behind
+        before = {c["id"] for c in s.call("GET", "/v1/conversations", token=s.chat)[1]["conversations"]}
+        s.set_stub_mode("flag")
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "failproj", "message": "will fail"})
+        self.assertEqual(status, 500)
+        after = {c["id"] for c in s.call("GET", "/v1/conversations", token=s.chat)[1]["conversations"]}
+        self.assertEqual(before, after)
+        s.set_stub_mode("ok")
+
+    def test_turn_timeout_kills_the_process_group(self):
+        s = self.srv2
+        s.set_stub_mode("ok")
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "tp", "url": None})
+        self.assertEqual(status, 201)
+        s.set_stub_mode("sleep")
+        for name in ("child.pid", "grandchild.pid"):
+            path = s.stub_home / name
+            if path.exists():
+                path.unlink()
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "tp", "message": "slow one"})
+        self.assertEqual(status, 201)
+        self.assertTrue(doc["reply"]["stopped"])
+        self.assertEqual(doc["reply"]["text"], "stopped: timeout")
+        pids = []
+        for name in ("child.pid", "grandchild.pid"):
+            path = s.stub_home / name
+            if path.exists():
+                pids.append(int(path.read_text().strip()))
+        self.assertEqual(len(pids), 2)
+        deadline = time.time() + 2
+        while time.time() < deadline and any(pid_alive(p) for p in pids):
+            time.sleep(0.05)
+        self.assertFalse(any(pid_alive(p) for p in pids))
+        s.set_stub_mode("ok")
+
+    def test_secrets_are_never_logged(self):
+        logs = self.srv.logs() + self.srv2.logs()
+        for secret in (self.srv.chat, self.srv.actions, self.srv.queue_token,
+                       self.srv.queue_actions_token, self.srv2.chat):
+            self.assertNotIn(secret, logs)
+
+
+class LocalProjectRollbackTest(unittest.TestCase):
+    def test_a_store_failure_removes_the_new_directory(self):
+        """A half-created project would 409 its own name forever."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        root = tmp / "projects"
+        root.mkdir()
+
+        class Store:
+            def get_project(self, name):
+                raise UnknownProject(name)
+
+            def add_project(self, *args):
+                raise CorruptState("projects.json is corrupt")
+
+        state = SimpleNamespace(store=Store(), projects_lock=threading.Lock(),
+                                projects_root=str(root), git_identity=("T", "t@example.com"),
+                                runner_projects=None)
+        with self.assertRaises(CorruptState):
+            cockpit_server.add_local_project(state, "rollback")
+        self.assertFalse(os.path.exists(str(root / "rollback")))
+
+    def test_runner_file_refusal_is_not_fatal_and_never_rewrites_the_file(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        root = tmp / "projects"
+        root.mkdir()
+        runner_file = tmp / "runner-projects.json"
+        runner_file.write_text('[1, 2, 3]')
+        store = CockpitStore(str(tmp / "home"))
+        state = SimpleNamespace(store=store, projects_lock=threading.Lock(),
+                                projects_root=str(root), git_identity=("T", "t@example.com"),
+                                runner_projects=str(runner_file))
+        project, created = cockpit_server.add_local_project(state, "kept")
+        self.assertTrue(created)
+        self.assertTrue(os.path.exists(str(root / "kept" / "README.md")))
+        self.assertEqual(runner_file.read_text(), '[1, 2, 3]')
+
+
+class StartupTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.tokens = self.tmp / "tokens.json"
+        self.tokens.write_text(json.dumps({"chat": [h("c" * 32)], "actions": [h("a" * 32)]}))
+        os.chmod(self.tokens, 0o600)
+
+    def run_server(self, extra=(), tokens=None, host="127.0.0.1", timeout=20):
+        argv = [sys.executable, str(ROOT / "cockpit_server.py"), "--host", host, "--port", "0",
+                "--home", str(self.tmp / "home"), "--tokens", str(tokens or self.tokens)]
+        argv += list(extra)
+        return subprocess.run(argv, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                              env={k: v for k, v in os.environ.items()
+                                   if not k.lower().endswith("_proxy")})
+
+    def test_refuses_wildcard_and_unresolvable_hosts(self):
+        for host in ("0.0.0.0", "::", "", "*", "0:0:0:0:0:0:0:0"):
+            proc = self.run_server(host=host)
+            self.assertNotEqual(proc.returncode, 0, host)
+            self.assertNotIn(b"listening on", proc.stdout, host)
+        proc = self.run_server(host="no-such-host.invalid")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn(b"listening on", proc.stdout)
+
+    def test_refuses_bad_tokens_files(self):
+        cases = [
+            ("mode", 0o644, None),
+            ("bad-json", 0o600, "{not json"),
+            ("bad-digest", 0o600, json.dumps({"chat": ["zz"], "actions": []})),
+            ("wrong-keys", 0o600, json.dumps({"chat": [], "submit": []})),
+            ("two-roles", 0o600, json.dumps({"chat": [h("x" * 32)], "actions": [h("x" * 32)]})),
+        ]
+        for label, mode, content in cases:
+            path = self.tmp / ("tokens-%s.json" % label)
+            path.write_text(content if content is not None
+                            else json.dumps({"chat": [h("c" * 32)], "actions": [h("a" * 32)]}))
+            os.chmod(path, mode)
+            proc = self.run_server(tokens=path)
+            self.assertNotEqual(proc.returncode, 0, label)
+            self.assertNotIn(b"listening on", proc.stdout, label)
+        proc = self.run_server(tokens=self.tmp / "missing.json")
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_refuses_bad_git_identity(self):
+        proc = self.run_server(extra=["--git-identity", "nope"])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn(b"listening on", proc.stdout)
+
+    def test_missing_vibe_home_still_serves_with_a_warning(self):
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "cockpit_server.py"), "--host", "127.0.0.1",
+             "--port", "0", "--home", str(self.tmp / "home"), "--tokens", str(self.tokens),
+             "--vibe-home", str(self.tmp / "no-vibe-home")],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+            env={k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")})
+        try:
+            ready, _, _ = select.select([proc.stdout], [], [], 10)
+            self.assertTrue(ready, "server never printed its address")
+            line = proc.stdout.readline()
+            self.assertIn(b"listening on", line)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        err = proc.stderr.read()
+        proc.stdout.close()
+        proc.stderr.close()
+        self.assertIn(b"VIBE_HOME", err)
+        self.assertNotIn(h("c" * 32).encode(), err)
+
+
+if __name__ == "__main__":
+    unittest.main()

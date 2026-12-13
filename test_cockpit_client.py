@@ -1,0 +1,235 @@
+"""Behavioral tests for fleet_cockpit_client.py against a real
+cockpit_server.py subprocess (the Cockpit launcher from test_cockpit_server)
+with a stub vibe: token file rules, ~ expansion, error mapping, redirects and
+proxy env, plus the full happy path of every client method.
+Run from the repo root: python3 -m unittest -q test_cockpit_client
+"""
+import json
+import os
+import secrets
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(os.getcwd())
+sys.path.insert(0, str(ROOT))
+
+from fleet_cockpit_client import CockpitClient, CockpitError
+from test_cockpit_server import Cockpit, h
+
+
+class CockpitClientTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.srv = Cockpit(Path(cls._tmp.name) / "srv", queue_url=None, remotes=())
+        cls.srv.wait_listening()
+        cls.srv.set_stub_mode("ok")
+        status, doc = cls.srv.call("POST", "/v1/projects", token=cls.srv.chat,
+                                   body={"name": "cliproj", "url": None})
+        assert status == 201, doc
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        self.token_file = self.srv.tmp / "client.token"
+        self.token_file.write_text(self.srv.chat + "\n")
+        os.chmod(self.token_file, 0o600)
+        self.client = CockpitClient(self.srv.base, str(self.token_file))
+
+    # -- happy path -------------------------------------------------------------
+
+    def test_health(self):
+        self.assertEqual(self.client.health(), {"ok": True, "version": 1})
+
+    def test_projects_conversations_end_to_end(self):
+        projects = self.client.list_projects()
+        self.assertIn("cliproj", [p["name"] for p in projects])
+        project = self.client.add_project("cli-local", None)
+        self.assertEqual(project["name"], "cli-local")
+        self.assertEqual(project["kind"], "local")
+        self.assertIsNone(project["url"])
+
+        created = self.client.create_conversation("cli-local", "hello from the client")
+        conv = created["conversation"]
+        self.assertEqual(conv["project"], "cli-local")
+        self.assertEqual(conv["message_count"], 2)
+        self.assertEqual(created["reply"]["role"], "assistant")
+        self.assertEqual(created["reply"]["text"], "Hello world")
+
+        convs = self.client.list_conversations()
+        self.assertIn(conv["id"], [c["id"] for c in convs])
+        convs = self.client.list_conversations(project="cli-local")
+        self.assertIn(conv["id"], [c["id"] for c in convs])
+        self.assertEqual(self.client.list_conversations(project="ghost"), [])
+
+        got = self.client.get_conversation(conv["id"])
+        self.assertEqual(got["tasks"], [])
+        self.assertEqual([m["role"] for m in got["messages"]], ["user", "assistant"])
+        self.assertEqual(got["messages"][0]["text"], "hello from the client")
+
+        sent = self.client.send_message(conv["id"], "and again")
+        self.assertEqual(sent["message"]["role"], "assistant")
+        self.assertEqual(sent["conversation"]["message_count"], 4)
+        got = self.client.get_conversation(conv["id"])
+        self.assertEqual(len(got["messages"]), 4)
+
+    # -- errors -------------------------------------------------------------------
+
+    def test_error_mapping_status_and_no_token_leak(self):
+        wrong = "wrong-" + secrets.token_hex(16)
+        bad_file = self.srv.tmp / "bad.token"
+        bad_file.write_text(wrong + "\n")
+        os.chmod(bad_file, 0o600)
+        client = CockpitClient(self.srv.base, str(bad_file))
+        with self.assertRaises(CockpitError) as cm:
+            client.health()
+        self.assertEqual(cm.exception.status, 401)
+        self.assertTrue(cm.exception.message)
+        self.assertNotIn(wrong, cm.exception.message)
+        self.assertNotIn(wrong, str(cm.exception))
+        self.assertNotIn(self.srv.chat, str(cm.exception))
+
+        with self.assertRaises(CockpitError) as cm:
+            self.client.get_conversation("0123456789ab")
+        self.assertEqual(cm.exception.status, 404)
+        with self.assertRaises(CockpitError) as cm:
+            self.client.add_project("Not A Name", None)
+        self.assertEqual(cm.exception.status, 400)
+        with self.assertRaises(CockpitError) as cm:
+            self.client.create_conversation("no-such-project", "hi")
+        self.assertEqual(cm.exception.status, 404)
+
+    def test_unreachable_server_is_status_zero(self):
+        client = CockpitClient("http://127.0.0.1:1", str(self.token_file), timeout=2.0)
+        with self.assertRaises(CockpitError) as cm:
+            client.health()
+        self.assertEqual(cm.exception.status, 0)
+        self.assertNotIn(self.srv.chat, cm.exception.message)
+
+    # -- token file rules -----------------------------------------------------------
+
+    def test_token_file_mode_0644_is_refused(self):
+        os.chmod(self.token_file, 0o644)
+        with self.assertRaises(ValueError) as cm:
+            CockpitClient(self.srv.base, str(self.token_file))
+        self.assertIn("group or others", str(cm.exception))
+        os.chmod(self.token_file, 0o600)
+
+    def test_token_file_empty_or_missing_is_refused(self):
+        empty = self.srv.tmp / "empty.token"
+        empty.write_text("  \n")
+        os.chmod(empty, 0o600)
+        with self.assertRaises(ValueError) as cm:
+            CockpitClient(self.srv.base, str(empty))
+        self.assertIn("empty", str(cm.exception))
+        with self.assertRaises(ValueError):
+            CockpitClient(self.srv.base, str(self.srv.tmp / "nope.token"))
+
+    def test_token_file_tilde_expands(self):
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.srv.tmp)
+
+        def restore():
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+        self.addCleanup(restore)
+        client = CockpitClient(self.srv.base, "~/client.token")
+        self.assertEqual(client.health(), {"ok": True, "version": 1})
+
+    # -- transport rules --------------------------------------------------------------
+
+    def test_redirect_is_never_followed(self):
+        seen = []
+
+        class Thief(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        thief = ThreadingHTTPServer(("127.0.0.1", 0), Thief)
+        threading.Thread(target=thief.serve_forever, daemon=True).start()
+        self.addCleanup(thief.server_close)
+        self.addCleanup(thief.shutdown)
+
+        class Redirect(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:%d/steal" % thief.server_port)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        redirector = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+        threading.Thread(target=redirector.serve_forever, daemon=True).start()
+        self.addCleanup(redirector.server_close)
+        self.addCleanup(redirector.shutdown)
+
+        client = CockpitClient("http://127.0.0.1:%d" % redirector.server_port, str(self.token_file))
+        with self.assertRaises(CockpitError) as cm:
+            client.health()
+        self.assertEqual(cm.exception.status, 302)
+        self.assertEqual(seen, [])  # the bearer token never reached the other host
+
+    def test_proxy_variables_are_ignored(self):
+        saved = {name: os.environ.get(name) for name in ("http_proxy", "HTTP_PROXY")}
+        os.environ["http_proxy"] = "http://127.0.0.1:1"
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
+
+        def restore():
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        self.addCleanup(restore)
+        self.assertEqual(self.client.health(), {"ok": True, "version": 1})
+
+    def test_token_travels_only_as_bearer_header(self):
+        seen = []
+
+        class Spy(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                seen.append((self.path, dict(self.headers)))
+                body = b'{"ok": true, "version": 1}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        spy = ThreadingHTTPServer(("127.0.0.1", 0), Spy)
+        threading.Thread(target=spy.serve_forever, daemon=True).start()
+        self.addCleanup(spy.server_close)
+        self.addCleanup(spy.shutdown)
+        client = CockpitClient("http://127.0.0.1:%d" % spy.server_port, str(self.token_file))
+        self.assertEqual(client.health(), {"ok": True, "version": 1})
+        self.assertEqual(len(seen), 1)
+        path, headers = seen[0]
+        self.assertNotIn(self.srv.chat, path)
+        self.assertEqual(headers.get("Authorization"), "Bearer " + self.srv.chat)
+        for name, value in headers.items():
+            if name.lower() != "authorization":
+                self.assertNotIn(self.srv.chat, str(value))
+
+
+if __name__ == "__main__":
+    unittest.main()

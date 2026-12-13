@@ -1,0 +1,1296 @@
+"""HTTP server half of the cockpit: projects and conversations over HTTP.
+
+Threat model: this service is a remote-execution channel — every
+conversation turn runs the vibe CLI on this machine. Requests need a bearer
+token (chat or actions role, digests in a 0600 tokens file); tokens are never
+accepted from the query string, never logged, never echoed in responses, and
+unknown paths get 404 without a hint. All state lives under --home with 0700
+directories and 0600 files. Prompts are user input, so the vibe argv is always
+a list, the clone only ever targets --allowed-remotes prefixes over https,
+and git runs with GIT_* scrubbed and GIT_TERMINAL_PROMPT=0. Stdlib only.
+"""
+
+import argparse
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from uuid import uuid4
+
+from fleet_cockpit_store import (
+    CorruptState,
+    ProjectConflict,
+    StoreError,
+    UnknownConversation,
+    UnknownProject,
+    CockpitStore,
+    atomic_write_bytes,
+    load_runner_projects,
+    validate_project_name,
+)
+from fleet_cockpit_vibe import VibeFailure, VibeRunner, tail
+
+MAX_BODY = 1024 * 1024
+DRAIN_CAP = 16 * 1024 * 1024
+MAX_MESSAGE_CHARS = 20000
+CLONE_TIMEOUT = 600
+GIT_TIMEOUT = 15
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_WILDCARD_HOSTS = ("", "0.0.0.0", "::", "*")
+_METHODS = {"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"}
+_GIT_REPO_OVERRIDE_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_SUPER_PREFIX",
+)
+_IDENTITY = re.compile(r"(.+?)\s*<([^<>\s]+@[^<>\s]+)>")
+DEFAULT_GIT_IDENTITY = "blackdragoon26 <sankalp.jha9643@gmail.com>"
+
+
+class HttpError(Exception):
+    """A request-scoped failure with an HTTP status and a safe message."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = " ".join(str(message).split())
+
+
+def fail(reason):
+    sys.stderr.write("cockpit_server: %s\n" % reason)
+    sys.stderr.flush()
+    raise SystemExit(2)
+
+
+def check_bind_host(host):
+    """Refuse wildcard and unresolvable hosts before any socket is created."""
+    if host in _WILDCARD_HOSTS:
+        fail("refusing to bind wildcard host %r; give one Tailscale address" % host)
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror as error:
+        fail("cannot resolve --host %r: %s" % (host, error))
+    for info in infos:
+        address = info[4][0]
+        try:
+            parsed = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        if parsed.is_unspecified:
+            fail("refusing to bind %r: it resolves to the unspecified address %s"
+                 % (host, address))
+
+
+# -- tokens ---------------------------------------------------------------
+
+
+def load_tokens(path):
+    """Parse and validate the cockpit tokens file; refuse (exit 2) on any
+    problem. The file is {"chat": [...], "actions": [...]} of sha256 hex
+    digests and must not be readable or writable by group or others."""
+    expanded = os.path.abspath(os.path.expanduser(str(path)))
+    try:
+        mode = os.stat(expanded).st_mode
+    except OSError as error:
+        fail("cannot stat tokens file: %s" % error.strerror)
+    if mode & 0o077:
+        fail("tokens file must not be readable or writable by group or others")
+    try:
+        with open(expanded, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError) as error:
+        fail("cannot read tokens file: %s" % error)
+    try:
+        doc = json.loads(text)
+    except ValueError as error:
+        fail("tokens file is not valid JSON: %s" % error)
+    if not isinstance(doc, dict) or set(doc) != {"chat", "actions"}:
+        fail('tokens file must be {"chat": [...], "actions": [...]}')
+    entries = []
+    seen = {}
+    for role in ("chat", "actions"):
+        if not isinstance(doc[role], list):
+            fail('"%s" must be a list of sha256 hex digests' % role)
+        for digest in doc[role]:
+            if not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
+                fail('"%s" entries must be sha256 hex digests' % role)
+            if digest in seen and seen[digest] != role:
+                fail("a token digest appears in more than one role")
+            seen[digest] = role
+            entries.append((digest, role))
+    return entries
+
+
+def lookup_token(entries, digest):
+    """Return the role for a presented token's digest, else None."""
+    for known, role in entries:
+        if hmac.compare_digest(known, digest):
+            return role
+    return None
+
+
+def utf8_safe(value):
+    """True if every string in a parsed JSON body encodes as UTF-8."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return True
+    if isinstance(value, list):
+        return all(utf8_safe(item) for item in value)
+    if isinstance(value, dict):
+        return all(utf8_safe(key) and utf8_safe(item) for key, item in value.items())
+    return True
+
+
+# -- remote url rules (same shape as runner.py) ----------------------------
+
+
+def is_valid_remote_url(url):
+    """True when url is a valid https remote URL: starts with 'https://',
+    not starting with '-', no userinfo, no '..', no query/fragment, no
+    whitespace or control chars, non-empty host and path."""
+    if not isinstance(url, str) or not url or url.startswith("-"):
+        return False
+    if not url.startswith("https://"):
+        return False
+    if "?" in url or "#" in url or "\\" in url:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in url):
+        return False
+    if ".." in url or ".." in urllib.parse.unquote(url):
+        return False
+    rest = url[len("https://"):]
+    slash = rest.find("/")
+    if slash <= 0:
+        return False
+    authority = rest[:slash]
+    path = rest[slash + 1:]
+    if not authority or "@" in authority or authority.endswith(":") or not path or "//" in rest:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if (parsed.scheme != "https" or parsed.username is not None
+            or parsed.password is not None):
+        return False
+    if not parsed.hostname or parsed.query or parsed.fragment:
+        return False
+    return True
+
+
+def is_valid_remote_prefix(prefix):
+    """True when prefix starts with 'https://' and ends with '/', with a
+    valid host and no userinfo, '..', query, fragment, or whitespace."""
+    if (not isinstance(prefix, str) or not prefix.startswith("https://")
+            or not prefix.endswith("/")):
+        return False
+    if "?" in prefix or "#" in prefix or "\\" in prefix:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in prefix):
+        return False
+    if ".." in prefix or ".." in urllib.parse.unquote(prefix):
+        return False
+    rest = prefix[len("https://"):]
+    slash = rest.find("/")
+    if slash <= 0:
+        return False
+    authority = rest[:slash]
+    if not authority or "@" in authority or authority.endswith(":") or "//" in rest:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(prefix)
+        _ = parsed.port
+    except ValueError:
+        return False
+    return (parsed.scheme == "https" and bool(parsed.hostname)
+            and parsed.username is None and parsed.password is None
+            and not parsed.query and not parsed.fragment)
+
+
+def is_allowed_remote_url(url, prefixes):
+    """True when url passes validation and starts with an allowed prefix."""
+    if not prefixes or not is_valid_remote_url(url):
+        return False
+    for prefix in prefixes:
+        if (is_valid_remote_prefix(prefix) and url.startswith(prefix)
+                and len(url) > len(prefix)):
+            return True
+    return False
+
+
+def load_allowed_remotes(path):
+    """Read {"prefixes": [...]} from --allowed-remotes into a tuple of valid
+    prefixes; () when unset or unusable (then no remote clone is allowed)."""
+    if not path:
+        return ()
+    file_path = os.path.abspath(os.path.expanduser(str(path)))
+    try:
+        with open(file_path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return ()
+    if not isinstance(doc, dict) or not isinstance(doc.get("prefixes"), list):
+        return ()
+    return tuple(p for p in doc["prefixes"] if is_valid_remote_prefix(p))
+
+
+# -- git -------------------------------------------------------------------
+
+
+def _decode(data):
+    return data.decode("utf-8", "replace") if isinstance(data, bytes) else (data or "")
+
+
+def clean_git_env(environ=None):
+    """Copy environ with every GIT_* variable removed and GIT_TERMINAL_PROMPT=0."""
+    src = os.environ if environ is None else environ
+    env = {k: v for k, v in src.items() if not k.startswith("GIT_")}
+    for key in _GIT_REPO_OVERRIDE_VARS:
+        env.pop(key, None)
+    env.pop("FLEET_QUEUE_TOKEN", None)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def run_git(argv, cwd=None, timeout=GIT_TIMEOUT):
+    return subprocess.run(argv, cwd=cwd, env=clean_git_env(), stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=timeout)
+
+
+def remove_tree(path):
+    shutil.rmtree(path, ignore_errors=True)
+
+
+class GitError(Exception):
+    pass
+
+
+def git_clone(url, dest, timeout=CLONE_TIMEOUT):
+    """git clone --quiet -- <url> <dest> with a scrubbed env; returns the real
+    path of the new work tree. On failure the destination is removed."""
+    if os.path.lexists(dest):
+        raise GitError("destination already exists: %s" % dest)
+    proc = run_git(["git", "clone", "--quiet", "--", url, dest], timeout=timeout)
+    if proc.returncode != 0:
+        remove_tree(dest)
+        detail = tail(_decode(proc.stderr)) or ("git clone exited %d" % proc.returncode)
+        raise GitError("git clone failed: %s" % detail)
+    return os.path.realpath(dest)
+
+
+def git_init_local(dest, name, identity):
+    """git init -b main + README.md + .gitignore + one commit with the given
+    identity. Never pushes, never runs gh."""
+    user_name, user_email = identity
+    proc = run_git(["git", "init", "-q", "-b", "main", dest], timeout=CLONE_TIMEOUT)
+    if proc.returncode != 0:
+        remove_tree(dest)
+        detail = tail(_decode(proc.stderr)) or ("git init exited %d" % proc.returncode)
+        raise GitError("git init failed: %s" % detail)
+    with open(os.path.join(dest, "README.md"), "w", encoding="utf-8") as handle:
+        handle.write("# %s\n" % name)
+    with open(os.path.join(dest, ".gitignore"), "w", encoding="utf-8") as handle:
+        handle.write(".venv/\n__pycache__/\n*.pyc\n")
+    proc = run_git(["git", "-C", dest, "add", "-A"])
+    if proc.returncode != 0:
+        remove_tree(dest)
+        raise GitError("git add failed: %s" % (tail(_decode(proc.stderr)) or "exit %d" % proc.returncode))
+    proc = run_git(["git", "-C", dest,
+                    "-c", "user.name=%s" % user_name,
+                    "-c", "user.email=%s" % user_email,
+                    "-c", "commit.gpgsign=false",
+                    "commit", "-q", "-m", "chore: start %s" % name])
+    if proc.returncode != 0:
+        remove_tree(dest)
+        detail = tail(_decode(proc.stderr)) or ("git commit exited %d" % proc.returncode)
+        raise GitError("git commit failed: %s" % detail)
+    return os.path.realpath(dest)
+
+
+def parse_git_identity(identity):
+    found = _IDENTITY.fullmatch(str(identity).strip())
+    if not found:
+        fail("--git-identity must look like 'Name <email@example.com>'")
+    return found.group(1), found.group(2)
+
+
+def project_ready(repo):
+    """True when repo exists, is a git work tree and has at least one commit."""
+    if not repo or not os.path.isdir(repo):
+        return False
+    try:
+        proc = run_git(["git", "-C", repo, "rev-parse", "--is-inside-work-tree"])
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0 or _decode(proc.stdout).strip() != "true":
+        return False
+    try:
+        proc = run_git(["git", "-C", repo, "rev-parse", "--verify", "-q", "HEAD"])
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def git_branch(repo):
+    try:
+        proc = run_git(["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    branch = _decode(proc.stdout).strip()
+    return branch or None
+
+
+def top_level_names(repo, cap=40):
+    try:
+        return sorted(os.listdir(repo))[:cap]
+    except OSError:
+        return []
+
+
+def build_preamble(project_name, repo):
+    """Small context header for the first message of a conversation: project
+    name, absolute repo path, branch, top-level entry names and one line about
+    the fleet queue. No file contents. At most ~15 lines."""
+    lines = [
+        "Project: %s" % project_name,
+        "Repository: %s" % (repo or "(none)"),
+    ]
+    usable = bool(repo) and os.path.isdir(repo)
+    lines.append("Branch: %s" % (git_branch(repo) if usable else "unknown"))
+    names = top_level_names(repo) if usable else []
+    if names:
+        per_line = 8
+        chunks = [names[i:i + per_line] for i in range(0, len(names), per_line)]
+        for index, chunk in enumerate(chunks):
+            prefix = "Top-level:" if index == 0 else " " * 11
+            lines.append("%s %s" % (prefix, ", ".join(chunk)))
+    else:
+        lines.append("Top-level: (empty or not cloned yet)")
+    lines.append("The fleet queue is available through this cockpit server "
+                 "(projects and tasks over HTTP).")
+    return "\n".join(lines[:15])
+
+
+def append_runner_project(path, name, repo):
+    """Append {"name", "path"} to the runner's projects file atomically,
+    preserving its mode (0600 for a new file). Skipped when the name is
+    already listed, with this path or another. The file is only created when it
+    does not exist: an unreadable or differently shaped file is refused, never
+    replaced, because that file is another component's registry."""
+    file_path = os.path.abspath(os.path.expanduser(str(path)))
+    try:
+        mode = os.stat(file_path).st_mode & 0o777
+    except OSError:
+        mode = 0o600
+    try:
+        with open(file_path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except FileNotFoundError:
+        doc = {"projects": []}
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise ValueError("runner projects file %s is unreadable: %s"
+                         % (file_path, error))
+    if not isinstance(doc, dict) or not isinstance(doc.get("projects"), list):
+        raise ValueError("runner projects file %s has no projects list"
+                         % (file_path,))
+    for entry in doc["projects"]:
+        if isinstance(entry, dict) and entry.get("name") == name:
+            return False
+    doc["projects"].append({"name": name, "path": repo})
+    atomic_write_bytes(file_path, json.dumps(doc).encode("utf-8"))
+    os.chmod(file_path, mode)
+    return True
+
+
+# -- queue registration ------------------------------------------------------
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects on the queue either."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class QueueUnreachable(Exception):
+    """The queue could not be reached; registration is best-effort."""
+
+
+class QueueRejected(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class QueueRegistrar:
+    """POST /v1/projects {"name", "url"} on the shared queue with the submit
+    token, mirroring queue_client.py: Bearer header only, no proxies, no
+    redirects, the token never logged."""
+
+    def __init__(self, url, token, timeout=10.0):
+        self.url = str(url).rstrip("/")
+        self._token = token
+        self._timeout = timeout
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect())
+
+    def register(self, name, url):
+        body = json.dumps({"name": name, "url": url}).encode("utf-8")
+        req = urllib.request.Request(
+            self.url + "/v1/projects", data=body, method="POST",
+            headers={"Authorization": "Bearer " + self._token,
+                     "Content-Type": "application/json"})
+        try:
+            with self._opener.open(req, timeout=self._timeout) as resp:
+                resp.read()
+        except urllib.error.HTTPError as error:
+            status = error.code
+            try:
+                raw = error.read()
+            except Exception:
+                raw = b""
+            finally:
+                try:
+                    error.close()
+                except Exception:
+                    pass
+            message = "HTTP %d" % status
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+                if isinstance(doc, dict) and isinstance(doc.get("error"), str):
+                    message = doc["error"]
+            except (UnicodeDecodeError, ValueError):
+                pass
+            if self._token and self._token in message:
+                message = message.replace(self._token, "<redacted>")
+            raise QueueRejected(status, message)
+        except (urllib.error.URLError, OSError) as error:
+            raise QueueUnreachable(str(getattr(error, "reason", error))) from None
+
+
+def load_queue_token(path):
+    """Best-effort load of a queue token file (mode check, strip, non-empty).
+    Returns None when unset or unusable — the caller warns and skips
+    registration. The value is never logged."""
+    if not path:
+        return None
+    expanded = os.path.abspath(os.path.expanduser(str(path)))
+    try:
+        mode = os.stat(expanded).st_mode
+    except OSError:
+        return None
+    if mode & 0o077:
+        return None
+    try:
+        with open(expanded, "r", encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return token or None
+
+
+# -- state -------------------------------------------------------------------
+
+
+class CockpitState:
+    """Everything the handlers need; injected so tests can fake the queue and
+    the vibe runner. Holds one lock per conversation id so only one turn per
+    conversation runs at a time."""
+
+    def __init__(self, store, vibe, projects_root, turns_dir, allowed_prefixes=(),
+                 runner_projects=None, queue=None, git_identity=("", ""),
+                 queue_actions_token=None):
+        self.store = store
+        self.vibe = vibe
+        self.projects_root = projects_root
+        self.turns_dir = turns_dir
+        self.allowed_prefixes = tuple(allowed_prefixes)
+        self.runner_projects = runner_projects
+        self.queue = queue
+        self.git_identity = git_identity
+        # Accepted and stored for step 2; unused and never logged in this step.
+        self.queue_actions_token = queue_actions_token
+        self.projects_lock = threading.Lock()
+        self._locks_guard = threading.Lock()
+        self._conversation_locks = {}
+
+    def conversation_lock(self, conversation_id):
+        with self._locks_guard:
+            lock = self._conversation_locks.get(conversation_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._conversation_locks[conversation_id] = lock
+            return lock
+
+
+def conversation_view(conversation):
+    return {
+        "id": conversation["id"],
+        "project": conversation["project"],
+        "title": conversation.get("title", "new conversation"),
+        "created": conversation.get("created", 0.0),
+        "last_activity": conversation.get("last_activity", 0.0),
+        "message_count": conversation.get("message_count", 0),
+    }
+
+
+def project_view(state, stored):
+    repo = stored.get("repo")
+    return {
+        "name": stored["name"],
+        "repo": repo,
+        "url": stored.get("url"),
+        "kind": stored.get("kind", "local"),
+        "ready": project_ready(repo),
+        "conversations": state.store.conversation_count(stored["name"]),
+    }
+
+
+def add_remote_project(state, name, url):
+    """Clone an allowed https url into projects_root/<name>, register it on the
+    queue, and store it. Returns (project, created, registered)."""
+    if not is_valid_remote_url(url):
+        raise HttpError(400, "invalid project url")
+    prefixes = state.allowed_prefixes
+    if not is_allowed_remote_url(url, prefixes):
+        raise HttpError(400, "url is not under an allowed remote prefix: %s"
+                        % (", ".join(prefixes) or "(none configured)"))
+    with state.projects_lock:
+        try:
+            existing = state.store.get_project(name)
+        except UnknownProject:
+            existing = None
+        if existing is not None:
+            if existing.get("url") == url:
+                return existing, False, None
+            raise HttpError(409, "project conflict")
+        dest = os.path.join(state.projects_root, name)
+        if os.path.lexists(dest):
+            raise HttpError(409, "project directory already exists")
+        try:
+            repo = git_clone(url, dest)
+        except GitError as error:
+            raise HttpError(500, str(error))
+        registered = False
+        if state.queue is not None:
+            try:
+                state.queue.register(name, url)
+                registered = True
+            except QueueRejected as error:
+                remove_tree(dest)
+                if error.status == 409:
+                    raise HttpError(409, "project conflict")
+                raise HttpError(500, "queue rejected registration: %s" % error.message)
+            except QueueUnreachable:
+                sys.stderr.write("cockpit_server: queue unreachable; project %s kept "
+                                 "locally unregistered\n" % name)
+                sys.stderr.flush()
+        try:
+            project, created = state.store.add_project(name, repo, url, "remote")
+        except ProjectConflict:
+            remove_tree(dest)
+            raise HttpError(409, "project conflict")
+        except Exception:
+            # Never leave a clone behind that makes the name unwaddable later.
+            remove_tree(dest)
+            raise
+        return project, created, registered
+
+
+def add_local_project(state, name):
+    """git init a brand new empty project under projects_root/<name>, append
+    it to the runner's projects file, and store it. Returns (project,
+    created)."""
+    with state.projects_lock:
+        dest = os.path.join(state.projects_root, name)
+        try:
+            existing = state.store.get_project(name)
+        except UnknownProject:
+            existing = None
+        if existing is not None:
+            if existing.get("url") is None and existing.get("repo") == os.path.realpath(dest):
+                return existing, False
+            raise HttpError(409, "project conflict")
+        if os.path.lexists(dest):
+            raise HttpError(409, "project directory already exists")
+        try:
+            repo = git_init_local(dest, name, state.git_identity)
+        except GitError as error:
+            raise HttpError(500, str(error))
+        try:
+            project, created = state.store.add_project(name, repo, None, "local")
+        except Exception:
+            # Never leave a directory behind that makes the name unwaddable.
+            remove_tree(dest)
+            raise
+        if state.runner_projects:
+            # The runner projects file belongs to the runner: writing it is a
+            # convenience, so a refusal must not undo a project that is
+            # otherwise fine. The runner re-reads it on every lease.
+            try:
+                append_runner_project(state.runner_projects, name, repo)
+            except (OSError, ValueError) as error:
+                sys.stderr.write("cockpit_server: project %s not added to the "
+                                 "runner projects file: %s\n" % (name, error))
+                sys.stderr.flush()
+        return project, created
+
+
+def run_turn(state, conversation, text):
+    """Run one vibe turn for the conversation and store the user message (the
+    exact text the caller sent; the preamble is never stored) plus the
+    assistant reply. Returns the assistant message dict. On VibeFailure
+    nothing is stored; a missing repo is a 409."""
+    store = state.store
+    project = store.get_project(conversation["project"])
+    repo = project.get("repo")
+    if not repo or not os.path.isdir(repo):
+        raise HttpError(409, "project repository is not available locally")
+    message_count = int(conversation.get("message_count", 0))
+    prompt = text
+    if message_count == 0:
+        prompt = build_preamble(project["name"], repo) + "\n\n" + text
+    turn_number = message_count // 2 + 1
+    output_dir = os.path.join(state.turns_dir, conversation["id"], str(turn_number))
+    if message_count == 0:
+        result = state.vibe.create(conversation["session_id"], repo, prompt, output_dir)
+    else:
+        result = state.vibe.resume(conversation["session_id"], repo, prompt, output_dir)
+    store.append_message(conversation["id"], "user", text)
+    message, _updated = store.append_message(conversation["id"], "assistant", result.reply,
+                                             stopped=result.stopped, usage=result.usage)
+    return message
+
+
+# -- routes ------------------------------------------------------------------
+
+ROUTES = []
+
+
+def route(method, pattern, regex, roles):
+    def decorator(fn):
+        ROUTES.append((method, pattern, re.compile(regex), roles, fn))
+        return fn
+    return decorator
+
+
+def match_route(method, path):
+    for m, pattern, regex, roles, fn in ROUTES:
+        if m != method:
+            continue
+        found = regex.fullmatch(path)
+        if found:
+            return pattern, roles, fn, found.groups()
+    return None
+
+
+def require_keys(body, allowed, required=()):
+    """Return an error string if body has unknown/missing keys, else None."""
+    unknown = set(body) - allowed
+    if unknown:
+        return "unknown keys"
+    missing = required - set(body)
+    if missing:
+        return "missing keys"
+    return None
+
+
+@route("GET", "/v1/health", r"/v1/health", {"chat", "actions"})
+def health(handler, body, role, groups):
+    handler._reply(200, {"ok": True, "version": 1})
+
+
+@route("GET", "/v1/projects", r"/v1/projects", {"chat", "actions"})
+def list_projects(handler, body, role, groups):
+    state = handler.server.state
+    projects = [project_view(state, p) for p in state.store.list_projects()]
+    handler._reply(200, {"projects": projects})
+
+
+@route("POST", "/v1/projects", r"/v1/projects", {"chat", "actions"})
+def create_project(handler, body, role, groups):
+    error = require_keys(body, {"name", "url"}, {"name", "url"})
+    if error:
+        raise HttpError(400, error)
+    name = body["name"]
+    url = body["url"]
+    if not isinstance(name, str):
+        raise HttpError(400, "name must be a string")
+    try:
+        validate_project_name(name)
+    except ValueError as error:
+        raise HttpError(400, str(error))
+    if url is not None and not isinstance(url, str):
+        raise HttpError(400, "url must be a string or null")
+    state = handler.server.state
+    if url is None:
+        project, created = add_local_project(state, name)
+        registered = False
+    else:
+        project, created, registered = add_remote_project(state, name, url)
+    view = project_view(state, project)
+    if created:
+        view["registered"] = registered
+        handler._reply(201, {"project": view})
+    else:
+        handler._reply(200, {"project": view})
+
+
+@route("GET", "/v1/conversations", r"/v1/conversations", {"chat", "actions"})
+def list_conversations(handler, body, role, groups):
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query,
+                                  keep_blank_values=True)
+    if set(query) - {"project"}:
+        raise HttpError(400, "unknown query keys")
+    project = None
+    if "project" in query:
+        values = query["project"]
+        if len(values) != 1:
+            raise HttpError(400, "project must be given at most once")
+        project = values[0]
+    state = handler.server.state
+    conversations = [conversation_view(c) for c in state.store.list_conversations(project)]
+    handler._reply(200, {"conversations": conversations})
+
+
+@route("POST", "/v1/conversations", r"/v1/conversations", {"chat", "actions"})
+def create_conversation(handler, body, role, groups):
+    error = require_keys(body, {"project", "message"}, {"project", "message"})
+    if error:
+        raise HttpError(400, error)
+    project_name = body["project"]
+    message = body["message"]
+    if not isinstance(project_name, str):
+        raise HttpError(400, "project must be a string")
+    if message is not None and not isinstance(message, str):
+        raise HttpError(400, "message must be a string or null")
+    if isinstance(message, str) and len(message) > MAX_MESSAGE_CHARS:
+        raise HttpError(400, "message is too long")
+    state = handler.server.state
+    try:
+        state.store.get_project(project_name)
+    except UnknownProject:
+        raise HttpError(404, "unknown project")
+    conversation = state.store.create_conversation(project_name, str(uuid4()))
+    lock = state.conversation_lock(conversation["id"])
+    with lock:
+        reply = None
+        if message:
+            try:
+                reply = run_turn(state, conversation, message)
+            except (VibeFailure, HttpError):
+                state.store.delete_conversation(conversation["id"])
+                raise
+        updated = state.store.get_conversation(conversation["id"])
+    handler._reply(201, {"conversation": conversation_view(updated), "reply": reply})
+
+
+@route("POST", "/v1/conversations/{id}/messages", r"/v1/conversations/([^/]+)/messages",
+       {"chat", "actions"})
+def post_message(handler, body, role, groups):
+    error = require_keys(body, {"text"}, {"text"})
+    if error:
+        raise HttpError(400, error)
+    text = body["text"]
+    if not isinstance(text, str):
+        raise HttpError(400, "text must be a string")
+    if len(text) > MAX_MESSAGE_CHARS:
+        raise HttpError(400, "text is too long")
+    state = handler.server.state
+    conversation_id = groups[0]
+    lock = state.conversation_lock(conversation_id)
+    if not lock.acquire(blocking=False):
+        raise HttpError(409, "busy")
+    try:
+        conversation = state.store.get_conversation(conversation_id)
+        message = run_turn(state, conversation, text)
+        updated = state.store.get_conversation(conversation_id)
+    finally:
+        lock.release()
+    handler._reply(200, {"message": message, "conversation": conversation_view(updated)})
+
+
+@route("GET", "/v1/conversations/{id}", r"/v1/conversations/([^/]+)", {"chat", "actions"})
+def get_conversation(handler, body, role, groups):
+    state = handler.server.state
+    conversation = state.store.get_conversation(groups[0])
+    messages = state.store.read_messages(groups[0])
+    handler._reply(200, {"conversation": conversation_view(conversation),
+                         "messages": messages, "tasks": []})
+
+
+# -- HTTP plumbing (same discipline as queue_server.py) ---------------------
+
+
+class _DeadlineRFile:
+    """rfile wrapper enforcing a per-request read deadline."""
+
+    def __init__(self, rfile, sock, client_timeout, deadline):
+        self._rfile = rfile
+        self._sock = sock
+        self._client_timeout = client_timeout
+        self._deadline = deadline
+        self._pending = b""
+
+    def reset(self, deadline):
+        """Start a fresh deadline: a kept-alive connection serves many
+        requests and each one gets the full --request-deadline."""
+        self._deadline = deadline
+
+    def close(self):
+        try:
+            self._rfile.close()
+        except OSError:
+            pass
+
+    def fileno(self):
+        return self._rfile.fileno()
+
+    def _chunk(self, want):
+        if self._pending:
+            chunk = self._pending[:want]
+            self._pending = self._pending[want:]
+            return chunk
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("request deadline exceeded")
+        self._sock.settimeout(min(self._client_timeout, remaining))
+        return self._rfile.read1(want)
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            parts = []
+            if self._pending:
+                parts.append(self._pending)
+                self._pending = b""
+            while True:
+                chunk = self._chunk(65536)
+                if not chunk:
+                    break
+                parts.append(chunk)
+            return b"".join(parts)
+        out = bytearray()
+        while len(out) < size:
+            chunk = self._chunk(min(65536, size - len(out)))
+            if not chunk:
+                break
+            out += chunk
+        return bytes(out)
+
+    def read1(self, size=-1):
+        if size is None or size < 0:
+            size = 65536
+        return self._chunk(size)
+
+    def readline(self, size=-1):
+        unlimited = size is None or size < 0
+        out = bytearray()
+        while unlimited or len(out) < size:
+            want = 4096 if unlimited else min(4096, size - len(out))
+            chunk = self._chunk(want)
+            if not chunk:
+                break
+            newline = chunk.find(b"\n")
+            if newline != -1:
+                out += chunk[:newline + 1]
+                self._pending = chunk[newline + 1:] + self._pending
+                break
+            out += chunk
+        return bytes(out)
+
+    def readinto(self, b):
+        data = self.read(len(b))
+        b[:len(data)] = data
+        return len(data)
+
+    def readable(self):
+        return True
+
+
+class CockpitHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, handler, state, token_entries, client_timeout,
+                 request_deadline):
+        self.state = state
+        self.token_entries = token_entries
+        self.client_timeout = client_timeout
+        self.request_deadline = request_deadline
+        super().__init__(address, handler)
+
+    def handle_error(self, request, client_address):
+        # Tracebacks can contain request data (paths, headers); never print them.
+        pass
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "cockpit_server/1.0"
+    _pattern = "-"
+
+    def setup(self):
+        self.timeout = self.server.client_timeout
+        super().setup()
+        self.rfile = _DeadlineRFile(
+            self.rfile, self.connection, self.server.client_timeout,
+            time.monotonic() + self.server.request_deadline,
+        )
+
+    def handle_one_request(self):
+        # A kept-alive connection serves many requests: each one gets the full
+        # deadline, counted from when its request line starts arriving.
+        self.rfile.reset(time.monotonic() + self.server.request_deadline)
+        super().handle_one_request()
+
+    # -- plumbing -----------------------------------------------------------
+
+    def log_message(self, fmt, *args):
+        # Default logging echoes the request line (path + query); never log it.
+        pass
+
+    def _log(self, status):
+        method = self.command if self.command in _METHODS else "-"
+        sys.stderr.write("%s %s %d\n" % (method, self._pattern, status))
+        sys.stderr.flush()
+
+    def send_error(self, code, message=None, explain=None):
+        # Never echo request data back or into the logs.
+        self._pattern = "-"
+        try:
+            body = json.dumps({"error": "bad request"}).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if getattr(self, "command", None) != "HEAD":
+                self.wfile.write(body)
+            self.close_connection = True
+        except Exception:
+            pass
+        self._log(code)
+
+    def _reply(self, status, payload=None, close=False, headers=None):
+        body = b"" if payload is None else json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        if close:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        if headers:
+            for name, value in headers.items():
+                self.send_header(name, value)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
+        self._log(status)
+
+    def _content_length(self):
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            return 0
+        try:
+            return int(raw.strip())
+        except ValueError:
+            return -1
+
+    def _drain(self, amount, cap=DRAIN_CAP):
+        remaining = min(amount, cap)
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+    def _discard_body(self):
+        length = self._content_length()
+        if length > 0:
+            if length > DRAIN_CAP:
+                self.close_connection = True
+            else:
+                self._drain(length)
+
+    # -- request entry points -----------------------------------------------
+
+    def do_GET(self):
+        self._handle()
+
+    def do_POST(self):
+        self._handle()
+
+    def __getattr__(self, name):
+        # Any method other than GET/POST lands here instead of the default 501.
+        if name.startswith("do_"):
+            return self._other_method
+        raise AttributeError(name)
+
+    def _other_method(self):
+        try:
+            self._dispatch_other()
+        except socket.timeout:
+            self.close_connection = True
+        except Exception:
+            self._safe_reply(500, {"error": "internal error"})
+
+    def _dispatch_other(self):
+        # Authenticate first: no/unknown token is 401, any valid token is 405.
+        path = self.path.split("?", 1)[0]
+        route = match_route(self.command, path)
+        self._pattern = route[0] if route else "-"
+        role = self._auth()
+        self._discard_body()
+        if role is None:
+            self._reply(401, {"error": "unauthorized"})
+            return
+        self._reply(405, {"error": "method not allowed"}, headers={"Allow": "GET, POST"})
+
+    def _handle(self):
+        try:
+            self._dispatch()
+        except socket.timeout:
+            # Stalled client: drop the connection without a response or log.
+            self.close_connection = True
+        except HttpError as error:
+            self._safe_reply(error.status, {"error": error.message})
+        except VibeFailure as error:
+            # The raw tail goes to the server log only, never to the client.
+            if error.raw:
+                sys.stderr.write("cockpit_server: vibe turn failed: %s\n" % error.raw)
+                sys.stderr.flush()
+            self._safe_reply(500, {"error": error.message})
+        except UnknownConversation:
+            self._safe_reply(404, {"error": "unknown conversation"})
+        except UnknownProject:
+            self._safe_reply(404, {"error": "unknown project"})
+        except ProjectConflict:
+            self._safe_reply(409, {"error": "project conflict"})
+        except (CorruptState, StoreError):
+            self._safe_reply(500, {"error": "internal error"})
+        except ValueError as error:
+            self._safe_reply(400, {"error": str(error)})
+        except Exception:
+            self._safe_reply(500, {"error": "internal error"})
+
+    def _safe_reply(self, status, payload):
+        try:
+            self._reply(status, payload)
+        except Exception:
+            pass
+
+    def _dispatch(self):
+        if self.command != "POST":
+            self._discard_body()
+        path = self.path.split("?", 1)[0]
+        route = match_route(self.command, path)
+        self._pattern = route[0] if route else "-"
+
+        role = self._auth()
+        if role is None:
+            self._discard_body()
+            self._reply(401, {"error": "unauthorized"})
+            return
+        if route is None:
+            self._discard_body()
+            self._reply(404, {"error": "not found"})
+            return
+        pattern, roles, fn, groups = route
+        if role not in roles:
+            self._discard_body()
+            self._reply(403, {"error": "forbidden"})
+            return
+
+        body = None
+        if self.command == "POST":
+            length = self._content_length()
+            if length < 0:
+                self._reply(400, {"error": "bad Content-Length"})
+                return
+            if length > MAX_BODY:
+                self._drain(length)
+                self._reply(413, {"error": "payload too large"}, close=True)
+                return
+            data = self.rfile.read(length) if length else b""
+            if len(data) != length:
+                self.close_connection = True
+                self._reply(400, {"error": "truncated body"})
+                return
+            try:
+                body = json.loads(data.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                self._reply(400, {"error": "body must be a JSON object"})
+                return
+            if not isinstance(body, dict):
+                self._reply(400, {"error": "body must be a JSON object"})
+                return
+            if not utf8_safe(body):
+                self._reply(400, {"error": "body strings must be UTF-8 encodable"})
+                return
+
+        fn(self, body, role, groups)
+
+    def _auth(self):
+        header = self.headers.get("Authorization")
+        if header is None:
+            return None
+        parts = header.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return None
+        token = parts[1].strip()
+        try:
+            digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        except UnicodeEncodeError:
+            return None
+        return lookup_token(self.server.token_entries, digest)
+
+
+# -- CLI ---------------------------------------------------------------------
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Cockpit server: projects and vibe conversations over HTTP")
+    parser.add_argument("--host", required=True,
+                        help="one specific address to bind (Tailscale IP), never a wildcard")
+    parser.add_argument("--port", type=int, default=8788, help="TCP port to listen on")
+    parser.add_argument("--home", default="~/.fleet-cockpit",
+                        help="state directory (created 0700, files 0600)")
+    parser.add_argument("--tokens", default=None,
+                        help='bearer token digests, {"chat": [...], "actions": [...]}; '
+                             'default <home>/tokens.json, must be 0600-ish')
+    parser.add_argument("--queue", default=None,
+                        help="base URL of the shared queue, e.g. http://queue:8787; "
+                             "remote projects are registered there on add")
+    parser.add_argument("--queue-submit-token", default=None,
+                        help="token file used to register projects on the queue; when "
+                             "unset/unusable, registration is skipped with a warning")
+    parser.add_argument("--queue-actions-token", default=None,
+                        help="actions token file for the queue; accepted and stored, "
+                             "unused in this step, never logged")
+    parser.add_argument("--vibe-home", default="~/.vibe-cockpit",
+                        help="VIBE_HOME passed to every vibe subprocess (deploy-side config)")
+    parser.add_argument("--vibe-cmd", default="vibe",
+                        help="vibe command as an argv prefix, e.g. 'vibe' or "
+                             "'python3 /path/to/vibe'")
+    parser.add_argument("--model", default="mistral-large-4",
+                        help="model alias pinned on every new conversation session")
+    parser.add_argument("--projects-root", default="~/cockpit-projects",
+                        help="directory project repositories are cloned/initialized into")
+    parser.add_argument("--runner-projects", default=None,
+                        help='runner projects file {"projects": [{"name", "path"}]}; '
+                             'seeded into projects.json on first start and appended to '
+                             'for every new local project')
+    parser.add_argument("--allowed-remotes", default=None,
+                        help='allowed remote prefixes {"prefixes": ["https://host/org/"]}; '
+                             'no remote clone happens outside this list')
+    parser.add_argument("--git-identity", default=DEFAULT_GIT_IDENTITY,
+                        help="'Name <email>' used for the initial commit of local projects")
+    parser.add_argument("--max-turns", type=int, default=6,
+                        help="vibe --max-turns per turn")
+    parser.add_argument("--max-tokens", type=int, default=60000,
+                        help="vibe --max-tokens per turn")
+    parser.add_argument("--time-limit", type=int, default=180,
+                        help="vibe --time-limit (seconds) per turn")
+    parser.add_argument("--turn-timeout", type=float, default=300.0,
+                        help="seconds before the cockpit kills a vibe turn's process group")
+    parser.add_argument("--client-timeout", type=float, default=30.0,
+                        help="seconds a client may stall while sending its request")
+    parser.add_argument("--request-deadline", type=float, default=60.0,
+                        help="total seconds from accepting a connection to the end of "
+                             "reading its request, on top of the per-read timeout")
+    args = parser.parse_args(argv)
+
+    if args.client_timeout <= 0:
+        fail("--client-timeout must be positive")
+    if args.request_deadline <= 0:
+        fail("--request-deadline must be positive")
+    if args.turn_timeout <= 0:
+        fail("--turn-timeout must be positive")
+    if args.max_turns < 1 or args.max_tokens < 1 or args.time_limit < 1:
+        fail("--max-turns, --max-tokens and --time-limit must be positive")
+    check_bind_host(args.host)
+
+    home = os.path.abspath(os.path.expanduser(args.home))
+    tokens_path = args.tokens or os.path.join(home, "tokens.json")
+    token_entries = load_tokens(tokens_path)
+    git_identity = parse_git_identity(args.git_identity)
+
+    os.makedirs(home, mode=0o700, exist_ok=True)
+    os.chmod(home, 0o700)
+    store = CockpitStore(home)
+    if args.runner_projects:
+        seeded = store.seed_from_runner_file(args.runner_projects)
+        if seeded:
+            sys.stderr.write("cockpit_server: seeded %d project(s) from %s\n"
+                             % (seeded, args.runner_projects))
+            sys.stderr.flush()
+    turns_dir = os.path.join(home, "turns")
+    os.makedirs(turns_dir, mode=0o700, exist_ok=True)
+    os.chmod(turns_dir, 0o700)
+    projects_root = os.path.abspath(os.path.expanduser(args.projects_root))
+    os.makedirs(projects_root, mode=0o700, exist_ok=True)
+    os.chmod(projects_root, 0o700)
+
+    prefixes = load_allowed_remotes(args.allowed_remotes)
+    queue = None
+    submit_token = load_queue_token(args.queue_submit_token)
+    if args.queue and submit_token:
+        queue = QueueRegistrar(args.queue, submit_token)
+    elif args.queue:
+        sys.stderr.write("cockpit_server: --queue given but no usable --queue-submit-token; "
+                         "project registration is skipped\n")
+        sys.stderr.flush()
+    queue_actions_token = load_queue_token(args.queue_actions_token)
+
+    vibe_home = os.path.abspath(os.path.expanduser(args.vibe_home))
+    if not os.path.isdir(vibe_home):
+        sys.stderr.write("cockpit_server: VIBE_HOME %s does not exist; the first turn will "
+                         "fail until it is configured\n" % vibe_home)
+        sys.stderr.flush()
+    vibe = VibeRunner(args.vibe_cmd, vibe_home, args.model, args.max_turns,
+                      args.max_tokens, args.time_limit, args.turn_timeout)
+
+    state = CockpitState(store=store, vibe=vibe, projects_root=projects_root,
+                         turns_dir=turns_dir, allowed_prefixes=prefixes,
+                         runner_projects=args.runner_projects, queue=queue,
+                         git_identity=git_identity,
+                         queue_actions_token=queue_actions_token)
+    server = CockpitHTTPServer((args.host, args.port), Handler, state, token_entries,
+                               args.client_timeout, args.request_deadline)
+    sys.stdout.write("listening on http://%s:%d\n" % (args.host, server.server_address[1]))
+    sys.stdout.flush()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

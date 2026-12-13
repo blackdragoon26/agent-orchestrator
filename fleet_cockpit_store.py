@@ -1,0 +1,345 @@
+"""On-disk state for the cockpit server (cockpit_server.py): projects,
+conversations and per-conversation message transcripts.
+
+Threat model: everything under --home is private to the machine's cockpit
+user. The home and conversations directories are 0700 and every file 0600,
+so no other local account can read a transcript. Index writes are atomic
+(tmp file + fsync + os.replace) so a crash never leaves a half-written
+projects.json/conversations.json, transcript appends are fsync'd, and
+corrupt JSON raises CorruptState instead of being silently emptied.
+Stdlib only.
+"""
+
+import json
+import os
+import re
+import secrets
+import threading
+import time
+
+PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+TITLE_MAX = 60
+ROLES = ("user", "assistant", "system")
+
+
+class StoreError(Exception):
+    """Base class for cockpit store failures."""
+
+
+class UnknownProject(StoreError):
+    pass
+
+
+class ProjectConflict(StoreError):
+    def __init__(self, name):
+        super().__init__("project conflict: %s" % name)
+        self.name = name
+
+
+class UnknownConversation(StoreError):
+    def __init__(self, conversation_id):
+        super().__init__("unknown conversation: %s" % conversation_id)
+        self.conversation_id = conversation_id
+
+
+class CorruptState(StoreError):
+    """A state file exists but is not the JSON shape we wrote."""
+
+
+def validate_project_name(name):
+    if not isinstance(name, str) or not PROJECT_NAME.fullmatch(name) or name in (".", ".."):
+        raise ValueError("invalid project name")
+    return name
+
+
+def collapse_title(text):
+    """First TITLE_MAX chars of the whitespace-collapsed text."""
+    return " ".join(str(text).split())[:TITLE_MAX]
+
+
+def load_runner_projects(path):
+    """Read the runner's --projects file ({"projects": [{"name", "path"}]})
+    into [{"name", "repo"}] with absolute real paths. Relative paths resolve
+    against the folder of the projects file; "~" expands. Invalid entries
+    are skipped, a missing file yields []."""
+    if not path:
+        return []
+    file_path = os.path.abspath(os.path.expanduser(str(path)))
+    try:
+        with open(file_path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return []
+    if not isinstance(doc, dict) or not isinstance(doc.get("projects"), list):
+        return []
+    base_dir = os.path.dirname(file_path)
+    entries = []
+    seen = set()
+    for entry in doc["projects"]:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        raw_path = entry.get("path")
+        if not isinstance(name, str) or not PROJECT_NAME.fullmatch(name) or name in (".", ".."):
+            continue
+        if not isinstance(raw_path, str) or not raw_path.strip() or name in seen:
+            continue
+        resolved = os.path.expanduser(raw_path)
+        if not os.path.isabs(resolved):
+            resolved = os.path.join(base_dir, resolved)
+        entries.append({"name": name, "repo": os.path.realpath(resolved)})
+        seen.add(name)
+    return entries
+
+
+def _fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def atomic_write_bytes(path, data):
+    """Write data to path atomically with mode 0600: tmp file in the same
+    directory, fsync, os.replace, then fsync the directory."""
+    tmp = "%s.tmp.%d.%s" % (path, os.getpid(), secrets.token_hex(4))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.chmod(path, 0o600)
+    _fsync_dir(os.path.dirname(path) or ".")
+
+
+def _secure_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+class CockpitStore:
+    """projects.json + conversations.json + conversations/<id>.jsonl under
+    home. One RLock serializes every read-modify-write so the index and the
+    transcript can never disagree."""
+
+    def __init__(self, home, clock=time.time):
+        self.home = os.path.abspath(os.path.expanduser(str(home)))
+        self._clock = clock
+        self._lock = threading.RLock()
+        self.projects_path = os.path.join(self.home, "projects.json")
+        self.conversations_path = os.path.join(self.home, "conversations.json")
+        self.conversations_dir = os.path.join(self.home, "conversations")
+        _secure_dir(self.home)
+        _secure_dir(self.conversations_dir)
+
+    # -- low-level IO ------------------------------------------------------
+
+    def _load(self, path, key):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                doc = json.load(handle)
+        except FileNotFoundError:
+            return {key: []}
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            raise CorruptState("%s is corrupt: %s" % (os.path.basename(path), error))
+        if not isinstance(doc, dict) or not isinstance(doc.get(key), list):
+            raise CorruptState("%s has no \"%s\" list" % (os.path.basename(path), key))
+        return doc
+
+    def _save(self, path, doc):
+        atomic_write_bytes(path, json.dumps(doc).encode("utf-8"))
+
+    def transcript_path(self, conversation_id):
+        return os.path.join(self.conversations_dir, "%s.jsonl" % conversation_id)
+
+    # -- first-start seeding ------------------------------------------------
+
+    def seed_from_runner_file(self, runner_projects_path):
+        """When projects.json does not exist yet, seed it from the runner's
+        projects file so the sidebar is not empty on day one. Returns the
+        number of projects seeded."""
+        entries = load_runner_projects(runner_projects_path)
+        with self._lock:
+            if os.path.exists(self.projects_path):
+                return 0
+            doc = {"projects": [
+                {"name": entry["name"], "repo": entry["repo"], "url": None,
+                 "kind": "local", "created": self._clock()}
+                for entry in entries
+            ]}
+            self._save(self.projects_path, doc)
+            return len(doc["projects"])
+
+    # -- projects -----------------------------------------------------------
+
+    def add_project(self, name, repo, url, kind):
+        """Insert a project; returns (project dict, created). Raises
+        ProjectConflict when the name exists with a different url or repo,
+        ValueError on a bad name."""
+        validate_project_name(name)
+        if repo is not None:
+            repo = os.path.realpath(os.path.expanduser(str(repo)))
+        with self._lock:
+            doc = self._load(self.projects_path, "projects")
+            for existing in doc["projects"]:
+                if existing.get("name") == name:
+                    if existing.get("url") == url and existing.get("repo") == repo:
+                        return dict(existing), False
+                    raise ProjectConflict(name)
+            entry = {"name": name, "repo": repo, "url": url, "kind": kind,
+                     "created": self._clock()}
+            doc["projects"].append(entry)
+            self._save(self.projects_path, doc)
+            return dict(entry), True
+
+    def get_project(self, name):
+        with self._lock:
+            for project in self._load(self.projects_path, "projects")["projects"]:
+                if project.get("name") == name:
+                    return dict(project)
+        raise UnknownProject(name)
+
+    def list_projects(self):
+        with self._lock:
+            doc = self._load(self.projects_path, "projects")
+            return sorted((dict(p) for p in doc["projects"]),
+                          key=lambda p: p.get("name", ""))
+
+    def conversation_count(self, project):
+        with self._lock:
+            doc = self._load(self.conversations_path, "conversations")
+            return sum(1 for c in doc["conversations"] if c.get("project") == project)
+
+    # -- conversations ------------------------------------------------------
+
+    def create_conversation(self, project, session_id):
+        """Create a conversation with a fresh random id and the given uuid4
+        session id. Title starts as "new conversation" and is set from the
+        first user message by append_message."""
+        with self._lock:
+            doc = self._load(self.conversations_path, "conversations")
+            while True:
+                conversation_id = secrets.token_hex(6)
+                if not any(c.get("id") == conversation_id for c in doc["conversations"]):
+                    break
+            now = self._clock()
+            entry = {"id": conversation_id, "project": project,
+                     "title": "new conversation", "session_id": session_id,
+                     "created": now, "last_activity": now, "message_count": 0}
+            doc["conversations"].append(entry)
+            self._save(self.conversations_path, doc)
+            path = self.transcript_path(conversation_id)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(fd)
+            return dict(entry)
+
+    def get_conversation(self, conversation_id):
+        with self._lock:
+            for entry in self._load(self.conversations_path, "conversations")["conversations"]:
+                if entry.get("id") == conversation_id:
+                    return dict(entry)
+        raise UnknownConversation(conversation_id)
+
+    def list_conversations(self, project=None):
+        with self._lock:
+            doc = self._load(self.conversations_path, "conversations")
+            convs = [dict(c) for c in doc["conversations"]
+                     if project is None or c.get("project") == project]
+            convs.sort(key=lambda c: (c.get("last_activity", 0), c.get("id", "")),
+                       reverse=True)
+            return convs
+
+    def delete_conversation(self, conversation_id):
+        with self._lock:
+            doc = self._load(self.conversations_path, "conversations")
+            kept = [c for c in doc["conversations"] if c.get("id") != conversation_id]
+            if len(kept) == len(doc["conversations"]):
+                raise UnknownConversation(conversation_id)
+            doc["conversations"] = kept
+            self._save(self.conversations_path, doc)
+            try:
+                os.unlink(self.transcript_path(conversation_id))
+            except OSError:
+                pass
+
+    def append_message(self, conversation_id, role, text, stopped=False, usage=None):
+        """Append one message to the transcript (fsync) and advance the
+        conversation's message_count/last_activity (and title when this is
+        the first message and it is from the user). Returns (message,
+        conversation)."""
+        if role not in ROLES:
+            raise ValueError("invalid role %r" % (role,))
+        if not isinstance(text, str):
+            raise ValueError("text must be a string")
+        if usage is not None and not isinstance(usage, dict):
+            raise ValueError("usage must be an object or null")
+        with self._lock:
+            doc = self._load(self.conversations_path, "conversations")
+            entry = None
+            for candidate in doc["conversations"]:
+                if candidate.get("id") == conversation_id:
+                    entry = candidate
+                    break
+            if entry is None:
+                raise UnknownConversation(conversation_id)
+            now = self._clock()
+            message = {"role": role, "text": text, "ts": now,
+                       "stopped": bool(stopped), "usage": usage}
+            line = json.dumps(message).encode("utf-8") + b"\n"
+            path = self.transcript_path(conversation_id)
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, line)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.chmod(path, 0o600)
+            entry["message_count"] = int(entry.get("message_count", 0)) + 1
+            entry["last_activity"] = now
+            if role == "user" and entry["message_count"] == 1:
+                entry["title"] = collapse_title(text) or "new conversation"
+            self._save(self.conversations_path, doc)
+            return dict(message), dict(entry)
+
+    def read_messages(self, conversation_id):
+        """The full transcript, oldest first. A corrupt line raises
+        CorruptState rather than being skipped."""
+        with self._lock:
+            self.get_conversation(conversation_id)
+            path = self.transcript_path(conversation_id)
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    raw = handle.read()
+            except FileNotFoundError:
+                return []
+            except (OSError, UnicodeDecodeError) as error:
+                raise CorruptState("transcript %s is unreadable: %s" % (conversation_id, error))
+            messages = []
+            for number, line in enumerate(raw.splitlines(), 1):
+                if not line.strip():
+                    continue
+                try:
+                    message = json.loads(line)
+                except ValueError as error:
+                    raise CorruptState("transcript %s line %d is not JSON: %s"
+                                       % (conversation_id, number, error))
+                if (not isinstance(message, dict) or message.get("role") not in ROLES
+                        or not isinstance(message.get("text"), str)):
+                    raise CorruptState("transcript %s line %d has a bad shape"
+                                       % (conversation_id, number))
+                messages.append(message)
+            return messages

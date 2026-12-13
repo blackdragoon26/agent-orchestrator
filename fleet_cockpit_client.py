@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Client for the cockpit server (cockpit_server.py, docs/cockpit.md) — the
+module the fleet TUI imports.
+
+Cockpit traffic is authenticated with the bearer token only: it travels as
+"Authorization: Bearer" (never in a URL, query string, body or log) through a
+urllib opener that ignores proxy environment variables and never follows
+redirects — any 3xx is an error, so the header is never re-sent to whatever
+host a Location header names. The token file must not be readable or writable
+by group or others. Every request has a timeout, and every non-2xx answer
+raises CockpitError(status, message) whose text never contains the token.
+Stdlib only.
+"""
+
+import json
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HTTP_TIMEOUT = 30
+
+
+class CockpitError(Exception):
+    """A failed cockpit call: HTTP status (0 when no response arrived) and a
+    one-line message that never holds the token."""
+
+    def __init__(self, status, message):
+        self.status = status
+        self.message = " ".join(str(message).split())
+        super().__init__(self.status, self.message)
+
+    def __str__(self):
+        return "cockpit error %s: %s" % (self.status, self.message)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: urllib's default handler would re-send the
+    Authorization header to whatever host the Location names."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _load_token(path):
+    """Refuse a token file that group or others can touch, before any HTTP.
+    "~" expands; the content is stripped and must not be empty."""
+    expanded = os.path.expanduser(str(path))
+    try:
+        mode = os.stat(expanded).st_mode
+    except OSError as error:
+        raise ValueError("cannot stat token file %s: %s" % (path, error.strerror))
+    if mode & 0o077:
+        raise ValueError("token file %s must not be readable or writable by group or others"
+                         % path)
+    try:
+        with open(expanded, "r", encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except (OSError, UnicodeDecodeError) as error:
+        raise ValueError("cannot read token file %s: %s" % (path, error))
+    if not token:
+        raise ValueError("token file %s is empty" % path)
+    return token
+
+
+class CockpitClient:
+    """Talks to one cockpit_server.py. url is the base, e.g.
+    http://100.64.0.1:8788; token_file holds the raw chat/actions token and
+    must be mode 0600-ish."""
+
+    def __init__(self, url, token_file, timeout=HTTP_TIMEOUT):
+        self.url = str(url).rstrip("/")
+        self._timeout = timeout
+        self._token = _load_token(token_file)
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect())
+
+    def _clean(self, text):
+        """One line, with the token redacted if anything ever echoes it."""
+        text = " ".join(str(text).split())
+        if self._token and self._token in text:
+            text = text.replace(self._token, "<redacted>")
+        return text
+
+    def _request(self, method, path, body=None):
+        headers = {"Authorization": "Bearer " + self._token}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers=headers)
+        try:
+            with self._opener.open(req, timeout=self._timeout) as resp:
+                status = resp.status
+                raw = resp.read()
+        except urllib.error.HTTPError as error:
+            # Every non-2xx answer, including every 3xx: redirects are never
+            # followed, so a 302 arrives here as an error.
+            status = error.code
+            try:
+                raw = error.read()
+            except Exception:
+                raw = b""
+            finally:
+                try:
+                    error.close()
+                except Exception:
+                    pass
+        except urllib.error.URLError as error:
+            raise CockpitError(0, self._clean("cannot reach the cockpit at %s: %s"
+                                              % (self.url, getattr(error, "reason", error)))) from None
+        except OSError as error:
+            raise CockpitError(0, self._clean("cannot reach the cockpit at %s: %s"
+                                              % (self.url, error))) from None
+        doc = None
+        if raw:
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                doc = None
+        if not 200 <= status < 300:
+            message = None
+            if isinstance(doc, dict) and isinstance(doc.get("error"), str):
+                message = doc["error"]
+            if message is None:
+                # Never echo a raw body back: it could reflect request data.
+                message = "HTTP %d" % status
+            raise CockpitError(status, self._clean(message))
+        return doc
+
+    def _project(self, doc, what):
+        if (not isinstance(doc, dict) or not isinstance(doc.get("project"), dict)):
+            raise CockpitError(0, self._clean("malformed answer from %s" % what))
+        return doc["project"]
+
+    def _list(self, doc, key, what):
+        if not isinstance(doc, dict) or not isinstance(doc.get(key), list):
+            raise CockpitError(0, self._clean("malformed answer from %s" % what))
+        return doc[key]
+
+    # -- endpoints ----------------------------------------------------------
+
+    def health(self):
+        """GET /v1/health -> {"ok": True, "version": 1}."""
+        return self._request("GET", "/v1/health")
+
+    def list_projects(self):
+        """GET /v1/projects -> [project, ...]."""
+        return self._list(self._request("GET", "/v1/projects"), "projects",
+                          "GET /v1/projects")
+
+    def add_project(self, name, url=None):
+        """POST /v1/projects {"name", "url": str|null} -> project dict."""
+        return self._project(self._request("POST", "/v1/projects", {"name": name, "url": url}),
+                             "POST /v1/projects")
+
+    def list_conversations(self, project=None):
+        """GET /v1/conversations[?project=NAME] -> [conversation, ...]."""
+        path = "/v1/conversations"
+        if project is not None:
+            path += "?" + urllib.parse.urlencode({"project": project})
+        return self._list(self._request("GET", path), "conversations",
+                          "GET /v1/conversations")
+
+    def create_conversation(self, project, message=None):
+        """POST /v1/conversations {"project", "message": str|null} ->
+        {"conversation": {...}, "reply": message|null}."""
+        return self._request("POST", "/v1/conversations",
+                             {"project": project, "message": message})
+
+    def get_conversation(self, conversation_id):
+        """GET /v1/conversations/{id} -> {"conversation", "messages", "tasks"}."""
+        path = "/v1/conversations/" + urllib.parse.quote(str(conversation_id), safe="")
+        return self._request("GET", path)
+
+    def send_message(self, conversation_id, text):
+        """POST /v1/conversations/{id}/messages {"text"} ->
+        {"message": message, "conversation": {...}}."""
+        path = "/v1/conversations/" + urllib.parse.quote(str(conversation_id), safe="") + "/messages"
+        return self._request("POST", path, {"text": text})

@@ -1,0 +1,332 @@
+"""Behavioral tests for fleet_cockpit_vibe.py: the create/resume argv, reply
+extraction, usage from export.json, stopped turns, timeouts that kill the
+process group, and failure mapping. The vibe CLI is replaced by a stub script
+written into a tempfile.mkdtemp(); no network, no real vibe, no real VIBE_HOME.
+Run from the repo root: python3 -m unittest -q test_cockpit_vibe
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from fleet_cockpit_vibe import VibeFailure, VibeRunner, last_stderr_line, parse_reply, read_usage, tail
+
+STUB = r'''#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+
+home = os.environ.get("STUB_HOME") or os.path.dirname(os.path.abspath(__file__))
+mode = "ok"
+try:
+    with open(os.path.join(home, "mode"), "r", encoding="utf-8") as fh:
+        mode = fh.read().strip() or "ok"
+except OSError:
+    pass
+
+argv = sys.argv[1:]
+record = {"argv": argv, "cwd": os.getcwd(), "vibe_home": os.environ.get("VIBE_HOME")}
+with open(os.path.join(home, "calls.jsonl"), "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record) + "\n")
+
+def output_dir():
+    return argv[argv.index("--output-dir") + 1]
+
+def write_export():
+    os.makedirs(output_dir(), exist_ok=True)
+    with open(os.path.join(output_dir(), "export.json"), "w", encoding="utf-8") as fh:
+        json.dump({"usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}, fh)
+
+entries = [
+    {"type": "user", "role": "user", "content": [{"type": "text", "text": "hi"}]},
+    {"type": "message", "role": "assistant", "content": [{"type": "text", "text": "draft"}]},
+    {"type": "tool", "role": "assistant", "content": [{"type": "tool_use", "name": "bash"}]},
+    {"type": "message", "role": "assistant", "content": [
+        {"type": "text", "text": "Hello "},
+        {"type": "text", "text": "world"},
+        {"type": "tool_use", "name": "bash", "input": {}},
+    ]},
+]
+
+if mode == "sleep":
+    with open(os.path.join(home, "child.pid"), "w") as fh:
+        fh.write(str(os.getpid()))
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    with open(os.path.join(home, "grandchild.pid"), "w") as fh:
+        fh.write(str(child.pid))
+    time.sleep(60)
+    sys.exit(0)
+
+if mode == "escaped":
+    # A descendant in its OWN session keeps our stdout pipe open after killpg;
+    # the wrapper must stop waiting instead of hanging on communicate().
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"],
+                             start_new_session=True)
+    with open(os.path.join(home, "escaped.pid"), "w") as fh:
+        fh.write(str(child.pid))
+    time.sleep(20)
+    sys.exit(0)
+
+if mode == "exit3":
+    sys.stderr.write("noise line\nrun interrupted by the time limit\n")
+    write_export()
+    sys.exit(3)
+
+if mode == "sigterm":
+    os.kill(os.getpid(), signal.SIGTERM)
+
+if mode == "notjson":
+    sys.stdout.write("definitely not json\n")
+    sys.exit(0)
+
+if mode == "flag":
+    sys.stderr.write("error: unexpected argument '--bogus' found\n\nUsage: vibe [OPTIONS]\n")
+    sys.exit(1)
+
+if mode == "denied":
+    sys.stderr.write("Tool call denied: run rm -rf /\n")
+
+sys.stdout.write(json.dumps(entries) + "\n")
+if mode != "nousage":
+    write_export()
+sys.exit(0)
+'''
+
+
+def pid_alive(pid):
+    """True when pid exists and is not a zombie."""
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        with open("/proc/%d/stat" % pid, "r", encoding="utf-8") as handle:
+            fields = handle.read().rsplit(")", 1)[1].split()
+        return fields[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def wait_dead(pids, seconds=2.0):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if not any(pid_alive(pid) for pid in pids):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+class VibeRunnerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.stub_home = self.tmp / "stubhome"
+        self.stub_home.mkdir()
+        self.stub = self.tmp / "vibe-stub"
+        self.stub.write_text(STUB)
+        self.stub.chmod(0o755)
+        self.workdir = self.tmp / "repo"
+        self.workdir.mkdir()
+        (self.workdir / "src").mkdir()
+        (self.workdir / "README.md").write_text("x\n")
+        self.vibe_home = self.tmp / "vibe-home"
+        self.vibe_home.mkdir()
+        self.out = self.tmp / "out"
+        self.env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        self.env["STUB_HOME"] = str(self.stub_home)
+        self.runner = VibeRunner([str(self.stub)], self.vibe_home, "test-model",
+                                 6, 60000, 180, 5.0, environ=self.env)
+
+    def set_mode(self, mode):
+        (self.stub_home / "mode").write_text(mode)
+
+    def calls(self):
+        path = self.stub_home / "calls.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def test_cmd_string_is_split_into_argv_prefix(self):
+        runner = VibeRunner("vibe --yolo", self.vibe_home, "m", 1, 1, 1, 1.0)
+        self.assertEqual(runner.cmd, ["vibe", "--yolo"])
+        with self.assertRaises(ValueError):
+            VibeRunner("", self.vibe_home, "m", 1, 1, 1, 1.0)
+        with self.assertRaises(ValueError):
+            VibeRunner(["vibe"], self.vibe_home, "m", 1, 1, 1, 0.0)
+
+    def test_create_argv(self):
+        argv = self.runner.build_create_argv("sid-1", str(self.workdir), "do it", str(self.out))
+        self.assertEqual(argv[0], str(self.stub))
+        self.assertEqual(argv[argv.index("-p") + 1], "do it")
+        self.assertEqual(argv[argv.index("--session-id") + 1], "sid-1")
+        self.assertEqual(argv[argv.index("--workdir") + 1], str(self.workdir))
+        self.assertEqual(argv[argv.index("--model") + 1], "test-model")
+        self.assertEqual(argv[argv.index("--output") + 1], "json")
+        self.assertEqual(argv[argv.index("--output-dir") + 1], str(self.out))
+        self.assertEqual(argv[argv.index("--max-turns") + 1], "6")
+        self.assertEqual(argv[argv.index("--max-tokens") + 1], "60000")
+        self.assertEqual(argv[argv.index("--time-limit") + 1], "180")
+        self.assertIn("--auto-approve", argv)
+
+    def test_resume_argv_carries_no_workdir_or_model(self):
+        argv = self.runner.build_resume_argv("sid-1", "again", str(self.out))
+        self.assertEqual(argv[argv.index("--resume") + 1], "sid-1")
+        self.assertEqual(argv[argv.index("-p") + 1], "again")
+        self.assertNotIn("--workdir", argv)
+        self.assertNotIn("--model", argv)
+        self.assertNotIn("--session-id", argv)
+        self.assertNotIn("--auto-approve", argv)
+        for flag in ("--output", "--output-dir", "--max-turns", "--max-tokens", "--time-limit"):
+            self.assertIn(flag, argv)
+
+    def test_create_runs_stub_and_extracts_reply(self):
+        self.set_mode("ok")
+        result = self.runner.create("sid-1", str(self.workdir), "do it", str(self.out))
+        self.assertEqual(result.reply, "Hello world")
+        self.assertFalse(result.stopped)
+        self.assertEqual(result.usage, {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
+        calls = self.calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["cwd"], str(self.workdir))
+        self.assertEqual(calls[0]["vibe_home"], str(self.vibe_home))
+        argv = calls[0]["argv"]
+        self.assertEqual(argv[argv.index("--session-id") + 1], "sid-1")
+        self.assertEqual(argv[argv.index("--workdir") + 1], str(self.workdir))
+        self.assertEqual(argv[argv.index("--model") + 1], "test-model")
+        # output dir was created privately
+        import stat
+        self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o700)
+        self.assertTrue((self.out / "export.json").exists())
+
+    def test_resume_runs_with_same_cwd_and_resume_flag(self):
+        self.set_mode("ok")
+        self.runner.create("sid-9", str(self.workdir), "first", str(self.out / "1"))
+        result = self.runner.resume("sid-9", str(self.workdir), "second", str(self.out / "2"))
+        self.assertEqual(result.reply, "Hello world")
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        argv = calls[1]["argv"]
+        self.assertEqual(argv[argv.index("--resume") + 1], "sid-9")
+        self.assertNotIn("--workdir", argv)
+        self.assertNotIn("--model", argv)
+        self.assertEqual(calls[1]["cwd"], str(self.workdir))
+
+    def test_exit3_is_a_stopped_turn(self):
+        self.set_mode("exit3")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertTrue(result.stopped)
+        self.assertEqual(result.reply, "stopped: run interrupted by the time limit")
+        self.assertEqual(result.usage, {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
+
+    def test_sigterm_is_a_stopped_turn(self):
+        self.set_mode("sigterm")
+        result = self.runner.resume("sid", str(self.workdir), "go", str(self.out))
+        self.assertTrue(result.stopped)
+        self.assertEqual(result.reply, "stopped")
+
+    def test_timeout_kills_the_whole_process_group(self):
+        self.set_mode("sleep")
+        runner = VibeRunner([str(self.stub)], self.vibe_home, "test-model", 6, 60000, 180,
+                            0.2, environ=self.env)
+        result = runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertTrue(result.stopped)
+        self.assertEqual(result.reply, "stopped: timeout")
+        pids = []
+        for name in ("child.pid", "grandchild.pid"):
+            path = self.stub_home / name
+            if path.exists():
+                pids.append(int(path.read_text().strip()))
+        self.assertEqual(len(pids), 2)
+        self.assertTrue(wait_dead(pids), "the stub and its child must be dead after the timeout")
+
+    def test_timeout_stays_bounded_when_a_descendant_holds_the_pipes(self):
+        self.set_mode("escaped")
+        runner = VibeRunner([str(self.stub)], self.vibe_home, "test-model", 6, 60000, 180,
+                            0.3, environ=self.env)
+        started = time.time()
+        result = runner.create("sid", str(self.workdir), "go", str(self.out))
+        elapsed = time.time() - started
+        self.assertTrue(result.stopped)
+        self.assertEqual(result.reply, "stopped: timeout")
+        # KILL_GRACE plus scheduling slack; a wrapper that waits on the escaped
+        # child would block for the stub's own 20 s sleep here.
+        self.assertLess(elapsed, 10.0)
+        pid_path = self.stub_home / "escaped.pid"
+        if pid_path.exists():
+            pid = int(pid_path.read_text().strip())
+            os.kill(pid, signal.SIGKILL)
+            wait_dead([pid])
+
+    def test_non_json_stdout_is_unreadable(self):
+        self.set_mode("notjson")
+        with self.assertRaises(VibeFailure) as cm:
+            self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertEqual(str(cm.exception), "vibe output unreadable")
+        self.assertTrue(cm.exception.raw)
+
+    def test_flag_error_raises_with_stderr_tail(self):
+        self.set_mode("flag")
+        with self.assertRaises(VibeFailure) as cm:
+            self.runner.resume("sid", str(self.workdir), "go", str(self.out))
+        self.assertIn("unexpected argument '--bogus'", str(cm.exception))
+        self.assertIn("Usage: vibe", str(cm.exception))
+
+    def test_denied_tool_call_keeps_the_reply(self):
+        self.set_mode("denied")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertEqual(result.reply, "Hello world")
+        self.assertFalse(result.stopped)
+
+    def test_usage_is_none_without_export(self):
+        self.set_mode("nousage")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertIsNone(result.usage)
+
+    def test_parse_reply_units(self):
+        doc = [
+            {"type": "user", "role": "user", "content": [{"type": "text", "text": "q"}]},
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "text", "text": "first"}, {"type": "text", "text": " part"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "text", "text": "last wins"}]},
+        ]
+        self.assertEqual(parse_reply(json.dumps(doc)), "last wins")
+        self.assertEqual(parse_reply(json.dumps([
+            {"type": "message", "role": "assistant", "content": [{"type": "tool_use", "name": "x"}]},
+        ])), "")
+        with self.assertRaises(ValueError):
+            parse_reply("not json")
+        with self.assertRaises(ValueError):
+            parse_reply(json.dumps({"not": "a list"}))
+        with self.assertRaises(ValueError):
+            parse_reply(json.dumps([{"type": "user", "role": "user", "content": []}]))
+
+    def test_read_usage_units(self):
+        self.assertIsNone(read_usage(self.tmp / "missing"))
+        (self.out).mkdir(parents=True, exist_ok=True)
+        with open(self.out / "export.json", "w", encoding="utf-8") as handle:
+            json.dump({"usage": {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3}}, handle)
+        self.assertEqual(read_usage(self.out), {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3})
+        with open(self.out / "export.json", "w", encoding="utf-8") as handle:
+            handle.write("{corrupt")
+        self.assertIsNone(read_usage(self.out))
+        with open(self.out / "export.json", "w", encoding="utf-8") as handle:
+            json.dump({"usage": {"input_tokens": 1}}, handle)
+        self.assertIsNone(read_usage(self.out))
+        with open(self.out / "export.json", "w", encoding="utf-8") as handle:
+            json.dump({"no_usage": True}, handle)
+        self.assertIsNone(read_usage(self.out))
+
+    def test_tail_and_last_stderr_line(self):
+        self.assertEqual(tail("abc"), "abc")
+        self.assertEqual(tail("x" * 500, 10), "x" * 10)
+        self.assertEqual(tail(""), "")
+        self.assertEqual(last_stderr_line("a\n\nb \n"), "b")
+        self.assertEqual(last_stderr_line(""), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
