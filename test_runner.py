@@ -2,7 +2,9 @@
 Run from the repo root: python3 -m unittest -v test_runner
 """
 import base64
+import builtins
 import hashlib
+import io
 import json
 import os
 import re
@@ -20,6 +22,8 @@ import urllib.request
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import fleet_testenv
 from queue_store import QueueStore
@@ -920,6 +924,98 @@ class StrayFilesRunnerTest(WithQueue):
         spec = json.loads((self.tmp / "review_input.json").read_text())
         self.assertEqual(spec["task"], "Create .gitignore ignoring *.pyc")
         self.assertEqual(spec["outside_paths"], [])
+
+
+class HealthPayloadTest(unittest.TestCase):
+    """runner._health_payload carries best-effort machine load metrics."""
+
+    def make_runner(self):
+        import runner as runner_module
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        args = SimpleNamespace(
+            queue="http://127.0.0.1:9", token="tok", providers=["codex"],
+            adapters={}, reviews={}, home=tmp.name, heartbeat=30.0, idle=30.0,
+            pool=1, arch="amd64", tags=["gpu"], opt_in_tags=[], roles=None,
+            auth_checks={}, projects={}, projects_path=None,
+            allowed_remotes=None, clone_dir=tmp.name, _defer_auto_load=True,
+        )
+        return runner_module.Runner(args)
+
+    def test_payload_includes_machine_load_when_proc_is_readable(self):
+        r = self.make_runner()
+        payload = r._health_payload(True)
+        self.assertIs(payload["health"]["ok"], True)
+        self.assertEqual(payload["providers"], ["codex"])
+        if os.path.exists("/proc/loadavg"):
+            self.assertIsInstance(payload["load1"], float)
+            self.assertGreaterEqual(payload["load1"], 0.0)
+        if os.path.exists("/proc/meminfo"):
+            self.assertIsInstance(payload["mem_available_mb"], int)
+            self.assertIsInstance(payload["mem_total_mb"], int)
+            self.assertGreater(payload["mem_total_mb"], 0)
+            self.assertGreaterEqual(payload["mem_available_mb"], 0)
+        if payload.get("cpu_count") is not None:
+            self.assertGreaterEqual(payload["cpu_count"], 1)
+
+    def test_metrics_read_never_raises_and_omits_keys_when_proc_fails(self):
+        r = self.make_runner()
+        for error in (OSError("gone"), PermissionError("denied"),
+                      ValueError("bad"), RuntimeError("boom")):
+            with self.subTest(error=type(error).__name__):
+                with mock.patch("builtins.open", side_effect=error):
+                    payload = r._health_payload(True, reason="capacity short")
+                self.assertIs(payload["health"]["ok"], True)
+                self.assertEqual(payload["health"]["reason"], "capacity short")
+                for key in ("load1", "mem_available_mb", "mem_total_mb"):
+                    self.assertNotIn(key, payload)
+                # cpu_count comes from os.cpu_count(), not from a file, so an
+                # unreadable /proc must not drop it.
+                if payload.get("cpu_count") is not None:
+                    self.assertGreaterEqual(payload["cpu_count"], 1)
+
+    def test_unparsable_proc_lines_omit_only_their_own_key(self):
+        r = self.make_runner()
+        real_open = builtins.open
+
+        def fake_open(path, *args, **kwargs):
+            if str(path) == "/proc/loadavg":
+                return io.StringIO("not a number\n")
+            if str(path) == "/proc/meminfo":
+                return io.StringIO("MemTotal: 8388608 kB\nMemAvailable: oops kB\n")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=fake_open):
+            payload = r._health_payload(False)
+        self.assertIs(payload["health"]["ok"], False)
+        self.assertNotIn("load1", payload)
+        self.assertNotIn("mem_available_mb", payload)
+        self.assertEqual(payload["mem_total_mb"], 8192)
+        if payload.get("cpu_count") is not None:
+            self.assertIsInstance(payload["cpu_count"], int)
+
+
+class MachineLoadReportTest(WithQueue):
+    """The runner's /v1/runners/health posts carry the machine load, so the
+    queue can show CPU/mem bars for every runner."""
+
+    def test_capacity_short_health_post_carries_machine_load(self):
+        self.env["FLEET_MIN_MEM_MB"] = str(1 << 40)  # always "capacity short"
+        r = self.run_once(self.url)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        runners = {e["runner"]: e for e in self.store().list_runners()}
+        self.assertIn("vm", runners)
+        vm = runners["vm"]
+        self.assertIs(vm["health"]["ok"], False)
+        self.assertIn("reason", vm["health"])
+        if os.path.exists("/proc/loadavg"):
+            self.assertIsInstance(vm["load1"], float)
+        if os.path.exists("/proc/meminfo"):
+            self.assertIsInstance(vm["mem_available_mb"], int)
+            self.assertIsInstance(vm["mem_total_mb"], int)
+            self.assertGreater(vm["mem_total_mb"], 0)
+        if vm.get("cpu_count") is not None:
+            self.assertIsInstance(vm["cpu_count"], int)
 
 
 if __name__ == "__main__":

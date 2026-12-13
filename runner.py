@@ -517,6 +517,46 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_LOADAVG_PATH = "/proc/loadavg"
+_MEMINFO_PATH = "/proc/meminfo"
+
+
+def _machine_load():
+    """Best-effort machine load for the health payload, for the dashboard bars.
+
+    Reads /proc/loadavg (first field), /proc/meminfo (MemAvailable/MemTotal,
+    kB -> MB) and os.cpu_count(). Every field is optional: a missing or
+    unparsable source simply omits that key. This must never fail, delay or
+    change the heartbeat, so it never raises and never blocks.
+    """
+    metrics = {}
+    try:
+        with open(_LOADAVG_PATH, encoding="ascii") as loadavg:
+            metrics["load1"] = round(float(loadavg.read().split()[0]), 2)
+    except Exception:
+        pass
+    try:
+        with open(_MEMINFO_PATH, encoding="ascii") as meminfo:
+            for line in meminfo:
+                try:
+                    name, _, rest = line.partition(":")
+                    if name == "MemAvailable":
+                        metrics["mem_available_mb"] = int(rest.split()[0]) // 1024
+                    elif name == "MemTotal":
+                        metrics["mem_total_mb"] = int(rest.split()[0]) // 1024
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    try:
+        cpu_count = os.cpu_count()
+        if cpu_count:
+            metrics["cpu_count"] = cpu_count
+    except Exception:
+        pass
+    return metrics
+
+
 class _LeaseState:
     """State shared between the heartbeat thread and the main thread while
     one adapter runs."""
@@ -858,6 +898,7 @@ class Runner:
         }
         if self.arch is not None:
             payload["arch"] = self.arch
+        payload.update(_machine_load())
         return payload
 
     def _lease_health(self):

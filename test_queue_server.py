@@ -508,5 +508,59 @@ class CancelConfirmServerTest(ServerTest):
         self.assertEqual(self.srv.call("GET", "/v1/runners")[0], 401)
 
 
+class RunnerHealthTest(ServerTest):
+    """POST /v1/runners/health accepts and stores the optional machine-load keys."""
+
+    def health(self, body, token=None):
+        return self.srv.call("POST", "/v1/runners/health", token or self.VM, body)
+
+    def runners(self):
+        code, runners = self.srv.call("GET", "/v1/runners", self.ACT)
+        self.assertEqual(code, 200)
+        return {r["runner"]: r for r in runners}
+
+    def test_health_with_all_machine_load_keys(self):
+        code, body = self.health({
+            "health": {"ok": True},
+            "arch": "amd64",
+            "mem_available_mb": 2048,
+            "mem_total_mb": 16384,
+            "load1": 2.5,
+            "cpu_count": 16,
+        })
+        self.assertEqual((code, body), (200, {"ok": True}))
+        vm = self.runners()["vm"]
+        self.assertEqual(
+            (vm["mem_available_mb"], vm["mem_total_mb"], vm["load1"], vm["cpu_count"]),
+            (2048, 16384, 2.5, 16),
+        )
+
+    def test_health_without_machine_load_keys(self):
+        code, _ = self.health({"health": {"ok": True}})
+        self.assertEqual(code, 200)
+        vm = self.runners()["vm"]
+        for key in ("mem_available_mb", "mem_total_mb", "load1", "cpu_count"):
+            self.assertIsNone(vm.get(key))  # omitted or null when never sent
+
+    def test_health_unknown_key_is_still_400(self):
+        code, body = self.health({"health": {"ok": True}, "bogus": 1})
+        self.assertEqual(code, 400)
+        self.assertEqual(body, {"error": "unknown keys"})
+
+    def test_health_wrong_machine_load_types_are_400(self):
+        for extra in ({"load1": "high"}, {"load1": True}, {"mem_available_mb": "lots"},
+                      {"mem_available_mb": 1.5}, {"mem_total_mb": [1]}, {"cpu_count": 2.5},
+                      {"cpu_count": "8"}):
+            with self.subTest(**extra):
+                body = {"health": {"ok": True}}
+                body.update(extra)
+                code, _ = self.health(body)
+                self.assertEqual(code, 400)
+
+    def test_health_needs_the_health_key(self):
+        code, _ = self.health({"load1": 1.0})
+        self.assertEqual(code, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

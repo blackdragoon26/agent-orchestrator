@@ -2,6 +2,7 @@
 Run from the repo root: python3 -m unittest -v test_queue_store
 """
 import hashlib
+import json
 import multiprocessing
 import os
 import sqlite3
@@ -651,6 +652,85 @@ class StaleConfirmationTest(unittest.TestCase):
             self.s.heartbeat(a["attempt_id"], "vm")
         seen = {r["runner"]: r["last_seen"] for r in self.s.list_runners()}
         self.assertEqual(seen["vm"], self.clock.t)
+
+
+class RunnerHealthMetricsTest(unittest.TestCase):
+    """Machine load in report_health/list_runners and the additive migration."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = str(Path(tmp.name) / "queue.db")
+        self.clock = Clock()
+        self.s = QueueStore(self.path, clock=self.clock)
+
+    def test_report_health_stores_machine_load(self):
+        self.s.report_health("vm", {"ok": True}, arch="amd64",
+                             mem_available_mb=1024, mem_total_mb=8192,
+                             load1=1.5, cpu_count=8)
+        [r] = self.s.list_runners()
+        self.assertEqual(r["runner"], "vm")
+        self.assertEqual((r["mem_available_mb"], r["mem_total_mb"], r["load1"], r["cpu_count"]),
+                         (1024, 8192, 1.5, 8))
+
+    def test_report_health_without_machine_load_omits_the_keys(self):
+        self.s.report_health("vm", {"ok": True})
+        [r] = self.s.list_runners()
+        for key in ("mem_available_mb", "mem_total_mb", "load1", "cpu_count"):
+            self.assertIsNone(r.get(key))  # omitted or null
+            self.assertNotIn(key, r)
+
+    def test_report_health_accepts_null_machine_load(self):
+        self.s.report_health("vm", {"ok": True}, mem_available_mb=None, load1=None)
+        [r] = self.s.list_runners()
+        self.assertIsNone(r.get("mem_available_mb"))
+        self.assertIsNone(r.get("load1"))
+
+    def test_machine_load_survives_a_later_lease(self):
+        self.s.report_health("vm", {"ok": True}, mem_available_mb=10, mem_total_mb=20,
+                             load1=0.5, cpu_count=4)
+        self.s.submit(project="sandbox", base_sha=SHA, task="t", task_id="x")
+        self.s.lease_work("vm", ["codex"])
+        [r] = self.s.list_runners()
+        self.assertEqual((r["mem_available_mb"], r["mem_total_mb"], r["load1"], r["cpu_count"]),
+                         (10, 20, 0.5, 4))
+
+    def test_report_health_rejects_wrong_types(self):
+        for kwargs in ({"mem_available_mb": "lots"}, {"mem_available_mb": 1.5},
+                       {"mem_total_mb": True}, {"load1": "high"}, {"cpu_count": 2.5},
+                       {"cpu_count": "8"}):
+            with self.subTest(**kwargs):
+                with self.assertRaises(ValueError):
+                    self.s.report_health("vm", {"ok": True}, **kwargs)
+
+    def test_old_database_gains_columns_without_losing_rows(self):
+        # A queue.db from before the machine-load columns existed.
+        old_path = str(Path(self.path).parent / "old-queue.db")
+        with closing(sqlite3.connect(old_path)) as db:
+            db.execute(
+                "CREATE TABLE runners ("
+                "runner TEXT PRIMARY KEY NOT NULL, last_seen REAL, projects TEXT,"
+                " arch TEXT, tags TEXT, opt_in_tags TEXT, providers TEXT, roles TEXT,"
+                " health TEXT, health_ts REAL)"
+            )
+            db.execute("INSERT INTO runners (runner, last_seen, arch, health) "
+                       "VALUES ('vm', 123.0, 'amd64', ?)", (json.dumps({"ok": True}),))
+            db.commit()
+        s = QueueStore(old_path, clock=self.clock)  # migration runs here
+        with closing(sqlite3.connect(old_path)) as db:
+            cols = {row[1] for row in db.execute("PRAGMA table_info(runners)")}
+        self.assertTrue({"mem_available_mb", "mem_total_mb", "load1", "cpu_count"} <= cols)
+        [r] = s.list_runners()  # the pre-existing row survived
+        self.assertEqual((r["runner"], r["last_seen"], r["arch"], r["health"]),
+                         ("vm", 123.0, "amd64", {"ok": True}))
+        for key in ("mem_available_mb", "mem_total_mb", "load1", "cpu_count"):
+            self.assertIsNone(r.get(key))  # never sent: omitted or null
+        s.report_health("vm", {"ok": True}, load1=2.25, cpu_count=4,
+                        mem_available_mb=100, mem_total_mb=200)
+        [r] = s.list_runners()
+        self.assertEqual((r["mem_available_mb"], r["mem_total_mb"], r["load1"], r["cpu_count"]),
+                         (100, 200, 2.25, 4))
+        self.assertEqual(r["last_seen"], self.clock.t)
 
 
 if __name__ == "__main__":

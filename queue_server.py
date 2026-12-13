@@ -560,15 +560,26 @@ def list_runners(handler, body, runner, groups):
 def runner_health(handler, body, runner, groups):
     error = require_keys(
         body,
-        {"health", "arch", "tags", "opt_in_tags", "providers", "roles"},
+        {"health", "arch", "tags", "opt_in_tags", "providers", "roles",
+         "mem_available_mb", "mem_total_mb", "load1", "cpu_count"},
         {"health"},
     )
     if error:
         handler._reply(400, {"error": error})
         return
+    for key in ("mem_available_mb", "mem_total_mb", "cpu_count"):
+        value = body.get(key)
+        if value is not None and (not isinstance(value, int) or isinstance(value, bool)):
+            handler._reply(400, {"error": "%s must be an int" % key})
+            return
+    load1 = body.get("load1")
+    if load1 is not None and (isinstance(load1, bool) or not isinstance(load1, (int, float))):
+        handler._reply(400, {"error": "load1 must be a number"})
+        return
     meta = {
         k: body[k]
-        for k in ("arch", "tags", "opt_in_tags", "providers", "roles")
+        for k in ("arch", "tags", "opt_in_tags", "providers", "roles",
+                  "mem_available_mb", "mem_total_mb", "load1", "cpu_count")
         if k in body
     }
     handler.server.store.report_health(runner, body["health"], **meta)

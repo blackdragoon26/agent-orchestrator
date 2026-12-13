@@ -227,8 +227,13 @@ def _runners(conn, tables, now):
             "arch" if "arch" in runner_cols else "NULL",
             "providers" if "providers" in runner_cols else "NULL",
             "roles" if "roles" in runner_cols else "NULL",
+            "mem_available_mb" if "mem_available_mb" in runner_cols else "NULL",
+            "mem_total_mb" if "mem_total_mb" in runner_cols else "NULL",
+            "load1" if "load1" in runner_cols else "NULL",
+            "cpu_count" if "cpu_count" in runner_cols else "NULL",
         ]
-        for runner, last_seen, arch, providers, roles in conn.execute(
+        for (runner, last_seen, arch, providers, roles,
+             mem_available_mb, mem_total_mb, load1, cpu_count) in conn.execute(
             "SELECT %s FROM runners" % ", ".join(select_cols)
         ):
             meta[runner] = {
@@ -236,6 +241,10 @@ def _runners(conn, tables, now):
                 "arch": arch if isinstance(arch, str) else None,
                 "providers": _parse_list(providers),
                 "roles": _parse_list(roles),
+                "mem_available_mb": mem_available_mb,
+                "mem_total_mb": mem_total_mb,
+                "load1": load1,
+                "cpu_count": cpu_count,
             }
     paused = set()
     if "paused_runners" in tables:
@@ -268,6 +277,10 @@ def _runners(conn, tables, now):
             "arch": info["arch"] if info is not None else None,
             "providers": info["providers"] if info is not None else None,
             "roles": info["roles"] if info is not None else None,
+            "mem_available_mb": info["mem_available_mb"] if info is not None else None,
+            "mem_total_mb": info["mem_total_mb"] if info is not None else None,
+            "load1": info["load1"] if info is not None else None,
+            "cpu_count": info["cpu_count"] if info is not None else None,
             "attempt_id": current["attempt_id"] if current is not None else None,
             "task_id": current["task_id"] if current is not None else None,
             "kind": current["kind"] if current is not None else None,

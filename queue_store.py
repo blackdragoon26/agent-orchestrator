@@ -25,6 +25,7 @@ _ONLINE_WINDOW = 90.0
 _UNSET = object()
 _TIMEOUT = 30.0
 
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY NOT NULL,
@@ -87,7 +88,11 @@ CREATE TABLE IF NOT EXISTS runners (
     providers TEXT,
     roles TEXT,
     health TEXT,
-    health_ts REAL
+    health_ts REAL,
+    mem_available_mb INTEGER,
+    mem_total_mb INTEGER,
+    load1 REAL,
+    cpu_count INTEGER
 );
 CREATE TABLE IF NOT EXISTS projects (
     name TEXT PRIMARY KEY NOT NULL,
@@ -201,6 +206,20 @@ def _validate_health(health):
         return json.dumps(health, allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise ValueError("health must be JSON-serializable") from exc
+
+
+def _validate_optional_int(value, field):
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f"{field} must be an int")
+    return value
+
+
+def _validate_optional_number(value, field):
+    if value is None:
+        return None
+    return _finite_number(value, field)
 
 
 def _validate_project_name(name):
@@ -394,7 +413,9 @@ def _benched(db, provider, now):
 
 def _touch_runner(db, runner, now, projects=_UNSET, arch=_UNSET, tags=_UNSET,
                   opt_in_tags=_UNSET, providers=_UNSET, roles=_UNSET,
-                  health=_UNSET, health_ts=_UNSET):
+                  health=_UNSET, health_ts=_UNSET,
+                  mem_available_mb=_UNSET, mem_total_mb=_UNSET,
+                  load1=_UNSET, cpu_count=_UNSET):
     """Record that this runner was seen now (even when its lease came back empty)."""
     columns = ["runner", "last_seen"]
     values = [runner, now]
@@ -408,6 +429,10 @@ def _touch_runner(db, runner, now, projects=_UNSET, arch=_UNSET, tags=_UNSET,
         ("roles", roles, True),
         ("health", health, False),
         ("health_ts", health_ts, False),
+        ("mem_available_mb", mem_available_mb, False),
+        ("mem_total_mb", mem_total_mb, False),
+        ("load1", load1, False),
+        ("cpu_count", cpu_count, False),
     ):
         if val is not _UNSET:
             columns.append(col)
@@ -534,6 +559,10 @@ class QueueStore:
                     ("roles", "TEXT"),
                     ("health", "TEXT"),
                     ("health_ts", "REAL"),
+                    ("mem_available_mb", "INTEGER"),
+                    ("mem_total_mb", "INTEGER"),
+                    ("load1", "REAL"),
+                    ("cpu_count", "INTEGER"),
                 ):
                     if col not in runner_columns:
                         db.execute(f"ALTER TABLE runners ADD COLUMN {col} {col_type}")
@@ -677,7 +706,9 @@ class QueueStore:
             return _is_known_project(db, project)
 
     def report_health(self, runner, health, arch=_UNSET, tags=_UNSET,
-                      opt_in_tags=_UNSET, providers=_UNSET, roles=_UNSET):
+                      opt_in_tags=_UNSET, providers=_UNSET, roles=_UNSET,
+                      mem_available_mb=_UNSET, mem_total_mb=_UNSET,
+                      load1=_UNSET, cpu_count=_UNSET):
         _validate_name(runner, "runner")
         encoded_health = _validate_health(health)
         if arch is not _UNSET:
@@ -690,6 +721,14 @@ class QueueStore:
             providers = _validate_name_list(providers, "providers")
         if roles is not _UNSET:
             roles = _validate_roles(roles)
+        if mem_available_mb is not _UNSET:
+            mem_available_mb = _validate_optional_int(mem_available_mb, "mem_available_mb")
+        if mem_total_mb is not _UNSET:
+            mem_total_mb = _validate_optional_int(mem_total_mb, "mem_total_mb")
+        if load1 is not _UNSET:
+            load1 = _validate_optional_number(load1, "load1")
+        if cpu_count is not _UNSET:
+            cpu_count = _validate_optional_int(cpu_count, "cpu_count")
 
         with self._transaction() as db:
             now = self._clock()
@@ -698,6 +737,8 @@ class QueueStore:
                 arch=arch, tags=tags, opt_in_tags=opt_in_tags,
                 providers=providers, roles=roles,
                 health=encoded_health, health_ts=now,
+                mem_available_mb=mem_available_mb, mem_total_mb=mem_total_mb,
+                load1=load1, cpu_count=cpu_count,
             )
 
     def _validate_lease_args(self, runner, providers, lease_seconds, projects=None,
@@ -1320,7 +1361,8 @@ class QueueStore:
             for row in db.execute(
                 """
                 SELECT runner, last_seen, projects, arch, tags, opt_in_tags,
-                       providers, roles, health, health_ts
+                       providers, roles, health, health_ts,
+                       mem_available_mb, mem_total_mb, load1, cpu_count
                 FROM runners
                 """
             ):
@@ -1339,7 +1381,7 @@ class QueueStore:
                     (name,),
                 ).fetchall()
                 attempt = active_rows[0] if active_rows else None
-                runners.append({
+                entry = {
                     "runner": name,
                     "last_seen": last_seen,
                     "online": bool(last_seen is not None and (now - last_seen) <= _ONLINE_WINDOW),
@@ -1364,7 +1406,13 @@ class QueueStore:
                     "roles": _parse_list(row["roles"]) if row is not None else None,
                     "health": _parse_dict(row["health"]) if row is not None else None,
                     "health_ts": row["health_ts"] if row is not None else None,
-                })
+                }
+                # Machine load is optional: a runner that never sent it has no key.
+                if row is not None:
+                    for key in ("mem_available_mb", "mem_total_mb", "load1", "cpu_count"):
+                        if row[key] is not None:
+                            entry[key] = row[key]
+                runners.append(entry)
             return runners
 
     def cancel(self, task_id):
