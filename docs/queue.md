@@ -1,0 +1,53 @@
+# Shared queue: review path
+
+Two properties of the review path, both enforced in `queue_store.lease_review`
+and `runner.py`:
+
+## 1. A review never inherits the writer's arch pin
+
+A task's `require_arch` / `require_tags` pin **where the task may be written**
+(the work lease still only goes to a matching arch). They never block a
+**review** lease: any runner with the `review` role can review, subject to the
+standing rules (never the runner that wrote the latest patch, provider /
+self-review rules, project review roles, benches, health, paused; a runner's
+own `opt_in_tags` floor still applies).
+
+Because the reviewer runs the task's acceptance command inside the review
+worktree, an arch mismatch can make that acceptance meaningless (a textual suite
+silently skips without the pinned venv, so it "passes"). So when the
+reviewer's arch differs from the pin, the mismatch is recorded instead of
+filtering the candidate out:
+
+- the review attempt row and the lease dict gain `arch_mismatch: true` and
+  `require_arch: "<pin>"` (`false` / `null` when they match);
+- `review_input.json` carries `"arch_pin": {"require_arch": ..., "runner_arch":
+  ...}` (absent when they match), and the reviewer prompt gets one line: the
+  acceptance result was produced on `<runner_arch>` for a task pinned to
+  `<require_arch>`, so a pass is not evidence about that arch — judge by reading
+  and say so in the verdict;
+- the task view (`GET /v1/tasks/{id}`, `fleet status`) only gains keys on the
+  review attempt; existing keys are unchanged.
+
+## 2. A review is bounded in what it reads and in tokens/time
+
+The review adapters (`workers/vibe_review.sh`, `workers/codex_review.sh`,
+`workers/antigravity_review.sh`, `workers/stub_review.sh`) share the same
+contract:
+
+- the prompt states the touched paths (the task's `paths`, whitespace
+  collapsed, at most 40) and instructs the reviewer to read **the diff and
+  those files only** — plus, when a touched file is a module, its own test
+  file — and to stop reading once it can decide. No repo-wide exploration.
+- a hard token cap and a tighter time cap, both overridable by env:
+  `ORCH_REVIEW_MAXTOKENS` (default 120000) and `ORCH_REVIEW_TIMELIMIT`
+  (600 s via the runner, never above the lease's work limit; standalone the
+  existing `ORCH_VIBE_TIMELIMIT` / `ORCH_WORK_LIMIT` / `ORCH_AGY_TIMEOUT`
+  chain applies). `vibe` receives them as real flags (`--max-tokens`,
+  `--time-limit`); the other CLIs take what they support and the run is
+  otherwise bounded by the lease.
+- if the model hits the token cap, the adapter prints one line on stderr —
+  `review: stopped at token cap` — and the runner records a `token_limit`
+  reason (a retry verdict) instead of an empty one. The provider is *not*
+  benched for this; it is our own cap, not a usage limit.
+
+Each adapter keeps its output contract: one JSON verdict line on stdout.

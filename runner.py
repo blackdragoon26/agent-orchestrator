@@ -57,6 +57,12 @@ _LIMIT_RE = re.compile(
     r"limit will reset|please try again in \d",
     re.I)
 
+# A review adapter that stopped at its own token cap (the adapter prints
+# "review: stopped at token cap" on stderr; vibe itself prints a
+# "Stopped: token_limit" stop reason). Not a provider usage limit: the
+# provider is NOT benched for it.
+_TOKEN_CAP_RE = re.compile(r"stopped at token cap|token[_ -]?limit", re.I)
+
 HTTP_TIMEOUT = 30
 # After the adapter's process group is killed (timeout, cancel or a 409
 # heartbeat), wait at most this many seconds for its output pipes to reach
@@ -1725,6 +1731,13 @@ class Runner:
                     "outside_paths": outside}
             if acceptance_result is not None:
                 spec["acceptance_result"] = acceptance_result
+            if lease.get("arch_mismatch"):
+                # The reviewer's arch differs from the task's require_arch pin:
+                # the acceptance result above was produced on another arch, so
+                # the reviewer is told so in review_input.json (the adapters
+                # turn it into a prompt line).
+                spec["arch_pin"] = {"require_arch": lease.get("require_arch"),
+                                    "runner_arch": self.arch}
             spec_path = os.path.join(attempt_dir, "review_input.json")
             with open(spec_path, "w", encoding="utf-8") as handle:
                 json.dump(spec, handle)
@@ -1732,6 +1745,12 @@ class Runner:
             adapter = self.reviews[lease["provider"]]
             env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
             env["ORCH_WORK_LIMIT"] = str(_adapter_work_limit(lease["work_limit"]))
+            if "ORCH_REVIEW_TIMELIMIT" not in env and "ORCH_VIBE_TIMELIMIT" not in env:
+                # Bounded review: the adapters' own time cap, never above the
+                # lease-derived work limit. An operator-set ORCH_REVIEW_TIMELIMIT
+                # or ORCH_VIBE_TIMELIMIT wins (the adapters' fallback chain).
+                env["ORCH_REVIEW_TIMELIMIT"] = str(
+                    min(600, _adapter_work_limit(lease["work_limit"])))
             with open(os.devnull, "rb") as devnull:
                 proc = subprocess.Popen(
                     ["bash", str(adapter), worktree, spec_path],
@@ -1778,6 +1797,12 @@ class Runner:
                 verdict, reason = "retry", "review timeout"
             else:
                 verdict, reason = self._parse_review_output(out_s)
+                if (verdict == "retry" and not state.cancel
+                        and _TOKEN_CAP_RE.search(out_s + "\n" + err_s)):
+                    # The review adapter stopped at its own token cap and
+                    # produced no verdict: name it instead of an empty one.
+                    reason = ("token_limit: review stopped at its token cap, "
+                              "no verdict was produced")
             ok = self.report("/v1/attempts/%s/review" % attempt_id, {
                 "verdict": verdict, "reason": redact.redact(reason),
                 "tree_id": tree_id, "digest": digest,

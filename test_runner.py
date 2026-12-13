@@ -653,6 +653,55 @@ class ReviewRunnerTest(WithQueue):
         self.assertEqual((t["status"], t["attempts"][-1]["status"]), ("review_pending", "limited"))
         self.assertTrue(self.store().benched("vibe"))
 
+    def test_token_cap_stop_is_recorded_as_a_token_limit_reason(self):
+        # the adapter prints the one-line reason and exits nonzero with no verdict
+        self.set_review('echo "review: stopped at token cap" >&2\nexit 1')
+        self.candidate()
+        t = self.review_once()
+        self.assertEqual(t["status"], "review_pending")
+        v = t["attempts"][-1]["verdict"]
+        self.assertEqual(v["verdict"], "retry")
+        self.assertIn("token_limit", v["reason"])
+        self.assertFalse(self.store().benched("vibe"))  # not a usage limit
+
+    def test_vibe_token_limit_stop_reason_is_recorded(self):
+        self.set_review('echo "Stopped: token_limit"\nexit 1')
+        self.candidate()
+        t = self.review_once()
+        v = t["attempts"][-1]["verdict"]
+        self.assertEqual(v["verdict"], "retry")
+        self.assertIn("token_limit", v["reason"])
+
+    def test_arch_mismatch_writes_arch_pin_into_review_input(self):
+        self.submit(require_arch="amd64")
+        r = self.run_once(self.url, providers="codex", extra=["--arch", "amd64"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+        r = self.run_once(self.url, providers="vibe", extra=["--arch", "arm64"],
+                          token_file=self.reviewer_token_file)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        t = self.store().get_task("x")
+        self.assertEqual(t["status"], "ready")
+        att = t["attempts"][-1]
+        self.assertEqual((att["kind"], att["arch_mismatch"], att["require_arch"]),
+                         ("review", True, "amd64"))
+        spec = json.loads((self.tmp / "review_input.json").read_text())
+        self.assertEqual(spec["arch_pin"], {"require_arch": "amd64", "runner_arch": "arm64"})
+
+    def test_matching_arch_leaves_arch_pin_out_of_review_input(self):
+        self.submit(require_arch="amd64")
+        r = self.run_once(self.url, providers="codex", extra=["--arch", "amd64"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_once(self.url, providers="vibe", extra=["--arch", "amd64"],
+                          token_file=self.reviewer_token_file)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        t = self.store().get_task("x")
+        self.assertEqual(t["status"], "ready")
+        self.assertEqual((t["attempts"][-1]["arch_mismatch"], t["attempts"][-1]["require_arch"]),
+                         (False, None))
+        spec = json.loads((self.tmp / "review_input.json").read_text())
+        self.assertNotIn("arch_pin", spec)
+
 
 class HostileReviewLeaseTest(Base):
     lease = HostileQueueTest.lease

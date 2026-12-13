@@ -61,7 +61,9 @@ CREATE TABLE IF NOT EXISTS attempts (
     tree_id TEXT,
     digest TEXT,
     verdict TEXT,
-    self_review INTEGER
+    self_review INTEGER,
+    arch_mismatch INTEGER,
+    require_arch TEXT
 );
 CREATE TABLE IF NOT EXISTS patches (
     attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES attempts(id),
@@ -356,6 +358,10 @@ def _attempt_dict(row):
     # 1 = the review's provider produced the reviewed patch, 0 = cross-model,
     # NULL (worker attempts) stays None.
     attempt["self_review"] = None if self_review is None else bool(self_review)
+    arch_mismatch = attempt.get("arch_mismatch")
+    # 1 = the reviewer's arch differs from the task's require_arch pin,
+    # 0 = they match, NULL (worker attempts, or legacy rows) stays None.
+    attempt["arch_mismatch"] = None if arch_mismatch is None else bool(arch_mismatch)
     return attempt
 
 
@@ -537,6 +543,10 @@ class QueueStore:
                     db.execute("ALTER TABLE attempts ADD COLUMN verdict TEXT")
                 if "self_review" not in columns:
                     db.execute("ALTER TABLE attempts ADD COLUMN self_review INTEGER")
+                if "arch_mismatch" not in columns:
+                    db.execute("ALTER TABLE attempts ADD COLUMN arch_mismatch INTEGER")
+                if "require_arch" not in columns:
+                    db.execute("ALTER TABLE attempts ADD COLUMN require_arch TEXT")
                 task_columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
                 if "cancel_confirmed" not in task_columns:
                     db.execute(
@@ -875,7 +885,10 @@ class QueueStore:
         """Lease the next reviewable candidate: a task in review_pending whose
         latest stored patch was produced by a worker attempt of a provider
         other than the reviewer (unless the provider is in self_review).
-        The reviewing runner is never the runner that wrote the latest patch."""
+        The reviewing runner is never the runner that wrote the latest patch.
+        The task's require_arch / require_tags pin never blocks a review
+        lease; an arch mismatch is recorded on the attempt and in the lease
+        (arch_mismatch / require_arch) instead."""
         (providers, lease_seconds, projects, arch, tags,
          opt_in_tags, roles, health) = self._validate_lease_args(
             runner, providers, lease_seconds, projects,
@@ -934,10 +947,18 @@ class QueueStore:
                     continue
                 if allowed is not None and candidate["project"] not in allowed:
                     continue
-                if not _task_matches_runner(
-                    candidate["require_arch"], _parse_list(candidate["require_tags"]),
-                    effective_arch, effective_tags, effective_opt_in_tags,
-                ):
+                # The writer's require_arch / require_tags pin where a task may
+                # be WRITTEN, never who may review it: any runner with the review
+                # role can take the review lease. When the reviewer's arch
+                # differs from the pin the mismatch is recorded on the attempt
+                # and in the lease instead of filtering the candidate out.
+                # The runner's own opt_in_tags floor still applies, though: a
+                # runner that only opted into tagged tasks never reviews
+                # untagged ones.
+                pin_arch = candidate["require_arch"]
+                arch_mismatch = pin_arch is not None and effective_arch != pin_arch
+                task_tags = set(_parse_list(candidate["require_tags"]) or ())
+                if effective_opt_in_tags and not (set(effective_opt_in_tags) <= task_tags):
                     continue
                 worker_provider = candidate["worker_provider"]
                 reviewer = next(
@@ -955,12 +976,15 @@ class QueueStore:
                     inserted = db.execute(
                         """
                         INSERT INTO attempts (id, task_id, kind, runner, provider,
-                                              status, started, lease_expires, self_review)
-                        VALUES (?, ?, 'review', ?, ?, 'launching', ?, ?, ?)
+                                              status, started, lease_expires, self_review,
+                                              arch_mismatch, require_arch)
+                        VALUES (?, ?, 'review', ?, ?, 'launching', ?, ?, ?, ?, ?)
                         ON CONFLICT(id) DO NOTHING
                         """,
                         (attempt_id, candidate["task_id"], runner, reviewer, now,
-                         lease_expires, self_review),
+                         lease_expires, self_review,
+                         1 if arch_mismatch else 0,
+                         pin_arch if arch_mismatch else None),
                     )
                     if inserted.rowcount:
                         break
@@ -985,6 +1009,8 @@ class QueueStore:
                     "tree_id": candidate["tree_id"],
                     "worker_provider": worker_provider,
                     "self_review": bool(self_review),
+                    "arch_mismatch": arch_mismatch,
+                    "require_arch": pin_arch if arch_mismatch else None,
                     "lease_expires": lease_expires,
                 }
             return None

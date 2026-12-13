@@ -478,6 +478,104 @@ class ReviewStoreTest(unittest.TestCase):
             s.export("x")
 
 
+class ReviewArchPinTest(unittest.TestCase):
+    """The writer's require_arch / require_tags pin where a task may be WRITTEN,
+    never who may review it: a review lease is granted across arches and the
+    mismatch is recorded on the attempt and in the lease instead."""
+
+    def make(self, self_review=()):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.clock = Clock()
+        self.path = str(Path(tmp.name) / "queue.db")
+        return QueueStore(self.path, clock=self.clock, self_review=self_review)
+
+    def pinned_candidate(self, s, task_id="x", pin="amd64", tags=None,
+                         worker="codex", writer_runner="vm", writer_arch="amd64"):
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id=task_id,
+                 acceptance="true", require_arch=pin, require_tags=tags)
+        a = s.lease_work(writer_runner, [worker], arch=writer_arch,
+                         tags=(tags or None))
+        self.assertEqual(a["task_id"], task_id)
+        self.assertEqual(s.complete_work(a["attempt_id"], writer_runner, 0, PATCH, TREE),
+                         "review_pending")
+        return a
+
+    def test_review_leases_a_task_pinned_to_a_different_arch(self):
+        s = self.make()
+        self.pinned_candidate(s, pin="amd64", writer_arch="amd64")
+        # the work lease is still arch-bound: only a matching arch may write it
+        self.assertIsNone(s.lease_work("other", ["codex"], arch="arm64"))
+        r = s.lease_review("vivo", ["vibe"], arch="arm64")
+        self.assertIsNotNone(r)  # the regression: this used to be None
+        self.assertEqual(r["task_id"], "x")
+        self.assertEqual((r["arch_mismatch"], r["require_arch"]), (True, "amd64"))
+        att = s.get_task("x")["attempts"][-1]
+        self.assertEqual((att["kind"], att["arch_mismatch"], att["require_arch"]),
+                         ("review", True, "amd64"))
+
+    def test_reviewer_without_arch_also_reviews_a_pinned_task(self):
+        s = self.make()
+        self.pinned_candidate(s, pin="amd64")
+        r = s.lease_review("vivo", ["vibe"])  # no arch reported at all
+        self.assertIsNotNone(r)
+        self.assertEqual((r["arch_mismatch"], r["require_arch"]), (True, "amd64"))
+
+    def test_matching_arch_records_no_mismatch(self):
+        s = self.make()
+        self.pinned_candidate(s, pin="amd64")
+        r = s.lease_review("vivo", ["vibe"], arch="amd64")
+        self.assertIsNotNone(r)
+        self.assertEqual((r["arch_mismatch"], r["require_arch"]), (False, None))
+        att = s.get_task("x")["attempts"][-1]
+        self.assertEqual((att["arch_mismatch"], att["require_arch"]), (False, None))
+        # worker attempts never carry the review-only columns
+        watt = s.get_task("x")["attempts"][0]
+        self.assertEqual((watt["kind"], watt["arch_mismatch"], watt["require_arch"]),
+                         ("worker", None, None))
+
+    def test_require_tags_pin_does_not_block_a_review(self):
+        s = self.make()
+        self.pinned_candidate(s, pin="amd64", tags=["venv"])
+        # a reviewer without the "venv" tag could never have written this task,
+        # but can review it
+        r = s.lease_review("vivo", ["vibe"], arch="arm64", tags=[])
+        self.assertIsNotNone(r)
+        self.assertEqual(r["arch_mismatch"], True)
+
+    def test_existing_rules_still_hold_for_a_pinned_task(self):
+        s = self.make()
+        self.pinned_candidate(s, pin="amd64", writer_runner="vm", worker="codex")
+        # never the runner that wrote the latest patch
+        self.assertIsNone(s.lease_review("vm", ["vibe"], arch="arm64"))
+        # provider equals the worker's provider and self-review is off
+        self.assertIsNone(s.lease_review("sameprov", ["codex"], arch="arm64"))
+        # paused runner
+        s.pause_runner("paused")
+        self.assertIsNone(s.lease_review("paused", ["vibe"], arch="arm64"))
+        # runner roles without review
+        self.assertIsNone(s.lease_review("norole", ["vibe"], arch="arm64", roles=["work"]))
+        # project roles that exclude review
+        self.assertIsNone(s.lease_review("noproject", ["vibe"], arch="arm64",
+                                          projects={"sandbox": ["work"]}))
+        # unhealthy runner
+        self.assertIsNone(s.lease_review("sick", ["vibe"], arch="arm64",
+                                         health={"ok": False}))
+        # benched provider: the next provider in the list is used instead
+        r = s.lease_review("mac", ["vibe", "gemini"], arch="arm64")
+        self.assertEqual(r["provider"], "vibe")
+        s.report_limit(r["attempt_id"], "mac", until=self.clock.t + 100)
+        r = s.lease_review("mac", ["vibe", "gemini"], arch="arm64")
+        self.assertEqual(r["provider"], "gemini")
+        # and with self-review on, the same provider may review (on another arch)
+        s2 = self.make(self_review=("codex",))
+        self.pinned_candidate(s2, task_id="y", pin="amd64", worker="codex")
+        r2 = s2.lease_review("vivo", ["codex"], arch="arm64")
+        self.assertIsNotNone(r2)
+        self.assertEqual((r2["self_review"], r2["arch_mismatch"], r2["require_arch"]),
+                         (True, True, "amd64"))
+
+
 class SelfReviewRecordTest(unittest.TestCase):
     """Task 4a2: every verdict records whether it was a self-review."""
 

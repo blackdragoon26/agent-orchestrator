@@ -406,6 +406,41 @@ class ReviewServerTest(ServerTest):
         code, w = self.srv.call("POST", "/v1/lease", self.VM, {"providers": ["codex"]})
         self.assertEqual((w["kind"], w["revisions"], w["last_feedback"]), ("worker", 1, "wrong file"))
 
+    def test_review_lease_across_arch_carries_the_mismatch(self):
+        # a task pinned to amd64 (its writer needed that arch) is reviewed by an
+        # arm64 runner: the lease is granted and records the mismatch
+        self.submit(require_arch="amd64")
+        code, lease = self.srv.call("POST", "/v1/lease", self.VM,
+                                   {"providers": ["codex"], "arch": "amd64"})
+        self.assertEqual((code, lease["kind"]), (200, "worker"))
+        code, body = self.srv.call("POST", f"/v1/attempts/{lease['attempt_id']}/result",
+                                    self.VM, self.result_body())
+        self.assertEqual(body, {"status": "review_pending"})
+        code, r = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                {"providers": ["vibe"], "arch": "arm64"})
+        self.assertEqual((code, r["kind"], r["provider"]), (200, "review", "vibe"))
+        self.assertEqual((r["arch_mismatch"], r["require_arch"]), (True, "amd64"))
+        # the task view only gains keys: the review attempt carries them too
+        t = self.task("x")
+        self.assertEqual(t["require_arch"], "amd64")
+        rev = [a for a in t["attempts"] if a["kind"] == "review"][-1]
+        self.assertEqual((rev["arch_mismatch"], rev["require_arch"]), (True, "amd64"))
+        work = [a for a in t["attempts"] if a["kind"] == "worker"][-1]
+        self.assertEqual((work["arch_mismatch"], work["require_arch"]), (None, None))
+
+    def test_review_lease_on_matching_arch_records_no_mismatch(self):
+        self.submit(require_arch="amd64")
+        _, lease = self.srv.call("POST", "/v1/lease", self.VM,
+                                 {"providers": ["codex"], "arch": "amd64"})
+        self.srv.call("POST", f"/v1/attempts/{lease['attempt_id']}/result", self.VM,
+                      self.result_body())
+        code, r = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                {"providers": ["vibe"], "arch": "amd64"})
+        self.assertEqual((code, r["kind"]), (200, "review"))
+        self.assertEqual((r["arch_mismatch"], r["require_arch"]), (False, None))
+        rev = [a for a in self.task("x")["attempts"] if a["kind"] == "review"][-1]
+        self.assertEqual((rev["arch_mismatch"], rev["require_arch"]), (False, None))
+
 
 class SelfReviewServerTest(ServerTest):
     EXTRA = ("--self-review", "vibe")
