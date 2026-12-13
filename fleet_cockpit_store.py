@@ -18,8 +18,12 @@ import threading
 import time
 
 PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+TASK_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 TITLE_MAX = 60
 ROLES = ("user", "assistant", "system")
+# How many task ids a conversation keeps (newest last); the chat screen shows
+# at most the last 5, the cap only bounds the file.
+TASK_IDS_MAX = 100
 
 
 class StoreError(Exception):
@@ -226,10 +230,14 @@ class CockpitStore:
 
     # -- conversations ------------------------------------------------------
 
-    def create_conversation(self, project, session_id):
+    def create_conversation(self, project, session_id, pinned=False, title=None):
         """Create a conversation with a fresh random id and the given uuid4
-        session id. Title starts as "new conversation" and is set from the
-        first user message by append_message."""
+        session id. Title starts as "new conversation" (or ``title``) and is
+        set from the first user message by append_message. ``pinned`` marks
+        the one boss conversation (at most one is pinned; see
+        pin_conversation). The entry always carries a ``tasks`` list (task ids
+        submitted from this conversation, newest last); entries written by
+        older versions lack the key and read as []."""
         with self._lock:
             doc = self._load(self.conversations_path, "conversations")
             while True:
@@ -237,9 +245,15 @@ class CockpitStore:
                 if not any(c.get("id") == conversation_id for c in doc["conversations"]):
                     break
             now = self._clock()
+            if pinned:
+                # at most one pinned conversation: creating a pinned one
+                # unpins every other
+                for other in doc["conversations"]:
+                    other["pinned"] = False
             entry = {"id": conversation_id, "project": project,
-                     "title": "new conversation", "session_id": session_id,
-                     "created": now, "last_activity": now, "message_count": 0}
+                     "title": title or "new conversation", "session_id": session_id,
+                     "created": now, "last_activity": now, "message_count": 0,
+                     "pinned": bool(pinned), "tasks": []}
             doc["conversations"].append(entry)
             self._save(self.conversations_path, doc)
             path = self.transcript_path(conversation_id)
@@ -255,13 +269,75 @@ class CockpitStore:
         raise UnknownConversation(conversation_id)
 
     def list_conversations(self, project=None):
+        """Conversations, newest first (``last_activity``/``id`` descending);
+        the pinned boss conversation always comes first. With ``project``
+        the list is that project's conversations plus the pinned one (so the
+        boss shows in every project view), still pinned first."""
         with self._lock:
             doc = self._load(self.conversations_path, "conversations")
-            convs = [dict(c) for c in doc["conversations"]
-                     if project is None or c.get("project") == project]
+            convs = [dict(c) for c in doc["conversations"]]
+            if project is not None:
+                pinned = next((c for c in convs if c.get("pinned")), None)
+                convs = [c for c in convs if c.get("project") == project]
+                if pinned is not None and pinned.get("project") != project:
+                    convs.append(dict(pinned))
             convs.sort(key=lambda c: (c.get("last_activity", 0), c.get("id", "")),
                        reverse=True)
+            # stable sort: keeps the newest-first order inside each group
+            convs.sort(key=lambda c: bool(c.get("pinned")), reverse=True)
             return convs
+
+    def pinned_conversation(self):
+        """The one pinned conversation, or None. Old entries without the
+        key read as not pinned."""
+        with self._lock:
+            for entry in self._load(self.conversations_path, "conversations")["conversations"]:
+                if entry.get("pinned"):
+                    return dict(entry)
+        return None
+
+    def pin_conversation(self, conversation_id):
+        """Pin one conversation and unpin every other: at most one
+        conversation is pinned at any time. Returns the pinned entry."""
+        with self._lock:
+            doc = self._load(self.conversations_path, "conversations")
+            entry = None
+            for candidate in doc["conversations"]:
+                if candidate.get("id") == conversation_id:
+                    entry = candidate
+                else:
+                    candidate["pinned"] = False
+            if entry is None:
+                raise UnknownConversation(conversation_id)
+            entry["pinned"] = True
+            self._save(self.conversations_path, doc)
+            return dict(entry)
+
+    def record_task(self, conversation_id, task_id):
+        """Record a task id submitted from this conversation (newest last,
+        deduplicated, capped at TASK_IDS_MAX). Entries written by older
+        versions lack the ``tasks`` key and read as []. Returns the updated
+        conversation entry."""
+        if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
+            raise ValueError("invalid task id %r" % (task_id,))
+        with self._lock:
+            doc = self._load(self.conversations_path, "conversations")
+            entry = None
+            for candidate in doc["conversations"]:
+                if candidate.get("id") == conversation_id:
+                    entry = candidate
+                    break
+            if entry is None:
+                raise UnknownConversation(conversation_id)
+            tasks = entry.get("tasks")
+            if not isinstance(tasks, list):
+                tasks = []
+            tasks = [t for t in tasks if isinstance(t, str)]
+            if task_id not in tasks:
+                tasks.append(task_id)
+            entry["tasks"] = tasks[-TASK_IDS_MAX:]
+            self._save(self.conversations_path, doc)
+            return dict(entry)
 
     def delete_conversation(self, conversation_id):
         with self._lock:

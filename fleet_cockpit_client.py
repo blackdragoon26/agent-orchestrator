@@ -168,11 +168,14 @@ class CockpitClient:
         return self._list(self._request("GET", path), "conversations",
                           "GET /v1/conversations")
 
-    def create_conversation(self, project, message=None):
-        """POST /v1/conversations {"project", "message": str|null} ->
-        {"conversation": {...}, "reply": message|null}."""
+    def create_conversation(self, project, message=None, pinned=False):
+        """POST /v1/conversations {"project", "message": str|null,
+        "pinned": bool} -> {"conversation": {...}, "reply": message|null}.
+        ``pinned`` keeps at most one pinned (boss) conversation: pinning a
+        second one unpins the first server-side."""
         return self._request("POST", "/v1/conversations",
-                             {"project": project, "message": message},
+                             {"project": project, "message": message,
+                              "pinned": bool(pinned)},
                              timeout=self._turn_timeout)
 
     def get_conversation(self, conversation_id):
@@ -221,3 +224,37 @@ class CockpitClient:
     def task_log(self, task_id):
         """GET /v1/tasks/{id}/log -> {"log": str, "truncated": bool}."""
         return self._request("GET", self._task_path(task_id, "/log"))
+
+    # -- machines (pause / resume with the same prepare/confirm handshake) -----
+
+    def _machine_path(self, runner, suffix=""):
+        return "/v1/machines/" + urllib.parse.quote(str(runner), safe="") + suffix
+
+    def list_machines(self):
+        """GET /v1/machines -> [{"runner", "arch", "online", "paused",
+        "roles", "health", "provider"}, ...]."""
+        return self._list(self._request("GET", "/v1/machines"), "machines",
+                          "GET /v1/machines")
+
+    def prepare_machine_action(self, runner, action):
+        """POST /v1/machines/{runner}/action {"action": "pause"|"resume"} ->
+        {"pending": "<64 hex>", "expires_in": int, "summary": str} (201).
+
+        A prepare never executes anything on the server; only
+        confirm_machine_action does."""
+        return self._request("POST", self._machine_path(runner, "/action"),
+                             {"action": action})
+
+    def confirm_machine_action(self, runner, pending):
+        """POST /v1/machines/{runner}/confirm {"pending"} ->
+        {"ok": true, "action", "runner", "paused": bool, "changed": bool}.
+        A used, unknown, expired or mismatched pending raises
+        CockpitError(409, ...) with a generic message."""
+        return self._request("POST", self._machine_path(runner, "/confirm"),
+                             {"pending": pending})
+
+    def abort_machine_action(self, runner, pending):
+        """POST /v1/machines/{runner}/abort {"pending"} -> {"ok": true};
+        best-effort, the same 409 mapping as confirm."""
+        return self._request("POST", self._machine_path(runner, "/abort"),
+                             {"pending": pending})

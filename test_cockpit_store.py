@@ -209,6 +209,98 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(collapse_title("  a\n\n b\tc  "), "a b c")
         self.assertEqual(collapse_title("x" * 100), "x" * 60)
 
+    def test_tasks_round_trip_and_old_entries_read_as_empty(self):
+        store = self.store
+        store.add_project("alpha", str(self.tmp / "r"), None, "local")
+        conv = store.create_conversation("alpha", "sid-1")
+        # a fresh conversation carries an empty task list
+        self.assertEqual(conv["tasks"], [])
+        self.assertFalse(conv["pinned"])
+        # an old file without the keys reads as [] / not pinned
+        old = {"id": "oldconv0000", "project": "alpha", "title": "old",
+               "session_id": "sid-old", "created": 1.0, "last_activity": 2.0,
+               "message_count": 3}
+        doc = json.loads((self.home / "conversations.json").read_text())
+        doc["conversations"].append(old)
+        (self.home / "conversations.json").write_text(json.dumps(doc))
+        self.assertEqual(store.get_conversation("oldconv0000").get("tasks"), None)
+        self.assertFalse(store.get_conversation("oldconv0000").get("pinned", False))
+        by_id = {c["id"]: c for c in store.list_conversations()}
+        self.assertIsNone(by_id["oldconv0000"].get("tasks"))
+
+        entry = store.record_task(conv["id"], "task-1")
+        self.assertEqual(entry["tasks"], ["task-1"])
+        entry = store.record_task(conv["id"], "task-2")
+        self.assertEqual(entry["tasks"], ["task-1", "task-2"])  # newest last
+        # deduplicated
+        entry = store.record_task(conv["id"], "task-1")
+        self.assertEqual(entry["tasks"], ["task-1", "task-2"])
+        # round-trips through the file
+        self.assertEqual(store.get_conversation(conv["id"])["tasks"],
+                         ["task-1", "task-2"])
+        # bad ids are refused
+        for bad in ("", "../escape", "a" * 65, None, 5, "with space"):
+            with self.assertRaises(ValueError):
+                store.record_task(conv["id"], bad)
+        with self.assertRaises(UnknownConversation):
+            store.record_task("deadbeefdead", "task-9")
+        # the cap keeps the newest ids
+        for i in range(150):
+            store.record_task(conv["id"], "t%03d" % i)
+        tasks = store.get_conversation(conv["id"])["tasks"]
+        self.assertEqual(len(tasks), 100)
+        self.assertEqual(tasks[-1], "t149")
+        self.assertEqual(tasks[0], "t050")
+
+    def test_pinned_round_trip_at_most_one_and_list_order(self):
+        store = self.store
+        store.add_project("alpha", str(self.tmp / "r"), None, "local")
+        store.add_project("beta", str(self.tmp / "r2"), None, "local")
+        first = store.create_conversation("alpha", "sid-1")
+        second = store.create_conversation("beta", "sid-2")
+        # nothing pinned yet
+        self.assertIsNone(store.pinned_conversation())
+        # pinning the second unpins the first: at most one
+        pinned = store.pin_conversation(second["id"])
+        self.assertTrue(pinned["pinned"])
+        self.assertEqual(store.pinned_conversation()["id"], second["id"])
+        self.assertFalse(store.get_conversation(first["id"])["pinned"])
+        # pinning the first again flips back
+        store.pin_conversation(first["id"])
+        self.assertEqual(store.pinned_conversation()["id"], first["id"])
+        self.assertFalse(store.get_conversation(second["id"])["pinned"])
+        # create with pinned=True
+        third = store.create_conversation("alpha", "sid-3", pinned=True, title="boss")
+        self.assertTrue(third["pinned"])
+        self.assertEqual(third["title"], "boss")
+        self.assertEqual(store.pinned_conversation()["id"], third["id"])
+        self.assertFalse(store.get_conversation(first["id"])["pinned"])
+        # list order: pinned first, then newest first
+        store.append_message(second["id"], "user", "bump second")
+        listed = store.list_conversations()
+        self.assertEqual([c["id"] for c in listed],
+                         [third["id"], second["id"], first["id"]])
+        # a project filter keeps the pinned one on top even when it belongs
+        # to another project
+        listed = store.list_conversations("beta")
+        self.assertEqual([c["id"] for c in listed], [third["id"], second["id"]])
+        listed = store.list_conversations("alpha")
+        self.assertEqual([c["id"] for c in listed],
+                         [third["id"], first["id"]])
+        # an old entry without the pinned key is not pinned and sorts normally
+        doc = json.loads((self.home / "conversations.json").read_text())
+        doc["conversations"].append({"id": "legacy00000", "project": "beta",
+                                      "title": "legacy", "session_id": "s",
+                                      "created": 999.0, "last_activity": 999.0,
+                                      "message_count": 0})
+        (self.home / "conversations.json").write_text(json.dumps(doc))
+        listed = store.list_conversations("beta")
+        self.assertEqual([c["id"] for c in listed],
+                         [third["id"], second["id"], "legacy00000"])
+        self.assertEqual(store.pinned_conversation()["id"], third["id"])
+        with self.assertRaises(UnknownConversation):
+            store.pin_conversation("deadbeefdead")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -94,6 +94,8 @@ STATE_DOTS_ASCII = {
 }
 
 # State -> the one short word shown next to the dot / in the task list.
+# "paused" is a machine state (a paused box shows the word in its title):
+# it is a word, never a new glyph.
 STATE_WORDS = {
     "running": "writing",
     "reviewing": "reviewing",
@@ -106,6 +108,7 @@ STATE_WORDS = {
     "applied": "applied",
     "dropped": "dropped",
     "done": "done",
+    "paused": "paused",
 }
 
 # Runner metric keys copied onto machine boxes (all optional).

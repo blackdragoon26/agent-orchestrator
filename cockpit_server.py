@@ -52,8 +52,17 @@ CLONE_TIMEOUT = 600
 GIT_TIMEOUT = 15
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _TASK_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_RUNNER_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _WILDCARD_HOSTS = ("", "0.0.0.0", "::", "*")
 _METHODS = {"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"}
+# Machine pause/resume actions (mapped onto the queue's typed /v1/actions).
+MACHINE_ACTIONS = ("pause", "resume")
+# The submit spool: one JSON line per task a session submitted through
+# fleet-submit, {"session": <vibe session id>, "task_id": <id>}, drained by
+# the turn that owns the session and recorded on the conversation.
+SUBMIT_SPOOL_NAME = "submit-spool.jsonl"
+# How many recorded task ids GET /v1/conversations/{id} resolves and returns.
+TASKS_SHOWN_MAX = 5
 _GIT_REPO_OVERRIDE_VARS = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -405,6 +414,10 @@ def build_preamble(project_name, repo):
         lines.append("Top-level: (empty or not cloned yet)")
     lines.append("The fleet queue is available through this cockpit server "
                  "(projects and tasks over HTTP).")
+    lines.append("Create fleet tasks with `fleet-submit` (e.g. "
+                 "`fleet-submit --repo %s --task-file - --paths ... "
+                 "--acceptance ...`), never with `git`, `fleet` or `curl`; the "
+                 "task id it prints is the one to report." % project_name)
     return "\n".join(lines[:15])
 
 
@@ -618,6 +631,34 @@ class QueueActions:
     def requeue(self, task_id):
         self._post_task_verb(task_id, "requeue")
 
+    def list_runners(self):
+        """GET /v1/runners with the actions token -> the queue's runner list
+        (a bare JSON array of runner dicts)."""
+        _status, raw = self._request("GET", "/v1/runners", None, self._actions_token)
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise QueueRejected(0, "malformed answer from the queue") from None
+        if not isinstance(doc, list):
+            raise QueueRejected(0, "malformed answer from the queue")
+        return [entry for entry in doc if isinstance(entry, dict)]
+
+    def find_runner(self, runner):
+        """The runner's dict from GET /v1/runners, or None when the queue
+        has never seen that runner."""
+        for entry in self.list_runners():
+            if entry.get("runner") == runner:
+                return entry
+        return None
+
+    def runner_action(self, runner, action):
+        """POST /v1/actions {"action": "pause_runner"|"resume_runner",
+        "runner": runner} with the actions token — the queue's typed action
+        route for pausing/resuming one machine."""
+        verb = {"pause": "pause_runner", "resume": "resume_runner"}[action]
+        self._request("POST", "/v1/actions",
+                      {"action": verb, "runner": runner}, self._actions_token)
+
     def task(self, task_id):
         """GET /v1/tasks/{id} with the actions token -> the task dict."""
         _status, raw = self._request("GET", self._task_path(task_id), None,
@@ -807,6 +848,395 @@ def execute_task_action(state, task_id, action, note):
         raise HttpError(502, "the queue is unreachable")
 
 
+# -- machine pause / resume (same prepare/confirm handshake as tasks) --------
+
+
+def machine_summary(action, runner):
+    """One plain line naming exactly what a machine confirm will do. Built
+    without any queue call (a prepare never touches the queue)."""
+    if action == "pause":
+        return "pause %s (no new work; a running attempt finishes)" % runner
+    return "resume %s (takes new work again)" % runner
+
+
+def execute_machine_action(state, runner, action):
+    """Run one confirmed machine action through the server-held queue
+    tokens. Only a confirm that matched a fresh prepare gets here. Returns
+    {"runner", "paused", "changed"}; a runner the queue does not know is a
+    404 and never reaches the pause/resume queue call."""
+    queue = state.queue_actions
+    if queue is None:
+        raise HttpError(502, "the queue is not configured")
+    try:
+        known = queue.find_runner(runner)
+    except QueueRejected:
+        raise HttpError(502, "the queue rejected the runner list")
+    except QueueUnreachable:
+        raise HttpError(502, "the queue is unreachable")
+    if known is None:
+        raise HttpError(404, "unknown machine")
+    was_paused = bool(known.get("paused"))
+    try:
+        queue.runner_action(runner, action)
+    except QueueRejected as error:
+        if error.status == 404:
+            raise HttpError(404, "unknown machine")
+        raise HttpError(502, "the queue rejected the action")
+    except QueueUnreachable:
+        raise HttpError(502, "the queue is unreachable")
+    paused = action == "pause"
+    return {"runner": runner, "paused": paused, "changed": paused != was_paused}
+
+
+def machine_view(runner):
+    """One entry of GET /v1/machines from the queue's runner dict."""
+    providers = runner.get("providers")
+    provider = None
+    if isinstance(providers, list) and providers:
+        provider = providers[0] if isinstance(providers[0], str) else None
+    health = runner.get("health")
+    return {
+        "runner": runner.get("runner"),
+        "arch": runner.get("arch"),
+        "online": bool(runner.get("online")),
+        "paused": bool(runner.get("paused")),
+        "roles": runner.get("roles") if isinstance(runner.get("roles"), list) else [],
+        "health": health if isinstance(health, dict) else None,
+        "provider": provider,
+    }
+
+
+# -- tasks recorded on the conversation that created them ---------------------
+
+
+def conversation_tasks(state, conversation, limit=TASKS_SHOWN_MAX):
+    """Resolve the conversation's recorded task ids (newest last, at most
+    ``limit``) into [{"id", "status"}]. A task id the queue no longer knows
+    is skipped; a queue that cannot answer keeps the id with status
+    "unknown" so the screen never breaks."""
+    raw = conversation.get("tasks")
+    ids = [t for t in (raw or []) if isinstance(t, str)][-limit:]
+    queue = state.queue_actions
+    out = []
+    for task_id in ids:
+        status = "unknown"
+        if queue is not None:
+            try:
+                doc = queue.task(task_id)
+                status = str(doc.get("status") or "unknown")
+            except QueueRejected as error:
+                if error.status == 404:
+                    continue  # gone: skip it
+                status = "unknown"
+            except QueueUnreachable:
+                status = "unknown"
+        out.append({"id": task_id, "status": status})
+    return out
+
+
+def drain_submit_spool(state, session_id):
+    """Remove and return the task ids fleet-submit recorded for one vibe
+    session id ({"session", "task_id"} lines of the submit spool). Lines of
+    other sessions (and unparseable ones) are kept. Never raises."""
+    with state.spool_lock:
+        path = os.path.join(state.store.home, SUBMIT_SPOOL_NAME)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                raw = handle.read()
+        except (FileNotFoundError, OSError, UnicodeDecodeError):
+            return []
+        kept = []
+        submitted = []
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                kept.append(line)
+                continue
+            if (isinstance(entry, dict) and entry.get("session") == session_id
+                    and isinstance(entry.get("task_id"), str)):
+                submitted.append(entry["task_id"])
+            else:
+                kept.append(line)
+        if submitted:
+            try:
+                data = ("\n".join(kept) + "\n").encode("utf-8") if kept else b""
+                atomic_write_bytes(path, data)
+            except OSError:
+                pass
+        return submitted
+
+
+# -- fleet-submit: the guarded task submit helper inside the session ----------
+#
+# Deployed by the server as <vibe-home>/bin/fleet-submit (0755). It reads its
+# queue url, submit token file, project list and spool from the turn's
+# environment (set by _SessionEnvVibe), never from argv or a prompt: a session
+# can submit a task, nothing else -- no git, no fleet, no curl.
+
+FLEET_SUBMIT_SCRIPT = r'''#!/usr/bin/env python3
+"""fleet-submit -- submit one task to the fleet queue from a cockpit session.
+
+Usage: fleet-submit --repo NAME --task-file - --paths P --acceptance C
+
+Reads the task brief from --task-file ("-" means stdin), POSTs it to the
+queue's submit path with the submit token the cockpit server holds (the
+token file named by $FLEET_QUEUE_SUBMIT_TOKEN_FILE), and prints only the new
+task id on stdout. It refuses -- with a message on stderr and no queue call --
+a repo that is not in the cockpit's project list ($FLEET_COCKPIT_PROJECTS), a
+path outside the repo's top level, and a task text over 8000 characters.
+Never use git, fleet or curl to create a task; use this helper.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+MAX_TASK_CHARS = 8000
+NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def fail(message):
+    sys.stderr.write("fleet-submit: %s\n" % message)
+    raise SystemExit(2)
+
+
+def read_token(path):
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        fail("cannot read the submit token file")
+    if mode & 0o077:
+        fail("the submit token file must not be readable by group or others")
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except (OSError, UnicodeDecodeError):
+        fail("cannot read the submit token file")
+    if not token:
+        fail("the submit token file is empty")
+    return token
+
+
+def project_repo(projects_path, repo):
+    """The absolute repo path of a cockpit project, or None when the name is
+    not in the cockpit's project list."""
+    try:
+        with open(projects_path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    projects = doc.get("projects") if isinstance(doc, dict) else None
+    if not isinstance(projects, list):
+        return None
+    for entry in projects:
+        if isinstance(entry, dict) and entry.get("name") == repo:
+            path = entry.get("repo")
+            return os.path.realpath(os.path.expanduser(str(path))) if path else None
+    return None
+
+
+def check_path(repo, raw):
+    """One --paths entry: refused when it is absolute, escapes the repo's
+    top level (".."), or resolves (through symlinks) outside the repo."""
+    if not raw or raw != raw.strip():
+        return None
+    if raw.startswith("/") or "\\" in raw or "\x00" in raw:
+        return None
+    parts = [p for p in raw.split("/")]
+    if any(p in ("", ".", "..") for p in parts):
+        return None
+    candidate = os.path.realpath(os.path.join(repo, *parts))
+    if candidate != repo and not candidate.startswith(repo + os.sep):
+        return None
+    return "/".join(parts)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="fleet-submit",
+        description="submit one task to the fleet queue (guarded)")
+    parser.add_argument("--repo", required=True, help="cockpit project name")
+    parser.add_argument("--task-file", required=True,
+                        help="task brief file, or '-' for stdin")
+    parser.add_argument("--paths", required=True, help="comma/space separated paths inside the repo")
+    parser.add_argument("--acceptance", default="", help="acceptance criteria")
+    args = parser.parse_args()
+
+    queue_url = os.environ.get("FLEET_QUEUE_URL", "").strip().rstrip("/")
+    token_file = os.environ.get("FLEET_QUEUE_SUBMIT_TOKEN_FILE", "").strip()
+    projects_path = os.environ.get("FLEET_COCKPIT_PROJECTS", "").strip()
+    if not queue_url or not token_file or not projects_path:
+        fail("not running inside a cockpit session (queue/token/projects unset)")
+
+    if not NAME.fullmatch(args.repo or ""):
+        fail("invalid --repo name")
+    repo = project_repo(projects_path, args.repo)
+    if repo is None:
+        fail("repo %r is not in the cockpit's project list" % args.repo)
+
+    if args.task_file == "-":
+        text = sys.stdin.read()
+    else:
+        try:
+            with open(args.task_file, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except (OSError, UnicodeDecodeError):
+            fail("cannot read --task-file")
+    if len(text) > MAX_TASK_CHARS:
+        fail("task text is over %d characters" % MAX_TASK_CHARS)
+
+    paths = []
+    for chunk in re.split(r"[,\s]+", args.paths or ""):
+        if not chunk:
+            continue
+        checked = check_path(repo, chunk)
+        if checked is None:
+            fail("path %r is outside the repo's top level" % chunk)
+        paths.append(checked)
+    if not paths:
+        fail("--paths is empty")
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    try:
+        proc = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
+                              capture_output=True, text=True, env=env, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        fail("cannot resolve the repo's HEAD")
+    base_sha = proc.stdout.strip() if proc.returncode == 0 else ""
+    if not SHA.fullmatch(base_sha):
+        fail("cannot resolve the repo's HEAD")
+
+    token = read_token(token_file)
+    body = json.dumps({
+        "project": args.repo,
+        "base_sha": base_sha,
+        "task": text,
+        "paths": " ".join(paths),
+        "acceptance": args.acceptance or "",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        queue_url + "/v1/tasks", data=body, method="POST",
+        headers={"Authorization": "Bearer " + token,
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.build_opener(
+                urllib.request.ProxyHandler({})).open(req, timeout=30) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as error:
+        detail = "HTTP %d" % error.code
+        try:
+            doc = json.loads(error.read().decode("utf-8"))
+            if isinstance(doc, dict) and isinstance(doc.get("error"), str):
+                detail = doc["error"]
+        except (UnicodeDecodeError, ValueError, OSError):
+            pass
+        fail("the queue refused the submit: %s" % detail)
+    except (urllib.error.URLError, OSError) as error:
+        fail("cannot reach the queue: %s" % getattr(error, "reason", error))
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+        task_id = doc["id"] if isinstance(doc, dict) else None
+    except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+        task_id = None
+    if not isinstance(task_id, str) or not task_id:
+        fail("malformed answer from the queue")
+
+    spool = os.environ.get("FLEET_COCKPIT_SPOOL", "").strip()
+    session = os.environ.get("FLEET_COCKPIT_SESSION", "").strip()
+    if spool and session:
+        try:
+            line = json.dumps({"session": session, "task_id": task_id}) + "\n"
+            fd = os.open(spool, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as error:
+            sys.stderr.write("fleet-submit: cannot record the id for the "
+                             "conversation: %s\n" % error)
+    # Only the new task id goes to stdout.
+    sys.stdout.write(task_id + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def install_fleet_submit(vibe_home):
+    """Deploy <vibe_home>/bin/fleet-submit (0755) — the guarded helper a
+    conversation session may call to submit a task. Returns its path, or
+    None when the vibe home cannot be written (the server still serves; the
+    sessions just have no helper)."""
+    try:
+        bin_dir = os.path.join(str(vibe_home), "bin")
+        os.makedirs(bin_dir, mode=0o700, exist_ok=True)
+        os.chmod(bin_dir, 0o700)
+        path = os.path.join(bin_dir, "fleet-submit")
+        current = None
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                current = handle.read()
+        except (OSError, UnicodeDecodeError):
+            current = None
+        if current != FLEET_SUBMIT_SCRIPT:
+            atomic_write_bytes(path, FLEET_SUBMIT_SCRIPT.encode("utf-8"))
+        os.chmod(path, 0o755)
+        return path
+    except OSError as error:
+        sys.stderr.write("cockpit_server: cannot install fleet-submit into %s: %s\n"
+                         % (vibe_home, error))
+        sys.stderr.flush()
+        return None
+
+
+class _SessionEnvVibe(VibeRunner):
+    """VibeRunner that tags every turn's environment with the fleet-submit
+    wiring: the session id (so the spool entry can be tied to the
+    conversation), the queue url / submit token file / project list / spool
+    paths, and <vibe-home>/bin on PATH so the agent can call fleet-submit by
+    name. The session id is thread-local because conversations run in
+    parallel; the token itself never enters the environment."""
+
+    def __init__(self, *args, submit_env=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._submit_env = dict(submit_env or {})
+        self._local = threading.local()
+
+    def create(self, session_id, workdir, prompt, output_dir):
+        self._local.session = str(session_id)
+        try:
+            return super().create(session_id, workdir, prompt, output_dir)
+        finally:
+            self._local.session = None
+
+    def resume(self, session_id, workdir, prompt, output_dir):
+        self._local.session = str(session_id)
+        try:
+            return super().resume(session_id, workdir, prompt, output_dir)
+        finally:
+            self._local.session = None
+
+    def _env(self):
+        env = super()._env()
+        env.update(self._submit_env)
+        session = getattr(self._local, "session", None)
+        if session:
+            env["FLEET_COCKPIT_SESSION"] = session
+        return env
+
+
 # -- state -------------------------------------------------------------------
 
 
@@ -831,8 +1261,12 @@ class CockpitState:
         self.queue_actions_token = queue_actions_token
         self.queue_actions = queue_actions
         # The prepare/confirm pending store (one lock inside; no background
-        # thread, expiry is lazy plus pruned on prepare).
+        # thread, expiry is lazy plus pruned on prepare). The same store
+        # serves task actions and machine pause/resume: the first key is the
+        # task id or the runner name, bound with the action.
         self.pending = pending if pending is not None else PendingStore()
+        # Serializes submit-spool drains across parallel conversations.
+        self.spool_lock = threading.Lock()
         self.projects_lock = threading.Lock()
         self._locks_guard = threading.Lock()
         self._conversation_locks = {}
@@ -854,6 +1288,7 @@ def conversation_view(conversation):
         "created": conversation.get("created", 0.0),
         "last_activity": conversation.get("last_activity", 0.0),
         "message_count": conversation.get("message_count", 0),
+        "pinned": bool(conversation.get("pinned", False)),
     }
 
 
@@ -982,6 +1417,13 @@ def run_turn(state, conversation, text):
     store.append_message(conversation["id"], "user", text)
     message, _updated = store.append_message(conversation["id"], "assistant", result.reply,
                                              stopped=result.stopped, usage=result.usage)
+    # Tasks the session submitted through fleet-submit during this turn are
+    # recorded on the conversation that created them (newest last).
+    for task_id in drain_submit_spool(state, conversation.get("session_id")):
+        try:
+            store.record_task(conversation["id"], task_id)
+        except (ValueError, UnknownConversation, StoreError):
+            pass
     return message
 
 
@@ -1078,23 +1520,29 @@ def list_conversations(handler, body, role, groups):
 
 @route("POST", "/v1/conversations", r"/v1/conversations", {"chat", "actions"})
 def create_conversation(handler, body, role, groups):
-    error = require_keys(body, {"project", "message"}, {"project", "message"})
+    error = require_keys(body, {"project", "message", "pinned"}, {"project", "message"})
     if error:
         raise HttpError(400, error)
     project_name = body["project"]
     message = body["message"]
+    pinned = body.get("pinned", False)
     if not isinstance(project_name, str):
         raise HttpError(400, "project must be a string")
     if message is not None and not isinstance(message, str):
         raise HttpError(400, "message must be a string or null")
     if isinstance(message, str) and len(message) > MAX_MESSAGE_CHARS:
         raise HttpError(400, "message is too long")
+    if not isinstance(pinned, bool):
+        raise HttpError(400, "pinned must be a boolean")
     state = handler.server.state
     try:
         state.store.get_project(project_name)
     except UnknownProject:
         raise HttpError(404, "unknown project")
     conversation = state.store.create_conversation(project_name, str(uuid4()))
+    if pinned:
+        # At most one pinned conversation: pinning this one unpins the rest.
+        conversation = state.store.pin_conversation(conversation["id"])
     lock = state.conversation_lock(conversation["id"])
     with lock:
         reply = None
@@ -1139,7 +1587,8 @@ def get_conversation(handler, body, role, groups):
     conversation = state.store.get_conversation(groups[0])
     messages = state.store.read_messages(groups[0])
     handler._reply(200, {"conversation": conversation_view(conversation),
-                         "messages": messages, "tasks": []})
+                         "messages": messages,
+                         "tasks": conversation_tasks(state, conversation)})
 
 
 # -- task actions: prepare / confirm / abort / log ---------------------------
@@ -1232,6 +1681,92 @@ def task_log(handler, body, role, groups):
     except QueueUnreachable:
         raise HttpError(502, "the queue is unreachable")
     handler._reply(200, {"log": text, "truncated": truncated})
+
+
+# -- machine actions: the same prepare / confirm / abort handshake ------------
+#
+# POST /v1/machines/{runner}/action prepares only (zero queue calls, exactly
+# like a task prepare); POST .../confirm is the only request that executes,
+# and it runs through the server-held actions token against the queue's typed
+# POST /v1/actions. The pending id is bound to (runner, action) in the same
+# PendingStore the task actions use. A runner the queue does not know is a
+# 404 on confirm and never reaches the pause/resume queue call.
+
+
+def _route_runner(handler, groups):
+    runner = groups[0]
+    if not _RUNNER_NAME.fullmatch(runner):
+        raise HttpError(404, "unknown machine")
+    return runner
+
+
+@route("GET", "/v1/machines", r"/v1/machines", {"chat", "actions"})
+def list_machines(handler, body, role, groups):
+    state = handler.server.state
+    if state.queue_actions is None:
+        raise HttpError(502, "the queue is not configured")
+    try:
+        runners = state.queue_actions.list_runners()
+    except QueueRejected:
+        raise HttpError(502, "the queue rejected the runner list")
+    except QueueUnreachable:
+        raise HttpError(502, "the queue is unreachable")
+    handler._reply(200, {"machines": [machine_view(r) for r in runners]})
+
+
+@route("POST", "/v1/machines/{runner}/action", r"/v1/machines/([^/]+)/action",
+       {"chat", "actions"})
+def machine_action(handler, body, role, groups):
+    error = require_keys(body, {"action"}, {"action"})
+    if error:
+        raise HttpError(400, error)
+    runner = _route_runner(handler, groups)
+    action = body["action"]
+    if not isinstance(action, str) or action not in MACHINE_ACTIONS:
+        raise HttpError(400, "unknown action")
+    state = handler.server.state
+    pending_id, expires_in = state.pending.prepare(runner, action, None)
+    handler._reply(201, {
+        "pending": pending_id,
+        "expires_in": expires_in,
+        "summary": machine_summary(action, runner),
+    })
+
+
+@route("POST", "/v1/machines/{runner}/confirm", r"/v1/machines/([^/]+)/confirm",
+       {"chat", "actions"})
+def machine_confirm(handler, body, role, groups):
+    error = require_keys(body, {"pending"}, {"pending"})
+    if error:
+        raise HttpError(400, error)
+    runner = _route_runner(handler, groups)
+    pending = body["pending"]
+    if not isinstance(pending, str):
+        raise HttpError(400, "pending must be a string")
+    state = handler.server.state
+    entry = state.pending.take(pending, runner)
+    if entry is None:
+        # Generic body: never echo the id.
+        raise HttpError(409, "unknown or expired pending action")
+    result = execute_machine_action(state, runner, entry["action"])
+    handler._reply(200, {"ok": True, "action": entry["action"], "runner": runner,
+                         "paused": result["paused"], "changed": result["changed"]})
+
+
+@route("POST", "/v1/machines/{runner}/abort", r"/v1/machines/([^/]+)/abort",
+       {"chat", "actions"})
+def machine_abort(handler, body, role, groups):
+    error = require_keys(body, {"pending"}, {"pending"})
+    if error:
+        raise HttpError(400, error)
+    runner = _route_runner(handler, groups)
+    pending = body["pending"]
+    if not isinstance(pending, str):
+        raise HttpError(400, "pending must be a string")
+    state = handler.server.state
+    if not state.pending.abort(pending, runner):
+        raise HttpError(409, "unknown or expired pending action")
+    handler._reply(200, {"ok": True})
 
 
 # -- HTTP plumbing (same discipline as queue_server.py) ---------------------
@@ -1645,11 +2180,23 @@ def main(argv=None):
     os.makedirs(home, mode=0o700, exist_ok=True)
     os.chmod(home, 0o700)
     store = CockpitStore(home)
+    first_start = not os.path.exists(store.conversations_path)
     if args.runner_projects:
         seeded = store.seed_from_runner_file(args.runner_projects)
         if seeded:
             sys.stderr.write("cockpit_server: seeded %d project(s) from %s\n"
                              % (seeded, args.runner_projects))
+            sys.stderr.flush()
+    if first_start and not store.pinned_conversation():
+        # First start with no pinned conversation: create the boss one --
+        # title "boss", in the first project of the sidebar, on the server's
+        # default model (pinned on its session at the first turn).
+        projects = store.list_projects()
+        if projects:
+            boss = store.create_conversation(projects[0]["name"], str(uuid4()),
+                                             pinned=True, title="boss")
+            sys.stderr.write("cockpit_server: pinned boss conversation %s in project %s\n"
+                             % (boss["id"], boss["project"]))
             sys.stderr.flush()
     turns_dir = os.path.join(home, "turns")
     os.makedirs(turns_dir, mode=0o700, exist_ok=True)
@@ -1681,8 +2228,26 @@ def main(argv=None):
         sys.stderr.write("cockpit_server: VIBE_HOME %s does not exist; the first turn will "
                          "fail until it is configured\n" % vibe_home)
         sys.stderr.flush()
-    vibe = VibeRunner(args.vibe_cmd, vibe_home, args.model, args.max_turns,
-                      args.max_tokens, args.time_limit, args.turn_timeout)
+    # The guarded submit helper lives inside the session's VIBE_HOME; the
+    # turn environment puts its bin dir on PATH and names the queue, the
+    # submit token file (never the token itself), the project list and the
+    # spool. Without a queue + submit token there is nothing to submit with.
+    submit_env = {}
+    turn_environ = dict(os.environ)
+    if os.path.isdir(vibe_home):
+        helper = install_fleet_submit(vibe_home)
+        if helper is not None:
+            bin_dir = os.path.dirname(helper)
+            turn_environ["PATH"] = bin_dir + os.pathsep + turn_environ.get("PATH", "")
+    if args.queue and submit_token and args.queue_submit_token:
+        submit_env["FLEET_QUEUE_URL"] = str(args.queue)
+        submit_env["FLEET_QUEUE_SUBMIT_TOKEN_FILE"] = os.path.abspath(
+            os.path.expanduser(args.queue_submit_token))
+        submit_env["FLEET_COCKPIT_PROJECTS"] = store.projects_path
+        submit_env["FLEET_COCKPIT_SPOOL"] = os.path.join(home, SUBMIT_SPOOL_NAME)
+    vibe = _SessionEnvVibe(args.vibe_cmd, vibe_home, args.model, args.max_turns,
+                           args.max_tokens, args.time_limit, args.turn_timeout,
+                           environ=turn_environ, submit_env=submit_env)
 
     state = CockpitState(store=store, vibe=vibe, projects_root=projects_root,
                          turns_dir=turns_dir, allowed_prefixes=prefixes,

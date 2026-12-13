@@ -34,11 +34,15 @@ request data and never contain a token.
   tokens.json               0600   {"chat": [sha256...], "actions": [sha256...]}
   projects.json             0600   {"projects": [{name, repo, url, kind, created}]}
   conversations.json        0600   {"conversations": [{id, project, title, session_id,
-                                                        created, last_activity, message_count}]}
+                                                        created, last_activity, message_count,
+                                                        pinned: bool, tasks: [task id, ...]}]}
   conversations/<id>.jsonl  0600   one message per line, fsync'd append:
                                    {role, text, ts, stopped, usage}
+  submit-spool.jsonl        0600   one {"session", "task_id"} line per fleet-submit
+                                   call, drained by the turn that owns the session
   turns/<conv-id>/<n>/      0700   vibe --output-dir per turn (export.json with usage)
 <projects-root>/            0700   (default ~/cockpit-projects) one work tree per project
+<vibe-home>/bin/fleet-submit 0755  the guarded submit helper, installed by the server
 ```
 
 Writes to the two index files are atomic (tmp file + fsync + `os.replace`),
@@ -62,27 +66,34 @@ secret).
 | GET | `/v1/health` | — | `{"ok": true, "version": 1}` |
 | GET | `/v1/projects` | — | `{"projects": [...]}` |
 | POST | `/v1/projects` | `{"name", "url": str\|null}` | `{"project": {...}}` 201 (200 when the same name+url exists) |
-| GET | `/v1/conversations?project=NAME` | — | `{"conversations": [...]}` |
-| POST | `/v1/conversations` | `{"project", "message": str\|null}` | `{"conversation", "reply": message\|null}` 201 |
-| GET | `/v1/conversations/{id}` | — | `{"conversation", "messages": [...], "tasks": []}` |
+| GET | `/v1/conversations?project=NAME` | — | `{"conversations": [...]}` — the pinned one first, also under a project filter |
+| POST | `/v1/conversations` | `{"project", "message": str\|null, "pinned": bool}` | `{"conversation", "reply": message\|null}` 201 |
+| GET | `/v1/conversations/{id}` | — | `{"conversation", "messages": [...], "tasks": [{"id", "status"}]}` |
 | POST | `/v1/conversations/{id}/messages` | `{"text"}` | `{"message", "conversation"}` (409 `{"error": "busy"}` while a turn is held) |
 | POST | `/v1/tasks/{id}/action` | `{"action", "note": str\|null}` | `{"pending", "expires_in", "summary"}` 201 |
 | POST | `/v1/tasks/{id}/confirm` | `{"pending"}` | `{"ok", "action", "task_id", "result"}` 200; 409 on any mismatch |
 | POST | `/v1/tasks/{id}/abort` | `{"pending"}` | `{"ok": true}` 200; 409 on unknown/expired/used |
 | GET | `/v1/tasks/{id}/log` | — | `{"log": str, "truncated": bool}` 200; 404 unknown task |
+| GET | `/v1/machines` | — | `{"machines": [{"runner", "arch", "online", "paused", "roles", "health", "provider"}]}` |
+| POST | `/v1/machines/{runner}/action` | `{"action": "pause"\|"resume"}` | `{"pending", "expires_in", "summary"}` 201 |
+| POST | `/v1/machines/{runner}/confirm` | `{"pending"}` | `{"ok", "runner", "paused", "changed", "action"}` 200; 409 on any mismatch; 404 unknown runner |
+| POST | `/v1/machines/{runner}/abort` | `{"pending"}` | `{"ok": true}` 200; 409 on unknown/expired/used |
 
 Shapes:
 
 ```
 project      {name, repo, url|null, kind: "remote"|"local", ready: bool, conversations: int}
-conversation {id, project, title, created, last_activity, message_count}
+conversation {id, project, title, created, last_activity, message_count, pinned: bool}
 message      {role: "user"|"assistant"|"system", text, ts, stopped: bool,
               usage: {input_tokens, output_tokens, total_tokens}|null}
+task entry   {id, status}   (from GET /v1/conversations/{id}; "unknown" when the
+                             queue cannot answer, skipped when it answers 404)
 ```
 
-`created`, `last_activity`, `ts` are epoch seconds (UTC). `tasks` stays empty in
-this step. Unknown body keys are a 400 (equal-key-set check); a message text
-longer than 20000 characters is a 400.
+`created`, `last_activity`, `ts` are epoch seconds (UTC). Entries written by
+older versions lack `pinned`/`tasks` and read as `false`/`[]`. Unknown body
+keys are a 400 (equal-key-set check); a message text longer than 20000
+characters is a 400.
 
 ## Task actions: the prepare/confirm handshake
 
@@ -153,6 +164,107 @@ same key on the same task confirms. Any other key, a selection change, a
 filter change or Esc aborts (best-effort `abort`, errors ignored), and a
 pending action never survives 30 s of idle client-side either. Conversations
 moved to `v` so `c` can mean cancel.
+
+## Machine pause / resume: the same handshake
+
+Machines (runners) are controlled with the exact step-2 mechanism — the same
+`PendingStore`, the same TTL/single-use/binding rules, the same roles
+(`{"chat", "actions"}` on every route) — reusing `fleet_cockpit_pending.py`
+with the runner name in the first key: the pending id is bound to
+`(runner, action)`. There is no second pending mechanism.
+
+- `POST /v1/machines/{runner}/action` **prepares only** and makes **zero**
+  queue requests. Body `{"action": "pause"|"resume"}` (any other key set is a
+  400, an unknown action is a 400, a malformed runner name is a 404). Reply
+  201 `{"pending": "<64 hex>", "expires_in": <int>, "summary": "<one plain
+  line>"}` — e.g. `pause vivobook (no new work; a running attempt finishes)`.
+- `POST /v1/machines/{runner}/confirm` is the **only** request that
+  executes. Body `{"pending"}`. Reply 200 `{"ok": true, "action": ...,
+  "runner": ..., "paused": <bool>, "changed": <bool>}`. Any mismatch —
+  missing, unknown, expired, used, or prepared for a different runner — is
+  409 `{"error": "unknown or expired pending action"}` with no queue call
+  and the id never echoed. Execution first reads the queue's
+  `GET /v1/runners` (actions token): a runner the queue does not know is a
+  **404 `{"error": "unknown machine"}` and never reaches the pause/resume
+  call. Otherwise it runs the queue's typed `POST /v1/actions` with
+  `{"action": "pause_runner"|"resume_runner", "runner": ...}` and the
+  server-held actions token. `pause` on an already-paused machine and
+  `resume` on an unpaused one are still 200 with `changed: false`
+  (idempotent and honest: `paused` reports the resulting state).
+- `POST /v1/machines/{runner}/abort` drops a prepare without executing:
+  200 `{"ok": true}`, 409 on unknown/expired/used/mismatched ids.
+- `GET /v1/machines` is read-only: the queue's `GET /v1/runners` with the
+  actions token, mapped to `{"machines": [{"runner", "arch", "online",
+  "paused", "roles", "health", "provider"}]}` (`provider` is the runner's
+  first provider, `null` when it has none). 502 when the queue is not
+  configured or unreachable.
+
+The TUI drives this with two presses on the selected machine box: `P` pauses,
+`U` resumes — first press shows the server's `summary` in the status line,
+second press confirms, Esc/selection change/any other key aborts. A paused
+machine's box shows the state word in its title (`vivobook paused`).
+
+## Tasks on the conversation that created them
+
+A conversation records the ids of the tasks created from it in
+`conversations.json` under `tasks` (a list, newest last, deduplicated, capped
+at 100; the same atomic write as every index change; old entries without the
+key read as `[]`). When a session submits a task through `fleet-submit`
+(below), the turn that ran the session drains its submit-spool lines and
+records each returned id on that conversation. `GET /v1/conversations/{id}`
+then returns `tasks` as `[{"id", "status"}]` — newest last, at most 5 — with
+each id resolved through the queue's `GET /v1/tasks/{id}` (actions token);
+a task id the queue answers 404 for is **skipped**, and a queue that cannot
+answer keeps the id with status `"unknown"`, so a stale id never breaks the
+screen. The TUI chat screen renders one `tasks: <id> <state word>, ...` line
+from that list (fleet-status wording, not a new vocabulary).
+
+### fleet-submit: agent-created tasks from a conversation
+
+Inside the session's `VIBE_HOME` (`~/.vibe-cockpit`) the server installs one
+guarded helper at startup — `<vibe-home>/bin/fleet-submit`, mode 0755 — and
+puts `<vibe-home>/bin` on the `PATH` of every vibe turn. It is deployed by
+`cockpit_server.py` itself (the script is embedded in it), so the file is
+deploy-side state, not a repo file:
+
+    fleet-submit --repo NAME --task-file - --paths P --acceptance C
+
+It reads the task brief from `--task-file` (`-` is stdin), resolves `NAME`
+against the cockpit's own `projects.json`, computes `base_sha` with
+`git -C <repo> rev-parse HEAD`, and POSTs
+`{"project", "base_sha", "task", "paths", "acceptance"}` to the queue's
+`/v1/tasks` submit path with the **submit token the server already holds**
+(the token file named by `$FLEET_QUEUE_SUBMIT_TOKEN_FILE`; the token itself
+never enters the vibe environment, argv or a log). It prints **only the new
+task id** on stdout. It refuses — stderr message, non-zero exit, no queue
+call — a repo not in the cockpit's project list, any path outside the repo's
+top level (absolute, `..`, or resolving through a symlink outside the repo),
+and a task text over 8000 characters. On success it also appends
+`{"session": $FLEET_COCKPIT_SESSION, "task_id": <id>}` to the submit spool
+(`$FLEET_COCKPIT_SPOOL`), which the server drains after the turn and records
+on the conversation. The queue url, token file, project list and spool paths
+reach the helper only through the turn environment
+(`FLEET_QUEUE_URL`, `FLEET_QUEUE_SUBMIT_TOKEN_FILE`, `FLEET_COCKPIT_PROJECTS`,
+`FLEET_COCKPIT_SPOOL`, `FLEET_COCKPIT_SESSION` — the session id is injected
+per turn by the server's vibe wrapper). Nothing else is exposed: the session
+prompt (the preamble of the first message) gains one paragraph — tasks are
+created with `fleet-submit`, never with `git`, `fleet` or `curl`, and the id
+it prints is the one to report.
+
+## The pinned boss conversation
+
+At most one conversation is `pinned: true` in `conversations.json`. On first
+start (no `conversations.json` yet) the server creates it when no
+conversation is pinned: title `boss`, project = the first project of
+`projects.json` (the first sidebar project), session on the server default
+model (pinned at its first turn). `GET /v1/conversations` returns the pinned
+conversation **first**; with `?project=NAME` the list is that project's
+conversations plus the pinned one, still first — so the boss shows at the
+top of the list in every project view. `POST /v1/conversations` accepts an
+optional `"pinned": true` (must be a boolean, else 400) and keeps at most one
+pinned conversation: pinning a second one unpins the first. The TUI marks
+the pinned row with a leading `*` and puts it before everything else. There
+is no delete route; deletion is out of scope.
 
 `POST /v1/projects` with a url clones `git clone --quiet -- <url>
 <projects-root>/<name>` (only after the url passes the same shape rules as
@@ -239,11 +351,15 @@ with `VIBE_HOME=<--vibe-home>`, cwd = the project repo, stdin `/dev/null`,
 `start_new_session=True`. The first message of a conversation is sent as
 `<preamble>\n\n<user text>` — the preamble (at most ~15 lines: project name,
 absolute repo path, branch, sorted top-level entry names capped at 40, one line
-about the fleet queue; never file contents) is built by `cockpit_server` and is
+about the fleet queue plus one paragraph saying tasks are created with
+`fleet-submit`, never with `git`/`fleet`/`curl`; never file contents) is built
+by `cockpit_server` and is
 never shown back: the stored user message is exactly what the caller sent.
 The reply is the joined text of the last `type == "message"`,
 `role == "assistant"` entry of vibe's JSON-array stdout; usage comes from
-`<output-dir>/export.json` when present.
+`<output-dir>/export.json` when present. After the turn, the submit-spool
+lines of the conversation's session id are drained and recorded on the
+conversation (`tasks`).
 
 Failure handling: exit 3 / SIGTERM / SIGINT records a `stopped: true` message
 with the last stderr line (`"stopped: <reason>"`) and answers 200; exit 1 with
@@ -259,6 +375,10 @@ with the raw tail kept in the server log only.
 python3 -m unittest test_cockpit_store test_cockpit_vibe test_cockpit_server test_cockpit_client test_cockpit_pending -v
 python3 -m unittest discover -q
 ```
+
+plus the TUI half: `test_fleet_tui` (machine `P`/`U` two-press, Esc/selection
+aborts, the paused box word, the chat `tasks:` line, the pinned row first with
+`*`), `test_fleet_tui_model`, `test_fleet_tui_cache`, `test_fleet_tui_cli`.
 
 The suites need no network and no textual: the queue is a fake HTTP server
 in-process (or an injected fake), `--vibe-cmd` points at a stub script the

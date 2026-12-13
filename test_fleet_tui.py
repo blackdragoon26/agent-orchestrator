@@ -2646,6 +2646,15 @@ class _FakeCockpit:
         self.pending_actions = {}
         self._next_pending = 0
         self._next_id = 1
+        # machines (pause/resume)
+        self.machines = [
+            {"runner": "vivobook", "arch": "amd64", "online": True, "paused": False,
+             "roles": ["work", "review"], "health": {"ok": True}, "provider": "vibe"},
+            {"runner": "worker1", "arch": "arm64", "online": True, "paused": False,
+             "roles": ["work"], "health": {"ok": True}, "provider": "claude"},
+        ]
+        self.machine_pendings = {}
+        self._next_machine_pending = 0
 
     def _record(self, name, args):
         self.calls.append((name, tuple(args), threading.get_ident()))
@@ -2690,10 +2699,20 @@ class _FakeCockpit:
     def list_conversations(self, project=None):
         self._record("list_conversations", (project,))
         self._maybe_raise("list_conversations")
-        return [
+        convs = [
             dict(conv) for conv in self.conversations.values()
             if project is None or conv.get("project") == project
         ]
+        if project is not None:
+            # like the server: the pinned boss shows in every project view
+            pinned = next(
+                (dict(conv) for conv in self.conversations.values()
+                 if conv.get("pinned")),
+                None,
+            )
+            if pinned is not None and pinned.get("project") != project:
+                convs.append(pinned)
+        return convs
 
     def create_conversation(self, project, message=None):
         self._record("create_conversation", (project, message))
@@ -2801,6 +2820,53 @@ class _FakeCockpit:
         self._maybe_raise("task_log")
         return {"log": "log line A for %s\nlog line B for %s" % (task_id, task_id),
                 "truncated": False}
+
+    # -- machines (pause / resume, same prepare/confirm handshake) -----------
+
+    def _machine(self, runner):
+        for machine in self.machines:
+            if machine.get("runner") == runner:
+                return machine
+        return None
+
+    def list_machines(self):
+        self._record("list_machines", ())
+        self._maybe_raise("list_machines")
+        return [dict(m) for m in self.machines]
+
+    def prepare_machine_action(self, runner, action):
+        self._record("prepare_machine_action", (runner, action))
+        self._maybe_raise("prepare_machine_action")
+        self._next_machine_pending += 1
+        pending = "%064x" % (1000 + self._next_machine_pending)
+        if action == "pause":
+            summary = "pause %s (no new work; a running attempt finishes)" % runner
+        else:
+            summary = "resume %s (takes new work again)" % runner
+        self.machine_pendings[pending] = (str(runner), action)
+        return {"pending": pending, "expires_in": 120, "summary": summary}
+
+    def confirm_machine_action(self, runner, pending):
+        self._record("confirm_machine_action", (runner, pending))
+        self._maybe_raise("confirm_machine_action")
+        entry = self.machine_pendings.get(pending)
+        if entry is None or entry[0] != str(runner):
+            raise fleet_tui.CockpitError(409, "unknown or expired pending action")
+        del self.machine_pendings[pending]
+        action = entry[1]
+        machine = self._machine(runner)
+        was_paused = bool((machine or {}).get("paused"))
+        paused = action == "pause"
+        if machine is not None:
+            machine["paused"] = paused
+        return {"ok": True, "action": action, "runner": runner,
+                "paused": paused, "changed": paused != was_paused}
+
+    def abort_machine_action(self, runner, pending):
+        self._record("abort_machine_action", (runner, pending))
+        self._maybe_raise("abort_machine_action")
+        self.machine_pendings.pop(pending, None)
+        return {"ok": True}
 
 
 def _cockpit_conversation(cid, project, title, age_s, now=2000.0, message_count=1):
@@ -3370,7 +3436,119 @@ class TestFleetTuiCockpit(unittest.TestCase):
                     self.assertNotIn("\n", footer)
                     self.assertIn("v: chat", footer)
                     self.assertIn("c/r/e: task", footer)
+                    self.assertIn("P/U: machine", footer)
                     self.assertLessEqual(len(footer), app.screen.size.width)
+
+        asyncio.run(_run())
+
+    def test_chat_screen_lists_the_conversation_tasks_newest_last(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            tasks = [
+                {"id": "t-old", "status": "running"},
+                {"id": "t-mid", "status": "queued"},
+                {"id": "t-new", "status": "escalated"},
+                {"id": "t-done", "status": "applied"},
+            ]
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0),
+                messages=[{"role": "assistant", "text": "hi", "ts": 1999.0}],
+                tasks=tasks,
+            )
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._open_chat(pilot, app, cockpit)
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: any("tasks:" in line for line in _chat_lines(app))
+                    )
+                )
+                lines = _chat_lines(app)
+                task_lines = [line for line in lines if line.startswith("tasks:")]
+                self.assertEqual(len(task_lines), 1)
+                # "<id> <state word>" per task, fleet-status wording, newest last
+                self.assertEqual(
+                    task_lines[0],
+                    "tasks: t-old writing, t-mid queued, t-new escalated, t-done applied",
+                )
+                # at most 5, newest last
+                cockpit2 = _FakeCockpit(now=2000.0)
+                many = [{"id": "task-%d" % i, "status": "queued"} for i in range(8)]
+                cockpit2.add_conversation(
+                    _cockpit_conversation("c2", "alpha", "chat two", 10.0),
+                    messages=[], tasks=many,
+                )
+                app2 = self._app(cockpit2)
+                async with app2.run_test(size=(140, 44)) as pilot2:
+                    await pilot2.pause(0.1)
+                    await self._open_chat(pilot2, app2, cockpit2)
+                    self.assertTrue(
+                        await _until(
+                            pilot2,
+                            lambda: any("tasks:" in line for line in _chat_lines(app2)),
+                        )
+                    )
+                    line = [l for l in _chat_lines(app2) if l.startswith("tasks:")][0]
+                    self.assertEqual(
+                        line, "tasks: task-3 queued, task-4 queued, task-5 queued, "
+                              "task-6 queued, task-7 queued")
+
+        asyncio.run(_run())
+
+    def test_pinned_conversation_is_first_in_every_project_with_a_star(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            boss = _cockpit_conversation("c-boss", "alpha", "boss", 9000.0)
+            boss["pinned"] = True
+            cockpit.add_conversation(boss)
+            cockpit.add_conversation(
+                _cockpit_conversation("c-new", "beta", "newer chat", 60.0)
+            )
+            cockpit.add_conversation(
+                _cockpit_conversation("c-old", "beta", "older chat", 7200.0)
+            )
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("v")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
+                    )
+                )
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: len(app.screen.query(fleet_tui.ConversationRow)) == 3
+                    )
+                )
+                rows = list(app.screen.query(fleet_tui.ConversationRow))
+                lines = [_widget_plain(row) for row in rows]
+                # pinned first with the "*", before everything else
+                self.assertTrue(lines[0].startswith("* boss"))
+                self.assertIn("alpha", lines[0])
+                self.assertIn("newer chat", lines[1])
+                self.assertIn("older chat", lines[2])
+                # in a project view the boss is still on top
+                await pilot.press("escape")
+                await pilot.pause(0.05)
+                await pilot.press("p")  # cycle to a project filter
+                await pilot.pause(0.1)
+                await pilot.press("v")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
+                    )
+                )
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: len(app.screen.query(fleet_tui.ConversationRow)) >= 1,
+                    )
+                )
+                rows = list(app.screen.query(fleet_tui.ConversationRow))
+                first = _widget_plain(rows[0])
+                self.assertTrue(first.startswith("* boss"), first)
 
         asyncio.run(_run())
 
@@ -3719,6 +3897,199 @@ class TestFleetTuiTaskActions(unittest.TestCase):
                 self.assertTrue(await _until(
                     pilot, lambda: "cockpit not configured" in app2._status_text))
                 self.assertIsNone(app2._pending_action)
+
+        asyncio.run(_run())
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiMachines(unittest.TestCase):
+    """Step 3: ``P``/``U`` on the selected machine box with the same
+    two-press prepare/confirm flow as ``c``/``r``, Esc/selection aborts, the
+    paused box word, and the status line on a failed confirm."""
+
+    @staticmethod
+    def _app(cockpit=None, clock=None, runners=None):
+        client = _client_with([_escalated_task()])
+        if runners is not None:
+            client._runners = list(runners)
+        return fleet_tui.FleetTuiApp(
+            client=client,
+            projects_file="/tmp/projects.json",
+            refresh=60.0,
+            clock=clock or (lambda: 2000.0),
+            cockpit_client=cockpit,
+        )
+
+    async def _select_machine(self, pilot, app, runner):
+        await app.select_runner(runner)
+        await pilot.pause(0.05)
+        assert (app.selected or {}).get("runner") == runner, app.selected
+
+    def test_p_twice_pauses_the_selected_machine(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select_machine(pilot, app, "vivobook")
+                await pilot.press("P")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                self.assertEqual(len(cockpit.calls_of("prepare_machine_action")), 1)
+                self.assertEqual(cockpit.calls_of("prepare_machine_action")[0][1],
+                                 ("vivobook", "pause"))
+                # one press = no confirm call, ever
+                self.assertEqual(cockpit.calls_of("confirm_machine_action"), [])
+                self.assertIn("P again to pause vivobook", app._status_text)
+                self.assertIn("(Esc cancels)", app._status_text)
+                # second press on the same machine confirms
+                await pilot.press("P")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("confirm_machine_action")) == 1))
+                await pilot.pause(0.05)
+                self.assertIsNone(app._pending_action)
+                self.assertEqual(cockpit.calls_of("confirm_machine_action")[0][1][0],
+                                 "vivobook")
+                self.assertIn("pause vivobook -> ok (paused)", app._status_text)
+                self.assertTrue(cockpit._machine("vivobook")["paused"])
+                # U resumes the same way
+                await pilot.press("U")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("prepare_machine_action")) == 2))
+                self.assertEqual(cockpit.calls_of("prepare_machine_action")[1][1],
+                                 ("vivobook", "resume"))
+                self.assertIn("U again to resume vivobook", app._status_text)
+                await pilot.press("U")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("confirm_machine_action")) == 2))
+                self.assertIn("resume vivobook -> ok (resumed)", app._status_text)
+                self.assertFalse(cockpit._machine("vivobook")["paused"])
+
+        asyncio.run(_run())
+
+    def test_esc_and_selection_change_abort_the_pending_machine_action(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select_machine(pilot, app, "vivobook")
+                await pilot.press("P")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                await pilot.press("escape")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("abort_machine_action")) == 1))
+                await pilot.pause(0.05)
+                self.assertIsNone(app._pending_action)
+                self.assertEqual(cockpit.calls_of("confirm_machine_action"), [])
+                # arm again, then a selection change aborts
+                await pilot.press("P")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                await self._select_machine(pilot, app, "worker1")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is None))
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("abort_machine_action")) == 2))
+                self.assertEqual(cockpit.calls_of("confirm_machine_action"), [])
+                # any other key aborts too
+                await self._select_machine(pilot, app, "vivobook")
+                await pilot.press("U")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                await pilot.press("f")  # filter change: another key aborts first
+                await pilot.pause(0.05)
+                self.assertIsNone(app._pending_action)
+                self.assertEqual(cockpit.calls_of("confirm_machine_action"), [])
+
+        asyncio.run(_run())
+
+    def test_pause_on_an_already_paused_machine_is_honest(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit._machine("vivobook")["paused"] = True
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select_machine(pilot, app, "vivobook")
+                await pilot.press("P")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                await pilot.press("P")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("confirm_machine_action")) == 1))
+                await pilot.pause(0.05)
+                self.assertIn("already paused", app._status_text)
+                self.assertTrue(cockpit._machine("vivobook")["paused"])
+
+        asyncio.run(_run())
+
+    def test_a_failed_confirm_is_reported_in_the_status_line(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.errors["confirm_machine_action"] = fleet_tui.CockpitError(
+                409, "unknown or expired pending action")
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select_machine(pilot, app, "vivobook")
+                await pilot.press("P")
+                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                await pilot.press("P")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("confirm_machine_action")) == 1))
+                self.assertTrue(await _until(
+                    pilot, lambda: "unknown or expired pending action" in app._status_text))
+                self.assertIn("cockpit:", app._status_text)
+                self.assertIsNone(app._pending_action)
+                # the machine was not paused
+                self.assertFalse(cockpit._machine("vivobook")["paused"])
+
+        asyncio.run(_run())
+
+    def test_machine_keys_need_a_selection_and_a_cockpit(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                # nothing selected: no prepare call, a status message
+                await pilot.press("P")
+                await pilot.pause(0.05)
+                self.assertIn("P: no machine selected", app._status_text)
+                self.assertEqual(cockpit.calls_of("prepare_machine_action"), [])
+                # a task selection is not a machine
+                chip = app.query_one("#task-t-esc")
+                await pilot.click(chip)
+                await pilot.pause(0.05)
+                await pilot.press("P")
+                await pilot.pause(0.05)
+                self.assertIn("P: no machine selected", app._status_text)
+                self.assertEqual(cockpit.calls_of("prepare_machine_action"), [])
+            # without a cockpit the key reports it instead of raising
+            app2 = self._app(None)
+            async with app2.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._select_machine(pilot, app2, "vivobook")
+                await pilot.press("P")
+                self.assertTrue(await _until(
+                    pilot, lambda: "cockpit not configured" in app2._status_text))
+                self.assertIsNone(app2._pending_action)
+
+        asyncio.run(_run())
+
+    def test_a_paused_machine_box_shows_the_state_word(self):
+        async def _run():
+            runners = _sample_snapshot(2000.0)[1]
+            for runner in runners:
+                if runner["runner"] == "vivobook":
+                    runner["paused"] = True
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit, runners=runners)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.3)
+                painted = _painted_text(app)
+                # the box title carries the state word, not a new glyph
+                self.assertIn("vivobook paused", painted)
+                # the DETAILS state line says it too
+                await app.select_runner("vivobook")
+                await pilot.pause(0.1)
+                self.assertRegex(app.detail_text(), r"(?m)^state\s+online · healthy · paused$")
 
         asyncio.run(_run())
 

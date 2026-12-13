@@ -136,6 +136,37 @@ class PendingStoreTest(unittest.TestCase):
         self.assertEqual(len(store), 0)
         self.assertFalse(store.abort(pending, "task-1"))  # used: False
 
+    def test_the_same_store_binds_machine_pause_resume(self):
+        """Step 3 reuses this store for machine actions: the first key is the
+        runner name, bound with the action exactly like (task_id, action)."""
+        store = PendingStore(ttl=120.0, clock=FakeClock())
+        pending, expires_in = store.prepare("vivobook", "pause", None)
+        self.assertTrue(is_pending_id(pending))
+        self.assertEqual(expires_in, 120)
+        # bound to runner + action: another runner's confirm misses and
+        # does not consume the entry
+        self.assertIsNone(store.take(pending, "worker1"))
+        self.assertIsNotNone(store.take(pending, "vivobook"))
+        self.assertIsNone(store.take(pending, "vivobook"))  # single use
+        # a pause pending cannot confirm as a resume: the pair (runner,
+        # action) is one entry, and a resume is a separate prepare
+        p_pause, _ = store.prepare("vivobook", "pause", None)
+        p_resume, _ = store.prepare("vivobook", "resume", None)
+        self.assertNotEqual(p_pause, p_resume)
+        self.assertEqual(len(store), 2)  # one live pending per (runner, action)
+        entry = store.take(p_resume, "vivobook", action="resume")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["action"], "resume")
+        # a pause-shaped take of the resume id misses without consuming
+        p_resume2, _ = store.prepare("vivobook", "resume", None)
+        self.assertIsNone(store.take(p_resume2, "vivobook", action="pause"))
+        self.assertIsNotNone(store.take(p_resume2, "vivobook"))
+        self.assertIsNotNone(store.take(p_pause, "vivobook", action="pause"))
+        # abort binds the runner too
+        pending, _ = store.prepare("mac", "pause", None)
+        self.assertFalse(store.abort(pending, "vivobook"))
+        self.assertTrue(store.abort(pending, "mac"))
+
     def test_constructor_validation(self):
         with self.assertRaises(ValueError):
             PendingStore(ttl=0)
