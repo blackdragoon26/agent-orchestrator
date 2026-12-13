@@ -886,6 +886,10 @@ class QueueStore:
         latest stored patch was produced by a worker attempt of a provider
         other than the reviewer (unless the provider is in self_review).
         The reviewing runner is never the runner that wrote the latest patch.
+        That rule fails closed when the writer is unknown: if the patch's
+        attempt row is missing (LEFT JOIN attempts gives a NULL worker_runner)
+        the candidate is skipped for every runner, because "never review your
+        own patch" cannot be checked against a writer that cannot be resolved.
         The task's require_arch / require_tags pin never blocks a review
         lease; an arch mismatch is recorded on the attempt and in the lease
         (arch_mismatch / require_arch) instead."""
@@ -943,7 +947,13 @@ class QueueStore:
                 (runner,),
             ).fetchall()
             for candidate in candidates:
-                if candidate["worker_runner"] == runner:
+                writer = candidate["worker_runner"]
+                if writer is None or writer == runner:
+                    # Never review your own patch -- and fail closed on an
+                    # unknown writer: the patch's attempt row is missing
+                    # (LEFT JOIN attempts -> NULL), so the rule cannot be
+                    # checked. Skip the candidate for every runner rather than
+                    # lease it to whoever asks first.
                     continue
                 if allowed is not None and candidate["project"] not in allowed:
                     continue

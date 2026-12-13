@@ -632,6 +632,13 @@ class Runner:
         self._legacy_lease_until = None
         self._legacy_lease_level = 2
         self._health_posted_at = 0.0
+        # Ticks of the idle loop coalesced away while a health post was in
+        # flight (or inside HEALTH_POST_INTERVAL); exposed in the health
+        # payload so the coalescing is observable, never silent.
+        self._health_skipped = 0
+        # Slots in flight after the lease currently being checked; the memory
+        # floor scales with it (see _capacity_short).
+        self._capacity_slots = 1
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirect())
         # attempt_id -> (repo, worktree) for worktrees this runner created.
@@ -912,15 +919,27 @@ class Runner:
     def _post_health(self):
         """Post the health payload (machine load included) at most once per
         HEALTH_POST_INTERVAL, so an idle runner still feeds the dashboard bars.
-        Best effort: a failed post must never disturb the loop."""
+        Best effort: a failed post must never disturb the loop.
+
+        The coalescing stays single-flight (one post at a time), but a tick
+        that arrives while a post is in flight is no longer dropped silently:
+        it is counted in self._health_skipped and the count travels inside the
+        health payload -- the runners row the status/metrics views already
+        read counters from. The post that does go out is built fresh, so the
+        last skipped input (the current machine load) is re-applied, never lost;
+        the count is only cleared after a post the queue accepted."""
         now = self.clock()
         if now - self._health_posted_at < HEALTH_POST_INTERVAL:
+            self._health_skipped += 1
             return
         self._health_posted_at = now
-        self.post("/v1/runners/health", self._health_payload(True))
+        payload = self._health_payload(True, skipped_ticks=self._health_skipped)
+        status, _body = self.post("/v1/runners/health", payload)
+        if status == 200:
+            self._health_skipped = 0
 
     def _lease_health(self):
-        health = {"ok": True}
+        health = {"ok": True, "skipped_ticks": self._health_skipped}
         try:
             cap = preflight.check_capacity(self.home)
         except Exception:
@@ -1297,20 +1316,25 @@ class Runner:
     def _capacity_short(self):
         """preflight.check_capacity on the runner's --home (created when
         missing). Returns the reasons in preflight's wording joined with
-        '; ', or None when there is enough disk and memory to take a lease."""
+        '; ', or None when there is enough disk and memory to take a lease.
+        The memory floor is linear in the slots in flight after this lease
+        (self._capacity_slots, 1 for a single-slot runner): FLEET_MIN_MEM_MB
+        must be available per in-flight slot, so a --pool N runner cannot
+        take N leases that each fit alone and then run out of memory. With
+        one slot the comparison is exactly the old one."""
         os.makedirs(self.home, exist_ok=True)
         cap = preflight.check_capacity(self.home)
-        if cap["ok"]:
-            return None
+        slots = max(1, int(getattr(self, "_capacity_slots", 1)))
         reasons = []
         if cap["disk_free_mb"] < cap["min_disk_mb"]:
             reasons.append("low disk space in %s (%d MiB free, need %d MiB)"
                            % (cap["path"], cap["disk_free_mb"], cap["min_disk_mb"]))
         memory = cap["mem_available_mb"]
-        if memory is not None and memory < cap["min_mem_mb"]:
+        need = cap["min_mem_mb"] * slots
+        if memory is not None and memory < need:
             reasons.append("low memory (%d MiB available, need %d MiB)"
-                           % (memory, cap["min_mem_mb"]))
-        return "; ".join(reasons)
+                           % (memory, need))
+        return "; ".join(reasons) or None
 
     def _bench_limit(self, attempt_id, out_s, err_s):
         """A FAILED adapter run whose raw output matches _LIMIT_RE: bench the
@@ -1828,13 +1852,17 @@ class Runner:
             while True:
                 fill_error = False
                 while len(in_flight) < self.pool:
+                    self._capacity_slots = len(in_flight) + 1
                     short = self._capacity_short()
                     if short is not None:
                         sys.stderr.write("runner: capacity short: %s\n" % short)
                         self.post("/v1/runners/health", self._health_payload(False, reason=short))
                         fill_error = True
                         break
-                    lease, error = self.lease()
+                    try:
+                        lease, error = self.lease()
+                    except Exception as exc:
+                        lease, error = None, "lease request failed: %s" % type(exc).__name__
                     if error is not None:
                         sys.stderr.write("runner: %s\n" % error)
                         fill_error = True
@@ -1844,9 +1872,16 @@ class Runner:
                     in_flight.add(executor.submit(self._run_lease, lease))
 
                 if once:
-                    if not in_flight:
-                        return 1 if fill_error else 0
                     codes = [fut.result() for fut in in_flight]
+                    if fill_error:
+                        # A slot this one-shot run should have filled could not
+                        # be filled; the reason was printed on stderr above.
+                        # Exit 1 (the documented --once failure code) so a
+                        # cron/one-shot run cannot look successful while
+                        # filling nothing.
+                        return 1
+                    if not in_flight:
+                        return 0  # nothing to do
                     return 0 if all(code == 0 for code in codes) else 1
 
                 if in_flight:
@@ -1864,6 +1899,7 @@ class Runner:
     def run(self, once):
         if self.pool > 1:
             return self._run_pool(once)
+        self._capacity_slots = 1
         while True:
             short = self._capacity_short()
             if short is not None:
