@@ -9,6 +9,7 @@ Usage::
 """
 
 import argparse
+import ipaddress
 import json
 import math
 import os
@@ -34,6 +35,10 @@ DB_TIMEOUT = 1.0
 MAX_SEND_TRIES = 3
 NOTIFY_STATUSES = frozenset({"ready", "escalated", "rejected"})
 _LOCAL_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost"})
+# Plain http is only acceptable where the transport is already private: loopback
+# (above) or the Tailscale CGNAT range, which is a WireGuard tunnel. A public
+# host still needs https.
+_TAILNET_NET = ipaddress.ip_network("100.64.0.0/10")
 _SAFE_FIELD_RE = re.compile(r"[^A-Za-z0-9._-]", re.ASCII)
 
 
@@ -134,9 +139,17 @@ def load_url_file(path):
         raise UrlFileError(f"url file {label}: invalid url")
     if scheme == "https":
         return url
-    if scheme == "http" and host in _LOCAL_HTTP_HOSTS:
+    if scheme == "http" and (host in _LOCAL_HTTP_HOSTS or _is_tailnet(host)):
         return url
     raise UrlFileError(f"url file {label}: must use https")
+
+
+def _is_tailnet(host):
+    """True when host is a Tailscale address (CGNAT range) - a private tunnel."""
+    try:
+        return ipaddress.ip_address(str(host)) in _TAILNET_NET
+    except ValueError:
+        return False
 
 
 def read_tasks(home, timeout=DB_TIMEOUT):

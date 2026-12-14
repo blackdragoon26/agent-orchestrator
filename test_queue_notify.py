@@ -178,6 +178,9 @@ class QueueNotifyTest(unittest.TestCase):
             ("http_remote", self._write_url_file(f"http://ntfy.sh/{secret_tok}\n", 0o600, "http.url")),
             ("http_evil_sub", self._write_url_file(f"http://localhost.evil/{secret_tok}\n", 0o600, "evil.url")),
             ("http_127_0_0_2", self._write_url_file(f"http://127.0.0.2/{secret_tok}\n", 0o600, "ip2.url")),
+            # Just outside 100.64.0.0/10: a public http URL is still refused.
+            ("http_public_ip", self._write_url_file(f"http://100.128.0.1/{secret_tok}\n", 0o600, "pubip.url")),
+            ("http_lookalike", self._write_url_file(f"http://100.64.0.1.evil/{secret_tok}\n", 0o600, "tail_look.url")),
             ("ftp_scheme", self._write_url_file(f"ftp://example.com/{secret_tok}\n", 0o600, "ftp.url")),
             ("bad_port", self._write_url_file(f"http://127.0.0.1:99999/{secret_tok}\n", 0o600, "port.url")),
             ("no_host", self._write_url_file(f"https:///{secret_tok}\n", 0o600, "nohost.url")),
@@ -197,11 +200,14 @@ class QueueNotifyTest(unittest.TestCase):
                 self.assertIn(str(url_path), lines[0])
                 self.assertNotIn(secret_tok, err.getvalue())
 
-        # Valid URLs: https, http://127.0.0.1, http://localhost.
+        # Valid URLs: https, http://127.0.0.1, http://localhost, and plain http
+        # on a Tailscale address (the transport is a WireGuard tunnel there).
         for name, url in (
             ("ok_https.url", f"https://ntfy.sh/{secret_tok}\n"),
             ("ok_127.url", f"http://127.0.0.1:8123/{secret_tok}\n"),
             ("ok_local.url", f"http://localhost:8123/{secret_tok}\n"),
+            ("ok_tailnet.url", f"http://100.106.188.43:2586/{secret_tok}\n"),
+            ("ok_tailnet_edge.url", f"http://100.127.255.254/{secret_tok}\n"),
         ):
             p = self._write_url_file(url, 0o600, name)
             self.assertEqual(queue_notify.load_url_file(str(p)), url.strip())
