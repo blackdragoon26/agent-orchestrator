@@ -9,8 +9,10 @@
 # are what the change is expected to touch (not a prohibition; an outside edit
 # must be justified by the task), that it may read the diff, those files, the
 # files they touch and their callers and tests only as far as needed to
-# decide, and vibe runs under a hard token cap (ORCH_REVIEW_MAXTOKENS, default
-# 120000, passed as --max-tokens)
+# decide, and vibe runs under a hard token cap (ORCH_REVIEW_MAXTOKENS when set,
+# else scaled with the patch under review by the shared helper in _scrub.sh:
+# min(600000, max(120000, 240 * changed lines in 'git diff <base>')), passed as
+# --max-tokens)
 # and a tighter time cap, in this order: ORCH_REVIEW_TIMELIMIT ->
 # ORCH_VIBE_TIMELIMIT -> ORCH_WORK_LIMIT capped at 600 -> 600 s. The runner
 # sets ORCH_REVIEW_TIMELIMIT to at most 600 s for review leases, so a
@@ -141,11 +143,11 @@ Output ONLY one JSON object as the final line, nothing after it:
 # ORCH_WORK_LIMIT capped at 600 -> 600 s. The runner sets
 # ORCH_REVIEW_TIMELIMIT to at most 600s for review leases, so a review
 # defaults to 600s unless the operator overrides it.
-if [[ "${ORCH_REVIEW_MAXTOKENS:-}" =~ ^[1-9][0-9]*$ ]]; then
-    MAXTOKENS="$ORCH_REVIEW_MAXTOKENS"
-else
-    MAXTOKENS="120000"
-fi
+# The token cap scales with the patch under review: ORCH_REVIEW_MAXTOKENS wins
+# outright when set, else the shared helper in _scrub.sh computes the budget
+# from the changed lines in the diff this adapter builds ('git diff $BASE').
+PATCH_LINES="$(review_patch_lines "$BASE")"
+MAXTOKENS="$(review_token_budget "$PATCH_LINES")"
 if [[ "${ORCH_REVIEW_TIMELIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
     LIMIT="$ORCH_REVIEW_TIMELIMIT"
 elif [ -n "${ORCH_VIBE_TIMELIMIT:-}" ]; then
@@ -162,13 +164,14 @@ EXTRA=()
 [ -n "${ORCH_VIBE_MAXPRICE:-}" ] && EXTRA+=(--max-price "$ORCH_VIBE_MAXPRICE")
 [ -n "${ORCH_VIBE_MODEL:-}" ] && EXTRA+=(--model "$ORCH_VIBE_MODEL")
 # vibe's stdout is streamed (and captured) so a token-cap stop can be named on
-# stderr in one line; the runner records a token_limit reason for it.
+# stderr in one line (cap + patch lines); the runner records a token_limit
+# reason for it.
 CAPLOG="$(mktemp "${TMPDIR:-/tmp}/review-cap.XXXXXX")"
 trap 'rm -f "$CAPLOG"' EXIT
 run_vibe vibe --workdir "$PWD" --trust --auto-approve --thinking high \
      --time-limit "$LIMIT" --max-tokens "$MAXTOKENS" --output text -p "$PROMPT" "${EXTRA[@]}" | tee "$CAPLOG"
 code="${PIPESTATUS[0]}"
 if grep -qiE 'token[_ -]?limit|stopped at token|token cap' "$CAPLOG"; then
-    echo "review: stopped at token cap" >&2
+    review_token_cap_line "$MAXTOKENS" "$PATCH_LINES" >&2
 fi
 exit "$code"

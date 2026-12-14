@@ -319,7 +319,10 @@ class ReviewAdapterScriptTest(unittest.TestCase):
     def test_token_cap_exit_prints_the_one_line_reason(self):
         r, argv = self.run_adapter("vibe_review.sh", self.spec(), FAKE_CLI_MODE="token_cap")
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(r.stderr.strip().splitlines(), ["review: stopped at token cap"])
+        # the worktree is not a git repo here, so the patch has 0 changed lines
+        # and the scaled budget sits at its 120000 floor
+        self.assertEqual(r.stderr.strip().splitlines(),
+                         ["review: stopped at token cap 120000 (patch 0 lines)"])
         # the model output still streamed through
         self.assertIn("Stopped: token_limit", r.stdout)
 
@@ -436,8 +439,119 @@ class ReviewAdapterScriptTest(unittest.TestCase):
         self.assertEqual(r.stderr, "")
         r, _ = self.run_adapter("stub_review.sh", self.spec(), ORCH_STUB_REVIEW_CAP="token")
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(r.stderr.strip().splitlines(), ["review: stopped at token cap"])
+        self.assertEqual(r.stderr.strip().splitlines(),
+                         ["review: stopped at token cap 120000 (patch 0 lines)"])
         self.assertEqual(r.stdout.strip(), "")
+
+
+class ReviewTokenBudgetScalesWithPatchTest(unittest.TestCase):
+    """The review token cap is a function of the patch under review:
+    budget = min(600000, max(120000, 240 * changed lines in the diff the
+    adapter builds, 'git diff <base>')), and ORCH_REVIEW_MAXTOKENS, when set,
+    wins outright (no scaling). The one-line cap-hit reason on stderr names
+    both numbers, so a big patch is distinguishable from a looping reviewer."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="review-budget-")
+        self.addCleanup(tmp.cleanup)
+        self.t = Path(tmp.name).resolve()
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        for cli in ("vibe", "codex", "agy"):
+            p = self.bin / cli
+            p.write_text(FAKE_CLI)
+            p.chmod(0o755)
+        self.log = self.t / "cli.jsonl"
+        self.env = {"PATH": f"{self.bin}:{os.environ['PATH']}",
+                    "HOME": str(self.t), "FAKE_LOG": str(self.log)}
+
+    def make_repo(self, name, insertions, deletions):
+        """A git worktree whose 'git diff <base>' has exactly
+        insertions + deletions changed lines. Returns (worktree, base sha)."""
+        wt = self.t / name
+        wt.mkdir()
+        kept = "".join("keep%d\n" % i for i in range(5))
+        dropped = "".join("drop%d\n" % i for i in range(deletions))
+        (wt / "f.py").write_text(kept + dropped, encoding="utf-8")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=wt, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "add", "-A"], cwd=wt, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t",
+                        "commit", "-qm", "init"], cwd=wt, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=wt, check=True,
+                              capture_output=True, text=True).stdout.strip()
+        added = "".join("add%d\n" % i for i in range(insertions))
+        (wt / "f.py").write_text(kept + added, encoding="utf-8")
+        return wt, base
+
+    def run_adapter(self, name, wt, base, **extra_env):
+        spec_path = self.t / "review_input.json"
+        spec_path.write_text(json.dumps({"task": "Add widget()", "acceptance": "true",
+                                         "paths": "f.py", "base": base}))
+        env = dict(self.env)
+        env.update(extra_env)
+        r = subprocess.run(["bash", str(ROOT / "workers" / name), str(wt), str(spec_path)],
+                           cwd=self.t, env=env, capture_output=True, text=True, timeout=60)
+        argv = json.loads(self.log.read_text().splitlines()[-1]) if self.log.exists() else None
+        return r, argv
+
+    def prompt_of(self, argv, name):
+        return argv[-1] if name == "codex_review.sh" else argv[argv.index("-p") + 1]
+
+    def test_budget_scales_with_the_patch_size(self):
+        # changed lines in 'git diff <base>': 200 -> floor 120000,
+        # 1000 -> 240000, 3000 -> 600000 (capped at HARD_MAX)
+        cases = [("small", 200, 0, "120000"),
+                 ("mid", 700, 300, "240000"),    # 1000 changed lines
+                 ("big", 3000, 0, "600000")]      # above HARD_MAX
+        for name, ins, dele, want in cases:
+            with self.subTest(name=name, changed_lines=ins + dele):
+                wt, base = self.make_repo(name, ins, dele)
+                self.log.unlink(missing_ok=True)
+                r, argv = self.run_adapter("vibe_review.sh", wt, base)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(argv[argv.index("--max-tokens") + 1], want)
+                # codex and agy have no token flag: the scaled budget bounds the
+                # diff handed to the reviewer (about 4 chars per token)
+                for adapter in ("codex_review.sh", "antigravity_review.sh"):
+                    self.log.unlink(missing_ok=True)
+                    r, argv = self.run_adapter(adapter, wt, base)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    p = self.prompt_of(argv, adapter)
+                    self.assertIn("head -c %d" % (int(want) * 4), p)
+                    self.assertIn("about %s tokens" % want, p)
+
+    def test_env_override_wins_over_the_scaled_budget(self):
+        wt, base = self.make_repo("big", 3000, 0)  # scaled budget would be 600000
+        self.log.unlink(missing_ok=True)
+        r, argv = self.run_adapter("vibe_review.sh", wt, base, ORCH_REVIEW_MAXTOKENS="5000")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(argv[argv.index("--max-tokens") + 1], "5000")
+        self.log.unlink(missing_ok=True)
+        r, argv = self.run_adapter("codex_review.sh", wt, base, ORCH_REVIEW_MAXTOKENS="5000")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("head -c 20000", self.prompt_of(argv, "codex_review.sh"))
+
+    def test_cap_hit_line_names_both_the_cap_and_the_patch_lines(self):
+        wt, base = self.make_repo("mid", 700, 300)  # 1000 changed lines -> 240000
+        r, argv = self.run_adapter("vibe_review.sh", wt, base, FAKE_CLI_MODE="token_cap")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip().splitlines(),
+                         ["review: stopped at token cap 240000 (patch 1000 lines)"])
+        # the stub reviewer prints the same one line for a simulated cap stop
+        r, _ = self.run_adapter("stub_review.sh", wt, base, ORCH_STUB_REVIEW_CAP="token")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip().splitlines(),
+                         ["review: stopped at token cap 240000 (patch 1000 lines)"])
+        self.assertEqual(r.stdout.strip(), "")
+        # a patch above the hard max names the hard max and the real line count
+        wt, base = self.make_repo("big", 3000, 0)
+        r, _ = self.run_adapter("stub_review.sh", wt, base, ORCH_STUB_REVIEW_CAP="token")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip().splitlines(),
+                         ["review: stopped at token cap 600000 (patch 3000 lines)"])
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -195,6 +196,69 @@ class TestAdapterHardening(unittest.TestCase):
         stub = (ROOT / "workers" / "stub_review.sh").read_text(encoding="utf-8")
         self.assertIn('{"verdict":"pass"}', stub)
         self.assertNotIn("may only touch", stub)
+
+    def _helper(self, code, extra_env=None):
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        if extra_env:
+            env.update(extra_env)
+        r = subprocess.run(
+            ["bash", "-c", "source '%s'\n%s" % (ROOT / "workers" / "_scrub.sh", code)],
+            env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_shared_review_token_budget_helper_scales_with_patch_lines(self):
+        # One shared helper in _scrub.sh computes the cap for every review
+        # adapter: budget = min(600000, max(120000, 240 * lines)), so
+        # 200 -> 120000, 1000 -> 240000, 3000 -> 600000 (capped at HARD_MAX).
+        code = "; ".join('echo "%s $(review_token_budget %s)"' % (n, n)
+                        for n in (0, 200, 500, 1000, 2000, 2500, 3000))
+        out = self._helper(code).split()
+        self.assertEqual(out, ["0", "120000", "200", "120000", "500", "120000",
+                               "1000", "240000", "2000", "480000", "2500", "600000",
+                               "3000", "600000"])
+
+    def test_shared_review_token_budget_env_override_wins_outright(self):
+        # ORCH_REVIEW_MAXTOKENS, when set, wins with no scaling at all
+        out = self._helper('echo "$(review_token_budget 3000)"',
+                           {"ORCH_REVIEW_MAXTOKENS": "5000"})
+        self.assertEqual(out.strip(), "5000")
+        out = self._helper('echo "$(review_token_budget 0)"',
+                           {"ORCH_REVIEW_MAXTOKENS": "5000"})
+        self.assertEqual(out.strip(), "5000")
+        # not a positive integer -> ignored, the scaling applies
+        out = self._helper('echo "$(review_token_budget 3000)"',
+                           {"ORCH_REVIEW_MAXTOKENS": "0"})
+        self.assertEqual(out.strip(), "600000")
+        out = self._helper('echo "$(review_token_budget 3000)"',
+                           {"ORCH_REVIEW_MAXTOKENS": "lots"})
+        self.assertEqual(out.strip(), "600000")
+
+    def test_shared_review_token_cap_line_names_both_numbers(self):
+        out = self._helper("review_token_cap_line 480000 1980")
+        self.assertEqual(out, "review: stopped at token cap 480000 (patch 1980 lines)\n")
+
+    def test_every_review_adapter_uses_the_shared_helpers(self):
+        # The arithmetic lives once, in _scrub.sh; no review adapter keeps its
+        # own copy of it or a flat default.
+        for name in ("vibe_review.sh", "codex_review.sh", "antigravity_review.sh",
+                     "stub_review.sh"):
+            with self.subTest(adapter=name):
+                src = (ROOT / "workers" / name).read_text(encoding="utf-8")
+                code_lines = [l for l in src.splitlines() if not l.lstrip().startswith("#")]
+                self.assertTrue(any("_scrub.sh" in l for l in code_lines), name)
+                for helper in ("review_patch_lines", "review_token_budget",
+                               "review_token_cap_line"):
+                    self.assertTrue(any(helper in l for l in code_lines),
+                                    "%s: no call to %s" % (name, helper))
+                self.assertNotIn('MAXTOKENS="120000"', src, name)
+                self.assertIsNone(
+                    re.search(r"^\s*REVIEW_TOKEN_(BASE|PERLINE|HARD_MAX)=", src, re.M),
+                    name)
+        scrub = (ROOT / "workers" / "_scrub.sh").read_text(encoding="utf-8")
+        for const in ("REVIEW_TOKEN_BASE=120000", "REVIEW_TOKEN_PERLINE=240",
+                      "REVIEW_TOKEN_HARD_MAX=600000"):
+            self.assertIn(const, scrub)
 
 
 if __name__ == "__main__":

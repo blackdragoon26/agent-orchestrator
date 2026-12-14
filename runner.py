@@ -58,9 +58,9 @@ _LIMIT_RE = re.compile(
     re.I)
 
 # A review adapter that stopped at its own token cap (the adapter prints
-# "review: stopped at token cap" on stderr; vibe itself prints a
-# "Stopped: token_limit" stop reason). Not a provider usage limit: the
-# provider is NOT benched for it.
+# "review: stopped at token cap <budget> (patch <lines> lines)" on stderr;
+# vibe itself prints a "Stopped: token_limit" stop reason). Not a provider
+# usage limit: the provider is NOT benched for it.
 _TOKEN_CAP_RE = re.compile(r"stopped at token cap|token[_ -]?limit", re.I)
 
 HTTP_TIMEOUT = 30
@@ -1907,9 +1907,17 @@ class Runner:
                 if (verdict == "retry" and not state.cancel
                         and _TOKEN_CAP_RE.search(out_s + "\n" + err_s)):
                     # The review adapter stopped at its own token cap and
-                    # produced no verdict: name it instead of an empty one.
-                    reason = ("token_limit: review stopped at its token cap, "
-                              "no verdict was produced")
+                    # produced no verdict: name it instead of an empty one,
+                    # keeping the adapter's one-line reason, which carries
+                    # both the cap and the patch size so the next operator
+                    # can tell a big patch from a looping reviewer.
+                    cap_line = ""
+                    for line in (err_s + "\n" + out_s).splitlines():
+                        if _TOKEN_CAP_RE.search(line):
+                            cap_line = line.strip()
+                            break
+                    reason = ("token_limit: %s, no verdict was produced"
+                              % (cap_line or "review stopped at its token cap"))
             ok = self.report("/v1/attempts/%s/review" % attempt_id, {
                 "verdict": verdict, "reason": redact.redact(reason),
                 "tree_id": tree_id, "digest": digest,

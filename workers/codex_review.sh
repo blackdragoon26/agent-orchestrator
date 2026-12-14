@@ -10,7 +10,9 @@
 # prohibition; an outside edit must be justified by the task) and that it may
 # read the diff, those files, the files they touch and their callers and tests
 # only as far as needed to decide, and the run is capped
-# by ORCH_REVIEW_MAXTOKENS (default 120000) / ORCH_REVIEW_TIMELIMIT (default
+# by ORCH_REVIEW_MAXTOKENS (when set; else scaled with the patch under review
+# by the shared helper in _scrub.sh: min(600000, max(120000, 240 * changed lines
+# in 'git diff <base>'))) / ORCH_REVIEW_TIMELIMIT (default
 # 600 s; then ORCH_VIBE_TIMELIMIT, then ORCH_WORK_LIMIT capped at 600). The
 # model call goes through the run_worker wrapper from _scrub.sh like every
 # other adapter. codex has no --time-limit flag, so the wall-clock cap is a
@@ -133,11 +135,11 @@ PY
 # env, in this order: ORCH_REVIEW_TIMELIMIT -> ORCH_VIBE_TIMELIMIT ->
 # ORCH_WORK_LIMIT capped at 600 -> 600 s (the runner sets
 # ORCH_REVIEW_TIMELIMIT to at most 600s for review leases).
-if [[ "${ORCH_REVIEW_MAXTOKENS:-}" =~ ^[1-9][0-9]*$ ]]; then
-    MAXTOKENS="$ORCH_REVIEW_MAXTOKENS"
-else
-    MAXTOKENS="120000"
-fi
+# The token cap scales with the patch under review: ORCH_REVIEW_MAXTOKENS wins
+# outright when set, else the shared helper in _scrub.sh computes the budget
+# from the changed lines in the diff this adapter builds ('git diff $BASE').
+PATCH_LINES="$(review_patch_lines "$BASE")"
+MAXTOKENS="$(review_token_budget "$PATCH_LINES")"
 # codex has no --max-tokens flag: the token cap bites through the diff budget
 # below (and the wall-clock kill), not through a CLI flag.
 DIFF_CHARS=$(( MAXTOKENS * 4 ))
@@ -178,6 +180,6 @@ else
 fi
 code="${PIPESTATUS[0]}"
 if grep -qiE 'token[_ -]?limit|stopped at token|token cap' "$CAPLOG"; then
-    echo "review: stopped at token cap" >&2
+    review_token_cap_line "$MAXTOKENS" "$PATCH_LINES" >&2
 fi
 exit "$code"

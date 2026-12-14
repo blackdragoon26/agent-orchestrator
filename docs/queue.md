@@ -68,17 +68,25 @@ contract:
   work limit, at most 600 s — unless the operator already set
   `ORCH_REVIEW_TIMELIMIT` / `ORCH_VIBE_TIMELIMIT`, which still wins; so a
   review with no env var set at all is capped at 600 s).
-  `ORCH_REVIEW_MAXTOKENS` defaults to 120000. Every adapter
-  calls the model through the `run_worker` wrapper from `workers/_scrub.sh`
+  `ORCH_REVIEW_MAXTOKENS`, when set, wins outright (no scaling). Otherwise the
+  token cap scales with the patch under review: every adapter computes it
+  through one shared helper in `workers/_scrub.sh` from the changed lines
+  (insertions + deletions) in the diff the adapter builds, `git diff <base>`
+  in the review worktree — `budget = min(600000, max(120000, 240 * lines))`,
+  so 500 lines -> 120000, 1000 -> 240000, 2000 -> 480000, 2500+ -> 600000.
+  Every adapter calls the model through the `run_worker` wrapper from
+  `workers/_scrub.sh`
   (env scrubbing included); `timeout` may only ever wrap that wrapper, never
   the bare CLI. `vibe` receives the caps as real flags (`--max-tokens`,
   `--time-limit`); `agy` takes the time cap as `--print-timeout`; `codex` has
   no cap flags of its own, so its time cap is a hard `timeout` around the
   wrapper and its token budget is enforced by trimming the diff handed to the
   reviewer (`git diff <base> | head -c`, about 4 chars per token).
-- if the model hits the token cap, the adapter prints one line on stderr —
-  `review: stopped at token cap` — and the runner records a `token_limit`
-  reason (a retry verdict) instead of an empty one. The provider is *not*
+- if the model hits the token cap, the adapter prints one line on stderr
+  naming both numbers — `review: stopped at token cap 480000 (patch 2000 lines)`
+  — and the runner records a `token_limit` reason (a retry verdict) carrying
+  that same line instead of an empty one, so the next operator can tell a big
+  patch from a looping reviewer. The provider is *not*
   benched for this; it is our own cap, not a usage limit.
 
 The cap is review-only: the writer adapters (`workers/vibe.sh`,
