@@ -302,5 +302,84 @@ class StoreTest(unittest.TestCase):
             store.pin_conversation("deadbeefdead")
 
 
+class SessionAccountingTest(unittest.TestCase):
+    """user_turns numbers the turns, session_tokens/total_tokens follow the
+    spend, and rollover_session starts a fresh session without losing the
+    conversation's total."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.store = CockpitStore(self.tmp / "home")
+        self.home = Path(self.store.home)
+        self.conversation = self.store.create_conversation("alpha", "session-1")
+
+    def entry(self):
+        return self.store.get_conversation(self.conversation["id"])
+
+    def test_a_new_conversation_starts_every_counter_at_zero(self):
+        entry = self.entry()
+        self.assertEqual(entry["user_turns"], 0)
+        self.assertEqual(entry["session_tokens"], 0)
+        self.assertEqual(entry["total_tokens"], 0)
+        self.assertEqual(entry["session_generation"], 0)
+
+    def test_only_a_user_message_counts_a_turn(self):
+        self.store.append_message(self.conversation["id"], "user", "first")
+        self.store.append_message(self.conversation["id"], "assistant", "answer")
+        self.store.append_message(self.conversation["id"], "system", "a marker")
+        entry = self.entry()
+        self.assertEqual(entry["user_turns"], 1)
+        self.assertEqual(entry["title"], "first")
+        self.store.append_message(self.conversation["id"], "user", "second")
+        entry = self.entry()
+        self.assertEqual(entry["user_turns"], 2)
+        # the title is set by the first user message only
+        self.assertEqual(entry["title"], "first")
+
+    def test_an_older_entry_without_the_counters_reads_as_zero(self):
+        doc = json.loads((self.home / "conversations.json").read_text())
+        doc["conversations"].append({"id": "legacy000000", "project": "alpha",
+                                      "title": "legacy", "session_id": "s",
+                                      "created": 999.0, "last_activity": 999.0,
+                                      "message_count": 2})
+        (self.home / "conversations.json").write_text(json.dumps(doc))
+        self.store.append_message("legacy000000", "user", "third turn")
+        entry = self.store.get_conversation("legacy000000")
+        # two rows in an old transcript are one completed turn
+        self.assertEqual(entry["user_turns"], 2)
+        self.assertEqual(self.store.add_usage("legacy000000", 5)["total_tokens"], 5)
+        self.assertEqual(self.store.rollover_session("legacy000000", "fresh")[
+            "session_generation"], 1)
+
+    def test_add_usage_accumulates_in_both_counters(self):
+        self.store.add_usage(self.conversation["id"], 100)
+        entry = self.store.add_usage(self.conversation["id"], 25)
+        self.assertEqual(entry["session_tokens"], 125)
+        self.assertEqual(entry["total_tokens"], 125)
+        with self.assertRaises(ValueError):
+            self.store.add_usage(self.conversation["id"], -1)
+        with self.assertRaises(ValueError):
+            self.store.add_usage(self.conversation["id"], "lots")
+        with self.assertRaises(UnknownConversation):
+            self.store.add_usage("deadbeefdead", 1)
+
+    def test_rollover_keeps_the_total_and_restarts_the_session(self):
+        self.store.add_usage(self.conversation["id"], 140)
+        entry = self.store.rollover_session(self.conversation["id"], "session-2")
+        self.assertEqual(entry["session_id"], "session-2")
+        self.assertEqual(entry["session_generation"], 1)
+        self.assertEqual(entry["session_tokens"], 0)
+        self.assertEqual(entry["total_tokens"], 140)
+        entry = self.store.add_usage(self.conversation["id"], 10)
+        self.assertEqual(entry["session_tokens"], 10)
+        self.assertEqual(entry["total_tokens"], 150)
+        with self.assertRaises(ValueError):
+            self.store.rollover_session(self.conversation["id"], "")
+        with self.assertRaises(UnknownConversation):
+            self.store.rollover_session("deadbeefdead", "x")
+
+
 if __name__ == "__main__":
     unittest.main()

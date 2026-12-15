@@ -31,6 +31,18 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
 
+from fleet_cockpit_chat import (
+    ACTIVE_TURNS_NAME,
+    DEFAULT_ROLLOVER_TOKENS,
+    DEFAULT_RUNAWAY_SECONDS,
+    DEFAULT_RUNAWAY_TOKENS,
+    DEFAULT_STALE_TURN_SECONDS,
+    FAILED_NOTE,
+    ChatConfig,
+    ChatEngine,
+    ChatError,
+    TurnBoard,
+)
 from fleet_cockpit_pending import PendingStore, is_pending_id
 from fleet_cockpit_store import (
     CorruptState,
@@ -73,6 +85,10 @@ SUBMIT_SPOOL_NAME = "submit-spool.jsonl"
 # reason runner_registry locks a .lock sidecar. Never truncate or rewrite
 # the spool without holding this lock on both sides.
 SUBMIT_SPOOL_LOCK_SUFFIX = ".lock"
+# Per-subprocess chunk size handed to vibe's --max-turns. A message that needs
+# more is continued silently by the chat engine, so this only bounds one
+# subprocess run.
+VIBE_CHUNK_MAX_TURNS = 100
 # How many recorded task ids GET /v1/conversations/{id} resolves and returns.
 TASKS_SHOWN_MAX = 5
 _GIT_REPO_OVERRIDE_VARS = (
@@ -89,12 +105,17 @@ DEFAULT_GIT_IDENTITY = "blackdragoon26 <sankalp.jha9643@gmail.com>"
 
 
 class HttpError(Exception):
-    """A request-scoped failure with an HTTP status and a safe message."""
+    """A request-scoped failure with an HTTP status and a safe message.
 
-    def __init__(self, status, message):
+    ``payload`` carries extra JSON keys the client needs alongside the error
+    (a 409 busy answers the live ``turn`` so a TUI can attach to it instead of
+    retrying blindly)."""
+
+    def __init__(self, status, message, payload=None):
         super().__init__(message)
         self.status = status
         self.message = " ".join(str(message).split())
+        self.payload = dict(payload or {})
 
 
 def fail(reason):
@@ -426,10 +447,14 @@ def build_preamble(project_name, repo):
         lines.append("Top-level: (empty or not cloned yet)")
     lines.append("The fleet queue is available through this cockpit server "
                  "(projects and tasks over HTTP).")
-    lines.append("Create fleet tasks with `fleet-submit` (e.g. "
+    lines.append("Queue the work straight away with `fleet-submit` (e.g. "
                  "`fleet-submit --repo %s --task-file - --paths ... "
                  "--acceptance ...`), never with `git`, `fleet` or `curl`; the "
                  "task id it prints is the one to report." % project_name)
+    lines.append("The fleet workers do the reading and the coding: write the "
+                 "task brief and submit it first. Read repository files only "
+                 "when the brief genuinely cannot be written without them."
+                 )
     return "\n".join(lines[:15])
 
 
@@ -1287,17 +1312,19 @@ class _SessionEnvVibe(VibeRunner):
         self._submit_env = dict(submit_env or {})
         self._local = threading.local()
 
-    def create(self, session_id, workdir, prompt, output_dir):
+    def create(self, session_id, workdir, prompt, output_dir, on_step=None):
         self._local.session = str(session_id)
         try:
-            return super().create(session_id, workdir, prompt, output_dir)
+            return super().create(session_id, workdir, prompt, output_dir,
+                                  on_step=on_step)
         finally:
             self._local.session = None
 
-    def resume(self, session_id, workdir, prompt, output_dir):
+    def resume(self, session_id, workdir, prompt, output_dir, on_step=None):
         self._local.session = str(session_id)
         try:
-            return super().resume(session_id, workdir, prompt, output_dir)
+            return super().resume(session_id, workdir, prompt, output_dir,
+                                  on_step=on_step)
         finally:
             self._local.session = None
 
@@ -1320,7 +1347,8 @@ class CockpitState:
 
     def __init__(self, store, vibe, projects_root, turns_dir, allowed_prefixes=(),
                  runner_projects=None, queue=None, git_identity=("", ""),
-                 queue_actions_token=None, queue_actions=None, pending=None):
+                 queue_actions_token=None, queue_actions=None, pending=None,
+                 chat=None, active_turns=None, chat_config=None):
         self.store = store
         self.vibe = vibe
         self.projects_root = projects_root
@@ -1345,6 +1373,25 @@ class CockpitState:
         self.projects_lock = threading.Lock()
         self._locks_guard = threading.Lock()
         self._conversation_locks = {}
+        # The turn engine (per-message guard, auto-continue, rollover) and the
+        # live turn board the HTTP side reads. Both are built here when the
+        # caller did not pass them, so an in-process test gets a working
+        # server without wiring either one.
+        self._chat_guard = threading.Lock()
+        self.chat = chat
+        self.chat_config = chat_config
+        self.active_turns = active_turns if active_turns is not None else TurnBoard()
+
+    def chat_engine(self):
+        """The conversation turn engine, built once from this state."""
+        with self._chat_guard:
+            if self.chat is None:
+                self.chat = ChatEngine(
+                    store=self.store, vibe=self.vibe, turns_dir=self.turns_dir,
+                    preamble=build_preamble,
+                    config=self.chat_config or ChatConfig(),
+                    board=self.active_turns)
+            return self.chat
 
     def conversation_lock(self, conversation_id):
         with self._locks_guard:
@@ -1470,36 +1517,90 @@ def add_local_project(state, name):
 
 
 def run_turn(state, conversation, text):
-    """Run one vibe turn for the conversation and store the user message (the
-    exact text the caller sent; the preamble is never stored) plus the
-    assistant reply. Returns the assistant message dict. On VibeFailure
-    nothing is stored; a missing repo is a 409."""
+    """Run one user message for the conversation through the chat engine and
+    store it (the exact text the caller sent; the preamble is never stored)
+    plus the assistant reply. Returns the assistant message dict.
+
+    The engine owns the per-message work: the hidden runaway guard, the silent
+    auto-continue across vibe's chunk limits, and transparent session
+    rollover. On VibeFailure nothing is stored; a missing repo is a 409."""
     store = state.store
-    project = store.get_project(conversation["project"])
-    repo = project.get("repo")
-    if not repo or not os.path.isdir(repo):
-        raise HttpError(409, "project repository is not available locally")
-    message_count = int(conversation.get("message_count", 0))
-    prompt = text
-    if message_count == 0:
-        prompt = build_preamble(project["name"], repo) + "\n\n" + text
-    turn_number = message_count // 2 + 1
-    output_dir = os.path.join(state.turns_dir, conversation["id"], str(turn_number))
-    if message_count == 0:
-        result = state.vibe.create(conversation["session_id"], repo, prompt, output_dir)
-    else:
-        result = state.vibe.resume(conversation["session_id"], repo, prompt, output_dir)
-    store.append_message(conversation["id"], "user", text)
-    message, _updated = store.append_message(conversation["id"], "assistant", result.reply,
-                                             stopped=result.stopped, usage=result.usage)
-    # Tasks the session submitted through fleet-submit during this turn are
-    # recorded on the conversation that created them (newest last).
-    for task_id in drain_submit_spool(state, conversation.get("session_id")):
+    run = state.chat_engine().run(conversation["id"], text)
+    # Tasks a session submitted through fleet-submit during this turn are
+    # recorded on the conversation that created them (newest last). A message
+    # that rolled its session over may have submitted from either session.
+    for session_id in run.session_ids or [conversation.get("session_id")]:
+        for task_id in drain_submit_spool(state, session_id):
+            try:
+                store.record_task(conversation["id"], task_id)
+            except (ValueError, UnknownConversation, StoreError):
+                pass
+    return run.message
+
+
+def _async_turn(state, conversation_id, text, lock):
+    """Body of an asynchronous turn: run it, record a plain-English failure
+    message when it cannot finish, then clear the live turn and free the
+    conversation. Never raises into the request thread that started it."""
+    try:
+        conversation = state.store.get_conversation(conversation_id)
+        run_turn(state, conversation, text)
+    except (VibeFailure, ChatError, HttpError) as error:
+        _store_turn_failure(state, conversation_id, error.message)
+    except StoreError:
+        _store_turn_failure(state, conversation_id, "internal error")
+    except Exception:
+        sys.stderr.write("cockpit_server: asynchronous turn failed\n")
+        sys.stderr.flush()
+        _store_turn_failure(state, conversation_id, "internal error")
+    finally:
+        state.active_turns.finish(conversation_id)
         try:
-            store.record_task(conversation["id"], task_id)
-        except (ValueError, UnknownConversation, StoreError):
+            lock.release()
+        except RuntimeError:
             pass
-    return message
+
+
+def _store_turn_failure(state, conversation_id, reason):
+    """Answer an asynchronous turn that failed with a stored, safe message
+    (the raw tail stays in the server log)."""
+    try:
+        state.store.append_message(conversation_id, "assistant",
+                                   FAILED_NOTE % {"reason": reason}, stopped=True)
+    except (ValueError, StoreError):
+        pass
+
+
+def start_async_turn(state, conversation_id, text):
+    """Start one user message in a background thread and answer 202 straight
+    away, so a long multi-step turn never hits a client HTTP timeout.
+
+    Raises HttpError(409, "busy") — carrying the live ``turn`` — while the
+    conversation already runs a turn, and the usual 404 for an unknown id."""
+    lock = state.conversation_lock(conversation_id)
+    if not lock.acquire(blocking=False):
+        raise HttpError(409, "busy",
+                        payload={"turn": state.active_turns.view(conversation_id)})
+    try:
+        conversation = state.store.get_conversation(conversation_id)
+        project = state.store.get_project(conversation["project"])
+        repo = project.get("repo")
+        if not repo or not os.path.isdir(repo):
+            raise HttpError(409, "project repository is not available locally")
+        # Mark the turn live before the thread starts: the 202 answer and the
+        # very first poll must both see it.
+        state.active_turns.start(conversation_id)
+        thread = threading.Thread(target=_async_turn,
+                                  args=(state, conversation_id, text, lock),
+                                  name="cockpit-turn", daemon=True)
+        thread.start()
+    except BaseException:
+        try:
+            lock.release()
+        except RuntimeError:
+            pass
+        raise
+    return conversation, state.active_turns.view(conversation_id)
 
 
 # -- routes ------------------------------------------------------------------
@@ -1631,10 +1732,31 @@ def create_conversation(handler, body, role, groups):
     handler._reply(201, {"conversation": conversation_view(updated), "reply": reply})
 
 
+def _wants_async(handler, body):
+    """True when the caller asked for a non-blocking turn: ``"async": true``
+    in the body or ``?async=1`` (the TUI uses the body form)."""
+    value = body.get("async", False)
+    if not isinstance(value, bool):
+        raise HttpError(400, "async must be a boolean")
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query,
+                                  keep_blank_values=True)
+    if set(query) - {"async"}:
+        raise HttpError(400, "unknown query keys")
+    if "async" in query:
+        values = query["async"]
+        if len(values) != 1:
+            raise HttpError(400, "async must be given at most once")
+        flag = values[0].strip().casefold()
+        if flag not in ("1", "0", "true", "false", "yes", "no"):
+            raise HttpError(400, "async must be 1 or 0")
+        value = value or flag in ("1", "true", "yes")
+    return bool(value)
+
+
 @route("POST", "/v1/conversations/{id}/messages", r"/v1/conversations/([^/]+)/messages",
        {"chat", "actions"})
 def post_message(handler, body, role, groups):
-    error = require_keys(body, {"text"}, {"text"})
+    error = require_keys(body, {"text", "async"}, {"text"})
     if error:
         raise HttpError(400, error)
     text = body["text"]
@@ -1642,11 +1764,20 @@ def post_message(handler, body, role, groups):
         raise HttpError(400, "text must be a string")
     if len(text) > MAX_MESSAGE_CHARS:
         raise HttpError(400, "text is too long")
+    wants_async = _wants_async(handler, body)
     state = handler.server.state
     conversation_id = groups[0]
+    if wants_async:
+        # 202 straight away: the turn runs in its own thread and the client
+        # polls GET /v1/conversations/{id} for the live turn and the reply.
+        conversation, turn = start_async_turn(state, conversation_id, text)
+        handler._reply(202, {"pending": True, "turn": turn,
+                             "conversation": conversation_view(conversation)})
+        return
     lock = state.conversation_lock(conversation_id)
     if not lock.acquire(blocking=False):
-        raise HttpError(409, "busy")
+        raise HttpError(409, "busy",
+                        payload={"turn": state.active_turns.view(conversation_id)})
     try:
         conversation = state.store.get_conversation(conversation_id)
         message = run_turn(state, conversation, text)
@@ -1663,7 +1794,8 @@ def get_conversation(handler, body, role, groups):
     messages = state.store.read_messages(groups[0])
     handler._reply(200, {"conversation": conversation_view(conversation),
                          "messages": messages,
-                         "tasks": conversation_tasks(state, conversation)})
+                         "tasks": conversation_tasks(state, conversation),
+                         "turn": state.active_turns.view(groups[0])})
 
 
 # -- task actions: prepare / confirm / abort / log ---------------------------
@@ -2081,6 +2213,10 @@ class Handler(BaseHTTPRequestHandler):
             # Stalled client: drop the connection without a response or log.
             self.close_connection = True
         except HttpError as error:
+            payload = {"error": error.message}
+            payload.update(error.payload or {})
+            self._safe_reply(error.status, payload)
+        except ChatError as error:
             self._safe_reply(error.status, {"error": error.message})
         except VibeFailure as error:
             # The raw tail goes to the server log only, never to the client.
@@ -2223,12 +2359,34 @@ def main(argv=None):
                              'no remote clone happens outside this list')
     parser.add_argument("--git-identity", default=DEFAULT_GIT_IDENTITY,
                         help="'Name <email>' used for the initial commit of local projects")
+    # The per-message turn/token/second limits are gone: a user message may
+    # take as many subprocess runs as it needs until the single hidden runaway
+    # guard trips. These three flags are still accepted so an existing unit
+    # file keeps starting the server unchanged; their values are superseded by
+    # the guard (see --runaway-tokens/--runaway-seconds).
     parser.add_argument("--max-turns", type=int, default=6,
-                        help="vibe --max-turns per turn")
+                        help="legacy, accepted and superseded: per-message turn "
+                             "limits are gone (see --runaway-tokens)")
     parser.add_argument("--max-tokens", type=int, default=60000,
-                        help="vibe --max-tokens per turn")
+                        help="legacy, accepted and superseded (see "
+                             "--runaway-tokens)")
     parser.add_argument("--time-limit", type=int, default=180,
-                        help="vibe --time-limit (seconds) per turn")
+                        help="legacy, accepted and superseded (see "
+                             "--runaway-seconds)")
+    parser.add_argument("--runaway-tokens", type=int, default=DEFAULT_RUNAWAY_TOKENS,
+                        help="the one hidden per-message guard: stop after this "
+                             "many tokens in a single user message (default "
+                             "2000000)")
+    parser.add_argument("--runaway-seconds", type=float,
+                        default=DEFAULT_RUNAWAY_SECONDS,
+                        help="the one hidden per-message guard: stop after this "
+                             "many seconds of wall clock in a single user "
+                             "message (default 1800)")
+    parser.add_argument("--rollover-tokens", type=int,
+                        default=DEFAULT_ROLLOVER_TOKENS,
+                        help="start a fresh vibe session (summary carried over) "
+                             "once the current session has spent this many "
+                             "tokens (default 140000)")
     parser.add_argument("--turn-timeout", type=float, default=300.0,
                         help="seconds before the cockpit kills a vibe turn's process group")
     parser.add_argument("--client-timeout", type=float, default=30.0,
@@ -2246,8 +2404,12 @@ def main(argv=None):
         fail("--turn-timeout must be positive")
     if args.pending_ttl <= 0:
         fail("--pending-ttl must be positive")
-    if args.max_turns < 1 or args.max_tokens < 1 or args.time_limit < 1:
-        fail("--max-turns, --max-tokens and --time-limit must be positive")
+    try:
+        chat_config = ChatConfig(runaway_tokens=args.runaway_tokens,
+                                 runaway_seconds=args.runaway_seconds,
+                                 rollover_tokens=args.rollover_tokens)
+    except ValueError as error:
+        fail(str(error))
     hosts = resolve_bind_hosts(args.host)
 
     home = os.path.abspath(os.path.expanduser(args.home))
@@ -2323,9 +2485,29 @@ def main(argv=None):
             os.path.expanduser(args.queue_submit_token))
         submit_env["FLEET_COCKPIT_PROJECTS"] = store.projects_path
         submit_env["FLEET_COCKPIT_SPOOL"] = os.path.join(home, SUBMIT_SPOOL_NAME)
-    vibe = _SessionEnvVibe(args.vibe_cmd, vibe_home, args.model, args.max_turns,
-                           args.max_tokens, args.time_limit, args.turn_timeout,
+    # The legacy per-message limits are accepted but no longer passed to vibe:
+    # the subprocess gets the guard numbers as its chunk limits, and the chat
+    # engine continues the message silently when a chunk ends.
+    sys.stderr.write("cockpit_server: per-message limits are gone; the hidden "
+                     "guard is %d tokens / %ds per message (rollover at %d "
+                     "tokens per session)\n"
+                     % (chat_config.runaway_tokens,
+                        int(chat_config.runaway_seconds),
+                        chat_config.rollover_tokens))
+    sys.stderr.flush()
+    vibe = _SessionEnvVibe(args.vibe_cmd, vibe_home, args.model,
+                           VIBE_CHUNK_MAX_TURNS,
+                           chat_config.runaway_tokens,
+                           max(1, int(chat_config.runaway_seconds)),
+                           args.turn_timeout,
                            environ=turn_environ, submit_env=submit_env)
+    active_turns = TurnBoard(
+        os.path.join(home, ACTIVE_TURNS_NAME),
+        stale_after=max(DEFAULT_STALE_TURN_SECONDS,
+                        chat_config.runaway_seconds + args.turn_timeout))
+    chat = ChatEngine(store=store, vibe=vibe, turns_dir=turns_dir,
+                      preamble=build_preamble, config=chat_config,
+                      board=active_turns)
 
     state = CockpitState(store=store, vibe=vibe, projects_root=projects_root,
                          turns_dir=turns_dir, allowed_prefixes=prefixes,
@@ -2333,7 +2515,9 @@ def main(argv=None):
                          git_identity=git_identity,
                          queue_actions_token=queue_actions_token,
                          queue_actions=queue_actions,
-                         pending=PendingStore(ttl=args.pending_ttl))
+                         pending=PendingStore(ttl=args.pending_ttl),
+                         chat=chat, active_turns=active_turns,
+                         chat_config=chat_config)
     servers = [CockpitHTTPServer((host, args.port), Handler, state, token_entries,
                                  args.client_timeout, args.request_deadline)
                for host in hosts]

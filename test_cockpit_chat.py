@@ -1,0 +1,468 @@
+"""Behavioral tests for fleet_cockpit_chat.py: one user message may take many
+vibe runs (silent auto-continue), the single hidden runaway guard, transparent
+session rollover and the live turn board.
+
+The vibe subprocess is a fake in-process runner (no network, no real vibe, no
+sleeps); the store is a real CockpitStore in a tempfile.mkdtemp().
+Run from the repo root: python3 -m unittest -q test_cockpit_chat
+"""
+import json
+import os
+import shutil
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+
+from fleet_cockpit_chat import (
+    ACTIVE_TURNS_NAME,
+    ChatConfig,
+    ChatEngine,
+    ChatError,
+    NO_PROGRESS_NOTE,
+    ROLLOVER_MARKER,
+    STEP_TIMEOUT_NOTE,
+    GUARD_NOTE,
+    TurnBoard,
+    build_summary,
+    turn_view,
+)
+import cockpit_server
+from fleet_cockpit_store import CockpitStore
+from fleet_cockpit_vibe import TurnResult, VibeFailure
+
+
+class FakeClock:
+    def __init__(self, now=1000.0):
+        self.now = float(now)
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += float(seconds)
+        return self.now
+
+
+class FakeVibe:
+    """The VibeRunner interface, scripted: one TurnResult per run.
+
+    Each scripted result may be a callable taking the call record, so a test
+    can look at the prompt (or move the clock) from inside the run. The steps
+    of a result are replayed to ``on_step``, exactly as streaming stdout would.
+    """
+
+    def __init__(self, results, on_call=None):
+        self.results = list(results)
+        self.calls = []
+        self.on_call = on_call
+
+    def _next(self, kind, session_id, workdir, prompt, output_dir, on_step):
+        record = {"kind": kind, "session": session_id, "prompt": prompt,
+                  "workdir": workdir, "output_dir": output_dir}
+        self.calls.append(record)
+        if self.on_call is not None:
+            self.on_call(record)
+        script = self.results.pop(0) if self.results else TurnResult("", False, None)
+        if callable(script):
+            script = script(record)
+        for step in range(1, int(script.steps) + 1):
+            if on_step is not None:
+                on_step(step, {"type": "reasoning"})
+        return script
+
+    def create(self, session_id, workdir, prompt, output_dir, on_step=None):
+        return self._next("create", session_id, workdir, prompt, output_dir, on_step)
+
+    def resume(self, session_id, workdir, prompt, output_dir, on_step=None):
+        return self._next("resume", session_id, workdir, prompt, output_dir, on_step)
+
+
+def usage(total, spent_input=None):
+    spent_input = total if spent_input is None else spent_input
+    return {"input_tokens": spent_input, "output_tokens": 0, "total_tokens": total}
+
+
+def stopped(reply, reason, total=100, steps=1, context=False):
+    return TurnResult(reply, True, usage(total), stop_reason=reason,
+                      context_too_long=context, steps=steps)
+
+
+def finished(reply, total=100, steps=1):
+    return TurnResult(reply, False, usage(total), steps=steps)
+
+
+class EngineFixture(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.store = CockpitStore(self.tmp / "home")
+        self.store.add_project("proj", str(self.repo), None, "local")
+        self.turns = self.tmp / "turns"
+        self.clock = FakeClock()
+        self.board = TurnBoard(clock=self.clock)
+
+    def engine(self, results, on_call=None, config=None, preamble=True):
+        vibe = FakeVibe(results, on_call=on_call)
+        engine = ChatEngine(
+            store=self.store, vibe=vibe, turns_dir=str(self.turns),
+            preamble=(lambda name, repo: "PREAMBLE %s" % name) if preamble else None,
+            config=config or ChatConfig(), board=self.board, clock=self.clock)
+        return engine, vibe
+
+    def conversation(self, session="session-1"):
+        return self.store.create_conversation("proj", session)
+
+    def messages(self, conversation):
+        return self.store.read_messages(conversation["id"])
+
+    def roles(self, conversation):
+        return [message["role"] for message in self.messages(conversation)]
+
+
+class AutoContinueTest(EngineFixture):
+    def test_chunk_limit_stops_are_continued_silently(self):
+        """A turn_limit stop under the guard resumes the same session: no
+        synthetic user row and no limit wording anywhere."""
+        conversation = self.conversation()
+        engine, vibe = self.engine([
+            stopped("first part", "turn_limit", total=100, steps=2),
+            stopped("still going", "token_limit", total=100, steps=1),
+            finished("and done", total=100, steps=1),
+        ])
+        run = engine.run(conversation["id"], "do the thing")
+
+        # three subprocess runs of one user message: create then two resumes
+        self.assertEqual([call["kind"] for call in vibe.calls],
+                         ["create", "resume", "resume"])
+        self.assertEqual([call["prompt"] for call in vibe.calls[1:]],
+                         ["continue", "continue"])
+        self.assertEqual(run.iterations, 3)
+        self.assertFalse(run.message["stopped"])
+        self.assertEqual(run.message["text"], "first part\n\nstill going\n\nand done")
+        self.assertEqual(run.message["usage"], usage(300))
+        # one user row, one assistant row: the nudges are never stored
+        self.assertEqual(self.roles(conversation), ["user", "assistant"])
+        self.assertEqual([m["text"] for m in self.messages(conversation)],
+                         ["do the thing", "first part\n\nstill going\n\nand done"])
+        for raw in ("turn_limit", "token_limit", "stopped:", "length"):
+            self.assertNotIn(raw, run.message["text"])
+        # the second message of the conversation resumes, it does not create
+        reply, _entry = self.store.append_message(conversation["id"], "assistant", "x")
+        self.assertFalse(reply["stopped"])
+
+    def test_a_second_user_message_resumes_the_session(self):
+        conversation = self.conversation()
+        engine, vibe = self.engine([finished("one"), finished("two")])
+        engine.run(conversation["id"], "first")
+        engine.run(conversation["id"], "second")
+        self.assertEqual([call["kind"] for call in vibe.calls], ["create", "resume"])
+        # the preamble is injected once, on the first message only
+        self.assertIn("PREAMBLE proj", vibe.calls[0]["prompt"])
+        self.assertEqual(vibe.calls[1]["prompt"], "second")
+
+    def test_usage_accumulates_on_the_conversation_counters(self):
+        conversation = self.conversation()
+        engine, _vibe = self.engine([finished("one", total=120),
+                                     stopped("two", "turn_limit", total=80),
+                                     finished("three", total=70)])
+        engine.run(conversation["id"], "first")
+        engine.run(conversation["id"], "second")
+        entry = self.store.get_conversation(conversation["id"])
+        self.assertEqual(entry["session_tokens"], 270)
+        self.assertEqual(entry["total_tokens"], 270)
+        self.assertEqual(entry["user_turns"], 2)
+
+    def test_consecutive_empty_continues_stop_with_a_plain_english_note(self):
+        """A broken subprocess cannot loop forever: two chunk stops that
+        produced nothing end the message."""
+        conversation = self.conversation()
+        config = ChatConfig(empty_continue_cap=2)
+        engine, vibe = self.engine(
+            [stopped("", "limit", total=10, steps=0),
+             stopped("", "limit", total=10, steps=0),
+             finished("never reached")], config=config)
+        run = engine.run(conversation["id"], "go")
+        self.assertEqual(len(vibe.calls), 2)
+        self.assertTrue(run.message["stopped"])
+        self.assertIn(NO_PROGRESS_NOTE % {"count": 2}, run.message["text"])
+        self.assertNotIn("never reached", run.message["text"])
+
+    def test_a_refusal_stops_with_a_plain_english_note(self):
+        conversation = self.conversation()
+        engine, vibe = self.engine([stopped("", "refusal", total=10)])
+        run = engine.run(conversation["id"], "go")
+        self.assertEqual(len(vibe.calls), 1)
+        self.assertTrue(run.message["stopped"])
+        self.assertIn("refusal", run.message["text"])
+        self.assertNotIn("stopped:", run.message["text"])
+
+    def test_our_own_timeout_is_continued_only_when_the_run_had_progress(self):
+        conversation = self.conversation()
+        engine, vibe = self.engine([
+            TurnResult("worked a while", True, usage(50), stop_reason="timeout",
+                       steps=3),
+            finished("finished after all"),
+        ])
+        run = engine.run(conversation["id"], "long job")
+        self.assertEqual(len(vibe.calls), 2)
+        self.assertEqual(run.message["text"], "worked a while\n\nfinished after all")
+
+        conversation2 = self.conversation("session-2")
+        engine2, vibe2 = self.engine([TurnResult("", True, None, stop_reason="timeout",
+                                                 steps=0)])
+        run2 = engine2.run(conversation2["id"], "hung job")
+        self.assertEqual(len(vibe2.calls), 1)
+        self.assertTrue(run2.message["stopped"])
+        self.assertIn(STEP_TIMEOUT_NOTE, run2.message["text"])
+
+
+class RunawayGuardTest(EngineFixture):
+    def test_the_token_guard_stops_the_message_cleanly(self):
+        conversation = self.conversation()
+        config = ChatConfig(runaway_tokens=1000)
+        engine, vibe = self.engine(
+            [stopped("one third", "turn_limit", total=600),
+             stopped("two thirds", "turn_limit", total=600),
+             finished("never reached")], config=config)
+        run = engine.run(conversation["id"], "run away")
+        self.assertEqual(len(vibe.calls), 2)
+        self.assertTrue(run.message["stopped"])
+        text = run.message["text"]
+        self.assertIn("one third", text)
+        self.assertIn("safety guard", text)
+        self.assertIn("1,200 tokens", text)
+        self.assertIn('say "continue"', text)
+        for raw in ("turn_limit", "token_limit", "stopped:"):
+            self.assertNotIn(raw, text)
+        self.assertNotIn("never reached", text)
+
+    def test_the_time_guard_stops_the_message_cleanly(self):
+        conversation = self.conversation()
+        config = ChatConfig(runaway_seconds=60.0)
+
+        def slow(record):
+            self.clock.advance(90.0)
+            return stopped("slow part", "deadline", total=10)
+
+        engine, vibe = self.engine([slow, finished("never reached")], config=config)
+        run = engine.run(conversation["id"], "take forever")
+        self.assertEqual(len(vibe.calls), 1)
+        self.assertTrue(run.message["stopped"])
+        self.assertIn(GUARD_NOTE.split("after")[0].strip(), run.message["text"])
+        self.assertIn("2 minutes", run.message["text"])
+        self.assertNotIn("never reached", run.message["text"])
+
+    def test_a_message_under_the_guard_is_not_stopped(self):
+        conversation = self.conversation()
+        config = ChatConfig(runaway_tokens=10_000, runaway_seconds=600.0)
+        engine, _vibe = self.engine(
+            [stopped("a", "turn_limit", total=100), finished("b", total=100)],
+            config=config)
+        run = engine.run(conversation["id"], "small")
+        self.assertFalse(run.message["stopped"])
+        self.assertEqual(run.message["text"], "a\n\nb")
+
+
+class RolloverTest(EngineFixture):
+    def test_a_session_over_the_threshold_rolls_over_with_its_summary(self):
+        conversation = self.conversation()
+        # an earlier exchange this session already carried
+        self.store.append_message(conversation["id"], "user", "we picked the queue design")
+        self.store.append_message(conversation["id"], "assistant",
+                                  "the design is recorded in docs/queue.md")
+        self.store.add_usage(conversation["id"], 150)
+        config = ChatConfig(rollover_tokens=140)
+        engine, vibe = self.engine([finished("fresh answer")], config=config)
+        run = engine.run(conversation["id"], "now do the next part")
+
+        # the message started a brand new session, not the old one
+        self.assertEqual(vibe.calls[0]["kind"], "create")
+        self.assertNotEqual(vibe.calls[0]["session"], "session-1")
+        prompt = vibe.calls[0]["prompt"]
+        self.assertIn("PREAMBLE proj", prompt)
+        self.assertIn("summary carried over", prompt)
+        self.assertIn("we picked the queue design", prompt)
+        self.assertIn("now do the next part", prompt)
+
+        entry = self.store.get_conversation(conversation["id"])
+        self.assertEqual(entry["session_generation"], 1)
+        self.assertEqual(entry["session_id"], vibe.calls[0]["session"])
+        # the marker row is there, and the totals kept the earlier spend
+        self.assertIn("system", self.roles(conversation))
+        self.assertTrue(any(message["text"] == ROLLOVER_MARKER
+                            for message in self.messages(conversation)))
+        self.assertEqual(entry["session_tokens"], 100)  # only the new session
+        self.assertEqual(entry["total_tokens"], 250)    # 150 + 100
+        self.assertEqual(run.message["text"], "fresh answer")
+        self.assertEqual(run.rollovers, 1)
+
+    def test_a_context_length_error_rolls_over_and_answers_seamlessly(self):
+        conversation = self.conversation()
+        self.store.append_message(conversation["id"], "user", "earlier question")
+        self.store.append_message(conversation["id"], "assistant", "earlier answer")
+        engine, vibe = self.engine([
+            stopped("", "context_too_long", total=50, steps=0, context=True),
+            finished("the answer, from a fresh session"),
+        ])
+        run = engine.run(conversation["id"], "the long one")
+        self.assertEqual([call["kind"] for call in vibe.calls], ["resume", "create"])
+        self.assertNotEqual(vibe.calls[1]["session"], vibe.calls[0]["session"])
+        self.assertIn("the long one", vibe.calls[1]["prompt"])
+        self.assertIn("earlier question", vibe.calls[1]["prompt"])
+        self.assertEqual(run.message["text"], "the answer, from a fresh session")
+        self.assertFalse(run.message["stopped"])
+        entry = self.store.get_conversation(conversation["id"])
+        self.assertEqual(entry["session_generation"], 1)
+        self.assertEqual(entry["total_tokens"], 150)  # 50 + the new session's 100
+        # one user row for the message, one system marker, one answer
+        self.assertEqual(self.roles(conversation),
+                         ["user", "assistant", "system", "user", "assistant"])
+
+    def test_rollovers_are_bounded(self):
+        conversation = self.conversation()
+        config = ChatConfig(max_rollovers=1)
+        engine, vibe = self.engine([
+            stopped("", "context_too_long", total=10, steps=0, context=True),
+            stopped("", "context_too_long", total=10, steps=0, context=True),
+        ], config=config)
+        run = engine.run(conversation["id"], "never fits")
+        self.assertEqual(len(vibe.calls), 2)  # resume, then one fresh session
+        self.assertTrue(run.message["stopped"])
+        self.assertIn("context window", run.message["text"])
+
+
+class PreambleTest(EngineFixture):
+    def test_the_preamble_sends_the_agent_to_fleet_submit_first(self):
+        conversation = self.conversation()
+        engine, vibe = self.engine([finished("ok")])
+        # the preamble the server really ships
+        engine.preamble = cockpit_server.build_preamble
+        engine.run(conversation["id"], "queue a review of the parser")
+        prompt = vibe.calls[0]["prompt"]
+        self.assertIn("fleet-submit", prompt)
+        self.assertIn("straight away", prompt)
+        self.assertIn("Read repository files only", prompt)
+        # it is context, never part of the stored transcript
+        self.assertEqual(self.messages(conversation)[0]["text"],
+                         "queue a review of the parser")
+
+    def test_the_prompt_without_a_preamble_is_the_raw_text(self):
+        conversation = self.conversation()
+        engine, vibe = self.engine([finished("ok")], preamble=False)
+        engine.run(conversation["id"], "hello")
+        self.assertEqual(vibe.calls[0]["prompt"], "hello")
+
+
+class LiveTurnTest(EngineFixture):
+    def test_the_step_counter_is_live_while_the_turn_runs(self):
+        conversation = self.conversation()
+        seen = []
+
+        def observe(record):
+            seen.append(self.board.get(conversation["id"]))
+
+        def three_steps(record):
+            return finished("done", steps=3)
+
+        engine, _vibe = self.engine([three_steps], on_call=observe)
+        run = engine.run(conversation["id"], "count the steps")
+        self.assertFalse(run.message["stopped"])
+        self.assertEqual(seen[0]["step"], 0)
+        self.assertTrue(seen[0]["thinking"])
+        self.assertIsNone(self.board.get(conversation["id"]))
+
+    def test_the_board_is_persisted_at_0600_and_survives_a_restart(self):
+        path = self.tmp / "home" / ACTIVE_TURNS_NAME
+        board = TurnBoard(path, clock=self.clock, stale_after=600.0)
+        board.start("c1")
+        board.advance("c1", 3, phase="tool")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        with open(path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+        self.assertEqual(doc["turns"]["c1"]["step"], 3)
+        self.assertEqual(doc["turns"]["c1"]["phase"], "tool")
+        # a server restart reads it back: the TUI still sees a live turn
+        reopened = TurnBoard(path, clock=self.clock, stale_after=600.0)
+        entry = reopened.get("c1")
+        self.assertIsNotNone(entry)
+        self.assertTrue(entry["thinking"])
+        self.assertEqual(entry["step"], 3)
+        self.assertEqual(turn_view(entry)["step"], 3)
+        reopened.finish("c1")
+        self.assertIsNone(reopened.get("c1"))
+        self.assertEqual(json.loads(path.read_text())["turns"], {})
+
+    def test_stale_entries_are_dropped_on_load(self):
+        path = self.tmp / "active_turns.json"
+        path.write_text(json.dumps({"turns": {
+            "old": {"thinking": True, "step": 4, "started_at": 10.0, "updated": 10.0},
+            "fresh": {"thinking": True, "step": 1, "started_at": 999.0,
+                      "updated": 999.0},
+        }}))
+        board = TurnBoard(path, clock=FakeClock(1000.0), stale_after=60.0)
+        self.assertIsNone(board.get("old"))
+        self.assertEqual(board.get("fresh")["step"], 1)
+        # the orphan is gone from the file too
+        self.assertNotIn("old", json.loads(path.read_text())["turns"])
+
+    def test_the_board_ignores_a_missing_or_corrupt_file(self):
+        broken = self.tmp / "broken.json"
+        broken.write_text("{not json")
+        board = TurnBoard(broken, clock=self.clock)
+        self.assertEqual(board.snapshot(), {})
+        self.assertIsNone(TurnBoard(self.tmp / "missing.json").get("x"))
+
+
+class FailureTest(EngineFixture):
+    def test_a_missing_repository_is_a_409_chat_error(self):
+        conversation = self.conversation()
+        shutil.rmtree(self.repo)
+        engine, _vibe = self.engine([finished("ok")])
+        with self.assertRaises(ChatError) as context:
+            engine.run(conversation["id"], "go")
+        self.assertEqual(context.exception.status, 409)
+        self.assertEqual(self.messages(conversation), [])
+        self.assertIsNone(self.board.get(conversation["id"]))
+
+    def test_a_failure_before_the_first_answer_stores_nothing(self):
+        conversation = self.conversation()
+
+        def boom(record):
+            raise VibeFailure("vibe output unreadable", raw="raw tail")
+
+        engine, _vibe = self.engine([boom])
+        with self.assertRaises(VibeFailure):
+            engine.run(conversation["id"], "go")
+        self.assertEqual(self.messages(conversation), [])
+        self.assertEqual(self.store.get_conversation(conversation["id"])["user_turns"], 0)
+
+
+class HelpersTest(unittest.TestCase):
+    def test_build_summary_is_bounded_and_keeps_the_recent_context(self):
+        messages = [{"role": "user", "text": "u%d" % n} for n in range(20)]
+        messages.append({"role": "system", "text": "not part of a summary"})
+        summary = build_summary(messages, max_messages=3, max_chars=1000)
+        self.assertIn("u17", summary)
+        self.assertIn("u19", summary)
+        self.assertNotIn("u14", summary)
+        self.assertNotIn("not part of a summary", summary)
+        long_messages = [{"role": "user", "text": "x" * 5000}]
+        self.assertLessEqual(len(build_summary(long_messages, max_chars=100)), 100)
+
+    def test_turn_view_is_none_when_idle(self):
+        self.assertIsNone(turn_view(None))
+        self.assertEqual(turn_view({"thinking": True, "step": 2})["step"], 2)
+
+    def test_a_config_refuses_nonsense(self):
+        for kwargs in ({"runaway_tokens": 0}, {"runaway_seconds": 0},
+                       {"rollover_tokens": 0}, {"empty_continue_cap": 0},
+                       {"max_iterations": 0}, {"max_rollovers": -1}):
+            with self.assertRaises(ValueError):
+                ChatConfig(**kwargs)
+
+
+if __name__ == "__main__":
+    unittest.main()

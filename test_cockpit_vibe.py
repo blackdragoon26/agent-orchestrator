@@ -15,7 +15,17 @@ import time
 import unittest
 from pathlib import Path
 
-from fleet_cockpit_vibe import VibeFailure, VibeRunner, last_stderr_line, parse_reply, read_usage, tail
+from fleet_cockpit_vibe import (
+    CHUNK_STOP_REASONS,
+    VibeFailure,
+    VibeRunner,
+    last_stderr_line,
+    parse_entries,
+    parse_reply,
+    read_export,
+    read_usage,
+    tail,
+)
 
 STUB = r'''#!/usr/bin/env python3
 import json, os, signal, subprocess, sys, time
@@ -40,6 +50,20 @@ def write_export():
     os.makedirs(output_dir(), exist_ok=True)
     with open(os.path.join(output_dir(), "export.json"), "w", encoding="utf-8") as fh:
         json.dump({"usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}, fh)
+
+def write_export_outcome(outcome, error=None):
+    os.makedirs(output_dir(), exist_ok=True)
+    doc = {"usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+           "outcome": outcome, "steps": 4}
+    if error is not None:
+        doc["error"] = {"code": error, "message": "the prompt does not fit"}
+    with open(os.path.join(output_dir(), "export.json"), "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+
+def write_lines(lines):
+    for line in lines:
+        sys.stdout.write(json.dumps(line) + "\n")
+        sys.stdout.flush()
 
 entries = [
     {"type": "user", "role": "user", "content": [{"type": "text", "text": "hi"}]},
@@ -89,6 +113,43 @@ if mode == "flag":
 
 if mode == "denied":
     sys.stderr.write("Tool call denied: run rm -rf /\n")
+
+if mode == "stream":
+    # --output streaming: one JSON entry per line, a repeated id updated in
+    # place, the reply in the last assistant message.
+    write_lines([
+        {"id": "u1", "type": "message", "role": "user",
+         "content": [{"type": "text", "text": "hi"}]},
+        {"id": "r1", "type": "reasoning", "text": "first thought"},
+        {"id": "f1", "type": "effect", "title": "file_system.bash",
+         "detail": {"kind": "shell"}, "state": {"status": "completed"}},
+        {"id": "r1", "type": "reasoning", "text": "the same entry, updated"},
+        {"id": "a1", "type": "message", "role": "assistant",
+         "content": [{"type": "text", "text": "streamed "},
+                     {"type": "text", "text": "reply"}]},
+    ])
+    write_export()
+    sys.exit(0)
+
+if mode == "chunk":
+    # A per-subprocess chunk limit, a real stop reason, and the tail of the
+    # answer the run did write.
+    write_lines([
+        {"id": "a1", "type": "message", "role": "assistant",
+         "content": [{"type": "text", "text": "partial answer"}]},
+    ])
+    write_export_outcome("turn_limit")
+    sys.exit(3)
+
+if mode == "context":
+    write_export_outcome("infrastructure_failure", error="context_too_long")
+    sys.exit(2)
+
+if mode == "steps":
+    write_lines([{"id": "r%d" % n, "type": "reasoning", "text": "step %d" % n}
+                 for n in range(1, 6)])
+    write_export_outcome("finished")
+    sys.exit(0)
 
 sys.stdout.write(json.dumps(entries) + "\n")
 if mode != "nousage":
@@ -165,7 +226,7 @@ class VibeRunnerTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--session-id") + 1], "sid-1")
         self.assertEqual(argv[argv.index("--workdir") + 1], str(self.workdir))
         self.assertEqual(argv[argv.index("--model") + 1], "test-model")
-        self.assertEqual(argv[argv.index("--output") + 1], "json")
+        self.assertEqual(argv[argv.index("--output") + 1], "streaming")
         self.assertEqual(argv[argv.index("--output-dir") + 1], str(self.out))
         self.assertEqual(argv[argv.index("--max-turns") + 1], "6")
         self.assertEqual(argv[argv.index("--max-tokens") + 1], "60000")
@@ -215,18 +276,23 @@ class VibeRunnerTest(unittest.TestCase):
         self.assertNotIn("--model", argv)
         self.assertEqual(calls[1]["cwd"], str(self.workdir))
 
-    def test_exit3_is_a_stopped_turn(self):
+    def test_exit3_is_a_stopped_turn_with_no_reply_text(self):
+        """The runner reports the facts (stopped, why); the plain-English
+        sentence is the chat engine's job, so no raw limit wording is stored
+        by the wrapper."""
         self.set_mode("exit3")
         result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
         self.assertTrue(result.stopped)
-        self.assertEqual(result.reply, "stopped: run interrupted by the time limit")
+        self.assertEqual(result.reply, "")
+        self.assertEqual(result.stop_reason, "limit")
         self.assertEqual(result.usage, {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
 
     def test_sigterm_is_a_stopped_turn(self):
         self.set_mode("sigterm")
         result = self.runner.resume("sid", str(self.workdir), "go", str(self.out))
         self.assertTrue(result.stopped)
-        self.assertEqual(result.reply, "stopped")
+        self.assertEqual(result.reply, "")
+        self.assertEqual(result.stop_reason, "interrupted")
 
     def test_timeout_kills_the_whole_process_group(self):
         self.set_mode("sleep")
@@ -234,7 +300,8 @@ class VibeRunnerTest(unittest.TestCase):
                             0.2, environ=self.env)
         result = runner.create("sid", str(self.workdir), "go", str(self.out))
         self.assertTrue(result.stopped)
-        self.assertEqual(result.reply, "stopped: timeout")
+        self.assertEqual(result.stop_reason, "timeout")
+        self.assertEqual(result.reply, "")
         pids = []
         for name in ("child.pid", "grandchild.pid"):
             path = self.stub_home / name
@@ -251,7 +318,7 @@ class VibeRunnerTest(unittest.TestCase):
         result = runner.create("sid", str(self.workdir), "go", str(self.out))
         elapsed = time.time() - started
         self.assertTrue(result.stopped)
-        self.assertEqual(result.reply, "stopped: timeout")
+        self.assertEqual(result.stop_reason, "timeout")
         # KILL_GRACE plus scheduling slack; a wrapper that waits on the escaped
         # child would block for the stub's own 20 s sleep here.
         self.assertLess(elapsed, 10.0)
@@ -285,6 +352,81 @@ class VibeRunnerTest(unittest.TestCase):
         self.set_mode("nousage")
         result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
         self.assertIsNone(result.usage)
+
+    def test_streaming_stdout_is_parsed_live_with_a_step_per_entry(self):
+        """--output streaming: one JSON entry per line; the step callback sees
+        each new step as it arrives and a repeated id is not counted twice."""
+        self.set_mode("stream")
+        seen = []
+
+        def on_step(step, entry):
+            seen.append((step, entry.get("type")))
+
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out),
+                                    on_step=on_step)
+        self.assertEqual(result.reply, "streamed reply")
+        self.assertFalse(result.stopped)
+        # reasoning (r1, updated once), effect (f1), assistant message (a1)
+        self.assertEqual(result.steps, 3)
+        self.assertEqual([step for step, _ in seen], [1, 2, 3])
+        self.assertEqual([kind for _, kind in seen],
+                         ["reasoning", "effect", "message"])
+
+    def test_a_chunk_limit_stop_keeps_the_partial_reply_and_its_reason(self):
+        self.set_mode("chunk")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertTrue(result.stopped)
+        self.assertEqual(result.reply, "partial answer")
+        self.assertEqual(result.stop_reason, "turn_limit")
+        self.assertIn(result.stop_reason, CHUNK_STOP_REASONS)
+
+    def test_a_context_too_long_error_is_flagged_for_rollover(self):
+        self.set_mode("context")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertTrue(result.context_too_long)
+        self.assertTrue(result.stopped)
+        self.assertEqual(result.stop_reason, "context_too_long")
+        # the export's own step count wins when the run streamed nothing
+        self.assertEqual(result.steps, 4)
+
+    def test_export_steps_are_used_when_the_run_streamed_nothing(self):
+        self.set_mode("steps")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertFalse(result.stopped)
+        self.assertEqual(result.reply, "")
+        self.assertEqual(result.steps, 5)
+
+    def test_read_export_reports_outcome_and_error_code(self):
+        (self.out).mkdir(parents=True, exist_ok=True)
+        with open(self.out / "export.json", "w", encoding="utf-8") as handle:
+            json.dump({"usage": {"input_tokens": 1, "output_tokens": 2,
+                                 "total_tokens": 3},
+                       "outcome": "turn_limit", "steps": 7,
+                       "error": {"code": "context_too_long", "message": "too long"}},
+                      handle)
+        info = read_export(self.out)
+        self.assertEqual(info["outcome"], "turn_limit")
+        self.assertEqual(info["error_code"], "context_too_long")
+        self.assertEqual(info["error_message"], "too long")
+        self.assertEqual(info["steps"], 7)
+        self.assertEqual(info["usage"], {"input_tokens": 1, "output_tokens": 2,
+                                         "total_tokens": 3})
+        self.assertEqual(read_export(self.tmp / "missing"), {})
+
+    def test_parse_entries_units(self):
+        # one JSON array (--output json) still parses
+        self.assertEqual(len(parse_entries(json.dumps([{"id": "a"}, {"id": "b"}])), ), 2)
+        # streaming lines, with a repeated id replaced in place
+        text = "\n".join([json.dumps({"id": "a", "n": 1}),
+                           json.dumps({"id": "b", "n": 2}),
+                           json.dumps({"id": "a", "n": 3})])
+        entries = parse_entries(text)
+        self.assertEqual([entry["id"] for entry in entries], ["a", "b"])
+        self.assertEqual(entries[0]["n"], 3)
+        with self.assertRaises(ValueError):
+            parse_entries("")
+        with self.assertRaises(ValueError):
+            parse_entries("not json at all")
 
     def test_parse_reply_units(self):
         doc = [

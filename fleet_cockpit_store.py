@@ -61,6 +61,30 @@ def collapse_title(text):
     return " ".join(str(text).split())[:TITLE_MAX]
 
 
+def user_turn_count(entry):
+    """How many user messages a conversation entry has seen.
+
+    Entries written by older versions carry no ``user_turns``: their
+    transcript holds exactly two rows per turn (user, assistant), so
+    ``message_count // 2`` is the same number."""
+    value = entry.get("user_turns") if isinstance(entry, dict) else None
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    try:
+        return max(0, int(entry.get("message_count", 0)) // 2)
+    except (TypeError, ValueError):
+        return 0
+
+
+def counter(entry, key):
+    """A non-negative int field of a conversation entry (0 when absent or
+    malformed, so an entry written by an older version reads as zero)."""
+    value = entry.get(key) if isinstance(entry, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return int(value)
+
+
 def load_runner_projects(path):
     """Read the runner's --projects file ({"projects": [{"name", "path"}]})
     into [{"name", "repo"}] with absolute real paths. Relative paths resolve
@@ -253,7 +277,14 @@ class CockpitStore:
             entry = {"id": conversation_id, "project": project,
                      "title": title or "new conversation", "session_id": session_id,
                      "created": now, "last_activity": now, "message_count": 0,
-                     "pinned": bool(pinned), "tasks": []}
+                     "pinned": bool(pinned), "tasks": [],
+                     # Turn and session accounting: user_turns numbers the
+                     # turn output dirs (system marker rows must not shift it),
+                     # session_tokens is the current vibe session's spend,
+                     # total_tokens the whole conversation's, and
+                     # session_generation counts transparent rollovers.
+                     "user_turns": 0, "session_tokens": 0, "total_tokens": 0,
+                     "session_generation": 0}
             doc["conversations"].append(entry)
             self._save(self.conversations_path, doc)
             path = self.transcript_path(conversation_id)
@@ -386,10 +417,56 @@ class CockpitStore:
             os.chmod(path, 0o600)
             entry["message_count"] = int(entry.get("message_count", 0)) + 1
             entry["last_activity"] = now
-            if role == "user" and entry["message_count"] == 1:
-                entry["title"] = collapse_title(text) or "new conversation"
+            if role == "user":
+                entry["user_turns"] = user_turn_count(entry) + 1
+                if entry["user_turns"] == 1:
+                    entry["title"] = collapse_title(text) or "new conversation"
             self._save(self.conversations_path, doc)
             return dict(message), dict(entry)
+
+    def add_usage(self, conversation_id, tokens):
+        """Add one turn's token spend to the conversation: ``session_tokens``
+        (the current vibe session) and ``total_tokens`` (every session of this
+        conversation). Negative or non-int values are refused. Returns the
+        updated entry."""
+        if isinstance(tokens, bool) or not isinstance(tokens, (int, float)) or tokens < 0:
+            raise ValueError("tokens must be a non-negative number")
+        with self._lock:
+            doc = self._load(self.conversations_path, "conversations")
+            entry = None
+            for candidate in doc["conversations"]:
+                if candidate.get("id") == conversation_id:
+                    entry = candidate
+                    break
+            if entry is None:
+                raise UnknownConversation(conversation_id)
+            entry["session_tokens"] = counter(entry, "session_tokens") + int(tokens)
+            entry["total_tokens"] = counter(entry, "total_tokens") + int(tokens)
+            self._save(self.conversations_path, doc)
+            return dict(entry)
+
+    def rollover_session(self, conversation_id, session_id):
+        """Point the conversation at a brand new vibe session: the session id
+        is replaced, ``session_generation`` is incremented and the new
+        session's token counter restarts at zero (``total_tokens`` keeps the
+        conversation's whole spend). Returns the updated entry."""
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("session id must be a non-empty string")
+        with self._lock:
+            doc = self._load(self.conversations_path, "conversations")
+            entry = None
+            for candidate in doc["conversations"]:
+                if candidate.get("id") == conversation_id:
+                    entry = candidate
+                    break
+            if entry is None:
+                raise UnknownConversation(conversation_id)
+            entry["session_id"] = session_id
+            entry["session_generation"] = counter(entry, "session_generation") + 1
+            entry["session_tokens"] = 0
+            self._save(self.conversations_path, doc)
+            return dict(entry)
+
 
     def read_messages(self, conversation_id):
         """The full transcript, oldest first. A corrupt line raises

@@ -60,6 +60,42 @@ def write_export():
     with open(os.path.join(output_dir(), "export.json"), "w", encoding="utf-8") as fh:
         json.dump({"usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}}, fh)
 
+def write_export_doc(outcome, total=15, error=None, steps=None):
+    os.makedirs(output_dir(), exist_ok=True)
+    doc = {"usage": {"input_tokens": total, "output_tokens": 0, "total_tokens": total},
+           "outcome": outcome}
+    if error is not None:
+        doc["error"] = {"code": error, "message": "the prompt does not fit"}
+    if steps is not None:
+        doc["steps"] = steps
+    with open(os.path.join(output_dir(), "export.json"), "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+
+def entry(kind, text=None, **extra):
+    doc = {"id": extra.pop("id", kind + "-1"), "type": kind}
+    if text is not None:
+        if kind == "message":
+            doc["content"] = [{"type": "text", "text": text}]
+        else:
+            doc["text"] = text
+    doc.update(extra)
+    return doc
+
+def emit(doc):
+    sys.stdout.write(json.dumps(doc) + "\n")
+    sys.stdout.flush()
+
+def counter(name):
+    path = os.path.join(home, name)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            value = int(fh.read().strip() or 0)
+    except (OSError, ValueError):
+        value = 0
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(str(value + 1))
+    return value
+
 entries = [
     {"type": "user", "role": "user", "content": [{"type": "text", "text": "hi"}]},
     {"type": "message", "role": "assistant", "content": [{"type": "text", "text": "draft"}]},
@@ -102,6 +138,45 @@ if mode == "flag":
 
 if mode == "denied":
     sys.stderr.write("Tool call denied: run rm -rf /\n")
+
+if mode == "chunk":
+    # The first run stops on a per-subprocess chunk limit (with the text it
+    # did write); the continued run finishes.
+    if counter("chunk.count") == 0:
+        emit(entry("message", "first chunk", role="assistant", id="a1"))
+        write_export_doc("turn_limit")
+        sys.exit(3)
+    emit(entry("message", "second chunk", role="assistant", id="a2"))
+    write_export()
+    sys.exit(0)
+
+if mode == "huge":
+    # A chunk stop whose usage is past the (test-lowered) runaway guard.
+    emit(entry("message", "too much", role="assistant", id="h1"))
+    write_export_doc("turn_limit", total=500)
+    sys.exit(3)
+
+if mode == "context":
+    # A prompt that no longer fits: the engine must roll the session over.
+    if counter("context.count") == 0:
+        write_export_doc("infrastructure_failure", error="context_too_long")
+        sys.exit(2)
+    emit(entry("message", "answered on a fresh session", role="assistant", id="c2"))
+    write_export()
+    sys.exit(0)
+
+if mode == "slowturn":
+    # Streams one step, then waits for <home>/release so a poll can see the
+    # live turn, then answers.
+    emit(entry("reasoning", "thinking about it", id="r1"))
+    open(os.path.join(home, "started"), "w").close()
+    deadline = time.time() + 20
+    while not os.path.exists(os.path.join(home, "release")) and time.time() < deadline:
+        time.sleep(0.05)
+    emit(entry("reasoning", "one more step", id="r2"))
+    emit(entry("message", "slow answer", role="assistant", id="s1"))
+    write_export()
+    sys.exit(0)
 
 if mode == "submit":
     # like fleet-submit would: record the submitted ids on the spool for this
@@ -477,7 +552,7 @@ class Cockpit:
     token files, projects root and runner-projects file."""
 
     def __init__(self, tmp, queue_url=None, turn_timeout=30.0, remotes=(), seed=True,
-                 request_deadline=None):
+                 request_deadline=None, extra_args=()):
         self.tmp = Path(tmp)
         self.tmp.mkdir(parents=True, exist_ok=True)
         self.stub_home = self.tmp / "stubhome"
@@ -543,6 +618,7 @@ class Cockpit:
             argv += ["--request-deadline", str(request_deadline)]
         if queue_url:
             argv += ["--queue", queue_url]
+        argv += list(extra_args)
         self._out_fh = self.out.open("w")
         self._err_fh = self.err.open("w")
         self.proc = subprocess.Popen(argv, stdout=self._out_fh, stderr=self._err_fh,
@@ -1074,7 +1150,12 @@ class CockpitServerTest(unittest.TestCase):
         status, doc = s.call("POST", messages_url, token=s.chat, body={"text": "stop please"})
         self.assertEqual(status, 200)
         self.assertTrue(doc["message"]["stopped"])
-        self.assertEqual(doc["message"]["text"], "stopped: run interrupted by the time limit")
+        # an exit-3 stop with no reply is retried once, then ends in plain
+        # English: no raw "stopped: turn_limit"/"token_limit" ever reaches the
+        # transcript
+        self.assertIn("without new progress", doc["message"]["text"])
+        self.assertNotIn("turn_limit", doc["message"]["text"])
+        self.assertNotIn("token_limit", doc["message"]["text"])
 
         s.set_stub_mode("denied")
         status, doc = s.call("POST", messages_url, token=s.chat, body={"text": "denied call"})
@@ -1107,7 +1188,8 @@ class CockpitServerTest(unittest.TestCase):
                              body={"project": "tp", "message": "slow one"})
         self.assertEqual(status, 201)
         self.assertTrue(doc["reply"]["stopped"])
-        self.assertEqual(doc["reply"]["text"], "stopped: timeout")
+        self.assertIn("per-step time limit", doc["reply"]["text"])
+        self.assertNotIn("stopped:", doc["reply"]["text"])
         pids = []
         for name in ("child.pid", "grandchild.pid"):
             path = s.stub_home / name
@@ -1125,6 +1207,188 @@ class CockpitServerTest(unittest.TestCase):
         for secret in (self.srv.chat, self.srv.actions, self.srv.queue_token,
                        self.srv.queue_actions_token, self.srv2.chat):
             self.assertNotIn(secret, logs)
+
+
+class ChatTurnOverHTTPTest(unittest.TestCase):
+    """The chat requirements end to end against a real server plus the stub
+    vibe: silent auto-continue, the hidden runaway guard, async turns with a
+    live step counter, transparent rollover and the fleet-submit preamble."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        # legacy per-message flags exactly as fleet-cockpit.service still
+        # passes them: accepted, superseded by the guard, never an error
+        legacy = ["--max-turns", "8", "--max-tokens", "90000", "--time-limit", "240"]
+        cls.srv = Cockpit(tmp / "chat", request_deadline=None,
+                          extra_args=legacy + ["--runaway-tokens", "300"])
+        cls.srv.wait_listening()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls._tmp.cleanup()
+
+    def conversation(self, name="chatproj"):
+        s = self.srv
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": name, "url": None})
+        self.assertIn(status, (200, 201), doc)
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": name, "message": "hello"})
+        self.assertEqual(status, 201, doc)
+        return doc["conversation"]["id"]
+
+    def reset(self, mode):
+        s = self.srv
+        for name in ("chunk.count", "context.count", "release", "started"):
+            path = s.stub_home / name
+            if path.exists():
+                path.unlink()
+        s.set_stub_mode(mode)
+
+    def wait_for(self, predicate, seconds=10.0):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            value = predicate()
+            if value:
+                return value
+            time.sleep(0.05)
+        return None
+
+    def test_no_per_message_limits_reach_vibe(self):
+        self.reset("ok")
+        conv_id = self.conversation("limitsproj")
+        calls = self.srv.stub_calls()
+        self.assertTrue(calls)
+        argv = calls[-1]["argv"]
+        # the legacy tiny numbers are gone: the guard numbers are the chunk
+        self.assertEqual(argv[argv.index("--max-turns") + 1], "100")
+        self.assertEqual(argv[argv.index("--max-tokens") + 1], "300")
+        self.assertEqual(argv[argv.index("--time-limit") + 1], "1800")
+        self.assertEqual(argv[argv.index("--output") + 1], "streaming")
+        self.assertTrue(conv_id)
+
+    def test_the_preamble_queues_through_fleet_submit_first(self):
+        self.reset("ok")
+        self.conversation("preambleproj")
+        argv = self.srv.stub_calls()[-1]["argv"]
+        prompt = argv[argv.index("-p") + 1]
+        self.assertIn("fleet-submit", prompt)
+        self.assertIn("straight away", prompt)
+        self.assertIn("Read repository files only", prompt)
+
+    def test_a_chunked_message_is_continued_without_a_synthetic_row(self):
+        s = self.srv
+        self.reset("ok")
+        conv_id = self.conversation("chunkproj")
+        self.reset("chunk")
+        status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                             token=s.chat, body={"text": "a long job"})
+        self.assertEqual(status, 200, doc)
+        self.assertFalse(doc["message"]["stopped"])
+        self.assertEqual(doc["message"]["text"], "first chunk\n\nsecond chunk")
+        got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)[1]
+        texts = [message["text"] for message in got["messages"]]
+        self.assertEqual(texts[-2:], ["a long job", "first chunk\n\nsecond chunk"])
+        self.assertNotIn("continue", texts)
+        self.assertFalse(any("turn_limit" in text for text in texts))
+        # the continue ran on the same session, as a resume
+        calls = s.stub_calls()
+        self.assertIn("--resume", calls[-1]["argv"])
+        self.assertNotIn("--session-id", calls[-1]["argv"])
+
+    def test_the_runaway_guard_answers_in_plain_english(self):
+        s = self.srv
+        self.reset("ok")
+        conv_id = self.conversation("guardproj")
+        self.reset("huge")
+        status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                             token=s.chat, body={"text": "spend it all"})
+        self.assertEqual(status, 200, doc)
+        self.assertTrue(doc["message"]["stopped"])
+        text = doc["message"]["text"]
+        self.assertIn("safety guard", text)
+        self.assertIn('say "continue"', text)
+        for raw in ("turn_limit", "token_limit", "stopped:"):
+            self.assertNotIn(raw, text)
+
+    def test_an_async_turn_reports_a_live_step_counter(self):
+        s = self.srv
+        self.reset("ok")
+        conv_id = self.conversation("asyncproj")
+        self.reset("slowturn")
+        status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                             token=s.chat, body={"text": "take your time",
+                                                 "async": True})
+        self.assertEqual(status, 202, doc)
+        self.assertTrue(doc["pending"])
+        self.assertTrue(doc["turn"]["thinking"])
+        # the turn survives asking again: the TUI can leave and come back
+        seen = self.wait_for(
+            lambda: s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)[1]["turn"])
+        self.assertIsNotNone(seen, "GET never reported the live turn")
+        self.assertTrue(seen["thinking"])
+        stepped = self.wait_for(
+            lambda: (lambda turn: turn if turn and turn.get("step") else None)(
+                s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)[1]["turn"]))
+        self.assertIsNotNone(stepped, "the live step counter never left zero")
+        self.assertGreaterEqual(stepped["step"], 1)
+        # a second message while the turn runs answers 409 and names the turn
+        status, busy = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                              token=s.chat, body={"text": "again"})
+        self.assertEqual(status, 409)
+        self.assertEqual(busy["error"], "busy")
+        self.assertIn("turn", busy)
+        # release the stub and let the reply land
+        (s.stub_home / "release").write_text("")
+        done = self.wait_for(
+            lambda: s.call("GET", "/v1/conversations/" + conv_id,
+                           token=s.chat)[1]["turn"] is None)
+        self.assertTrue(done, "the turn never finished")
+        got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)[1]
+        self.assertEqual(got["messages"][-1]["text"], "slow answer")
+        self.assertFalse(got["messages"][-1]["stopped"])
+
+    def test_a_context_length_error_rolls_the_session_over(self):
+        s = self.srv
+        self.reset("ok")
+        conv_id = self.conversation("rollproj")
+        self.reset("context")
+        status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                             token=s.chat, body={"text": "keep going"})
+        self.assertEqual(status, 200, doc)
+        self.assertFalse(doc["message"]["stopped"])
+        self.assertEqual(doc["message"]["text"], "answered on a fresh session")
+        got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)[1]
+        texts = [message["text"] for message in got["messages"]]
+        self.assertTrue(any("fresh session" in text and "carried over" in text
+                            for text in texts), texts)
+        # the retry created a brand new session instead of resuming
+        calls = s.stub_calls()
+        self.assertEqual(len(calls) >= 2, True)
+        self.assertIn("--session-id", calls[-1]["argv"])
+        self.assertIn("summary carried over", calls[-1]["argv"][calls[-1]["argv"].index("-p") + 1])
+
+    def test_async_needs_a_boolean_and_takes_a_query_flag(self):
+        s = self.srv
+        self.reset("ok")
+        conv_id = self.conversation("asyncflagproj")
+        status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                             token=s.chat, body={"text": "hi", "async": "yes"})
+        self.assertEqual(status, 400)
+        self.reset("slowturn")
+        status, doc = s.call("POST", "/v1/conversations/%s/messages?async=1" % conv_id,
+                             token=s.chat, body={"text": "hi"})
+        self.assertEqual(status, 202, doc)
+        self.assertTrue(doc["pending"])
+        written = self.wait_for(
+            lambda: "started" if (s.stub_home / "started").exists() else None)
+        self.assertIsNotNone(written)
+        (s.stub_home / "release").write_text("")
+        self.wait_for(lambda: s.call("GET", "/v1/conversations/" + conv_id,
+                                     token=s.chat)[1]["turn"] is None)
 
 
 class LocalProjectRollbackTest(unittest.TestCase):

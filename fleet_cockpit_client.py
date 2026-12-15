@@ -26,12 +26,22 @@ TURN_TIMEOUT = 320
 
 class CockpitError(Exception):
     """A failed cockpit call: HTTP status (0 when no response arrived) and a
-    one-line message that never holds the token."""
+    one-line message that never holds the token.
 
-    def __init__(self, status, message):
+    ``doc`` is the parsed error body when the server sent one, so a caller can
+    read extra keys the answer carries — a 409 busy names the live ``turn``."""
+
+    def __init__(self, status, message, doc=None):
         self.status = status
         self.message = " ".join(str(message).split())
+        self.doc = doc if isinstance(doc, dict) else None
         super().__init__(self.status, self.message)
+
+    def payload(self, key, default=None):
+        """One key of the error body (```turn`` on a 409 busy), or default."""
+        if not self.doc:
+            return default
+        return self.doc.get(key, default)
 
     def __str__(self):
         return "cockpit error %s: %s" % (self.status, self.message)
@@ -131,7 +141,7 @@ class CockpitClient:
             if message is None:
                 # Never echo a raw body back: it could reflect request data.
                 message = "HTTP %d" % status
-            raise CockpitError(status, self._clean(message))
+            raise CockpitError(status, self._clean(message), doc)
         return doc
 
     def _project(self, doc, what):
@@ -183,11 +193,21 @@ class CockpitClient:
         path = "/v1/conversations/" + urllib.parse.quote(str(conversation_id), safe="")
         return self._request("GET", path)
 
-    def send_message(self, conversation_id, text):
+    def send_message(self, conversation_id, text, async_=False):
         """POST /v1/conversations/{id}/messages {"text"} ->
-        {"message": message, "conversation": {...}}."""
+        {"message": message, "conversation": {...}}.
+
+        With ``async_`` the server answers 202 immediately —
+        {"pending": True, "turn": {...}, "conversation": {...}} — and the turn
+        runs in the background: poll get_conversation for the live
+        ``thinking``/``step`` state and the reply. The synchronous answer is
+        kept for every existing caller."""
         path = "/v1/conversations/" + urllib.parse.quote(str(conversation_id), safe="") + "/messages"
-        return self._request("POST", path, {"text": text},
+        body = {"text": text}
+        if async_:
+            body["async"] = True
+            return self._request("POST", path, body, timeout=self._timeout)
+        return self._request("POST", path, body,
                              timeout=self._turn_timeout)
 
     # -- task actions (prepare / confirm / abort / log) -----------------------
