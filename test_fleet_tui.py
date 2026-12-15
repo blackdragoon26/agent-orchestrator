@@ -57,7 +57,8 @@ HAVE_TEXTUAL = not _module_missing("textual")
 if not HAVE_TEXTUAL:
     _install_stub_package(
         "textual",
-        ("events", "app", "binding", "containers", "widgets", "geometry", "screen"),
+        ("events", "app", "binding", "containers", "widgets", "geometry",
+         "screen", "message"),
     )
 
 if HAVE_TEXTUAL:
