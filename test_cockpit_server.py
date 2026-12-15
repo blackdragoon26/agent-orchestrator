@@ -5,6 +5,7 @@ stay on disk through a url.<dir>.insteadOf rule in the server's HOME, so the
 suite never touches the network.
 Run from the repo root: python3 -m unittest -q test_cockpit_server
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ import http.client
 import urllib.error
 import urllib.request
 from types import SimpleNamespace
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -199,6 +201,33 @@ def pid_alive(pid):
         return fields[0] != "Z"
     except (OSError, IndexError):
         return False
+
+
+def wait_for_path(path, timeout, message):
+    """Block until path exists, bounded: fail with message instead of sleeping
+    a fixed time and hoping."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if Path(path).exists():
+            return
+        time.sleep(0.002)
+    raise AssertionError(message)
+
+
+def open_paths(pid):
+    """The paths a process currently has open (Linux /proc), so a test can see
+    that a helper reached a given file instead of guessing with a sleep."""
+    try:
+        names = os.listdir("/proc/%d/fd" % pid)
+    except OSError:
+        return set()
+    found = set()
+    for name in names:
+        try:
+            found.add(os.readlink("/proc/%d/fd/%s" % (pid, name)))
+        except OSError:
+            continue
+    return found
 
 
 FIXTURE_RUNNERS = [
@@ -1951,8 +1980,10 @@ class TestMachineHandshake(unittest.TestCase):
 # lines to the spool, each under the exclusive flock on <spool>.lock — the
 # same protocol the embedded fleet-submit script and drain_submit_spool
 # honour — so the drain's read-drain-rewrite can never lose one of its lines.
+# After its first append it creates the marker file, which is how the test
+# synchronizes instead of sleeping and hoping the child got that far.
 _SPOOL_APPENDER = r'''import fcntl, json, os, sys, time
-spool, session, count = sys.argv[1], sys.argv[2], int(sys.argv[3])
+spool, session, count, marker = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 for i in range(count):
     line = (json.dumps({"session": session, "task_id": "h-%d" % i}) + "\n").encode("utf-8")
     lock_fd = os.open(spool + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
@@ -1967,6 +1998,9 @@ for i in range(count):
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
+    if i == 0:
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write("h-0\n")
     time.sleep(0.0004)
 '''
 
@@ -2104,11 +2138,15 @@ class TestConversationTasksAndPin(unittest.TestCase):
                                             projects_root=str(root / "projects"),
                                             turns_dir=str(root / "turns"))
         spool = root / "home" / "submit-spool.jsonl"
-        spool.write_text(
-            json.dumps({"session": "s1", "task_id": "a"}) + "\n"
-            + json.dumps({"session": "s2", "task_id": "b"}) + "\n"
-            + "not json\n"
-            + json.dumps({"session": "s1", "task_id": "c"}) + "\n")
+        # appended through the helper the server shares with fleet-submit, so
+        # its locked-append path is exercised; the corrupt line is a raw
+        # append, like a writer that died mid-line
+        cockpit_server.append_submit_spool_line(str(spool), "s1", "a")
+        cockpit_server.append_submit_spool_line(str(spool), "s2", "b")
+        with open(spool, "a", encoding="utf-8") as handle:
+            handle.write("not json\n")
+        cockpit_server.append_submit_spool_line(str(spool), "s1", "c")
+        self.assertTrue(Path(str(spool) + ".lock").exists())
         self.assertEqual(cockpit_server.drain_submit_spool(state, "s1"), ["a", "c"])
         # drained: only the other session's line and the corrupt one stay
         self.assertEqual(cockpit_server.drain_submit_spool(state, "s1"), [])
@@ -2118,6 +2156,31 @@ class TestConversationTasksAndPin(unittest.TestCase):
         self.assertEqual(cockpit_server.drain_submit_spool(state, "nope"), [])
         # a missing spool is fine
         (root / "home" / "submit-spool.jsonl").unlink()
+        self.assertEqual(cockpit_server.drain_submit_spool(state, "s1"), [])
+
+    def test_drain_submit_spool_returns_empty_when_the_lock_fails(self):
+        """drain_submit_spool documents 'Never raises.': a home that is gone or
+        a lock that cannot be created/acquired answers [] instead of raising
+        out of the turn and losing the whole message."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        store = CockpitStore(root / "home")
+        state = cockpit_server.CockpitState(store=store, vibe=None,
+                                            projects_root=str(root / "projects"),
+                                            turns_dir=str(root / "turns"))
+        spool = root / "home" / "submit-spool.jsonl"
+        line = json.dumps({"session": "s1", "task_id": "a"}) + "\n"
+        spool.write_text(line)
+        # lock creation/acquisition fails (unwritable or missing home)
+        with mock.patch.object(cockpit_server, "spool_file_lock",
+                               side_effect=OSError("cannot lock the spool")):
+            self.assertEqual(cockpit_server.drain_submit_spool(state, "s1"), [])
+        # a failed lock leaves the spool exactly as it was
+        self.assertEqual(spool.read_text(), line)
+        # a home that vanished under the drain: the lock file cannot even be
+        # created (FileNotFoundError is an OSError)
+        shutil.rmtree(root / "home")
         self.assertEqual(cockpit_server.drain_submit_spool(state, "s1"), [])
 
     def test_drain_never_loses_a_line_a_concurrent_process_appends(self):
@@ -2141,10 +2204,17 @@ class TestConversationTasksAndPin(unittest.TestCase):
             json.dumps({"session": "other", "task_id": "f-%d" % i}) + "\n"
             for i in range(filler)))
         count = 400
+        marker = root / "first-append"
         helper = subprocess.Popen(
-            [sys.executable, "-c", _SPOOL_APPENDER, str(spool), "s1", str(count)],
+            [sys.executable, "-c", _SPOOL_APPENDER, str(spool), "s1", str(count),
+             str(marker)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        time.sleep(0.05)  # let the first appends land before the drain reads
+        # Synchronize on the child's first append instead of sleeping a fixed
+        # 0.05s: whenever Python startup is slower than that, the drain would
+        # read zero 's1' lines, skip the rewrite and every assertion below
+        # would pass vacuously on unfixed code.
+        wait_for_path(marker, 120,
+                      "the appender never recorded its first append")
         try:
             submitted = cockpit_server.drain_submit_spool(state, "s1")
         finally:
@@ -2153,6 +2223,10 @@ class TestConversationTasksAndPin(unittest.TestCase):
         self.assertEqual(out, b"")
         appended = {"h-%d" % i for i in range(count)}
         submitted_ids = set(submitted)
+        # the rewrite path really ran: the line the marker announced was on
+        # disk before the drain read, so it must come back as submitted
+        self.assertTrue(submitted_ids, "the drain submitted nothing: vacuous")
+        self.assertIn("h-0", submitted_ids)
         self.assertEqual(len(submitted), len(submitted_ids))  # never doubled
         self.assertTrue(submitted_ids <= appended)
         remaining = []
@@ -2173,6 +2247,100 @@ class TestConversationTasksAndPin(unittest.TestCase):
         self.assertFalse(submitted_ids & remaining_ids)
         # the other session's lines are untouched
         self.assertEqual(others, filler)
+
+
+class FleetSubmitScriptTest(unittest.TestCase):
+    """The real embedded fleet-submit script, run as its own process against a
+    fake queue: it must record the new task id on the spool under the same
+    <spool>.lock the drain holds. (_SPOOL_APPENDER and STUB reimplement that
+    lock inline, so they alone would not notice a broken lock in the script.)"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.queue = FakeQueue(root / "qhome")
+        self.addCleanup(self.queue.stop)
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "README.md").write_text("demo\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "init")
+        self.home = root / "home"
+        self.home.mkdir()
+        self.projects = self.home / "projects.json"
+        self.projects.write_text(json.dumps({"projects": [
+            {"name": "demo", "repo": os.path.realpath(str(self.repo))}]}))
+        self.token_file = root / "queue-submit.token"
+        self.token_file.write_text("qsubmit-" + secrets.token_hex(8) + "\n")
+        os.chmod(self.token_file, 0o600)
+        self.spool = root / "home" / "submit-spool.jsonl"
+        self.lock = Path(str(self.spool) + ".lock")
+        self.script = root / "fleet-submit"
+        self.script.write_text(cockpit_server.FLEET_SUBMIT_SCRIPT)
+        self.script.chmod(0o755)
+        self.brief = root / "brief.txt"
+        self.brief.write_text("do the thing\n")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(
+            HOME=str(self.home),
+            FLEET_QUEUE_URL=self.queue.url,
+            FLEET_QUEUE_SUBMIT_TOKEN_FILE=str(self.token_file),
+            FLEET_COCKPIT_PROJECTS=str(self.projects),
+            FLEET_COCKPIT_SPOOL=str(self.spool),
+            FLEET_COCKPIT_SESSION="s1")
+
+    def argv(self):
+        return [sys.executable, str(self.script), "--repo", "demo",
+                "--task-file", str(self.brief), "--paths", "README.md",
+                "--acceptance", "python3 -m unittest -q"]
+
+    def spooled(self):
+        if not self.spool.exists():
+            return []
+        return [json.loads(line) for line in self.spool.read_text().splitlines()
+                if line.strip()]
+
+    def test_it_submits_and_spools_the_id_under_a_0600_sidecar_lock(self):
+        proc = subprocess.run(self.argv(), capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, env=self.env, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # only the new task id goes to stdout
+        self.assertEqual(proc.stdout, "t_new\n")
+        self.assertEqual(self.spooled(), [{"session": "s1", "task_id": "t_new"}])
+        self.assertTrue(self.lock.exists())
+        self.assertEqual(stat.S_IMODE(self.lock.stat().st_mode), 0o600)
+
+    def test_it_waits_for_the_lock_the_drain_holds(self):
+        """Hold <spool>.lock exactly like a running drain: the script must
+        reach that same file and block on it, appending nothing, and only then
+        append once the lock is released."""
+        lock_fd = os.open(str(self.lock), os.O_WRONLY | os.O_CREAT, 0o600)
+        proc = subprocess.Popen(self.argv(), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, env=self.env)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)  # play the drain
+            # it opened <spool>.lock: the lock name matches the drain's
+            deadline = time.time() + 120
+            while time.time() < deadline:
+                if str(self.lock) in open_paths(proc.pid):
+                    break
+                self.assertIsNone(proc.poll(), "fleet-submit exited while the "
+                                               "spool lock was held")
+                time.sleep(0.005)
+            else:
+                self.fail("fleet-submit never opened <spool>.lock")
+            self.assertEqual(self.spooled(), [],
+                             "fleet-submit appended without the spool lock")
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        out, err = proc.communicate(timeout=120)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(out, "t_new\n")
+        self.assertEqual(self.spooled(), [{"session": "s1", "task_id": "t_new"}])
 
 
 if __name__ == "__main__":

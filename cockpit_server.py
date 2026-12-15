@@ -990,37 +990,42 @@ def drain_submit_spool(state, session_id):
     The read-drain-rewrite runs under the cross-process flock as well as
     state.spool_lock: fleet-submit appends from its own process, and a line
     appended between the read and the rewrite would be silently lost
-    without the shared lock."""
+    without the shared lock. Losing the lock (a missing or unwritable home,
+    a failing flock) is not fatal either: the drain reports no submitted
+    task ids and leaves the spool alone."""
     with state.spool_lock:
         path = os.path.join(state.store.home, SUBMIT_SPOOL_NAME)
-        with spool_file_lock(path):
-            try:
-                with open(path, "r", encoding="utf-8") as handle:
-                    raw = handle.read()
-            except (FileNotFoundError, OSError, UnicodeDecodeError):
-                return []
-            kept = []
-            submitted = []
-            for line in raw.splitlines():
-                if not line.strip():
-                    continue
+        try:
+            with spool_file_lock(path):
                 try:
-                    entry = json.loads(line)
-                except ValueError:
-                    kept.append(line)
-                    continue
-                if (isinstance(entry, dict) and entry.get("session") == session_id
-                        and isinstance(entry.get("task_id"), str)):
-                    submitted.append(entry["task_id"])
-                else:
-                    kept.append(line)
-            if submitted:
-                try:
-                    data = ("\n".join(kept) + "\n").encode("utf-8") if kept else b""
-                    atomic_write_bytes(path, data)
-                except OSError:
-                    pass
-            return submitted
+                    with open(path, "r", encoding="utf-8") as handle:
+                        raw = handle.read()
+                except (FileNotFoundError, OSError, UnicodeDecodeError):
+                    return []
+                kept = []
+                submitted = []
+                for line in raw.splitlines():
+                    if not line.strip():
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        kept.append(line)
+                        continue
+                    if (isinstance(entry, dict) and entry.get("session") == session_id
+                            and isinstance(entry.get("task_id"), str)):
+                        submitted.append(entry["task_id"])
+                    else:
+                        kept.append(line)
+                if submitted:
+                    try:
+                        data = ("\n".join(kept) + "\n").encode("utf-8") if kept else b""
+                        atomic_write_bytes(path, data)
+                    except OSError:
+                        pass
+                return submitted
+        except OSError:
+            return []
 
 
 # -- fleet-submit: the guarded task submit helper inside the session ----------

@@ -203,11 +203,17 @@ class PendingStoreTest(unittest.TestCase):
                                          action="pause"))
         self.assertIsNotNone(store.take(b, "vivobook", kind="machine",
                                          action="pause"))
-        # an unknown kind is rejected on prepare and simply never matches
+        # an unknown kind is rejected on prepare and never matches a live
+        # pending: the mismatch is checked on a still-live entry, so the
+        # kind branch is really reached (a consumed pending returns None
+        # before any kind comparison)
         with self.assertRaises(ValueError):
             store.prepare("x", "cancel", None, kind="widget")
-        self.assertIsNone(store.take(tpending, "vivobook", kind="widget"))
-        self.assertFalse(store.abort(tpending, "vivobook", kind="widget"))
+        live, _ = store.prepare("task-9", "cancel", None, kind="task")
+        self.assertIsNone(store.take(live, "task-9", kind="widget"))
+        self.assertFalse(store.abort(live, "task-9", kind="widget"))
+        self.assertEqual(len(store), 1)  # neither call consumed it
+        self.assertIsNotNone(store.take(live, "task-9", kind="task"))
 
     def test_constructor_validation(self):
         with self.assertRaises(ValueError):
