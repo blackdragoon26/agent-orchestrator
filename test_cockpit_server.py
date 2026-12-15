@@ -35,7 +35,7 @@ from fleet_cockpit_pending import PendingStore, is_pending_id
 from fleet_cockpit_store import CockpitStore, CorruptState, UnknownProject
 
 STUB = r'''#!/usr/bin/env python3
-import json, os, signal, subprocess, sys, time
+import fcntl, json, os, signal, subprocess, sys, time
 
 home = os.environ.get("STUB_HOME") or os.path.dirname(os.path.abspath(__file__))
 mode = "ok"
@@ -103,13 +103,24 @@ if mode == "denied":
 
 if mode == "submit":
     # like fleet-submit would: record the submitted ids on the spool for this
-    # session (one known to the queue, one gone), then answer normally
+    # session (one known to the queue, one gone) — each append under the same
+    # exclusive flock on <spool>.lock the real helper and the drain honour —
+    # then answer normally
     spool = os.environ.get("FLEET_COCKPIT_SPOOL")
     session = os.environ.get("FLEET_COCKPIT_SESSION")
     if spool and session:
-        with open(spool, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"session": session, "task_id": "fixture-1"}) + "\n")
-            fh.write(json.dumps({"session": session, "task_id": "t-gone"}) + "\n")
+        lines = (json.dumps({"session": session, "task_id": "fixture-1"}) + "\n"
+                 + json.dumps({"session": session, "task_id": "t-gone"}) + "\n")
+        lock_fd = os.open(spool + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            with open(spool, "a", encoding="utf-8") as fh:
+                fh.write(lines)
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
 
 sys.stdout.write(json.dumps(entries) + "\n")
 if mode != "nousage":
@@ -1809,6 +1820,63 @@ class TestMachineHandshake(unittest.TestCase):
         self.assertEqual(status, 200, done)
         self.assertTrue(done["paused"])
 
+    def test_a_machine_pending_never_confirms_as_a_task_and_vice_versa(self):
+        """The pending store keys entries by (kind, id, action): a machine
+        pending prepared on runner "vivobook" cannot be consumed by a task
+        confirm naming the same id (409, nothing consumed), and a task
+        pending on task id "vivobook" cannot be consumed by a machine
+        confirm. The right kind still works afterwards."""
+        s = self.srv
+        q = self.fake_queue
+        q.set_paused("vivobook", False)
+        self.addCleanup(q.set_paused, "vivobook", False)
+        n0 = len(self.calls())
+        # prepare a MACHINE pause on runner "vivobook"
+        status, doc = s.call("POST", "/v1/machines/vivobook/action", token=s.chat,
+                             body={"action": "pause"})
+        self.assertEqual(status, 201, doc)
+        pending = doc["pending"]
+        # a TASK confirm with the same id: 409, no queue call, not consumed
+        status, err = s.call("POST", "/v1/tasks/vivobook/confirm", token=s.chat,
+                             body={"pending": pending})
+        self.assertEqual(status, 409)
+        self.assertEqual(err["error"], "unknown or expired pending action")
+        self.assertNotIn(pending, json.dumps(err))
+        self.assertEqual(len(self.calls()), n0)
+        # a task abort with the same id: 409 too
+        self.assertEqual(s.call("POST", "/v1/tasks/vivobook/abort", token=s.chat,
+                               body={"pending": pending})[0], 409)
+        self.assertEqual(len(self.calls()), n0)
+        # the machine pending still works afterwards
+        status, done = s.call("POST", "/v1/machines/vivobook/confirm", token=s.chat,
+                              body={"pending": pending})
+        self.assertEqual(status, 200, done)
+        self.assertEqual(done["runner"], "vivobook")
+        self.assertEqual(done["action"], "pause")
+        self.assertEqual(q.paused(), {"vivobook"})
+        # mirror: prepare a TASK cancel on task id "vivobook"
+        n1 = len(self.calls())
+        status, doc = s.call("POST", "/v1/tasks/vivobook/action", token=s.chat,
+                             body={"action": "cancel"})
+        self.assertEqual(status, 201, doc)
+        tpending = doc["pending"]
+        # a MACHINE confirm with the same id: 409, no queue call, not consumed
+        status, err = s.call("POST", "/v1/machines/vivobook/confirm", token=s.chat,
+                             body={"pending": tpending})
+        self.assertEqual(status, 409)
+        self.assertEqual(err["error"], "unknown or expired pending action")
+        self.assertNotIn(tpending, json.dumps(err))
+        self.assertEqual(len(self.calls()), n1)
+        self.assertEqual(s.call("POST", "/v1/machines/vivobook/abort", token=s.chat,
+                                body={"pending": tpending})[0], 409)
+        # the task pending still confirms
+        status, done = s.call("POST", "/v1/tasks/vivobook/confirm", token=s.chat,
+                              body={"pending": tpending})
+        self.assertEqual(status, 200, done)
+        self.assertEqual(done["task_id"], "vivobook")
+        self.assertEqual(done["action"], "cancel")
+        self.assertEqual(done["result"], {"cancelled": "vivobook"})
+
     def test_bad_requests(self):
         s = self.srv
         t = s.chat
@@ -1877,6 +1945,30 @@ class TestMachineHandshake(unittest.TestCase):
         status, doc = http_call(base, "POST", "/v1/machines/vivobook/confirm",
                                 token="tok-chat", body={"pending": doc["pending"]})
         self.assertEqual(status, 502)
+
+
+# A separate process that plays fleet-submit: it appends {"session", "task_id"}
+# lines to the spool, each under the exclusive flock on <spool>.lock — the
+# same protocol the embedded fleet-submit script and drain_submit_spool
+# honour — so the drain's read-drain-rewrite can never lose one of its lines.
+_SPOOL_APPENDER = r'''import fcntl, json, os, sys, time
+spool, session, count = sys.argv[1], sys.argv[2], int(sys.argv[3])
+for i in range(count):
+    line = (json.dumps({"session": session, "task_id": "h-%d" % i}) + "\n").encode("utf-8")
+    lock_fd = os.open(spool + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        fd = os.open(spool, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    time.sleep(0.0004)
+'''
 
 
 class TestConversationTasksAndPin(unittest.TestCase):
@@ -2027,6 +2119,60 @@ class TestConversationTasksAndPin(unittest.TestCase):
         # a missing spool is fine
         (root / "home" / "submit-spool.jsonl").unlink()
         self.assertEqual(cockpit_server.drain_submit_spool(state, "s1"), [])
+
+    def test_drain_never_loses_a_line_a_concurrent_process_appends(self):
+        """fleet-submit is a separate process appending to the spool while the
+        drain reads and rewrites it. A helper process appends under the same
+        flock on <spool>.lock; afterwards every appended line is either
+        submitted or still present in the file — exactly once: never lost,
+        never doubled. (Without the shared lock, lines appended between the
+        drain's read and its rewrite are silently dropped.)"""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        store = CockpitStore(root / "home")
+        state = cockpit_server.CockpitState(store=store, vibe=None,
+                                            projects_root=str(root / "projects"),
+                                            turns_dir=str(root / "turns"))
+        spool = root / "home" / "submit-spool.jsonl"
+        # filler lines of another session widen the drain's read-rewrite window
+        filler = 30000
+        spool.write_text("".join(
+            json.dumps({"session": "other", "task_id": "f-%d" % i}) + "\n"
+            for i in range(filler)))
+        count = 400
+        helper = subprocess.Popen(
+            [sys.executable, "-c", _SPOOL_APPENDER, str(spool), "s1", str(count)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        time.sleep(0.05)  # let the first appends land before the drain reads
+        try:
+            submitted = cockpit_server.drain_submit_spool(state, "s1")
+        finally:
+            out, err = helper.communicate(timeout=120)
+        self.assertEqual(helper.returncode, 0, err.decode("utf-8", "replace"))
+        self.assertEqual(out, b"")
+        appended = {"h-%d" % i for i in range(count)}
+        submitted_ids = set(submitted)
+        self.assertEqual(len(submitted), len(submitted_ids))  # never doubled
+        self.assertTrue(submitted_ids <= appended)
+        remaining = []
+        others = 0
+        for line in spool.read_text().splitlines():
+            if not line.strip():
+                continue
+            entry = json.loads(line)
+            if entry.get("session") == "s1":
+                remaining.append(entry["task_id"])
+            else:
+                others += 1
+        remaining_ids = set(remaining)
+        self.assertEqual(len(remaining), len(remaining_ids))  # never doubled
+        # every appended line was either submitted or is still in the file ...
+        self.assertEqual(submitted_ids | remaining_ids, appended)
+        # ... and never both
+        self.assertFalse(submitted_ids & remaining_ids)
+        # the other session's lines are untouched
+        self.assertEqual(others, filler)
 
 
 if __name__ == "__main__":

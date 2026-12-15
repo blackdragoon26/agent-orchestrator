@@ -40,6 +40,8 @@ request data and never contain a token.
                                    {role, text, ts, stopped, usage}
   submit-spool.jsonl        0600   one {"session", "task_id"} line per fleet-submit
                                    call, drained by the turn that owns the session
+  submit-spool.jsonl.lock    0600   flock sidecar both writers (fleet-submit append,
+                                   server drain) hold around their spool access
   turns/<conv-id>/<n>/      0700   vibe --output-dir per turn (export.json with usage)
 <projects-root>/            0700   (default ~/cockpit-projects) one work tree per project
 <vibe-home>/bin/fleet-submit 0755  the guarded submit helper, installed by the server
@@ -132,11 +134,13 @@ server — never in a request body, never in a header, never logged:
 
 The pending store (`fleet_cockpit_pending.py`, stdlib only, one
 `threading.Lock`, injectable clock for tests) holds at most one live pending
-per `(task_id, action)` — a new prepare replaces the old one — and at most 64
+per `(kind, task_id, action)` — `kind` is `"task"` or `"machine"` — a new
+prepare replaces the old one — and at most 64
 live entries (the oldest is evicted), so a leaking client cannot grow it.
 Each pending id is 32 random bytes from `secrets.token_hex(32)`, compared with
-`hmac.compare_digest`, single use, and bound to `(task_id, action, note)`: a
-note cannot be swapped between prepare and confirm. TTL is `--pending-ttl`
+`hmac.compare_digest`, single use, and bound to `(kind, task_id, action, note)`: a
+note cannot be swapped between prepare and confirm, and a pending prepared as
+one kind can never be consumed as the other. TTL is `--pending-ttl`
 seconds (default 120, must be positive); expiry is lazy (checked on use) plus
 pruned on every prepare — no background thread, no timer, no sleep in a
 request.
@@ -170,8 +174,10 @@ moved to `v` so `c` can mean cancel.
 Machines (runners) are controlled with the exact step-2 mechanism — the same
 `PendingStore`, the same TTL/single-use/binding rules, the same roles
 (`{"chat", "actions"}` on every route) — reusing `fleet_cockpit_pending.py`
-with the runner name in the first key: the pending id is bound to
-`(runner, action)`. There is no second pending mechanism.
+with `kind="machine"` and the runner name as the id: the pending id is bound
+to `("machine", runner, action)`, so it can never be consumed by a task
+confirm naming the same id (and vice versa). There is no second pending
+mechanism.
 
 - `POST /v1/machines/{runner}/action` **prepares only** and makes **zero**
   queue requests. Body `{"action": "pause"|"resume"}` (any other key set is a
@@ -241,8 +247,13 @@ call — a repo not in the cockpit's project list, any path outside the repo's
 top level (absolute, `..`, or resolving through a symlink outside the repo),
 and a task text over 8000 characters. On success it also appends
 `{"session": $FLEET_COCKPIT_SESSION, "task_id": <id>}` to the submit spool
-(`$FLEET_COCKPIT_SPOOL`), which the server drains after the turn and records
-on the conversation. The queue url, token file, project list and spool paths
+(`$FLEET_COCKPIT_SPOOL`) — under the exclusive `flock` on
+`<spool>.lock`, the same lock the server's drain holds around its
+read-drain-rewrite, so a line appended while a drain runs is never lost; the
+lock file is a never-replaced sidecar because the drain swaps the spool's
+inode with an atomic replace. The server drains the spool after the turn and
+records the ids on the conversation. The queue url, token file, project list
+and spool paths
 reach the helper only through the turn environment
 (`FLEET_QUEUE_URL`, `FLEET_QUEUE_SUBMIT_TOKEN_FILE`, `FLEET_COCKPIT_PROJECTS`,
 `FLEET_COCKPIT_SPOOL`, `FLEET_COCKPIT_SESSION` — the session id is injected

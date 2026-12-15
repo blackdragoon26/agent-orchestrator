@@ -11,6 +11,8 @@ and git runs with GIT_* scrubbed and GIT_TERMINAL_PROMPT=0. Stdlib only.
 """
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -61,6 +63,16 @@ MACHINE_ACTIONS = ("pause", "resume")
 # fleet-submit, {"session": <vibe session id>, "task_id": <id>}, drained by
 # the turn that owns the session and recorded on the conversation.
 SUBMIT_SPOOL_NAME = "submit-spool.jsonl"
+# The spool is written by TWO processes: this server drains it (read, then
+# rewrite) while fleet-submit — a separate process started by the session —
+# appends to it. The in-process state.spool_lock cannot serialize against
+# that, so both sides additionally hold an exclusive flock on
+# <spool>.lock. The lock lives on a separate, never-replaced file because
+# the drain swaps the spool's own inode (atomic tmp+replace), so a lock on
+# the spool itself would stop being shared after the first drain — the same
+# reason runner_registry locks a .lock sidecar. Never truncate or rewrite
+# the spool without holding this lock on both sides.
+SUBMIT_SPOOL_LOCK_SUFFIX = ".lock"
 # How many recorded task ids GET /v1/conversations/{id} resolves and returns.
 TASKS_SHOWN_MAX = 5
 _GIT_REPO_OVERRIDE_VARS = (
@@ -934,39 +946,81 @@ def conversation_tasks(state, conversation, limit=TASKS_SHOWN_MAX):
     return out
 
 
+def spool_lock_path(spool_path):
+    """Path of the cross-process lock file guarding the spool at spool_path."""
+    return spool_path + SUBMIT_SPOOL_LOCK_SUFFIX
+
+
+@contextlib.contextmanager
+def spool_file_lock(spool_path):
+    """Exclusive flock on the spool's sidecar lock file, held across the whole
+    read-drain-rewrite (server) or append (fleet-submit). The lock file is
+    created 0600 and never replaced, so every writer — in this process or in
+    a fleet-submit subprocess — locks the same inode. Yields nothing."""
+    fd = os.open(spool_lock_path(spool_path), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def append_submit_spool_line(spool_path, session, task_id):
+    """Append one {"session", "task_id"} line to the spool, holding the same
+    flock fleet-submit's embedded script takes. Tests use this to play the
+    external appender; the server itself only drains."""
+    line = (json.dumps({"session": session, "task_id": task_id}) + "\n").encode("utf-8")
+    with spool_file_lock(spool_path):
+        fd = os.open(spool_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def drain_submit_spool(state, session_id):
     """Remove and return the task ids fleet-submit recorded for one vibe
     session id ({"session", "task_id"} lines of the submit spool). Lines of
-    other sessions (and unparseable ones) are kept. Never raises."""
+    other sessions (and unparseable ones) are kept. Never raises.
+
+    The read-drain-rewrite runs under the cross-process flock as well as
+    state.spool_lock: fleet-submit appends from its own process, and a line
+    appended between the read and the rewrite would be silently lost
+    without the shared lock."""
     with state.spool_lock:
         path = os.path.join(state.store.home, SUBMIT_SPOOL_NAME)
-        try:
-            with open(path, "r", encoding="utf-8") as handle:
-                raw = handle.read()
-        except (FileNotFoundError, OSError, UnicodeDecodeError):
-            return []
-        kept = []
-        submitted = []
-        for line in raw.splitlines():
-            if not line.strip():
-                continue
+        with spool_file_lock(path):
             try:
-                entry = json.loads(line)
-            except ValueError:
-                kept.append(line)
-                continue
-            if (isinstance(entry, dict) and entry.get("session") == session_id
-                    and isinstance(entry.get("task_id"), str)):
-                submitted.append(entry["task_id"])
-            else:
-                kept.append(line)
-        if submitted:
-            try:
-                data = ("\n".join(kept) + "\n").encode("utf-8") if kept else b""
-                atomic_write_bytes(path, data)
-            except OSError:
-                pass
-        return submitted
+                with open(path, "r", encoding="utf-8") as handle:
+                    raw = handle.read()
+            except (FileNotFoundError, OSError, UnicodeDecodeError):
+                return []
+            kept = []
+            submitted = []
+            for line in raw.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    kept.append(line)
+                    continue
+                if (isinstance(entry, dict) and entry.get("session") == session_id
+                        and isinstance(entry.get("task_id"), str)):
+                    submitted.append(entry["task_id"])
+                else:
+                    kept.append(line)
+            if submitted:
+                try:
+                    data = ("\n".join(kept) + "\n").encode("utf-8") if kept else b""
+                    atomic_write_bytes(path, data)
+                except OSError:
+                    pass
+            return submitted
 
 
 # -- fleet-submit: the guarded task submit helper inside the session ----------
@@ -990,6 +1044,7 @@ path outside the repo's top level, and a task text over 8000 characters.
 Never use git, fleet or curl to create a task; use this helper.
 """
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -1155,12 +1210,25 @@ def main():
     if spool and session:
         try:
             line = json.dumps({"session": session, "task_id": task_id}) + "\n"
-            fd = os.open(spool, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            # The cockpit server drains this same file from another process
+            # (read, then rewrite), so the append must hold the same
+            # exclusive flock on <spool>.lock that drain_submit_spool holds
+            # around its read-drain-rewrite. The lock sits on a separate,
+            # never-replaced sidecar file because the drain swaps the spool's
+            # inode with an atomic replace; without the shared lock a line
+            # appended during the drain would be silently lost.
+            lock_fd = os.open(spool + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
             try:
-                os.write(fd, line.encode("utf-8"))
-                os.fsync(fd)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                fd = os.open(spool, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                try:
+                    os.write(fd, line.encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
             finally:
-                os.close(fd)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
         except OSError as error:
             sys.stderr.write("fleet-submit: cannot record the id for the "
                              "conversation: %s\n" % error)
@@ -1262,8 +1330,10 @@ class CockpitState:
         self.queue_actions = queue_actions
         # The prepare/confirm pending store (one lock inside; no background
         # thread, expiry is lazy plus pruned on prepare). The same store
-        # serves task actions and machine pause/resume: the first key is the
-        # task id or the runner name, bound with the action.
+        # serves task actions (kind="task", keyed by task id) and machine
+        # pause/resume (kind="machine", keyed by runner name): the kind tag
+        # keeps the two from ever sharing a slot, so a task id and a runner
+        # name that happen to be equal cannot consume each other's pending.
         self.pending = pending if pending is not None else PendingStore()
         # Serializes submit-spool drains across parallel conversations.
         self.spool_lock = threading.Lock()
@@ -1624,7 +1694,7 @@ def task_action(handler, body, role, groups):
     elif note is not None:
         raise HttpError(400, "note must be absent or null for this action")
     state = handler.server.state
-    pending_id, expires_in = state.pending.prepare(task_id, action, note)
+    pending_id, expires_in = state.pending.prepare(task_id, action, note, kind="task")
     handler._reply(201, {
         "pending": pending_id,
         "expires_in": expires_in,
@@ -1642,7 +1712,7 @@ def task_confirm(handler, body, role, groups):
     if not isinstance(pending, str):
         raise HttpError(400, "pending must be a string")
     state = handler.server.state
-    entry = state.pending.take(pending, task_id)
+    entry = state.pending.take(pending, task_id, kind="task")
     if entry is None:
         # Generic body: never echo the id.
         raise HttpError(409, "unknown or expired pending action")
@@ -1661,7 +1731,7 @@ def task_abort(handler, body, role, groups):
     if not isinstance(pending, str):
         raise HttpError(400, "pending must be a string")
     state = handler.server.state
-    if not state.pending.abort(pending, task_id):
+    if not state.pending.abort(pending, task_id, kind="task"):
         raise HttpError(409, "unknown or expired pending action")
     handler._reply(200, {"ok": True})
 
@@ -1688,9 +1758,12 @@ def task_log(handler, body, role, groups):
 # POST /v1/machines/{runner}/action prepares only (zero queue calls, exactly
 # like a task prepare); POST .../confirm is the only request that executes,
 # and it runs through the server-held actions token against the queue's typed
-# POST /v1/actions. The pending id is bound to (runner, action) in the same
-# PendingStore the task actions use. A runner the queue does not know is a
-# 404 on confirm and never reaches the pause/resume queue call.
+# POST /v1/actions. The pending id is recorded as kind="machine" in the same
+# PendingStore the task actions use, keyed by (kind, runner, action), so a
+# machine pending can never be confirmed as a task pending with the same id
+# (and vice versa) even though both share the allowed charset. A runner the
+# queue does not know is a 404 on confirm and never reaches the pause/resume
+# queue call.
 
 
 def _route_runner(handler, groups):
@@ -1725,7 +1798,7 @@ def machine_action(handler, body, role, groups):
     if not isinstance(action, str) or action not in MACHINE_ACTIONS:
         raise HttpError(400, "unknown action")
     state = handler.server.state
-    pending_id, expires_in = state.pending.prepare(runner, action, None)
+    pending_id, expires_in = state.pending.prepare(runner, action, None, kind="machine")
     handler._reply(201, {
         "pending": pending_id,
         "expires_in": expires_in,
@@ -1744,7 +1817,7 @@ def machine_confirm(handler, body, role, groups):
     if not isinstance(pending, str):
         raise HttpError(400, "pending must be a string")
     state = handler.server.state
-    entry = state.pending.take(pending, runner)
+    entry = state.pending.take(pending, runner, kind="machine")
     if entry is None:
         # Generic body: never echo the id.
         raise HttpError(409, "unknown or expired pending action")
@@ -1764,7 +1837,7 @@ def machine_abort(handler, body, role, groups):
     if not isinstance(pending, str):
         raise HttpError(400, "pending must be a string")
     state = handler.server.state
-    if not state.pending.abort(pending, runner):
+    if not state.pending.abort(pending, runner, kind="machine"):
         raise HttpError(409, "unknown or expired pending action")
     handler._reply(200, {"ok": True})
 

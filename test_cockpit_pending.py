@@ -167,6 +167,48 @@ class PendingStoreTest(unittest.TestCase):
         self.assertFalse(store.abort(pending, "vivobook"))
         self.assertTrue(store.abort(pending, "mac"))
 
+    def test_kind_keeps_task_and_machine_pendings_apart_in_one_store(self):
+        """Entries are keyed by (kind, id, action): a machine pending and a
+        task pending with the same id/action are different slots, and a take
+        or abort of one kind can never consume the other kind's entry."""
+        store = PendingStore(ttl=120.0, clock=FakeClock())
+        # machine pending for runner "vivobook"
+        mpending, _ = store.prepare("vivobook", "pause", None, kind="machine")
+        # a task-kind take with the same id misses and does not consume
+        self.assertIsNone(store.take(mpending, "vivobook", kind="task"))
+        self.assertIsNone(store.take(mpending, "vivobook", kind="task",
+                                     action="pause"))
+        self.assertFalse(store.abort(mpending, "vivobook", kind="task"))
+        self.assertEqual(len(store), 1)
+        # the machine pending still works afterwards
+        entry = store.take(mpending, "vivobook", kind="machine", action="pause")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["kind"], "machine")
+        self.assertEqual(entry["task_id"], "vivobook")
+        self.assertIsNone(store.take(mpending, "vivobook", kind="machine"))
+        # mirror: task pending for task id "vivobook"
+        tpending, _ = store.prepare("vivobook", "cancel", None, kind="task")
+        self.assertIsNone(store.take(tpending, "vivobook", kind="machine"))
+        self.assertFalse(store.abort(tpending, "vivobook", kind="machine"))
+        self.assertEqual(len(store), 1)
+        entry = store.take(tpending, "vivobook", kind="task")
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["kind"], "task")
+        # the same (id, action) under both kinds are two separate entries,
+        # and a new prepare of one kind does not replace the other's
+        a, _ = store.prepare("vivobook", "pause", None, kind="task")
+        b, _ = store.prepare("vivobook", "pause", None, kind="machine")
+        self.assertEqual(len(store), 2)
+        self.assertIsNotNone(store.take(a, "vivobook", kind="task",
+                                         action="pause"))
+        self.assertIsNotNone(store.take(b, "vivobook", kind="machine",
+                                         action="pause"))
+        # an unknown kind is rejected on prepare and simply never matches
+        with self.assertRaises(ValueError):
+            store.prepare("x", "cancel", None, kind="widget")
+        self.assertIsNone(store.take(tpending, "vivobook", kind="widget"))
+        self.assertFalse(store.abort(tpending, "vivobook", kind="widget"))
+
     def test_constructor_validation(self):
         with self.assertRaises(ValueError):
             PendingStore(ttl=0)
