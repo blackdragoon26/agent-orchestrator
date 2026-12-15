@@ -756,6 +756,11 @@ class CockpitServerTest(unittest.TestCase):
         self.assertEqual(s.call("POST", "/v1/projects", token=t, body={"name": "x"})[0], 400)
         self.assertEqual(s.call("POST", "/v1/projects", token=t,
                                 body={"name": "Bad Name", "url": None})[0], 400)
+        # ``all`` labels the sidebar's "every project" tab: never a project.
+        status, doc = s.call("POST", "/v1/projects", token=t,
+                             body={"name": "all", "url": None})
+        self.assertEqual(status, 400)
+        self.assertIn("reserved", doc["error"])
         self.assertEqual(s.call("POST", "/v1/projects", token=t, body={"name": "n", "url": 5})[0], 400)
         self.assertEqual(s.call("POST", "/v1/projects", token=t,
                                 body={"name": "httpproj", "url": "http://github.com/blackdragoon26/x"})[0], 400)
@@ -982,7 +987,8 @@ class CockpitServerTest(unittest.TestCase):
         self.assertEqual(status, 201)
         conv = doc["conversation"]
         self.assertEqual(set(conv), {"id", "project", "title", "created", "last_activity",
-                                     "message_count", "pinned", "total_tokens"})
+                                     "message_count", "pinned", "total_tokens",
+                                     "model"})
         # a conversation that ran one turn reports that turn's spend
         self.assertGreater(conv["total_tokens"], 0)
         self.assertEqual(conv["project"], "convproj")
@@ -1115,6 +1121,53 @@ class CockpitServerTest(unittest.TestCase):
         self.assertEqual(view["total_tokens"], 14200)
         # a row that never carried the key at all still reports a clean 0
         self.assertEqual(cockpit_server.conversation_view(dict(base))["total_tokens"], 0)
+
+    def test_conversation_view_reports_the_stored_model_or_the_default(self):
+        """Every conversation view names its model (header shows it)."""
+        base = {"id": "abc123456789", "project": "p"}
+        # the model stored on the entry wins
+        self.assertEqual(
+            cockpit_server.conversation_view(dict(base, model="mistral-large-4"))["model"],
+            "mistral-large-4",
+        )
+        # an entry written before the key existed falls back to the server's
+        self.assertEqual(
+            cockpit_server.conversation_view(dict(base), "server-default")["model"],
+            "server-default",
+        )
+        # neither known: an empty string, never a missing key or a null
+        self.assertEqual(cockpit_server.conversation_view(dict(base))["model"], "")
+
+    def test_conversation_carries_the_model_over_http(self):
+        """POST and GET /v1/conversations both answer the server's model."""
+        s = self.srv
+        s.set_stub_mode("ok")
+        self.ensure_local_project("modelproj")
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "modelproj", "message": None})
+        self.assertEqual(status, 201)
+        conv = doc["conversation"]
+        self.assertEqual(conv["model"], "mistral-large-4")
+        status, got = s.call("GET", "/v1/conversations/" + conv["id"], token=s.chat)
+        self.assertEqual(status, 200)
+        self.assertEqual(got["conversation"]["model"], "mistral-large-4")
+        listed = s.call("GET", "/v1/conversations?project=modelproj", token=s.chat)[1]
+        row = [c for c in listed["conversations"] if c["id"] == conv["id"]][0]
+        self.assertEqual(row["model"], "mistral-large-4")
+
+    def test_get_conversations_ensures_exactly_one_pinned_boss(self):
+        """Repeated GETs never duplicate the boss, and never move it."""
+        s = self.srv
+        first = s.call("GET", "/v1/conversations", token=s.chat)[1]["conversations"]
+        pinned = [c for c in first if c["pinned"]]
+        self.assertEqual(len(pinned), 1, first)
+        self.assertEqual(pinned[0]["title"], "boss")
+        self.assertEqual(pinned[0]["model"], "mistral-large-4")
+        boss_id = pinned[0]["id"]
+        for _ in range(3):
+            listed = s.call("GET", "/v1/conversations", token=s.chat)[1]["conversations"]
+            again = [c for c in listed if c["pinned"]]
+            self.assertEqual([c["id"] for c in again], [boss_id], listed)
 
     def test_create_conversation_without_message_then_first_send_has_preamble(self):
         s = self.srv
@@ -1505,6 +1558,54 @@ class AsyncTurnBoardGuardTest(unittest.TestCase):
         self.assertTrue(lock.acquire(blocking=False),
                         "the conversation stayed locked after a failed start")
         lock.release()
+
+
+class BossConversationTest(unittest.TestCase):
+    """A fresh (or upgraded) cockpit always has exactly one pinned ``boss``.
+
+    ``ensure_boss_conversation`` runs at startup and on every
+    ``GET /v1/conversations``; both paths must be no-ops once it exists, and
+    a conversation the user pinned themselves is never stolen.
+    """
+
+    def _store(self, projects=("p",)):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        store = CockpitStore(tmp / "home")
+        for name in projects:
+            repo = tmp / name
+            repo.mkdir()
+            store.add_project(name, str(repo), None, "local")
+        return store
+
+    def test_creates_exactly_one_pinned_boss_and_never_duplicates_it(self):
+        store = self._store()
+        created = cockpit_server.ensure_boss_conversation(store, "mistral-large-4")
+        self.assertIsNotNone(created)
+        self.assertEqual(created["title"], "boss")
+        self.assertTrue(created["pinned"])
+        self.assertEqual(created["model"], "mistral-large-4")
+        for _ in range(3):
+            self.assertIsNone(
+                cockpit_server.ensure_boss_conversation(store, "mistral-large-4")
+            )
+        pinned = [c for c in store.list_conversations() if c.get("pinned")]
+        self.assertEqual(len(pinned), 1, pinned)
+        self.assertEqual(pinned[0]["id"], created["id"])
+        self.assertEqual(store.conversation_count("p"), 1)
+
+    def test_no_project_means_no_boss_and_no_error(self):
+        store = self._store(projects=())
+        self.assertIsNone(cockpit_server.ensure_boss_conversation(store, "m"))
+        self.assertEqual(store.list_conversations(), [])
+
+    def test_a_conversation_the_user_pinned_is_never_unpinned(self):
+        store = self._store()
+        mine = store.create_conversation("p", "sid-1", title="my own chat")
+        store.pin_conversation(mine["id"])
+        self.assertIsNone(cockpit_server.ensure_boss_conversation(store, "m"))
+        pinned = [c for c in store.list_conversations() if c.get("pinned")]
+        self.assertEqual([c["id"] for c in pinned], [mine["id"]])
 
 
 class LocalProjectRollbackTest(unittest.TestCase):

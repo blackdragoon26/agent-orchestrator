@@ -84,6 +84,23 @@ class CockpitClientTest(unittest.TestCase):
         got = self.client.get_conversation(conv["id"])
         self.assertEqual(len(got["messages"]), 4)
 
+    def test_create_project_posts_the_name_and_url(self):
+        """``create_project`` is the TUI's create path (POST /v1/projects)."""
+        project = self.client.create_project("cli-created", None)
+        self.assertEqual(project["name"], "cli-created")
+        self.assertEqual(project["kind"], "local")
+        self.assertIsNone(project["url"])
+        self.assertIn("cli-created", [p["name"] for p in self.client.list_projects()])
+        # the sidebar's "every project" label is reserved: a clean 400
+        with self.assertRaises(CockpitError) as cm:
+            self.client.create_project("all", None)
+        self.assertEqual(cm.exception.status, 400)
+        self.assertIn("reserved", cm.exception.message)
+
+    def test_add_project_still_works_as_the_alias(self):
+        project = self.client.add_project("cli-alias", None)
+        self.assertEqual(project["name"], "cli-alias")
+
     # -- errors -------------------------------------------------------------------
 
     def test_error_mapping_status_and_no_token_leak(self):

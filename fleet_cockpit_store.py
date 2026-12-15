@@ -254,14 +254,17 @@ class CockpitStore:
 
     # -- conversations ------------------------------------------------------
 
-    def create_conversation(self, project, session_id, pinned=False, title=None):
+    def create_conversation(self, project, session_id, pinned=False, title=None,
+                            model=None):
         """Create a conversation with a fresh random id and the given uuid4
         session id. Title starts as "new conversation" (or ``title``) and is
         set from the first user message by append_message. ``pinned`` marks
         the one boss conversation (at most one is pinned; see
         pin_conversation). The entry always carries a ``tasks`` list (task ids
         submitted from this conversation, newest last); entries written by
-        older versions lack the key and read as []."""
+        older versions lack the key and read as [].  ``model`` is the model
+        alias the conversation's session is pinned to ("" when unknown): a
+        client shows it, and older entries simply read as empty."""
         with self._lock:
             doc = self._load(self.conversations_path, "conversations")
             while True:
@@ -278,6 +281,7 @@ class CockpitStore:
                      "title": title or "new conversation", "session_id": session_id,
                      "created": now, "last_activity": now, "message_count": 0,
                      "pinned": bool(pinned), "tasks": [],
+                     "model": str(model or ""),
                      # Turn and session accounting: user_turns numbers the
                      # turn output dirs (system marker rows must not shift it),
                      # session_tokens is the current vibe session's spend,

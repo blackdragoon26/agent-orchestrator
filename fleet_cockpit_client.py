@@ -165,10 +165,20 @@ class CockpitClient:
         return self._list(self._request("GET", "/v1/projects"), "projects",
                           "GET /v1/projects")
 
-    def add_project(self, name, url=None):
-        """POST /v1/projects {"name", "url": str|null} -> project dict."""
+    def create_project(self, name, url=None):
+        """POST /v1/projects {"name", "url": str|null} -> project dict.
+
+        ``url`` None creates a local project (a folder with a README) and an
+        https url clones it and registers it on the queue. The server rejects
+        a bad name (400, including the reserved ``all``), an url outside the
+        allowed prefixes (400) and a conflicting name (409) as CockpitError.
+        """
         return self._project(self._request("POST", "/v1/projects", {"name": name, "url": url}),
                              "POST /v1/projects")
+
+    def add_project(self, name, url=None):
+        """Alias of create_project, kept for existing callers."""
+        return self.create_project(name, url)
 
     def list_conversations(self, project=None):
         """GET /v1/conversations[?project=NAME] -> [conversation, ...]."""

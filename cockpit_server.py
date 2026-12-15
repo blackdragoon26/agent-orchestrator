@@ -71,6 +71,9 @@ _WILDCARD_HOSTS = ("", "0.0.0.0", "::", "*")
 _METHODS = {"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"}
 # Machine pause/resume actions (mapped onto the queue's typed /v1/actions).
 MACHINE_ACTIONS = ("pause", "resume")
+# The sidebar reserves this label for its "every project" tab, so a project
+# may not take it: the two tabs would otherwise render alike and filter alike.
+RESERVED_PROJECT_NAMES = ("all",)
 # The submit spool: one JSON line per task a session submitted through
 # fleet-submit, {"session": <vibe session id>, "task_id": <id>}, drained by
 # the turn that owns the session and recorded on the conversation.
@@ -1415,7 +1418,7 @@ def _token_total(value):
     return int(value)
 
 
-def conversation_view(conversation):
+def conversation_view(conversation, default_model=None):
     return {
         "id": conversation["id"],
         "project": conversation["project"],
@@ -1428,7 +1431,36 @@ def conversation_view(conversation):
         # ones a rollover replaced); 0 for conversations that have not run a
         # turn yet, or whose stored count is missing or unusable.
         "total_tokens": _token_total(conversation.get("total_tokens")),
+        # The model alias the conversation's session is pinned to: the one
+        # stored on the entry, else the server's own default (entries written
+        # by older versions carry no model). Empty only when neither is known.
+        "model": str(conversation.get("model") or default_model or ""),
     }
+
+
+def default_model(state):
+    """The model alias this server pins on every new session ("" if unknown)."""
+    return str(getattr(getattr(state, "vibe", None), "model", "") or "")
+
+
+def ensure_boss_conversation(store, model=None):
+    """Ensure a pinned ``boss`` conversation exists; returns it when created.
+
+    Idempotent by construction: a cockpit that already has its pinned
+    conversation is left exactly as it is (a conversation the user pinned
+    themselves is never unpinned), so repeated calls -- once at startup and
+    once per ``GET /v1/conversations`` -- can never duplicate the boss. The
+    conversation created here is titled ``boss`` and lives in the first
+    project of the sidebar, on ``model`` (the server's default); with no
+    project yet there is nothing to create in and this returns None.
+    """
+    if store.pinned_conversation() is not None:
+        return None
+    projects = store.list_projects()
+    if not projects:
+        return None
+    return store.create_conversation(projects[0]["name"], str(uuid4()),
+                                     pinned=True, title="boss", model=model)
 
 
 def project_view(state, stored):
@@ -1681,6 +1713,8 @@ def create_project(handler, body, role, groups):
         validate_project_name(name)
     except ValueError as error:
         raise HttpError(400, str(error))
+    if name in RESERVED_PROJECT_NAMES:
+        raise HttpError(400, "project name %r is reserved" % name)
     if url is not None and not isinstance(url, str):
         raise HttpError(400, "url must be a string or null")
     state = handler.server.state
@@ -1710,7 +1744,12 @@ def list_conversations(handler, body, role, groups):
             raise HttpError(400, "project must be given at most once")
         project = values[0]
     state = handler.server.state
-    conversations = [conversation_view(c) for c in state.store.list_conversations(project)]
+    model = default_model(state)
+    # A fresh or upgraded cockpit always has its pinned boss conversation
+    # ready: this is idempotent, so a repeated GET never duplicates it.
+    ensure_boss_conversation(state.store, model)
+    conversations = [conversation_view(c, model)
+                     for c in state.store.list_conversations(project)]
     handler._reply(200, {"conversations": conversations})
 
 
@@ -1737,7 +1776,8 @@ def create_conversation(handler, body, role, groups):
         state.store.get_project(project_name)
     except UnknownProject:
         raise HttpError(404, "unknown project")
-    conversation = state.store.create_conversation(project_name, str(uuid4()))
+    conversation = state.store.create_conversation(project_name, str(uuid4()),
+                                                   model=default_model(state))
     if pinned:
         # At most one pinned conversation: pinning this one unpins the rest.
         conversation = state.store.pin_conversation(conversation["id"])
@@ -1751,7 +1791,8 @@ def create_conversation(handler, body, role, groups):
             state.store.delete_conversation(conversation["id"])
             raise
         handler._reply(202, {"pending": True, "reply": None, "turn": turn,
-                             "conversation": conversation_view(conversation)})
+                             "conversation": conversation_view(
+                                 conversation, default_model(state))})
         return
     lock = state.conversation_lock(conversation["id"])
     with lock:
@@ -1763,7 +1804,8 @@ def create_conversation(handler, body, role, groups):
                 state.store.delete_conversation(conversation["id"])
                 raise
         updated = state.store.get_conversation(conversation["id"])
-    handler._reply(201, {"conversation": conversation_view(updated), "reply": reply})
+    handler._reply(201, {"conversation": conversation_view(
+        updated, default_model(state)), "reply": reply})
 
 
 def _wants_async(handler, body):
@@ -1806,7 +1848,8 @@ def post_message(handler, body, role, groups):
         # polls GET /v1/conversations/{id} for the live turn and the reply.
         conversation, turn = start_async_turn(state, conversation_id, text)
         handler._reply(202, {"pending": True, "turn": turn,
-                             "conversation": conversation_view(conversation)})
+                             "conversation": conversation_view(
+                                 conversation, default_model(state))})
         return
     lock = state.conversation_lock(conversation_id)
     if not lock.acquire(blocking=False):
@@ -1818,7 +1861,8 @@ def post_message(handler, body, role, groups):
         updated = state.store.get_conversation(conversation_id)
     finally:
         lock.release()
-    handler._reply(200, {"message": message, "conversation": conversation_view(updated)})
+    handler._reply(200, {"message": message, "conversation": conversation_view(
+        updated, default_model(state))})
 
 
 @route("GET", "/v1/conversations/{id}", r"/v1/conversations/([^/]+)", {"chat", "actions"})
@@ -1826,7 +1870,8 @@ def get_conversation(handler, body, role, groups):
     state = handler.server.state
     conversation = state.store.get_conversation(groups[0])
     messages = state.store.read_messages(groups[0])
-    handler._reply(200, {"conversation": conversation_view(conversation),
+    handler._reply(200, {"conversation": conversation_view(
+                             conversation, default_model(state)),
                          "messages": messages,
                          "tasks": conversation_tasks(state, conversation),
                          "turn": state.active_turns.view(groups[0])})
@@ -2454,24 +2499,21 @@ def main(argv=None):
     os.makedirs(home, mode=0o700, exist_ok=True)
     os.chmod(home, 0o700)
     store = CockpitStore(home)
-    first_start = not os.path.exists(store.conversations_path)
     if args.runner_projects:
         seeded = store.seed_from_runner_file(args.runner_projects)
         if seeded:
             sys.stderr.write("cockpit_server: seeded %d project(s) from %s\n"
                              % (seeded, args.runner_projects))
             sys.stderr.flush()
-    if first_start and not store.pinned_conversation():
-        # First start with no pinned conversation: create the boss one --
-        # title "boss", in the first project of the sidebar, on the server's
-        # default model (pinned on its session at the first turn).
-        projects = store.list_projects()
-        if projects:
-            boss = store.create_conversation(projects[0]["name"], str(uuid4()),
-                                             pinned=True, title="boss")
-            sys.stderr.write("cockpit_server: pinned boss conversation %s in project %s\n"
-                             % (boss["id"], boss["project"]))
-            sys.stderr.flush()
+    # No pinned conversation yet (a fresh cockpit, or one upgraded from a
+    # version that did not create it): make the boss -- title "boss", in the
+    # first project of the sidebar, on the server's default model (pinned on
+    # its session at the first turn). Idempotent: never a second one.
+    boss = ensure_boss_conversation(store, args.model)
+    if boss is not None:
+        sys.stderr.write("cockpit_server: pinned boss conversation %s in project %s\n"
+                         % (boss["id"], boss["project"]))
+        sys.stderr.flush()
     turns_dir = os.path.join(home, "turns")
     os.makedirs(turns_dir, mode=0o700, exist_ok=True)
     os.chmod(turns_dir, 0o700)
