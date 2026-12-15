@@ -16,6 +16,7 @@ import re
 import secrets
 import threading
 import time
+from uuid import uuid4
 
 PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 TASK_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
@@ -330,6 +331,26 @@ class CockpitStore:
                 if entry.get("pinned"):
                     return dict(entry)
         return None
+
+    def ensure_boss_conversation(self, model=None):
+        """Ensure one pinned ``boss`` conversation exists; returns it when it
+        was created and None when there was nothing to do.
+
+        The check and the create happen inside one ``self._lock`` hold, so
+        server threads racing on a fresh store (two concurrent
+        ``GET /v1/conversations``) can never create two pinned rows. A
+        conversation the user pinned themselves is never stolen -- only a
+        missing pinned entry is filled -- and with no project yet there is
+        nothing to create in, so this stays a no-op without writing a file.
+        """
+        with self._lock:
+            if self.pinned_conversation() is not None:
+                return None
+            projects = self.list_projects()
+            if not projects:
+                return None
+            return self.create_conversation(projects[0]["name"], str(uuid4()),
+                                            pinned=True, title="boss", model=model)
 
     def pin_conversation(self, conversation_id):
         """Pin one conversation and unpin every other: at most one

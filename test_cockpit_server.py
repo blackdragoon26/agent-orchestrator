@@ -1155,19 +1155,70 @@ class CockpitServerTest(unittest.TestCase):
         row = [c for c in listed["conversations"] if c["id"] == conv["id"]][0]
         self.assertEqual(row["model"], "mistral-large-4")
 
+    def _fresh_cockpit(self):
+        """A cockpit server nobody has talked to yet (its own tmp HOME)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        srv = Cockpit(Path(tmp.name) / "fresh", queue_url=self.fake_queue.url,
+                      seed=False)
+        self.addCleanup(srv.stop)
+        srv.wait_listening()
+        return srv
+
     def test_get_conversations_ensures_exactly_one_pinned_boss(self):
-        """Repeated GETs never duplicate the boss, and never move it."""
-        s = self.srv
-        first = s.call("GET", "/v1/conversations", token=s.chat)[1]["conversations"]
-        pinned = [c for c in first if c["pinned"]]
-        self.assertEqual(len(pinned), 1, first)
+        """A boss-less cockpit creates exactly one pinned boss, never two.
+
+        The server starts with no project and no conversation at all, the
+        project is added while it runs, and then eight GETs race: the pinned
+        ``boss`` must appear once (the store's check-and-create is one lock).
+        """
+        s = self._fresh_cockpit()
+        # no project yet: there is nothing to create the boss in, and no file
+        self.assertFalse((s.home / "conversations.json").exists())
+        self.assertEqual(
+            s.call("GET", "/v1/conversations", token=s.chat)[1]["conversations"], []
+        )
+        self.assertFalse((s.home / "conversations.json").exists())
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "freshproj", "url": None})
+        self.assertEqual(status, 201, doc)
+        self.assertFalse((s.home / "conversations.json").exists())
+        # eight concurrent GETs on that boss-less store
+        results = []
+        guard = threading.Lock()
+
+        def fetch():
+            item = s.call("GET", "/v1/conversations", token=s.chat)
+            with guard:
+                results.append(item)
+
+        threads = [threading.Thread(target=fetch) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(len(results), 8, results)
+        for status, doc in results:
+            self.assertEqual(status, 200, doc)
+        listed = results[0][1]["conversations"]
+        self.assertEqual(len(listed), 1, listed)
+        pinned = [c for c in listed if c["pinned"]]
+        self.assertEqual(len(pinned), 1, listed)
         self.assertEqual(pinned[0]["title"], "boss")
         self.assertEqual(pinned[0]["model"], "mistral-large-4")
         boss_id = pinned[0]["id"]
+        # every racing answer named that same single row
+        for _, doc in results:
+            self.assertEqual(
+                [c["id"] for c in doc["conversations"] if c["pinned"]], [boss_id], doc
+            )
+        # and repeated GETs never duplicate it either
         for _ in range(3):
             listed = s.call("GET", "/v1/conversations", token=s.chat)[1]["conversations"]
-            again = [c for c in listed if c["pinned"]]
-            self.assertEqual([c["id"] for c in again], [boss_id], listed)
+            self.assertEqual(len(listed), 1, listed)
+            self.assertEqual(
+                [c["id"] for c in listed if c["pinned"]], [boss_id], listed
+            )
 
     def test_create_conversation_without_message_then_first_send_has_preamble(self):
         s = self.srv
@@ -1606,6 +1657,33 @@ class BossConversationTest(unittest.TestCase):
         self.assertIsNone(cockpit_server.ensure_boss_conversation(store, "m"))
         pinned = [c for c in store.list_conversations() if c.get("pinned")]
         self.assertEqual([c["id"] for c in pinned], [mine["id"]])
+
+    def test_parallel_ensure_calls_create_exactly_one_pinned_boss(self):
+        """The store's check-and-create is one lock: no duplicate boss."""
+        store = self._store()
+        results = []
+        guard = threading.Lock()
+        start = threading.Barrier(8)
+
+        def ensure():
+            start.wait(10)
+            created = cockpit_server.ensure_boss_conversation(store, "mistral-large-4")
+            with guard:
+                results.append(created)
+
+        threads = [threading.Thread(target=ensure) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(len(results), 8, results)
+        creators = [entry for entry in results if entry is not None]
+        self.assertEqual(len(creators), 1, results)
+        self.assertEqual(creators[0]["title"], "boss")
+        pinned = [c for c in store.list_conversations() if c.get("pinned")]
+        self.assertEqual(len(pinned), 1, pinned)
+        self.assertEqual(pinned[0]["id"], creators[0]["id"])
+        self.assertEqual(store.conversation_count("p"), 1)
 
 
 class LocalProjectRollbackTest(unittest.TestCase):

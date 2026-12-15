@@ -1446,21 +1446,16 @@ def default_model(state):
 def ensure_boss_conversation(store, model=None):
     """Ensure a pinned ``boss`` conversation exists; returns it when created.
 
-    Idempotent by construction: a cockpit that already has its pinned
-    conversation is left exactly as it is (a conversation the user pinned
-    themselves is never unpinned), so repeated calls -- once at startup and
-    once per ``GET /v1/conversations`` -- can never duplicate the boss. The
-    conversation created here is titled ``boss`` and lives in the first
-    project of the sidebar, on ``model`` (the server's default); with no
-    project yet there is nothing to create in and this returns None.
+    Idempotent and race-free: the check and the create run inside the store's
+    own lock (``CockpitStore.ensure_boss_conversation``), so repeated calls --
+    once at startup and once per ``GET /v1/conversations``, from any number of
+    threads -- can never duplicate the boss. A conversation the user pinned
+    themselves is left exactly as it is. The conversation created here is
+    titled ``boss`` and lives in the first project of the sidebar, on
+    ``model`` (the server's default); with no project yet there is nothing to
+    create in and this returns None.
     """
-    if store.pinned_conversation() is not None:
-        return None
-    projects = store.list_projects()
-    if not projects:
-        return None
-    return store.create_conversation(projects[0]["name"], str(uuid4()),
-                                     pinned=True, title="boss", model=model)
+    return store.ensure_boss_conversation(model)
 
 
 def project_view(state, stored):
