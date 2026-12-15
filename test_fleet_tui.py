@@ -2,6 +2,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -360,6 +361,73 @@ async def _cycle_filter_to_all(pilot, app):
     await pilot.press("f")
     await pilot.pause(0.05)
     assert app.state_filter == "all", app.state_filter
+
+
+async def _wait_until(pilot, predicate, timeout=5.0):
+    """Pump the message loop until ``predicate()`` holds (bounded, no sleep)."""
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
+        if predicate():
+            return True
+        await pilot.pause(0.02)
+    return bool(predicate())
+
+
+def _plain(widget):
+    """The plain text a Static currently renders."""
+    renderable = widget.render()
+    return getattr(renderable, "plain", str(renderable))
+
+
+def _pooled_client(now=2000.0):
+    """``worker1``/``vibe`` runs two live attempts; a third task finished there."""
+    client = _FakeClient(now)
+    client._runners = [
+        {
+            "runner": "worker1",
+            "arch": "arm64",
+            "online": True,
+            "paused": False,
+            "providers": ["vibe"],
+            "roles": ["work", "review"],
+            "health": {"ok": True},
+            "active_attempts": [
+                {"attempt_id": "worker_22223333", "task_id": "t-second",
+                 "kind": "worker", "provider": "vibe", "started": now - 30.0},
+                {"attempt_id": "worker_11114444", "task_id": "t-first",
+                 "kind": "worker", "provider": "vibe", "started": now - 90.0},
+            ],
+        }
+    ]
+
+    def task(task_id, attempt_id, started, status):
+        return {
+            "id": task_id,
+            "project": "agent-orchestrator",
+            "status": status,
+            "task": "pooled %s" % task_id,
+            "attempts": [
+                {
+                    "id": attempt_id,
+                    "kind": "worker",
+                    "runner": "worker1",
+                    "provider": "vibe",
+                    "status": "launching" if status == "running" else "done",
+                    "started": started,
+                    "ended": None if status == "running" else started + 60.0,
+                }
+            ],
+        }
+
+    client._tasks = [
+        task("t-first", "worker_11114444", now - 90.0, "running"),
+        task("t-second", "worker_22223333", now - 30.0, "running"),
+        task("t-finished", "worker_5555ffff", now - 400.0, "done"),
+    ]
+    # A registered project with no tasks: the public way to reach the empty
+    # visible list (and its "last finished" panel).
+    client._projects = [{"name": "agent-orchestrator"}, {"name": "empty-proj"}]
+    return client
 
 
 async def _press_help_key(pilot):
@@ -1715,6 +1783,12 @@ class TestReadablePolish(unittest.TestCase):
         kwargs.setdefault("projects_file", "/tmp/projects.json")
         kwargs.setdefault("refresh", 60.0)
         kwargs.setdefault("clock", lambda: 2000.0)
+        # Hermetic: a shared ``~/.cache/fleet-tui`` snapshot from another test
+        # must never be painted here before the first fetch lands.
+        if kwargs.get("cache_dir") is None:
+            cache_dir = tempfile.mkdtemp(prefix="p2tui-cache-")
+            self.addCleanup(shutil.rmtree, cache_dir, True)
+            kwargs["cache_dir"] = cache_dir
         return fleet_tui.FleetTuiApp(client=client, **kwargs)
 
     def test_sidebar_sized_from_the_longest_project_name(self):
@@ -1777,7 +1851,15 @@ class TestReadablePolish(unittest.TestCase):
             ]
             app = self._app(client, log_reader=lambda tid, aid=None: ["tail of %s" % tid])
             async with app.run_test(size=(140, 44)) as pilot:
-                await pilot.pause(0.15)
+                # Wait for the first fetch rather than a fixed pause: the
+                # finished rows only exist once the data has landed.
+                self.assertTrue(
+                    await _wait_until(
+                        pilot,
+                        lambda: len(app.query(fleet_tui.TaskChip)) == 5,
+                    ),
+                    "the last-finished rows never appeared",
+                )
                 # default filter "active" matches nothing -> empty state
                 self.assertEqual(app.state_filter, "active")
                 canvas = app.query_one("#graph")
@@ -4518,58 +4600,16 @@ class TestP2TuiBatch(unittest.TestCase):
         kwargs.setdefault("refresh", 600.0)
         kwargs.setdefault("clock", lambda: self.NOW)
         # Hermetic: never read or write the shared on-disk snapshot cache.
-        kwargs.setdefault("cache_dir", tempfile.mkdtemp(prefix="p2tui-cache-"))
+        if kwargs.get("cache_dir") is None:
+            cache_dir = tempfile.mkdtemp(prefix="p2tui-cache-")
+            self.addCleanup(shutil.rmtree, cache_dir, True)
+            kwargs["cache_dir"] = cache_dir
         return fleet_tui.FleetTuiApp(client=client, **kwargs)
 
     # -- 1. pooled attempts ------------------------------------------------
 
     def _pool_client(self):
-        """worker1/vibe runs two live attempts; a third task finished there."""
-        client = _FakeClient()
-        client._runners = [
-            {
-                "runner": "worker1",
-                "arch": "arm64",
-                "online": True,
-                "paused": False,
-                "providers": ["vibe"],
-                "roles": ["work", "review"],
-                "health": {"ok": True},
-                "active_attempts": [
-                    {"attempt_id": "worker_22223333", "task_id": "t-second",
-                     "kind": "worker", "provider": "vibe", "started": self.NOW - 30.0},
-                    {"attempt_id": "worker_11114444", "task_id": "t-first",
-                     "kind": "worker", "provider": "vibe", "started": self.NOW - 90.0},
-                ],
-            }
-        ]
-
-        def task(task_id, attempt_id, started, status):
-            return {
-                "id": task_id,
-                "project": "agent-orchestrator",
-                "status": status,
-                "task": "pooled %s" % task_id,
-                "attempts": [
-                    {
-                        "id": attempt_id,
-                        "kind": "worker",
-                        "runner": "worker1",
-                        "provider": "vibe",
-                        "status": "launching" if status == "running" else "done",
-                        "started": started,
-                        "ended": None if status == "running" else started + 60.0,
-                    }
-                ],
-            }
-
-        client._tasks = [
-            task("t-first", "worker_11114444", self.NOW - 90.0, "running"),
-            task("t-second", "worker_22223333", self.NOW - 30.0, "running"),
-            task("t-finished", "worker_5555ffff", self.NOW - 400.0, "done"),
-        ]
-        client._projects = [{"name": "agent-orchestrator"}]
-        return client
+        return _pooled_client(self.NOW)
 
     def test_pooled_runner_shows_one_row_per_live_attempt(self):
         async def _run():
@@ -4593,15 +4633,123 @@ class TestP2TuiBatch(unittest.TestCase):
                 # two live rows in the task list, the finished task is not one
                 rows = [row.task_id for row in app.query(fleet_tui.TaskChip)]
                 self.assertEqual(rows, ["t-first", "t-second"])
-                # the finished attempt lives under "last finished"
-                app._state_filter = "ready"
-                await app._refresh_local()
+                # the finished attempt lives under "last finished": an empty
+                # project tab (the public route) keeps the visible list empty
+                await app.set_project("empty-proj")
                 await pilot.pause(0.05)
                 self.assertEqual(
                     [row.task_id for row in app.query(fleet_tui.TaskChip)],
                     ["t-finished"],
                 )
                 self.assertEqual(len(app.query("#last-finished")), 1)
+                await app.set_project("all")
+                await pilot.pause(0.05)
+                self.assertEqual(rows, ["t-first", "t-second"])
+                self.assertEqual(len(app.query("#last-finished")), 0)
+
+        asyncio.run(_run())
+
+    def test_pooled_arrows_and_clicks_name_their_own_row(self):
+        """An arrow attaches to the row of its own attempt, not to the pool.
+
+        Both rows share ``worker1:vibe`` as ``runner:provider``: the arrow and
+        the click target must resolve through the slot's ``agent_id``, or two
+        pooled attempts would draw/select one another's line.
+        """
+
+        async def _run():
+            app = self._app(self._pool_client())
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.15)
+                canvas = app.query_one("#graph")
+                ports = canvas._boxes["worker1"]["ports"]
+                self.assertEqual(
+                    sorted(ports), ["worker1:vibe:3333", "worker1:vibe:4444"]
+                )
+                slots = {
+                    slot["task_id"]: slot["agent_id"]
+                    for slot in app.graph_state["machines"][0]["slots"]
+                }
+                self.assertEqual(
+                    slots, {"t-first": "worker1:vibe:4444",
+                            "t-second": "worker1:vibe:3333"}
+                )
+                # the state's arrows name the exact pooled slot
+                arrows = {a["task_id"]: a for a in app.graph_state["arrows"]}
+                self.assertEqual(arrows["t-first"]["from_agent"], slots["t-first"])
+                self.assertEqual(arrows["t-second"]["from_agent"], slots["t-second"])
+                # and the drawn arrows start on those two different rows
+                layouts = {l["task_id"]: l for l in canvas._arrow_layouts}
+                self.assertEqual(set(layouts), {"t-first", "t-second"})
+                box_y = canvas._boxes["worker1"]["rect"][1]
+                for task_id, agent_id in slots.items():
+                    self.assertEqual(
+                        layouts[task_id]["start"][1],
+                        box_y + ports[agent_id],
+                        "arrow %s did not start on its own slot row" % task_id,
+                    )
+                self.assertNotEqual(
+                    layouts["t-first"]["start"][1], layouts["t-second"]["start"][1]
+                )
+                # the geometry probe and the click hit-test resolve per slot
+                for task_id, agent_id in slots.items():
+                    point = canvas.agent_point("worker1", agent_id)
+                    self.assertEqual(
+                        canvas.hit_test(*point),
+                        {"kind": "agent", "runner": "worker1",
+                         "provider": "vibe", "agent_id": agent_id},
+                    )
+                # clicking the second pooled row selects that row, not the first
+                target = slots["t-second"]
+                point = canvas.agent_point("worker1", target)
+                self.assertTrue(
+                    await _click_canvas_for(
+                        pilot, app, point,
+                        lambda app: (app.selected or {}).get("agent_id") == target,
+                    ),
+                    app.selected,
+                )
+                self.assertEqual(app.selected["provider"], "vibe")
+                self.assertIn(target, app.detail_text())
+                self.assertIn("3333", app.detail_text())
+
+        asyncio.run(_run())
+
+    def test_clicking_a_pooled_row_uses_the_row_that_was_drawn(self):
+        """A project tab can shrink a pool: the click still names its own row.
+
+        On the project tab only one of the two attempts is visible, so the
+        drawn row carries the plain ``worker1:vibe`` id while the full
+        picture still labels it ``worker1:vibe:4444``.  The click has to
+        resolve against the row that was drawn, not against the full view.
+        """
+
+        async def _run():
+            client = self._pool_client()
+            client._tasks[1]["project"] = "myprod"
+            client._projects = client._projects + [{"name": "myprod"}]
+            app = self._app(client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.15)
+                await app.set_project("agent-orchestrator")
+                await pilot.pause(0.05)
+                canvas = app.query_one("#graph")
+                self.assertEqual(
+                    list(canvas._boxes["worker1"]["ports"]), ["worker1:vibe"]
+                )
+                point = canvas.agent_point("worker1", "worker1:vibe")
+                self.assertTrue(
+                    await _click_canvas_for(
+                        pilot, app, point,
+                        lambda app: (app.selected or {}).get("agent_id")
+                        == "worker1:vibe",
+                    ),
+                    app.selected,
+                )
+                # the row that was drawn is t-first, the only visible attempt
+                detail = app.detail_text()
+                self.assertIn("t-first", detail)
+                self.assertIn("worker1:vibe", detail)
 
         asyncio.run(_run())
 
@@ -4612,11 +4760,21 @@ class TestP2TuiBatch(unittest.TestCase):
             import types
 
             tmp = tempfile.mkdtemp(prefix="p2tui-apply-")
-            repo = os.path.join(tmp, "repo")
-            os.makedirs(repo)
-            projects_file = os.path.join(tmp, "projects.json")
-            with open(projects_file, "w", encoding="utf-8") as handle:
-                json.dump({"projects": [{"name": "fleet-src", "path": repo}]}, handle)
+            self.addCleanup(shutil.rmtree, tmp, True)
+            # Two real project files with different repo paths: the app-level
+            # file must win over the settings one, and the repo the boundary
+            # resolves has to be the one that file names (not a hardcoded
+            # name re-read from the same file the test just wrote).
+            app_repo = os.path.join(tmp, "repo-app")
+            settings_repo = os.path.join(tmp, "repo-settings")
+            os.makedirs(app_repo)
+            os.makedirs(settings_repo)
+            app_projects = os.path.join(tmp, "projects-app.json")
+            settings_projects = os.path.join(tmp, "projects-settings.json")
+            for path, repo in ((app_projects, app_repo),
+                               (settings_projects, settings_repo)):
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump({"projects": [{"name": "fleet-src", "path": repo}]}, handle)
             seen = {}
 
             def fake_apply(task_id, **kwargs):
@@ -4636,13 +4794,13 @@ class TestP2TuiBatch(unittest.TestCase):
             settings = types.SimpleNamespace(
                 url="http://queue.invalid:8788",
                 token_file="/tmp/token",
-                projects_file=projects_file,
+                projects_file=settings_projects,
             )
             original = queue_apply.apply
             queue_apply.apply = fake_apply
             try:
                 app = self._app(
-                    _FakeClient(), projects_file=None, settings=settings
+                    _FakeClient(), projects_file=app_projects, settings=settings
                 )
                 async with app.run_test(size=(140, 44)) as pilot:
                     await pilot.pause(0.15)
@@ -4659,10 +4817,15 @@ class TestP2TuiBatch(unittest.TestCase):
                     await pilot.pause(0.2)
                     # task id, repo and the settings pass through unchanged
                     self.assertEqual(seen["task_id"], "t-ready")
-                    self.assertEqual(seen["repo"], repo)
+                    self.assertEqual(seen["projects"], app_projects)
+                    # the repo really named by that file, and it exists
+                    self.assertEqual(seen["repo"], app_repo)
+                    self.assertNotEqual(seen["repo"], settings_repo)
+                    self.assertTrue(os.path.isdir(seen["repo"]))
                     self.assertEqual(seen["queue"], settings.url)
                     self.assertEqual(seen["token_file"], settings.token_file)
-                    self.assertEqual(seen["projects"], settings.projects_file)
+                    # a confirmed apply never stays armed
+                    self.assertIsNone(app._armed_apply)
                     # the non-zero exit is reported and the selection is kept
                     self.assertEqual(app._apply_result[0], "t-ready")
                     self.assertEqual(app._apply_result[1], 3)
@@ -4670,6 +4833,11 @@ class TestP2TuiBatch(unittest.TestCase):
                     self.assertIn("base_sha is not present", app._status_text)
                     self.assertEqual((app.selected or {}).get("task_id"), "t-ready")
                     self.assertIn("t-ready", app.detail_text())
+                    # a third press only arms again (it never re-applies)
+                    await pilot.press("a")
+                    await pilot.pause(0.05)
+                    self.assertEqual(seen["task_id"], "t-ready")
+                    self.assertEqual(app._armed_apply[0], "t-ready")
             finally:
                 queue_apply.apply = original
 
@@ -4722,9 +4890,18 @@ class TestP2TuiBatch(unittest.TestCase):
                 await pilot.pause(0.15)
                 await _cycle_filter_to_all(pilot, app)
                 sidebar = app.query_one("#sidebar", fleet_tui.Sidebar)
-                names = [row.project_name for row in sidebar.query(fleet_tui.ProjectRow)]
+                rows = list(sidebar.query(fleet_tui.ProjectRow))
+                names = [row.project_name for row in rows]
                 self.assertEqual(names, ["all", "all (project)", "myprod"])
                 self.assertEqual(len(set(names)), len(names))
+                # each tab carries its own badge: the reserved tab counts
+                # every project, the real ``all`` project only its own task
+                badges = {
+                    row.project_name: int(_plain(row).split()[-1]) for row in rows
+                }
+                self.assertEqual(
+                    badges, {"all": 2, "all (project)": 1, "myprod": 1}
+                )
                 # the all tab shows both projects
                 self.assertEqual(
                     [row.task_id for row in app.query(fleet_tui.TaskChip)],
@@ -4737,6 +4914,14 @@ class TestP2TuiBatch(unittest.TestCase):
                     [row.task_id for row in app.query(fleet_tui.TaskChip)],
                     ["t-real-all"],
                 )
+                # the synthetic label never leaves the TUI as a real name:
+                # the cockpit conversation list is opened for project "all"
+                await pilot.press("v")
+                await pilot.pause(0.1)
+                self.assertEqual(getattr(app.screen, "project", None), "all")
+                self.assertEqual(app.active_project, "all (project)")
+                await pilot.press("escape")
+                await pilot.pause(0.1)
                 await pilot.click(app.query_one("#proj-myprod"))
                 await pilot.pause(0.1)
                 self.assertEqual(app.active_project, "myprod")
@@ -4757,89 +4942,222 @@ class TestP2TuiBatch(unittest.TestCase):
     # -- 4. f repaints the rows, not only the header -----------------------
 
     def test_filter_key_repaints_rows_at_once_and_header_never_leads(self):
-        async def _run():
-            class SlowClient(_FakeClient):
-                def status(self):
-                    time.sleep(0.6)
+        """``f`` repaints the rows from memory while a fetch is in flight.
+
+        The client is held inside a call for the whole test, so the rows can
+        only come from the data already in memory: the key must never wait
+        for (or start) a client call, every header/status/footer widget must
+        agree with the rows at every paint, several rapid presses must not
+        interleave, and the refresh that was in flight must still land and
+        correct the rows afterwards.
+        """
+
+        class GatedClient(_FakeClient):
+            """A slow client whose every call the test can hold open."""
+
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+                self.lock = threading.Lock()
+                self.gate = threading.Event()
+                self.gate.set()          # open: the startup fetch runs
+                self.blocked = threading.Event()
+
+            def calls_made(self):
+                with self.lock:
+                    return self.calls
+
+            def _wait(self):
+                with self.lock:
+                    self.calls += 1
+                if self.gate.is_set():
+                    return
+                # Held here: the fetch is in flight, the UI keeps running.
+                self.blocked.set()
+                self.gate.wait(5.0)
+                self.blocked.clear()
+
+            def status(self):
+                self._wait()
+                with self.lock:
                     return list(self._tasks)
 
-                def list_runners(self):
-                    time.sleep(0.6)
+            def list_runners(self):
+                self._wait()
+                with self.lock:
                     return list(self._runners)
 
-                def list_projects(self):
-                    time.sleep(0.6)
+            def list_projects(self):
+                self._wait()
+                with self.lock:
                     return list(self._projects)
 
-            client = SlowClient()
-            app = self._app(
-                client, cache_dir=tempfile.mkdtemp(prefix="p2tui-cache-")
-            )
+        async def _run():
+            client = GatedClient()
+            app = self._app(client, refresh=0.4)
             expected = {
-                "active": {"t-write", "t-rev"},
-                "recent": {"t-write", "t-rev", "t-ready"},
-                "all": {"t-write", "t-rev", "t-ready"},
+                "active": ["t-write", "t-rev"],
+                "recent": ["t-write", "t-rev", "t-ready"],
+                "all": ["t-write", "t-rev", "t-ready"],
             }
             paints = []
             marks = []
+            seq = []
             real_footer = app._render_footer
             real_sync = app._sync_task_rows
 
+            def rows_on_screen():
+                return [row.task_id for row in app.query(fleet_tui.TaskChip)]
+
             def footer_spy():
+                # ``_render_footer`` is the last paint of ``_apply_view``: the
+                # rows and the header are already on screen here.
+                real_footer()
                 paints.append(
                     (
                         app._state_filter,
-                        tuple(
-                            sorted(row.task_id for row in app.query(fleet_tui.TaskChip))
+                        rows_on_screen(),
+                        _plain(app.query_one("#footer")),
+                        _plain(app.query_one("#summary")),
+                        _plain(app.query_one("#status")),
+                        app._summary_text(),
+                        fleet_tui._truncate(
+                            app._status_text,
+                            int(app.screen.size.width) - 2,
+                            app.ascii_only,
                         ),
                     )
                 )
-                return real_footer()
+                seq.append("footer")
 
             async def sync_spy(summaries, finished=None):
                 await real_sync(summaries, finished)
                 marks.append(time.perf_counter())
+                seq.append("rows")
 
             app._render_footer = footer_spy
             app._sync_task_rows = sync_spy
-            async with app.run_test(size=(140, 44)) as pilot:
-                await pilot.pause(2.6)  # three slow client calls + apply
-                self.assertEqual(len(app.query(fleet_tui.TaskChip)), 2)
-                paints.clear()
-                marks.clear()
-                # a background refresh is in flight while `f` is pressed
-                began = time.perf_counter()
-                await pilot.press("f")
-                await pilot.pause(0.02)
-                self.assertTrue(marks, "f painted no rows at all")
-                self.assertLess(
-                    marks[0] - began,
-                    0.2,
-                    "f took %.3fs to repaint the rows" % (marks[0] - began),
-                )
-                self.assertEqual(app.state_filter, "recent")
-                self.assertEqual(
-                    sorted(row.task_id for row in app.query(fleet_tui.TaskChip)),
-                    sorted(expected["recent"]),
-                )
-                # every paint of the header agreed with the rows on screen
-                self.assertTrue(paints, "f painted no header")
-                for state_filter, rows in paints:
+
+            def check(rows_by_filter):
+                self.assertTrue(paints, "no paint was captured")
+                for (state_filter, rows, footer, summary, status,
+                     summary_text, status_text) in paints:
                     self.assertEqual(
-                        set(rows),
-                        expected[state_filter],
-                        "header claimed %r while the rows showed %r"
-                        % (state_filter, rows),
+                        rows,
+                        rows_by_filter[state_filter],
+                        "rows under [%s] were %r" % (state_filter, rows),
                     )
-                # the background refresh corrects the rows, never refetches
-                # on the key press (the client is only called on its timer)
-                await pilot.pause(2.2)
+                    self.assertIn("filter [%s]" % state_filter, footer)
+                    self.assertTrue(
+                        summary.startswith(summary_text),
+                        "the summary %r disagrees with the state %r"
+                        % (summary, summary_text),
+                    )
+                    self.assertEqual(status, status_text)
+
+            async with app.run_test(size=(140, 44)) as pilot:
+                try:
+                    # Startup: the first (slow) fetch lands and paints.
+                    self.assertTrue(
+                        await _wait_until(pilot, lambda: client.calls_made() >= 3)
+                    )
+                    self.assertTrue(
+                        await _wait_until(pilot, lambda: rows_on_screen() == expected["active"])
+                    )
+                    # Shut the gate: the next fetch is now in flight.
+                    client.gate.clear()
+                    self.assertTrue(await _wait_until(pilot, client.blocked.is_set))
+                    # Let any apply that was already queued finish first.
+                    await pilot.pause(0.2)
+                    calls_before = client.calls_made()
+                    paints.clear()
+                    marks.clear()
+                    seq.clear()
+
+                    # 1. one press, with a fetch in flight
+                    began = time.perf_counter()
+                    await pilot.press("f")
+                    await pilot.pause(0.05)
+                    self.assertTrue(marks, "f painted no rows at all")
+                    self.assertLess(
+                        marks[0] - began,
+                        0.2,
+                        "f took %.3fs to repaint the rows" % (marks[0] - began),
+                    )
+                    self.assertTrue(
+                        client.blocked.is_set(),
+                        "the fetch was not still in flight while f ran",
+                    )
+                    self.assertEqual(app.state_filter, "recent")
+                    self.assertEqual(rows_on_screen(), expected["recent"])
+                    # the key neither waited for nor started a client call
+                    self.assertEqual(client.calls_made(), calls_before)
+                    self.assertEqual(seq, ["rows", "footer"])
+                    check(expected)
+
+                    # 2. three rapid presses: one whole apply each
+                    paints.clear()
+                    marks.clear()
+                    seq.clear()
+                    for _ in range(3):
+                        await pilot.press("f")
+                    await pilot.pause(0.05)
+                    self.assertEqual(app.state_filter, "recent")
+                    self.assertEqual(rows_on_screen(), expected["recent"])
+                    self.assertEqual(client.calls_made(), calls_before)
+                    # rows always painted before the footer, never interleaved
+                    self.assertEqual(seq, ["rows", "footer"] * 3)
+                    check(expected)
+
+                    # 3. the in-flight refresh carries new data: it lands and
+                    #    corrects the rows (a key press never did that)
+                    paints.clear()
+                    marks.clear()
+                    seq.clear()
+                    with client.lock:
+                        client._tasks = list(client._tasks) + [
+                            {
+                                "id": "t-new",
+                                "project": "agent-orchestrator",
+                                "status": "running",
+                                "task": "arrived in the background",
+                                "attempts": [
+                                    {
+                                        "id": "worker_99998888",
+                                        "kind": "worker",
+                                        "runner": "worker1",
+                                        "provider": "vibe",
+                                        "status": "launching",
+                                        "started": self.NOW - 5.0,
+                                        "ended": None,
+                                    }
+                                ],
+                            }
+                        ]
+                    client.gate.set()
+                    self.assertTrue(
+                        await _wait_until(pilot, lambda: "t-new" in rows_on_screen())
+                    )
+                    self.assertGreater(client.calls_made(), calls_before)
+                    self.assertIn("t-new", rows_on_screen())
+                    self.assertTrue(marks, "the background apply painted no rows")
+                    # the rows paint first: let the same apply paint the
+                    # footer before the widgets are compared
+                    self.assertTrue(
+                        await _wait_until(pilot, lambda: bool(paints)),
+                        "the background apply painted no footer",
+                    )
+                    check(
+                        {
+                            "active": ["t-write", "t-rev", "t-new"],
+                            "recent": ["t-write", "t-rev", "t-ready", "t-new"],
+                            "all": ["t-write", "t-rev", "t-ready", "t-new"],
+                        }
+                    )
+                finally:
+                    client.gate.set()
 
         asyncio.run(_run())
-
-
-class _FakeLogoWidget(object):
-    """A stand-in for textual-image's ``Image`` widget (mounts for real)."""
 
 
 @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
@@ -4854,12 +5172,17 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
     NOW = 2000.0
     BADGES = ("\u25c6", "\u2726", "\u2733")
 
-    def _app(self, **kwargs):
+    def _app(self, client=None, **kwargs):
         kwargs.setdefault("projects_file", "/tmp/projects.json")
         kwargs.setdefault("refresh", 600.0)
         kwargs.setdefault("clock", lambda: self.NOW)
-        kwargs.setdefault("cache_dir", tempfile.mkdtemp(prefix="p2tui-cache-"))
-        return fleet_tui.FleetTuiApp(client=_FakeClient(), **kwargs)
+        if kwargs.get("cache_dir") is None:
+            cache_dir = tempfile.mkdtemp(prefix="p2tui-cache-")
+            self.addCleanup(shutil.rmtree, cache_dir, True)
+            kwargs["cache_dir"] = cache_dir
+        return fleet_tui.FleetTuiApp(
+            client=_FakeClient() if client is None else client, **kwargs
+        )
 
     def _plain(self, app):
         return getattr(app.query_one("#graph").render(), "plain", "")
@@ -4885,7 +5208,12 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
         """textual_image importable + a graphics terminal, plus the fakes."""
         return [
             mock.patch.object(fleet_tui, "textual_image", object()),
-            mock.patch.dict(os.environ, {"TERM": "xterm-kitty"}),
+            # A graphics terminal, with ``FLEET_TUI_IMAGES`` pinned empty so
+            # a value inherited from the ambient environment can never decide
+            # which path this test exercises.
+            mock.patch.dict(
+                os.environ, {"TERM": "xterm-kitty", "FLEET_TUI_IMAGES": ""}
+            ),
             mock.patch.object(fleet_tui, "_logo_widget_class", lambda: widget_class),
             mock.patch.object(fleet_tui, "_pil_available", lambda: True),
             mock.patch.object(
@@ -4898,16 +5226,21 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
             ),
         ]
 
-    def _run_with(self, patches, check):
+    def _run_with(self, patches, check, client=None):
         async def _run():
-            started = [patch.start() for patch in patches]
+            # Stop only the patches that really started: a ``start()`` that
+            # raises must not leave the ones behind it unstopped.
+            started = []
             try:
-                app = self._app()
+                for patch in patches:
+                    patch.start()
+                    started.append(patch)
+                app = self._app(client=client)
                 async with app.run_test(size=(140, 44)) as pilot:
                     await pilot.pause(0.15)
                     await check(app, pilot)
             finally:
-                for patch in reversed(patches):
+                for patch in reversed(started):
                     patch.stop()
 
         asyncio.run(_run())
@@ -4994,8 +5327,76 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
             plain = self._plain(app)
             self.assertNotIn("vibe", plain)
             self.assertNotIn("gemini", plain)
+            # a local re-derive keeps the same logos mounted and must not
+            # switch the text tag back on behind them
+            mounted = dict(app._logo_widgets)
+            toggles = []
+            real = canvas.set_provider_tags
+
+            def spy(enabled, paint=True):
+                toggles.append(bool(enabled))
+                return real(enabled, paint=paint)
+
+            canvas.set_provider_tags = spy
+            try:
+                await app._refresh_local()
+                await pilot.pause(0.05)
+            finally:
+                canvas.set_provider_tags = real
+            self.assertNotIn(
+                True, toggles, "the text tag was re-enabled behind mounted logos"
+            )
+            self.assertEqual(app._logo_widgets, mounted)
+            self.assertFalse(canvas._provider_tags)
+            self.assertNotIn("vibe", self._plain(app))
 
         self._run_with(patches, check)
+
+    def test_pooled_attempts_mount_one_logo_per_slot(self):
+        """Two live attempts on one provider: one logo per row, none bare.
+
+        The old key was ``(runner, provider)``, so a pooled runner mounted a
+        single logo for its two rows and the uncovered row showed the bare
+        badge glyph.  Every slot row must carry its own logo instead.
+        """
+        patches = self._patches(self._logo_class(), pil_image=object())
+
+        async def check(app, pilot):
+            self.assertEqual(app._images_mode(), "logos")
+            canvas = app.query_one("#graph")
+            ports = canvas._boxes["worker1"]["ports"]
+            self.assertEqual(
+                sorted(ports), ["worker1:vibe:3333", "worker1:vibe:4444"]
+            )
+            # one mounted logo per pooled slot, keyed by the slot itself
+            self.assertEqual(set(app._logo_widgets), set(ports))
+            self.assertEqual(len(app._logo_widgets), len(ports))
+            # ... each on its own row (a shared offset would cover one row)
+            offsets = [
+                int(widget.styles.offset_y) for widget in app._logo_widgets.values()
+            ]
+            self.assertEqual(len(set(offsets)), len(ports), offsets)
+            region = canvas.content_region
+            box_y = canvas._boxes["worker1"]["rect"][1]
+            for agent_id, y in ports.items():
+                widget = app._logo_widgets[agent_id]
+                self.assertTrue(widget.is_mounted)
+                self.assertEqual(
+                    int(widget.styles.offset_y), region.y + box_y + y
+                )
+                self.assertEqual(widget.logo_provider, "vibe")
+            # every badge glyph painted in the graph is covered by a logo
+            badge = fleet_tui_model.provider_info("vibe")["badge"]
+            self.assertEqual(self._plain(app).count(badge), len(app._logo_widgets))
+            self.assertFalse(canvas._provider_tags)
+            # a local re-derive keeps them all, still with the tags off
+            await app._refresh_local()
+            await pilot.pause(0.05)
+            self.assertEqual(set(app._logo_widgets), set(ports))
+            self.assertFalse(canvas._provider_tags)
+            self.assertEqual(self._plain(app).count(badge), len(ports))
+
+        self._run_with(patches, check, client=_pooled_client(self.NOW))
 
 
 if __name__ == "__main__":

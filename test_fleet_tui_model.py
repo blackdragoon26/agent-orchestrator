@@ -631,6 +631,105 @@ class TestPooledAttempts(unittest.TestCase):
         )
         self.assertEqual(model._attempt_labels(["worker_1111"]), ["1111"])
         self.assertEqual(model._attempt_labels(["", ""]), ["1", "2"])
+        # a fallback ordinal that a tail already uses must not collide with
+        # it: the rows of one pool always carry distinct labels
+        self.assertEqual(model._attempt_labels(["2", ""]), ["2", "#2"])
+        self.assertEqual(model._attempt_labels(["2", "2"]), ["2", "#2"])
+        self.assertEqual(model._attempt_labels(["", "2"]), ["1", "2"])
+        for case in (["2", ""], ["2", "2"], ["", ""], ["", "1"]):
+            labels = model._attempt_labels(case)
+            self.assertEqual(len(set(labels)), len(labels), (case, labels))
+
+    def test_arrows_name_the_exact_pooled_slot(self):
+        tasks = [
+            self._task("t-second", "worker_22223333aaaa", self.NOW - 30.0),
+            self._task("t-first", "worker_11114444bbbb", self.NOW - 90.0),
+        ]
+        state = model.build_graph_state(
+            tasks, [self._runner()], project="all", now=self.NOW
+        )
+        slot_ids = {slot["agent_id"] for slot in state["machines"][0]["slots"]}
+        self.assertEqual(slot_ids, {"worker1:vibe:bbbb", "worker1:vibe:aaaa"})
+        arrows = {arrow["task_id"]: arrow for arrow in state["arrows"]}
+        self.assertEqual(arrows["t-first"]["from_agent"], "worker1:vibe:bbbb")
+        self.assertEqual(arrows["t-second"]["from_agent"], "worker1:vibe:aaaa")
+        # every arrow points at a row that really exists on the machine box
+        for arrow in state["arrows"]:
+            self.assertIn(arrow["from_agent"], slot_ids)
+
+    def test_review_arrows_name_the_exact_pooled_slot(self):
+        """A pooled reviewer row is the arrow's target, not ``runner:provider``."""
+
+        def reviewing(task_id, worker_id, review_id, started):
+            return {
+                "id": task_id,
+                "project": "agent-orchestrator",
+                "status": "reviewing",
+                "attempts": [
+                    {
+                        "id": worker_id,
+                        "kind": "worker",
+                        "runner": "worker1",
+                        "provider": "vibe",
+                        "status": "done",
+                        "started": started - 60.0,
+                        "ended": started - 10.0,
+                    },
+                    {
+                        "id": review_id,
+                        "kind": "review",
+                        "runner": "worker1",
+                        "provider": "vibe",
+                        "status": "launching",
+                        "started": started,
+                        "ended": None,
+                    },
+                ],
+            }
+
+        tasks = [
+            reviewing("t-one", "worker_one11111", "review_one14444", self.NOW - 30.0),
+            reviewing("t-two", "worker_two22222", "review_two23333", self.NOW - 20.0),
+        ]
+        state = model.build_graph_state(
+            tasks, [self._runner()], project="all", now=self.NOW
+        )
+        slot_ids = {slot["agent_id"] for slot in state["machines"][0]["slots"]}
+        # one live row per reviewing attempt, both of them reviewers
+        self.assertEqual(len(slot_ids), 2)
+        arrows = {arrow["task_id"]: arrow for arrow in state["arrows"]}
+        self.assertEqual(len(arrows), 2)
+        self.assertNotEqual(arrows["t-one"]["to_agent"], arrows["t-two"]["to_agent"])
+        for arrow in state["arrows"]:
+            self.assertIn(arrow["to_agent"], slot_ids)
+            self.assertTrue(arrow["to_agent"].startswith("worker1:vibe:"))
+            # the writer attempt has already ended: no live writer row, so the
+            # arrow keeps the plain id and the canvas attaches it to the first
+            # row of that pool (a prefix match, never a dropped arrow)
+            self.assertEqual(arrow["from_agent"], "worker1:vibe")
+            self.assertTrue(
+                any(slot_id.startswith("worker1:vibe:") for slot_id in slot_ids)
+            )
+
+    def test_runner_active_attempts_payload_is_not_a_second_source(self):
+        """The task list owns the rows; the runner's own payload never adds one."""
+        runner = self._runner()
+        runner["active_attempts"] = [
+            {"attempt_id": "worker_11114444", "task_id": "t-first",
+             "kind": "worker", "provider": "vibe", "started": self.NOW - 90.0},
+            # a stale/unknown attempt the queue does not show as live
+            {"attempt_id": "worker_99990000", "task_id": "t-gone",
+             "kind": "worker", "provider": "vibe", "started": self.NOW - 5.0},
+        ]
+        tasks = [
+            self._task("t-first", "worker_11114444", self.NOW - 90.0),
+            self._task("t-second", "worker_22223333", self.NOW - 30.0),
+        ]
+        state = model.build_graph_state(tasks, [runner], project="all", now=self.NOW)
+        slots = state["machines"][0]["slots"]
+        # exactly one row per live attempt of the visible tasks, no duplicates
+        self.assertEqual([slot["task_id"] for slot in slots], ["t-first", "t-second"])
+        self.assertEqual(len({slot["agent_id"] for slot in slots}), 2)
 
     def test_single_attempt_per_runner_is_unchanged(self):
         single = model.build_graph_state(

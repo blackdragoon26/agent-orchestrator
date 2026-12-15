@@ -401,9 +401,16 @@ def build_graph_state(tasks, runners, projects=None, project="all",
         # the DETAILS ``#N`` always matches the arrow label.
         summary["number"] = index + 1
     machines = _machines(runners, project_tasks, now)
+    # The exact slot each live attempt occupies, by (task, role): on a pooled
+    # runner that id carries the attempt suffix, so an arrow names its own
+    # row instead of the bare ``runner:provider`` that no slot carries.
+    live_agents = {
+        (entry.get("task_id"), entry.get("role")): agent_id
+        for entry, agent_id, _label in _live_slots(project_tasks, now)
+    }
     arrows = []
     for summary in summaries:
-        edge = _arrow(summary)
+        edge = _arrow(summary, live_agents)
         if edge:
             edge["number"] = summary["number"]
             edge["label"] = _short_label(summary.get("id"), summary["number"])
@@ -639,8 +646,10 @@ def _attempt_labels(attempt_ids):
 
     A pooled runner shows one row per live attempt; the suffix is what lets
     the operator tell two rows of the same provider apart without a new
-    glyph.  Suffixes grow from four characters until they differ (an empty
-    or duplicated id falls back to its 1-based ordinal).
+    glyph.  Suffixes grow from four characters until they differ; an empty
+    or duplicated id falls back to its 1-based ordinal, and an ordinal that
+    is already taken (a tail that happens to be that number) is prefixed
+    with ``#`` until it is unique -- two rows never share a label.
     """
     ids = [str(attempt_id or "") for attempt_id in attempt_ids]
     size = 4
@@ -653,16 +662,60 @@ def _attempt_labels(attempt_ids):
     labels = []
     for index, attempt_id in enumerate(ids, start=1):
         label = attempt_id[-size:] if attempt_id else ""
-        if not label or labels.count(label):
+        if not label or label in labels:
             label = str(index)
+            while label in labels:
+                label = "#" + label
         labels.append(label)
     return labels
+
+
+def _slot_agent_id(runner, provider, label=None):
+    """The unique id of one provider slot, pool suffix included.
+
+    A runner with two live attempts of one provider draws one row per
+    attempt; the attempt suffix is part of the id, so an arrow, a click or a
+    logo names the exact row instead of collapsing to ``runner:provider``.
+    """
+    agent_id = "%s:%s" % (runner, provider)
+    if label:
+        agent_id = "%s:%s" % (agent_id, label)
+    return agent_id
+
+
+def _live_slots(project_tasks, now):
+    """``[(attempt, agent_id, label)]`` for every live attempt, start order.
+
+    The single source of the pooled-row identity: attempts are grouped per
+    ``(runner, provider)`` so the labels grow until they differ inside one
+    pool, and a lone attempt keeps the plain ``runner:provider`` id and no
+    label.  ``_machines`` and the arrows both come from here, so the machine
+    rows and the arrows always name the same slot.
+    """
+    groups = {}
+    for entry in _active_attempts(project_tasks, now):
+        groups.setdefault((entry["runner"], entry["provider"]), []).append(entry)
+    slots = []
+    for entries in groups.values():
+        labels = (
+            _attempt_labels([entry.get("attempt_id") for entry in entries])
+            if len(entries) > 1 else [None] * len(entries)
+        )
+        for entry, label in zip(entries, labels):
+            slots.append(
+                (
+                    entry,
+                    _slot_agent_id(entry["runner"], entry["provider"], label),
+                    label,
+                )
+            )
+    return slots
 
 
 def _idle_slot(runner, provider):
     """An idle provider slot, before any live attempt is folded in."""
     return {
-        "agent_id": "%s:%s" % (runner, provider),
+        "agent_id": _slot_agent_id(runner, provider),
         "runner": runner,
         "provider": provider,
         "brand": provider_info(provider)["brand"],
@@ -675,10 +728,11 @@ def _idle_slot(runner, provider):
 
 
 def _machines(runners, project_tasks, now):
-    active = _active_attempts(project_tasks, now)
-    live_by_runner = {}
-    for entry in active:
-        live_by_runner.setdefault(entry["runner"], []).append(entry)
+    live_by_pool = {}
+    for entry, agent_id, label in _live_slots(project_tasks, now):
+        live_by_pool.setdefault((entry["runner"], entry["provider"]), []).append(
+            (entry, agent_id, label)
+        )
     machines = []
     for runner in runners:
         runner = runner or {}
@@ -690,25 +744,19 @@ def _machines(runners, project_tasks, now):
             # their start order, so a pooled runner shows one row per live
             # attempt and the pre-pool shape (one attempt per runner) is
             # exactly as before.
-            live = [
-                entry for entry in live_by_runner.get(name, [])
-                if entry["provider"] == provider
-            ]
+            live = list(live_by_pool.get((name, provider)) or [])
             if not live:
                 slots.append(_idle_slot(name, provider))
                 continue
-            labels = _attempt_labels(
-                [entry.get("attempt_id") for entry in live]
-            ) if len(live) > 1 else [None] * len(live)
-            for entry, label in zip(live, labels):
+            for entry, agent_id, label in live:
                 slot = _idle_slot(name, provider)
                 for key in ("role", "task_id", "attempt_id", "status", "elapsed_s"):
                     slot[key] = entry[key]
+                slot["agent_id"] = agent_id
                 if label is not None:
                     # Only a pooled row needs a disambiguating suffix; a
                     # single live attempt is labelled exactly as before.
                     slot["attempt_label"] = label
-                    slot["agent_id"] = "%s:%s:%s" % (name, provider, label)
                 slots.append(slot)
         machine = {
             "runner": name,
@@ -799,14 +847,27 @@ def metrics_bars(machine, cells=5):
     return {"load": entry(load_frac), "mem": entry(mem_frac)}
 
 
-def _arrow(task):
+def _arrow(task, agent_ids=None):
+    """The directed edge of one visible task, or ``None``.
+
+    ``agent_ids`` maps ``(task_id, role)`` to the exact slot id of a live
+    attempt (see ``_live_slots``): a pooled row is named
+    ``runner:provider:label``, so its arrow attaches to its own row rather
+    than to a bare ``runner:provider`` that no slot carries.
+    """
+    agent_ids = agent_ids or {}
     status = task.get("status")
     task_id = task.get("id")
     worker_runner = task.get("worker_runner")
     worker_provider = task.get("worker_provider")
     reviewer_runner = task.get("reviewer_runner")
     reviewer_provider = task.get("reviewer_provider")
-    from_agent = _agent(worker_runner, worker_provider, "queue")
+    from_agent = agent_ids.get((task_id, "worker")) or _agent(
+        worker_runner, worker_provider, "queue"
+    )
+    to_agent = agent_ids.get((task_id, "review")) or _agent(
+        reviewer_runner, reviewer_provider, "reviewer"
+    )
 
     if status == "reviewing" or (
         status in ("ready", "escalated") and worker_runner and reviewer_runner
@@ -819,7 +880,7 @@ def _arrow(task):
             "status": status,
             "kind": kind,
             "from_agent": from_agent,
-            "to_agent": _agent(reviewer_runner, reviewer_provider, "reviewer"),
+            "to_agent": to_agent,
             "writer_provider": worker_provider,
             "reviewer_provider": reviewer_provider,
             "cross_model": bool(

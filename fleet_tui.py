@@ -601,6 +601,15 @@ def _agent_runner(agent):
     return None
 
 
+def _agent_provider(agent):
+    """The provider part of a slot id (``runner:provider[:label]``), or None."""
+    text = str(agent or "")
+    parts = text.split(":")
+    if len(parts) >= 2 and parts[1].strip():
+        return parts[1].strip()
+    return None
+
+
 def _task_activity_ts(task):
     """Newest attempt timestamp of a task (started/ended), or None."""
     best = None
@@ -614,6 +623,25 @@ def _task_activity_ts(task):
             if value and (best is None or value > best):
                 best = value
     return best
+
+
+def _slot_keys(machines):
+    """The unique slot id of every provider row in a machines payload.
+
+    Mirrors what ``_box_shape`` names its rows: the slot's own ``agent_id``,
+    falling back to ``runner:provider`` -- which is exactly the id a lone
+    attempt carries -- so a caller can compare the rows a view draws with
+    the rows that already have a logo mounted.
+    """
+    keys = []
+    for machine in machines or []:
+        machine = machine or {}
+        runner = str(machine.get("runner") or "?")
+        for slot in machine.get("slots") or []:
+            slot = slot or {}
+            provider = str(slot.get("provider") or "?")
+            keys.append(str(slot.get("agent_id") or "%s:%s" % (runner, provider)))
+    return keys
 
 
 def _visible_tasks(tasks, project, state_filter, now):
@@ -1120,6 +1148,13 @@ class GraphCanvas(Static):
         for slot in machine.get("slots") or []:
             slot = slot or {}
             provider = str(slot.get("provider") or "?")
+            # The unique id of this row: ``runner:provider`` for a lone
+            # attempt, ``runner:provider:label`` when the provider is pooled.
+            # Arrows, clicks and logos all name it, so two rows of the same
+            # provider are never confused for one another.
+            agent_id = str(
+                slot.get("agent_id") or "%s:%s" % (name, provider)
+            )
             info = fleet_tui_model.provider_info(provider, ascii_only=self._ascii)
             # What the slot is doing right now: a worker slot is "writing",
             # a review slot is "reviewing", anything else is idle (no word).
@@ -1165,6 +1200,7 @@ class GraphCanvas(Static):
                     "dot": dot,
                     "dot_style": "bold " + color,
                     "port": provider,
+                    "agent_id": agent_id,
                     "y": None,
                 }
             )
@@ -1238,8 +1274,10 @@ class GraphCanvas(Static):
             yy = y + 1
             for line in lines:
                 line["y"] = yy
-                if line.get("port"):
-                    ports[line["port"]] = yy
+                if line.get("agent_id"):
+                    # Keyed by the slot's unique id (never the provider, which
+                    # a pooled runner repeats): one row per live attempt.
+                    ports[str(line["agent_id"])] = yy
                 yy += 1
             boxes[runner] = {
                 "rect": (x, y, bw, bh),
@@ -1386,8 +1424,7 @@ class GraphCanvas(Static):
         """
         wx, wy, ww, wh = wb["rect"]
         from_agent = str(arrow.get("from_agent") or "")
-        wprovider = from_agent.split(":", 1)[1] if ":" in from_agent else None
-        sy = wb["ports"].get(wprovider) or wy + max(1, wh // 2)
+        sy = self._port_y(wb, from_agent) or wy + max(1, wh // 2)
         # The arrow carries a short label: the id when it is already short,
         # else the task's 1-based number in the list (matching ``#N`` in
         # DETAILS).  Never a truncated id.
@@ -1439,8 +1476,7 @@ class GraphCanvas(Static):
             return None
         rx, ry, rw, rh = rb["rect"]
         to_agent = str(arrow.get("to_agent") or "")
-        rprovider = to_agent.split(":", 1)[1] if ":" in to_agent else None
-        ty = rb["ports"].get(rprovider) or ry + max(1, rh // 2)
+        ty = self._port_y(rb, to_agent) or ry + max(1, rh // 2)
         same_band = (wy < ry + rh) and (ry < wy + wh)
         if same_band and rx >= wx + ww + 1:
             # Writer left of reviewer: right border -> left border.
@@ -1610,14 +1646,40 @@ class GraphCanvas(Static):
     # Hit testing (the single owner of the graph geometry)
     # ------------------------------------------------------------------
 
+    def _port_y(self, box, agent):
+        """The y of the slot row an agent id names in a box, or None.
+
+        The exact id wins: a pooled row is ``runner:provider:label``, so two
+        rows of one provider keep their own lines.  A bare
+        ``runner:provider`` -- an arrow whose attempt already ended -- falls
+        back to the first row of that pool, so the arrow still attaches to
+        the runner instead of being dropped.
+        """
+        ports = (box or {}).get("ports") or {}
+        agent = str(agent or "")
+        if not agent:
+            return None
+        if agent in ports:
+            return ports[agent]
+        prefix = agent + ":"
+        for key, y in ports.items():
+            if key.startswith(prefix):
+                return y
+        return None
+
     def hit_test(self, x, y):
         """What is at canvas-local cell (x, y): a box, an agent line or an arrow."""
         for runner, box in self._boxes.items():
             bx, by, bw, bh = box["rect"]
             if bx <= x < bx + bw and by <= y < by + bh:
-                for provider, py in (box.get("ports") or {}).items():
+                for agent_id, py in (box.get("ports") or {}).items():
                     if y == py:
-                        return {"kind": "agent", "runner": runner, "provider": provider}
+                        return {
+                            "kind": "agent",
+                            "runner": runner,
+                            "provider": _agent_provider(agent_id),
+                            "agent_id": agent_id,
+                        }
                 return {"kind": "runner", "runner": runner}
         task_id = self._hit_arrows.get((x, y))
         if task_id is not None:
@@ -1650,7 +1712,11 @@ class GraphCanvas(Static):
             if target["kind"] == "task":
                 await self.app.select_task(target["task_id"])
             elif target["kind"] == "agent":
-                await self.app.select_agent(target["runner"], target["provider"])
+                await self.app.select_agent(
+                    target["runner"],
+                    target["provider"],
+                    agent_id=target.get("agent_id"),
+                )
             else:
                 await self.app.select_runner(target["runner"])
             return
@@ -1667,12 +1733,21 @@ class GraphCanvas(Static):
         x, y, _bw, _bh = box["rect"]
         return (x + 1, y)
 
-    def agent_point(self, runner, provider):
-        """A cell on an agent line inside a machine box."""
+    def agent_point(self, runner, agent):
+        """A cell on an agent line inside a machine box.
+
+        ``agent`` is a slot id (``runner:provider`` or, on a pooled runner,
+        ``runner:provider:label``); a bare provider name still resolves to
+        the first row of that provider's pool.
+        """
         box = self._boxes.get(str(runner))
         if not box:
             return None
-        y = (box.get("ports") or {}).get(str(provider))
+        agent = str(agent)
+        if ":" in agent:
+            y = self._port_y(box, agent)
+        else:
+            y = self._port_y(box, "%s:%s" % (runner, agent))
         if y is None:
             return None
         return (box["rect"][0] + 2, y)
@@ -2816,6 +2891,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self.selected = None
         self._all_summaries = {}
         self._all_machines = []
+        # The machines rows exactly as the graph canvas drew them (the visible
+        # slice), so a click on a slot row resolves to that row's own slot.
+        self._drawn_machines = []
         self._tasks_raw = []
         self._runners_raw = []
         self._projects_raw = []
@@ -2846,8 +2924,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # Project names the sidebar was last sized from (drives its width).
         self._sidebar_names = ["all"]
         # Best-effort provider logo widgets over the machine boxes (empty when
-        # the badge path is active).
+        # the badge path is active), keyed by the slot's unique ``agent_id``.
         self._logo_widgets = {}
+        # Monotonic pass counter: a ``_sync_logos`` that resumes from its
+        # worker thread after a newer view was applied drops its own work.
+        self._logo_run = 0
         # Cockpit (conversations): an injected client (tests) wins; otherwise
         # the client is built lazily from cockpit_url, so a missing/blank url
         # never raises.
@@ -3053,8 +3134,17 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         return self._cockpit_client
 
     def action_open_conversations(self) -> None:
-        """``v``: push the conversation list for the current project filter."""
-        self.push_screen(ConversationsScreen(project=self._active_project))
+        """``v``: push the conversation list for the current project filter.
+
+        The sidebar holds *labels* (a real project named ``all`` shows as
+        ``all (project)``); the cockpit takes real project names, so the
+        synthetic label is mapped back here -- it never leaks out as a name.
+        """
+        self.push_screen(
+            ConversationsScreen(
+                project=fleet_tui_model.project_name(self._active_project)
+            )
+        )
 
     def open_chat(self, conversation) -> None:
         """Push the chat screen for one conversation."""
@@ -3378,6 +3468,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._badge_counts = view.get("badges") or {}
         state = view.get("state") or {}
         self.graph_state = state
+        # The rows the canvas is about to draw (the visible slice).
+        self._drawn_machines = list(state.get("machines") or [])
         self._number_by_task = view.get("number_by_task") or {}
         await self._sync_sidebar(view.get("names") or ["all"])
         self._render_summary()
@@ -3395,7 +3487,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             # merely guesses must never expose the bare badge glyph).  One
             # paint for the whole view: the setters only mark dirty here,
             # then paint() draws exactly once.
-            canvas.set_provider_tags(True, paint=False)
+            if set(self._logo_widgets) != set(_slot_keys(state.get("machines"))):
+                # Mounted logos do not cover exactly these rows (badges mode,
+                # or a row appeared): show the tag this paint, _sync_logos
+                # below either mounts the missing logos or leaves the tags on.
+                canvas.set_provider_tags(True, paint=False)
             canvas.set_data(
                 state.get("machines"), state.get("arrows"), self.ascii_only, paint=False
             )
@@ -3834,11 +3930,16 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._highlight_selection()
         await self._render_detail()
 
-    async def select_agent(self, runner, provider, widget_id=None) -> None:
+    async def select_agent(
+        self, runner, provider, widget_id=None, agent_id=None
+    ) -> None:
         selection = {
             "kind": "agent",
             "runner": runner,
             "provider": provider,
+            # The exact row: on a pooled runner ``provider`` alone is shared
+            # by several rows, the slot id is not.
+            "agent_id": agent_id,
             "widget_id": widget_id,
         }
         if selection != self.selected:
@@ -3893,7 +3994,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         elif selected.get("kind") == "runner":
             lines = self._runner_lines(selected.get("runner"))
         elif selected.get("kind") == "agent":
-            lines = self._agent_lines(selected.get("runner"), selected.get("provider"))
+            lines = self._agent_lines(
+                selected.get("runner"),
+                selected.get("provider"),
+                selected.get("agent_id"),
+            )
         else:
             lines = self._task_lines(selected.get("task_id"))
         # Every line can carry submitter-controlled text (task spec,
@@ -3976,20 +4081,39 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             lines.extend(self._task_lines(task_id))
         return lines
 
-    def _agent_lines(self, runner, provider):
+    def _agent_lines(self, runner, provider, agent_id=None):
         machine = None
         slot = None
-        for candidate in self._all_machines:
-            if candidate.get("runner") == runner:
-                machine = candidate
+        # The rows the canvas drew come first: a pooled runner labels its rows
+        # inside the visible slice, so the row that was clicked is the one
+        # whose slot id the click named (the full picture may label it
+        # differently, or not at all).
+        for source in (self._drawn_machines, self._all_machines):
+            found = None
+            for candidate in source:
+                if candidate.get("runner") != runner:
+                    continue
+                machine = machine or candidate
                 for candidate_slot in candidate.get("slots") or []:
-                    if candidate_slot.get("provider") == provider:
-                        slot = candidate_slot
+                    if agent_id and candidate_slot.get("agent_id") == agent_id:
+                        found = candidate_slot
+                        break
+                    if not agent_id and candidate_slot.get("provider") == provider:
+                        found = candidate_slot
+                if found is not None:
+                    break
+            if found is not None:
+                slot = found
+                break
         info = fleet_tui_model.provider_info(provider, ascii_only=self.ascii_only)
         machine = machine or {}
         slot = slot or {}
+        label = slot.get("attempt_label")
+        agent_text = "%s:%s" % (runner, provider)
+        if label:
+            agent_text = "%s:%s" % (agent_text, label)
         lines = [
-            _kv("agent", "%s:%s" % (runner, provider)),
+            _kv("agent", agent_text),
             _kv("model", "%s (%s)" % (info["label"], info["brand"])),
             _kv("arch", machine.get("arch") or "?"),
             self._machine_state_line(machine, slot),
@@ -4610,19 +4734,22 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         return "logos"
 
     def _build_logo_images(self, wanted):
-        """Render the provider logo images for ``wanted`` keys.
+        """Render the provider logo images for the wanted slots.
 
-        Runs in a worker thread (PIL work is file/image I/O-ish and must not
-        block the UI thread); returns ``{(runner, provider): renderable}``.
+        ``wanted`` maps a slot key (the row's unique ``agent_id``) to
+        ``(runner, provider, x, y)``.  Runs in a worker thread (PIL work is
+        file/image I/O-ish and must not block the UI thread); returns
+        ``{slot_key: renderable}`` -- one image per slot, so two pooled rows
+        of one provider each get their own.
         """
         images = {}
-        for key in wanted:
-            runner, provider = key
+        for key, value in wanted.items():
+            provider = value[1]
             try:
                 info = fleet_tui_model.provider_info(provider)
                 renderable = _logo_renderable(_provider_pil_image(info))
                 if renderable is not None:
-                    images[(str(runner), str(provider))] = renderable
+                    images[str(key)] = renderable
             except Exception:
                 continue
         return images
@@ -4635,7 +4762,16 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         ``textual-image``, a missing Pillow image, a usable-widget probe that
         fails or a widget without per-widget offsets leaves the tags on, so
         a bare badge glyph is never exposed (the iTerm2 bug).
+
+        Logos are keyed by the slot's own ``agent_id``, never by
+        ``(runner, provider)``: a pooled runner has several live rows of one
+        provider and each one carries its own logo.  A newer call (a view
+        applied while the PIL work ran in its thread) supersedes an older one
+        through ``_logo_run``, so a stale pass never mounts a logo over a
+        slot that has already moved or gone.
         """
+        self._logo_run = getattr(self, "_logo_run", 0) + 1
+        run = self._logo_run
         try:
             canvas = self._canvas()
             if self._images_mode() != "logos" or canvas is None:
@@ -4654,14 +4790,22 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             for runner, box in (canvas._boxes or {}).items():
                 bx, by, _bw, _bh = box["rect"]
                 for line in box.get("lines") or []:
+                    agent_id = line.get("agent_id")
                     provider = line.get("port")
                     yy = line.get("y")
                     cells = line.get("cells") or []
-                    if not provider or yy is None or len(cells) < 3:
+                    if (
+                        not agent_id
+                        or not provider
+                        or yy is None
+                        or len(cells) < 3
+                    ):
                         continue
                     # The badge is the 3rd cell of the slot line (dot, space, badge).
                     offset = sum(len(ch) for ch, _style in cells[:2])
-                    wanted[(str(runner), str(provider))] = (
+                    wanted[str(agent_id)] = (
+                        str(runner),
+                        str(provider),
                         region.x + bx + 1 + offset,
                         region.y + yy,
                     )
@@ -4671,6 +4815,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 return
             # PIL image work off the UI thread.
             images = await asyncio.to_thread(self._build_logo_images, wanted)
+            if run != self._logo_run:
+                # A newer _apply_view took over while the images rendered:
+                # those slot offsets belong to a view that is already gone.
+                return
             if any(images.get(key) is None for key in wanted):
                 # A provider without a usable logo: mounting the others would
                 # leave the bare glyph of this one exposed.
@@ -4678,12 +4826,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 canvas.set_provider_tags(True)
                 return
             keep = set()
-            for key, (x, y) in wanted.items():
+            for key, value in wanted.items():
+                runner, provider, x, y = value
                 try:
                     renderable = images.get(key)
                     widget = self._logo_widgets.get(key)
                     if widget is None or not widget.is_mounted:
-                        runner, provider = key
                         widget = logo_cls(renderable, runner=runner, provider=provider)
                         styles = widget.styles
                         if not hasattr(styles, "offset_x") or not hasattr(styles, "offset_y"):
@@ -4699,6 +4847,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                         result = root.mount(widget)
                         if result is not None:
                             await result
+                        if run != self._logo_run:
+                            # A newer pass owns the screen now: this widget
+                            # was mounted for a view that no longer applies.
+                            await _remove_widget(widget)
+                            return
                         self._logo_widgets[key] = widget
                     else:
                         try:
