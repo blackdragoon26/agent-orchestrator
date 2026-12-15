@@ -345,6 +345,15 @@ def _terminal_reports_graphics():
     return False
 
 
+def _pil_available():
+    """True when Pillow is importable (the logo image itself needs it)."""
+    try:
+        import PIL.Image  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
 def _provider_pil_image(info, size=64):
     """A small brand-coloured logo (PIL image) for a provider, or None."""
     try:
@@ -3381,11 +3390,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             [] if visible else fleet_tui_model.last_finished(self._all_summaries.values(), 5)
         )
         if canvas is not None:
-            # The tag is the default; a rendered logo may replace it only on
-            # the genuine image path, where the canvas draws the badge glyph.
-            # One paint for the whole view: the setters only mark dirty here,
+            # The text tag is the default; _sync_logos drops it below, and
+            # only once a logo is really mounted over the slot (a probe that
+            # merely guesses must never expose the bare badge glyph).  One
+            # paint for the whole view: the setters only mark dirty here,
             # then paint() draws exactly once.
-            canvas.set_provider_tags(self._images_mode() != "logos", paint=False)
+            canvas.set_provider_tags(True, paint=False)
             canvas.set_data(
                 state.get("machines"), state.get("arrows"), self.ascii_only, paint=False
             )
@@ -4580,12 +4590,22 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     # ------------------------------------------------------------------
 
     def _images_mode(self):
-        """``"logos"`` when real logos should render, else ``"badges"``."""
+        """``"logos"`` when real logos should render, else ``"badges"``.
+
+        A graphics terminal and an importable ``textual_image`` are not
+        enough: the path must be usable end to end (a logo *widget* class and
+        Pillow for the image), otherwise the coloured text tag stays -- a
+        bare badge glyph must never be exposed by a probe that only guesses.
+        """
         if _images_env_forced_off():
             return "badges"
         if textual_image is None:
             return "badges"
         if not _terminal_reports_graphics():
+            return "badges"
+        if _logo_widget_class() is None:
+            return "badges"
+        if not _pil_available():
             return "badges"
         return "logos"
 
@@ -4610,24 +4630,24 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     async def _sync_logos(self) -> None:
         """Best-effort provider logo widgets over the machine boxes.
 
-        Never raises: when ``textual-image``, a graphics protocol or a usable
-        widget API is missing, no logo is mounted and the single-cell badge
-        glyphs drawn by the canvas stay visible (the badge path).  The logo
-        images themselves are rendered in a worker thread; only the widget
-        mounting happens here.
+        Never raises.  The provider text tag is the default and is dropped
+        only once every wanted logo is actually on screen: a missing
+        ``textual-image``, a missing Pillow image, a usable-widget probe that
+        fails or a widget without per-widget offsets leaves the tags on, so
+        a bare badge glyph is never exposed (the iTerm2 bug).
         """
         try:
-            if self._images_mode() != "logos":
+            canvas = self._canvas()
+            if self._images_mode() != "logos" or canvas is None:
                 await self._remove_logos()
+                if canvas is not None:
+                    canvas.set_provider_tags(True)
                 return
             root = self.query_one("#root")
-            canvas = self._canvas()
-            if canvas is None:
-                await self._remove_logos()
-                return
             logo_cls = _logo_widget_class()
             if logo_cls is None:
                 await self._remove_logos()
+                canvas.set_provider_tags(True)
                 return
             region = canvas.content_region
             wanted = {}
@@ -4645,14 +4665,22 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                         region.x + bx + 1 + offset,
                         region.y + yy,
                     )
+            if not wanted:
+                await self._remove_logos()
+                canvas.set_provider_tags(True)
+                return
             # PIL image work off the UI thread.
             images = await asyncio.to_thread(self._build_logo_images, wanted)
+            if any(images.get(key) is None for key in wanted):
+                # A provider without a usable logo: mounting the others would
+                # leave the bare glyph of this one exposed.
+                await self._remove_logos()
+                canvas.set_provider_tags(True)
+                return
             keep = set()
             for key, (x, y) in wanted.items():
                 try:
                     renderable = images.get(key)
-                    if renderable is None:
-                        continue
                     widget = self._logo_widgets.get(key)
                     if widget is None or not widget.is_mounted:
                         runner, provider = key
@@ -4660,7 +4688,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                         styles = widget.styles
                         if not hasattr(styles, "offset_x") or not hasattr(styles, "offset_y"):
                             # No per-widget offset support: keep the badges.
-                            continue
+                            await self._remove_logos()
+                            canvas.set_provider_tags(True)
+                            return
                         styles.position = "absolute"
                         styles.width = 2
                         styles.height = 1
@@ -4678,18 +4708,26 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                             pass
                     keep.add(key)
                 except Exception:
-                    continue
+                    # A mount that failed mid-way: no half-logo, no bare glyph.
+                    await self._remove_logos()
+                    canvas.set_provider_tags(True)
+                    return
             for key in [k for k in self._logo_widgets if k not in keep]:
                 try:
                     await _remove_widget(self._logo_widgets.pop(key))
                 except Exception:
                     self._logo_widgets.pop(key, None)
+            # Every slot carries a logo now, so the text tags can go.
+            canvas.set_provider_tags(False)
         except Exception:
-            # Any failure: fall back to the badge path silently.
+            # Any failure: fall back to the badge path silently, tags on.
             try:
                 await self._remove_logos()
             except Exception:
                 self._logo_widgets = {}
+            canvas = self._canvas()
+            if canvas is not None:
+                canvas.set_provider_tags(True)
 
     async def _remove_logos(self) -> None:
         for key, widget in list(getattr(self, "_logo_widgets", {}).items()):

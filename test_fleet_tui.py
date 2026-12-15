@@ -4838,5 +4838,165 @@ class TestP2TuiBatch(unittest.TestCase):
         asyncio.run(_run())
 
 
+class _FakeLogoWidget(object):
+    """A stand-in for textual-image's ``Image`` widget (mounts for real)."""
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestProviderTagsOnTheImagePath(unittest.TestCase):
+    """A graphics terminal alone must never expose the bare badge glyph.
+
+    The Mac bug: ``_images_mode()`` answered ``"logos"`` from a capability
+    probe, the text tag was switched off on every data apply, and any silent
+    bail-out of the logo mount left the bare ``◆`` on screen.
+    """
+
+    NOW = 2000.0
+    BADGES = ("\u25c6", "\u2726", "\u2733")
+
+    def _app(self, **kwargs):
+        kwargs.setdefault("projects_file", "/tmp/projects.json")
+        kwargs.setdefault("refresh", 600.0)
+        kwargs.setdefault("clock", lambda: self.NOW)
+        kwargs.setdefault("cache_dir", tempfile.mkdtemp(prefix="p2tui-cache-"))
+        return fleet_tui.FleetTuiApp(client=_FakeClient(), **kwargs)
+
+    def _plain(self, app):
+        return getattr(app.query_one("#graph").render(), "plain", "")
+
+    def _logo_class(self, offsets=True):
+        """A fake textual-image widget class; ``offsets=False`` models a
+        Textual without per-widget offsets."""
+
+        class Logo(fleet_tui.Static):
+            def __init__(self, renderable=None, runner=None, provider=None, **kwargs):
+                super().__init__(fleet_tui.Text("logo"))
+                self.logo_runner = runner
+                self.logo_provider = provider
+                if offsets:
+                    # RenderStyles accepts the attributes on this Textual, the
+                    # way a version with per-widget offsets would.
+                    self.styles.offset_x = 0
+                    self.styles.offset_y = 0
+
+        return Logo
+
+    def _patches(self, widget_class, pil_image=None):
+        """textual_image importable + a graphics terminal, plus the fakes."""
+        return [
+            mock.patch.object(fleet_tui, "textual_image", object()),
+            mock.patch.dict(os.environ, {"TERM": "xterm-kitty"}),
+            mock.patch.object(fleet_tui, "_logo_widget_class", lambda: widget_class),
+            mock.patch.object(fleet_tui, "_pil_available", lambda: True),
+            mock.patch.object(
+                fleet_tui, "_provider_pil_image",
+                lambda info, size=64: pil_image,
+            ),
+            mock.patch.object(
+                fleet_tui, "_logo_renderable",
+                lambda image: None if image is None else ("renderable", image),
+            ),
+        ]
+
+    def _run_with(self, patches, check):
+        async def _run():
+            started = [patch.start() for patch in patches]
+            try:
+                app = self._app()
+                async with app.run_test(size=(140, 44)) as pilot:
+                    await pilot.pause(0.15)
+                    await check(app, pilot)
+            finally:
+                for patch in reversed(patches):
+                    patch.stop()
+
+        asyncio.run(_run())
+
+    def test_missing_pil_keeps_the_provider_tag(self):
+        patches = self._patches(self._logo_class())
+        patches[3] = mock.patch.object(fleet_tui, "_pil_available", lambda: False)
+
+        async def check(app, pilot):
+            self.assertEqual(app._images_mode(), "badges")
+            plain = self._plain(app)
+            self.assertIn("vibe", plain)
+            self.assertIn("gemini", plain)
+            for glyph in self.BADGES:
+                self.assertNotIn(glyph, plain)
+            self.assertEqual(app._logo_widgets, {})
+            # a later data apply cannot switch the tag off either
+            await app._refresh_local()
+            await pilot.pause(0.05)
+            self.assertIn("vibe", self._plain(app))
+            self.assertNotIn("\u25c6", self._plain(app))
+
+        self._run_with(patches, check)
+
+    def test_missing_logo_widget_class_keeps_the_provider_tag(self):
+        patches = self._patches(self._logo_class())
+        patches[2] = mock.patch.object(fleet_tui, "_logo_widget_class", lambda: None)
+
+        async def check(app, pilot):
+            self.assertEqual(app._images_mode(), "badges")
+            plain = self._plain(app)
+            self.assertIn("vibe", plain)
+            for glyph in self.BADGES:
+                self.assertNotIn(glyph, plain)
+            self.assertEqual(app._logo_widgets, {})
+
+        self._run_with(patches, check)
+
+    def test_no_per_widget_offsets_keep_the_provider_tag(self):
+        patches = self._patches(
+            self._logo_class(offsets=False), pil_image=object()
+        )
+
+        async def check(app, pilot):
+            # the probe says logos (image path usable), the mount bails out
+            self.assertEqual(app._images_mode(), "logos")
+            canvas = app.query_one("#graph")
+            self.assertTrue(canvas._provider_tags, "the tag was switched off")
+            plain = self._plain(app)
+            self.assertIn("vibe", plain)
+            self.assertIn("gemini", plain)
+            for glyph in self.BADGES:
+                self.assertNotIn(glyph, plain)
+            self.assertEqual(app._logo_widgets, {})
+
+        self._run_with(patches, check)
+
+    def test_a_failed_image_keeps_the_provider_tag(self):
+        # textual_image + graphics terminal, but PIL renders nothing at all
+        patches = self._patches(self._logo_class(), pil_image=None)
+
+        async def check(app, pilot):
+            self.assertEqual(app._images_mode(), "logos")
+            canvas = app.query_one("#graph")
+            self.assertTrue(canvas._provider_tags)
+            plain = self._plain(app)
+            self.assertIn("vibe", plain)
+            for glyph in self.BADGES:
+                self.assertNotIn(glyph, plain)
+
+        self._run_with(patches, check)
+
+    def test_a_clean_mount_suppresses_the_provider_tag(self):
+        patches = self._patches(self._logo_class(), pil_image=object())
+
+        async def check(app, pilot):
+            self.assertEqual(app._images_mode(), "logos")
+            canvas = app.query_one("#graph")
+            self.assertFalse(
+                canvas._provider_tags,
+                "a mounted logo must suppress the text tag it covers",
+            )
+            self.assertTrue(app._logo_widgets)
+            plain = self._plain(app)
+            self.assertNotIn("vibe", plain)
+            self.assertNotIn("gemini", plain)
+
+        self._run_with(patches, check)
+
+
 if __name__ == "__main__":
     unittest.main()
