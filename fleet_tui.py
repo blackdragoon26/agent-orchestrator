@@ -13,11 +13,15 @@ clickable, dense Textual dashboard:
   the labelled cpu/mem bars -- plus the numbered task arrows between the
   boxes, and hit-testing real click coordinates in its own ``on_click``; when
   no task is visible it shows a centred ``nothing running`` line,
-- a fixed-width DETAILS panel (``#N <id>`` plus one short line per field, in
-  human words -- no booleans),
+- a fixed-width DETAILS panel (``#N <id>``, then one compact info line with the
+  writer, the reviewer, the tokens used and the work folder, then one short
+  line per field, in human words -- no booleans),
 - a full-width bottom task list with one stable row widget per task (and, when
   the visible list is empty, a ``last finished`` heading with the last five
   finished tasks),
+- a compact metrics panel (short cpu/mem/disk bars with percentages plus the
+  cockpit and task token totals), hidden until ``m`` so the default screen
+  stays clean,
 - a one-line footer, and a ``?`` help overlay (keys, dot/colour legend,
   image fallback note).
 
@@ -246,14 +250,21 @@ def _truncate_word(text, width, ascii_only=False):
     return head + ellipsis
 
 
-def _bar_group(entry, ascii_only=False):
+def _bar_group(entry, ascii_only=False, cells=5):
     """The bar cells of one metric: ``■`` filled / ``□`` empty (``#``/``.`` in
     ascii mode), coloured by how full the bar is; grey empty cells when the
-    runner reported no such metric."""
+    runner reported no such metric.  ``cells`` sizes an empty bar (a reported
+    metric carries its own width, see ``metrics_bars``)."""
     filled_ch = "#" if ascii_only else "■"
     empty_ch = "." if ascii_only else "□"
+    try:
+        cells = int(cells)
+    except (TypeError, ValueError):
+        cells = 5
+    if cells <= 0:
+        return []
     if entry is None:
-        return [(empty_ch, "#64748b") for _ in range(5)]
+        return [(empty_ch, "#64748b") for _ in range(cells)]
     frac = float(entry.get("frac") or 0.0)
     filled = int(entry.get("filled") or 0)
     count = int(entry.get("cells") or 5)
@@ -325,6 +336,53 @@ def _cells_width(cells):
     width is the sum of the char lengths, not the number of cells.
     """
     return sum(len(str(ch)) for ch, _style in (cells or []))
+
+
+def _percent(entry):
+    """``42%`` for one bar entry, ``-`` when the runner reported nothing."""
+    if not entry:
+        return "-"
+    try:
+        frac = float(entry.get("frac") or 0.0)
+    except (TypeError, ValueError, AttributeError):
+        return "-"
+    if frac != frac:
+        return "-"
+    return "%d%%" % int(round(100.0 * max(0.0, min(1.0, frac))))
+
+
+def _metric_pair(label, entry, ascii_only=False):
+    """``cpu ██░░ 42%`` -- one short bar on the compact metrics panel."""
+    cells = _bar_group(entry, ascii_only, cells=4)
+    if not cells:
+        return "%s -" % (label,)
+    return "%s %s %s" % (
+        label,
+        "".join(str(ch) for ch, _style in cells),
+        _percent(entry),
+    )
+
+
+def _machine_metrics_line(machine, ascii_only=False):
+    """One compact metrics line for a machine: cpu, mem and disk short bars.
+
+    ``vivobook  cpu ██░░ 42%  mem ███░ 61%  dsk ░░░░ -`` -- the disk metric is
+    optional (no runner reports it yet), so its bar reads empty with a ``-``
+    percentage instead of an invented number.
+    """
+    machine = machine or {}
+    bars = fleet_tui_model.metrics_bars(machine, cells=4)
+    name = _truncate(
+        _clean(str(machine.get("runner") or "?")), 12, ascii_only
+    )
+    return "  ".join(
+        [
+            "%-12s" % (name,),
+            _metric_pair("cpu", bars.get("load"), ascii_only),
+            _metric_pair("mem", bars.get("mem"), ascii_only),
+            _metric_pair("dsk", bars.get("disk"), ascii_only),
+        ]
+    )
 
 
 # ----------------------------------------------------------------------
@@ -529,6 +587,189 @@ def _kv(label, value):
     """
     flat = " ".join(str(value).split())
     return "%-11s%s" % (str(label), flat)
+
+
+def _fmt_tokens(value):
+    """A token count for a row/info line: ``0 tok``, ``850 tok``, ``28.4k tok``.
+
+    ``-`` when the count is unknown (never reported), so "no data" never
+    reads as a real zero.
+    """
+    if value is None or isinstance(value, bool):
+        return "-"
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return "-"
+    if value != value or value in (float("inf"), float("-inf")) or value < 0:
+        return "-"
+    if value < 1000.0:
+        scale, suffix = 1.0, ""
+    elif value < 1000000.0:
+        scale, suffix = 1000.0, "k"
+    else:
+        scale, suffix = 1000000.0, "M"
+    text = "%.1f" % (value / scale)
+    if text.endswith(".0"):
+        text = text[:-2]
+    return "%s%s tok" % (text, suffix)
+
+
+def _clip(value, limit, ascii_only=False):
+    """``value`` cut to at most ``limit`` cells, ending in an ellipsis.
+
+    Unlike ``_truncate`` the result is exactly ``min(len(value), limit)``
+    cells wide, so a caller can shrink a line one cell at a time.
+    """
+    value = str("" if value is None else value)
+    try:
+        limit = max(0, int(limit))
+    except (TypeError, ValueError):
+        limit = 0
+    if len(value) <= limit:
+        return value
+    mark = "..." if ascii_only else "…"
+    if limit <= len(mark):
+        return value[:limit]
+    return value[: limit - len(mark)] + mark
+
+
+def _clip_path(value, limit, ascii_only=False):
+    """Clip a path from the left, so its tail (the repo name) survives."""
+    value = str(value or "")
+    try:
+        limit = max(0, int(limit))
+    except (TypeError, ValueError):
+        limit = 0
+    if len(value) <= limit:
+        return value
+    mark = "..." if ascii_only else "…"
+    if limit <= len(mark):
+        return value[-limit:] if limit else ""
+    return mark + value[-(limit - len(mark)):]
+
+
+def _info_line(parts, width, ascii_only=False, keep=()):
+    """One line carrying every ``(label, value)`` part of the task info.
+
+    The parts are joined with ``·``; when the line is wider than ``width``
+    the values are clipped one cell at a time -- never dropped -- so every
+    field stays on the single line and the line never overflows the panel.
+    Fields listed in ``keep`` (the tokens and the work folder) shrink last:
+    the machine names the details panel also shows on their own lines are
+    the cheap ones to lose.  A path-shaped value is clipped from the left, so
+    the repo name survives.  An empty label still shows its value.
+    """
+    pairs = [
+        (str(label or ""), str(value if value not in (None, "") else "-"))
+        for label, value in (parts or [])
+    ]
+    if not pairs:
+        return ""
+    glue = " | " if ascii_only else " · "
+    labels = ["%s " % label if label else "" for label, _value in pairs]
+    values = [value for _label, value in pairs]
+    try:
+        width = int(width)
+    except (TypeError, ValueError):
+        width = 0
+    budget = width - sum(len(label) for label in labels) - len(glue) * (len(pairs) - 1)
+    # A path is always clipped from the left (its tail is the repo name),
+    # decided once so the clipping stays left-headed as the value shrinks.
+    paths = [
+        value.startswith(("/", "~")) and len(value) > 1 for value in values
+    ]
+    floors = [6 if index in keep else 4 for index in range(len(values))]
+    while sum(len(value) for value in values) > budget:
+        shrinkable = [
+            index for index in range(len(values)) if len(values[index]) > floors[index]
+        ]
+        if not shrinkable:
+            break
+        index = min(
+            shrinkable, key=lambda candidate: (
+                candidate in keep,
+                -len(values[candidate]),
+            )
+        )
+        limit = len(values[index]) - 1
+        if paths[index]:
+            values[index] = _clip_path(values[index], limit, ascii_only)
+        else:
+            values[index] = _clip(values[index], limit, ascii_only)
+    return _clean(glue.join(
+        label + value for label, value in zip(labels, values)
+    ))
+
+
+def _short_home(path):
+    """``~/Documents/x`` for a path under the home directory, else itself."""
+    path = str(path or "")
+    if not path:
+        return "-"
+    home = os.path.expanduser("~")
+    if home and home not in ("/", "~"):
+        if path == home:
+            return "~"
+        if path.startswith(home + os.sep):
+            return "~" + path[len(home):]
+    return path
+
+
+def _actor(runner, provider=None, model=None):
+    """``vivobook/vibe`` (plus ``/model``) for one attempt's machine."""
+    runner = str(runner or "").strip()
+    provider = str(provider or "").strip()
+    model = str(model or "").strip()
+    if not runner and not provider:
+        return "-"
+    text = runner or "?"
+    if provider:
+        text = "%s/%s" % (text, provider)
+    if model:
+        text = "%s/%s" % (text, model)
+    return text
+
+
+def _task_info_line(summary, work_folder="-", width=0, ascii_only=False):
+    """The task's one compact info line: the four fields, clipped to ``width``.
+
+    ``writer vivobook/vibe · review oracle/claude · 14.2k tok · ~/…/fleet-run``
+    -- the writer and reviewer name the machine and provider (and the model
+    only when an attempt recorded one), the token count is the total across
+    the task's attempts and the folder is the project's checkout path.  Every
+    field stays on the line; one the queue never recorded reads ``-``.
+    """
+    summary = summary or {}
+    parts = [
+        (
+            "writer",
+            _actor(
+                summary.get("worker_runner"),
+                summary.get("worker_provider"),
+                summary.get("worker_model"),
+            ),
+        ),
+        (
+            "review",
+            _actor(
+                summary.get("reviewer_runner"),
+                summary.get("reviewer_provider"),
+                summary.get("reviewer_model"),
+            ),
+        ),
+        ("", _fmt_tokens(summary.get("tokens"))),
+        ("", work_folder),
+    ]
+    line = _info_line(parts, width, ascii_only, keep=(2, 3))
+    if len(_info_line(parts, 1 << 16, ascii_only)) > max(0, int(width)):
+        # The panel is narrow: the labels would eat the values, so they go
+        # first and the fixed order (writer, reviewer, tokens, folder) speaks
+        # for itself.
+        line = _info_line(
+            [("", value) for _label, value in parts], width, ascii_only, keep=(2, 3)
+        )
+    return line
 
 
 def _metric_number(machine, raw, key):
@@ -899,6 +1140,8 @@ class GraphCanvas(Static):
         # Whether provider slots draw the coloured text tag (default) or the
         # single-cell badge glyph (logos mode: the rendered logo replaces it).
         self._provider_tags = True
+        # The cpu/mem bars under each box are hidden until ``m`` shows them.
+        self._show_metrics = False
         # Paint scheduling: setters mark the canvas dirty (and paint
         # immediately unless told otherwise); ``tick`` only repaints when
         # something can actually move or an input changed.
@@ -923,6 +1166,15 @@ class GraphCanvas(Static):
         enabled = bool(enabled)
         if enabled != self._provider_tags:
             self._provider_tags = enabled
+            self._dirty = True
+            if paint:
+                self._draw()
+
+    def set_show_metrics(self, enabled, paint=True) -> None:
+        """Show/hide the cpu/mem bars under each machine box (``m``)."""
+        enabled = bool(enabled)
+        if enabled != self._show_metrics:
+            self._show_metrics = enabled
             self._dirty = True
             if paint:
                 self._draw()
@@ -1128,9 +1380,10 @@ class GraphCanvas(Static):
         bare badge glyph: the box widens up to the canvas limit, the bars
         line drops to its two-line form, and the trailing state word is
         trimmed, before a slot line ever degrades to a bare glyph -- which
-        is only possible when the canvas cannot fit even the tag.  The last
-        line(s) carry the labelled cpu/mem bars (``cpu ■■□□□  mem ■□□□□`` on
-        one line when the box is wide enough, else one bar per line).
+        is only possible when the canvas cannot fit even the tag.  Only while
+        the metrics panel is on (``m``) do the last line(s) carry the labelled
+        cpu/mem bars (``cpu ■■□□□  mem ■□□□□`` on one line when the box is
+        wide enough, else one bar per line).
         Returns ``(bw, bh, lines)`` where each line is
         ``{"cells": [(ch, style)], "port": provider-or-None, "y": None}``.
         """
@@ -1207,20 +1460,21 @@ class GraphCanvas(Static):
                 }
             )
             longest = max(longest, 1 + _cells_width(cells))
-        # Bars: size the box for the single labelled line when the canvas
-        # allows it (21 content cells); the slot lines above drive the width
-        # first and the bars fall back to two lines when it is too narrow.
-        bars = fleet_tui_model.metrics_bars(machine)
-        single = _bar_cells(bars, self._ascii)
+        # Bars: hidden until ``m`` shows them (the default screen stays
+        # clean).  When shown, size the box for the single labelled line when
+        # the canvas allows it (21 content cells); the slot lines above drive
+        # the width first and the bars fall back to two lines when narrow.
+        bars = fleet_tui_model.metrics_bars(machine) if self._show_metrics else {}
+        single = _bar_cells(bars, self._ascii) if self._show_metrics else []
         bw = min(max(max(longest, 1 + _cells_width(single)) + 2, 14), 30)
         bw = min(bw, max(width, 14))
-        bar_lines = _bar_lines(bars, bw - 2, self._ascii)
         lines = list(slot_lines)
-        for bar_line in bar_lines:
-            lines.append({"cells": bar_line, "port": None, "y": None})
-            longest = max(longest, 1 + _cells_width(bar_line))
-        bw = min(max(longest + 2, 14), 30)
-        bw = min(bw, max(width, 14))
+        if self._show_metrics:
+            for bar_line in _bar_lines(bars, bw - 2, self._ascii):
+                lines.append({"cells": bar_line, "port": None, "y": None})
+                longest = max(longest, 1 + _cells_width(bar_line))
+            bw = min(max(longest + 2, 14), 30)
+            bw = min(bw, max(width, 14))
         inner = bw - 2
         # Fit each slot line into the final inner width (column widths, not
         # cell counts): tag+word, then tag with the trailing word trimmed,
@@ -1903,9 +2157,10 @@ def _spawn(owner, coro):
 
 
 class ConversationRow(Static):
-    """One conversation row in the list: ``<title>  <project>  <ago>``.
+    """One conversation row in the list: ``<title>  <project>  <ago>  <tokens>``.
 
     A pinned (boss) conversation carries a leading ``*`` before its title.
+    The conversation's total token spend sits dim at the end of the row.
     Rows are not focusable: the screen owns the cursor (up/down + enter),
     and a click opens the row directly.
     """
@@ -1922,7 +2177,7 @@ class ConversationRow(Static):
         return str(self.conversation.get("id") or "")
 
     def render_row(self, width, selected, now=None) -> None:
-        """Re-render this row in place (title clipped, project, right-aligned age)."""
+        """Re-render this row in place (title clipped, project, age, tokens)."""
         conv = self.conversation
         title = _clean(str(conv.get("title") or conv.get("id") or "?"))
         if conv.get("pinned"):
@@ -1937,23 +2192,33 @@ class ConversationRow(Static):
             ago = _fmt_ago(max(0.0, float(now) - _conversation_ts(conv)))
         except (TypeError, ValueError):
             ago = "just now"
+        # The conversation's whole token spend, right-aligned at the row end
+        # ("28.4k tok"); "-" when the server did not send a count.
+        tokens = _fmt_tokens(conv.get("total_tokens"))
         width = max(20, int(width))
         proj_w = min(24, max(8, len(project)))
         ago_w = 8
+        tok_w = 9
         # The title gets up to 60 columns (140-wide screen), the rest of the row
-        # keeps the project and the right-aligned age visible.
-        title_w = min(60, max(10, width - proj_w - ago_w - 6))
-        line = "%-*s  %-*s  %*s" % (
+        # keeps the project and the right-aligned age and tokens visible.
+        title_w = min(60, max(10, width - proj_w - ago_w - tok_w - 8))
+        line = "%-*s  %-*s  %*s  %*s" % (
             title_w,
             _truncate(title, title_w, self.ascii_only),
             proj_w,
             _truncate(project, proj_w, self.ascii_only),
             ago_w,
             ago,
+            tok_w,
+            tokens,
         )
         text = Text(_truncate(_clean(line), width, self.ascii_only))
         if selected:
             text.stylize("bold")
+        # The token total is context, not the point of the row: dim it.
+        start = len(text.plain) - len(tokens)
+        if start >= 0:
+            text.stylize("dim", start, len(text.plain))
         try:
             self.update(text)
         except Exception:
@@ -3002,6 +3267,8 @@ class FleetTuiApp(App):
 #summary { width: 1fr; height: 1; color: $text-muted; }
 #frame { height: 1fr; min-height: 3; border: solid $surface-lighten-2; }
 #mid { height: 1fr; min-height: 3; }
+#metrics { height: auto; max-height: 8; padding: 0 1; color: $text-muted; }
+#metrics.hidden { display: none; }
 #sidebar { width: 16; height: 1fr; border-right: solid $surface-lighten-2; }
 #graph { width: 1fr; height: 1fr; }
 #details { width: 40; height: 1fr; border: solid $surface-lighten-2; }
@@ -3042,6 +3309,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         Binding("U", "machine_resume", "Resume machine", show=False),
         Binding("p", "cycle_project", "Project", show=False),
         Binding("f", "cycle_filter", "Filter", show=False),
+        Binding("m", "toggle_metrics", "Metrics", show=False),
         Binding("a", "apply_ready", "Apply", show=False),
         Binding("enter", "show_logs", "Logs", show=False),
         Binding("?", "toggle_help", "Help", show=False),
@@ -3125,6 +3393,18 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._apply_in_flight_task = None
         self._detail_plain = ""
         self._status_text = ""
+        # The compact metrics panel (cpu/mem/disk bars + token totals) is
+        # hidden until ``m``: the default screen stays clean.
+        self._show_metrics = False
+        self._metrics_plain = ""
+        # The cockpit's token total (sum of every conversation's
+        # ``total_tokens``): fetched once when the panel is first shown, None
+        # while unknown ("no cockpit" and "-" render the same way).
+        self._cockpit_tokens = None
+        self._metrics_task = None
+        # The runner's projects file entries ({name, path}), read once in the
+        # detail worker thread and reused to resolve a task's work folder.
+        self._projects_file_cache = None
         # Task ids whose patch was applied (the applied ledger, read once per
         # refresh off the UI thread): a cancelled task in this set is shown
         # as "done" instead of "cancelled".
@@ -3253,6 +3533,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                             yield Static(Text(""), id="detail-content")
                 with Vertical(id="task-panel"):
                     yield VerticalScroll(id="task-list")
+            yield Static(Text(""), id="metrics", classes="hidden")
             yield Static(Text(""), id="status")
             yield FooterBar(Text(""), id="footer")
 
@@ -3721,6 +4002,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._highlight_selection()
         await self._render_detail()
         await self._sync_logos()
+        # The metrics panel (when shown) follows the same fresh data.
+        self._render_metrics()
         # Every input of the footer (filter, screen width) can change here.
         self._render_footer()
 
@@ -4120,13 +4403,117 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # line above it carries the messages.
         keys = _clean(
             "?: help  v: chat  c/r/e: task  l: log  P/U: machine  f: filter [%s]"
-            "  p: project  a: apply  q: quit" % self._state_filter
+            "  p: project  a: apply  m: metrics  q: quit" % self._state_filter
         )
         try:
             width = int(self.screen.size.width) - 2
         except Exception:
             width = 0
         footer.update(Text(_truncate(keys, width, self.ascii_only)))
+
+    # ------------------------------------------------------------------
+    # Compact metrics panel (hidden by default; ``m`` toggles it)
+    # ------------------------------------------------------------------
+
+    def metrics_text(self) -> str:
+        """Plain text currently rendered in the compact metrics panel."""
+        try:
+            renderable = self.query_one("#metrics", Static).render()
+        except Exception:
+            renderable = None
+        plain = getattr(renderable, "plain", None)
+        if isinstance(plain, str):
+            return plain
+        return self._metrics_plain
+
+    def _metrics_lines(self):
+        """The panel lines: one per machine, then the token totals."""
+        machines = list(self._drawn_machines or self._all_machines)
+        lines = [
+            _machine_metrics_line(machine, self.ascii_only) for machine in machines
+        ]
+        lines.append(self._token_totals_line())
+        return lines
+
+    def _token_totals_line(self):
+        """``tok  cockpit 28.4k · tasks 14.2k`` (``-`` when unknown)."""
+        task_tokens = None
+        for summary in (self._all_summaries or {}).values():
+            value = (summary or {}).get("tokens")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                task_tokens = (task_tokens or 0) + int(value)
+        sep = " | " if self.ascii_only else " · "
+        return _clean(
+            "tok  cockpit %s%s tasks %s"
+            % (
+                _fmt_tokens(self._cockpit_tokens),
+                sep,
+                _fmt_tokens(task_tokens),
+            )
+        )
+
+    def _render_metrics(self) -> None:
+        """Paint the compact metrics panel (empty while it is hidden)."""
+        try:
+            panel = self.query_one("#metrics", Static)
+        except Exception:
+            return
+        text = "\n".join(self._metrics_lines()) if self._show_metrics else ""
+        renderable = Text(_clean(text))
+        self._metrics_plain = text
+        try:
+            panel.update(renderable)
+        except Exception:
+            pass
+
+    def _apply_metrics_visibility(self) -> None:
+        """Show/hide the panel and the box bars, then repaint both."""
+        try:
+            panel = self.query_one("#metrics", Static)
+        except Exception:
+            panel = None
+        if panel is not None:
+            try:
+                panel.set_class(not self._show_metrics, "hidden")
+            except Exception:
+                pass
+        canvas = self._canvas()
+        if canvas is not None:
+            canvas.set_show_metrics(self._show_metrics)
+        self._render_metrics()
+        if self._show_metrics:
+            self._start_cockpit_tokens()
+
+    def _start_cockpit_tokens(self) -> None:
+        """Fetch the cockpit's token total in the background (best effort).
+
+        A missing cockpit (no url, no client) simply leaves the total unknown;
+        the panel then shows ``-`` instead of a number.
+        """
+        if self._metrics_task is not None and not self._metrics_task.done():
+            return
+        client = self.cockpit()
+        if client is None or not callable(getattr(client, "list_conversations", None)):
+            return
+        self._metrics_task = _spawn(self, self._fetch_cockpit_tokens(client))
+
+    async def _fetch_cockpit_tokens(self, client) -> None:
+        """Sum every conversation's ``total_tokens``; never raises."""
+        try:
+            conversations = await asyncio.to_thread(client.list_conversations)
+        except Exception:
+            return
+        total = 0
+        seen = False
+        for conversation in conversations or []:
+            value = (conversation or {}).get("total_tokens")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                total += int(value)
+                seen = True
+        # An answer without any token field leaves the total unknown rather
+        # than claiming a zero spend.
+        self._cockpit_tokens = total if seen else None
+        self._render_metrics()
 
     # ------------------------------------------------------------------
     # Selection + detail panel
@@ -4350,6 +4737,59 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             )
         return lines
 
+    def _projects_file_entries(self):
+        """The runner's projects file entries (``{name, path}``), read once.
+
+        Resolving a task's work folder needs the real checkout path, which
+        the queue does not carry (it only registers a project name and url):
+        the runner's own projects file is the only local source.  Reading it
+        happens in the detail worker thread, and a missing or unreadable file
+        simply reads as no entries.
+        """
+        if self._projects_file_cache is None:
+            self._projects_file_cache = self._read_projects_file()
+        return self._projects_file_cache
+
+    def _work_folder(self, summary):
+        """The task's work folder: the project's checkout path, else ``-``.
+
+        Sources, in order: the project's ``path`` in the runner's projects
+        file, then the queue's registered project entry (only when its url is
+        a filesystem path -- an https remote is not a work folder and is
+        never shown).  A path under the home directory is shortened with
+        ``~``; anything unknown reads ``-``.
+        """
+        project = str((summary or {}).get("project") or "")
+        if not project:
+            return "-"
+        for entry in list(self._projects_file_entries()) + list(self._projects_raw or []):
+            if isinstance(entry, dict):
+                name = str(entry.get("name") or "")
+                path = entry.get("path") or entry.get("url")
+            else:
+                name, path = str(entry or ""), None
+            if name != project or not isinstance(path, str) or not path:
+                continue
+            if path.startswith("/") or path.startswith("~"):
+                return _short_home(os.path.expanduser(path))
+        return "-"
+
+    def _task_info_line(self, summary):
+        """One line with the task's writer, reviewer, tokens and work folder.
+
+        ``writer vivobook/vibe · review oracle/claude · 14.2k tok ·
+        ~/Documents/projects/fleet-run`` -- every field stays on this single
+        line at any panel width (the longest value is clipped first), and a
+        field the queue never recorded reads ``-`` (legacy tasks carry no
+        model and no token count).
+        """
+        return _task_info_line(
+            summary,
+            self._work_folder(summary),
+            self.detail_panel_width(),
+            self.ascii_only,
+        )
+
     def _task_lines(self, task_id, attempt_id=None):
         summary = self._all_summaries.get(task_id)
         if summary is None:
@@ -4407,6 +4847,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             state_value = state_word
         lines = [
             head,
+            # One compact info line: writer, reviewer, tokens used, work folder.
+            self._task_info_line(summary),
             _kv("project", summary.get("project") or "-"),
             _kv("writer", writer_desc),
             _kv("reviewer", reviewer_desc),
@@ -4503,6 +4945,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # the filter, so it is painted by _apply_view *after* the rows: the
         # header never claims a filter the rows do not show yet.
         await self._refresh_local()
+
+    def action_toggle_metrics(self) -> None:
+        """``m``: show/hide the compact metrics panel (cpu/mem/disk + tokens)."""
+        self._show_metrics = not self._show_metrics
+        self._apply_metrics_visibility()
+        self._render_footer()
 
     def action_show_logs(self) -> None:
         """Jump the details panel to the log tail of the selected task."""
@@ -4907,6 +5355,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "  P      pause the selected machine (press twice)",
             "  U      resume the selected machine (press twice)",
             "  f      filter active -> recent -> all",
+            "  m      metrics panel (cpu/mem/disk bars + token totals)",
             "  p      cycle project (sidebar is primary)",
             "  a      apply ready task (press twice)",
             "  enter  log tail in DETAILS",

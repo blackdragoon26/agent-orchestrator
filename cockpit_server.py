@@ -1413,6 +1413,10 @@ def conversation_view(conversation):
         "last_activity": conversation.get("last_activity", 0.0),
         "message_count": conversation.get("message_count", 0),
         "pinned": bool(conversation.get("pinned", False)),
+        # The conversation's whole token spend (every session, including the
+        # ones a rollover replaced); 0 for conversations that have not run a
+        # turn yet.
+        "total_tokens": conversation.get("total_tokens", 0),
     }
 
 

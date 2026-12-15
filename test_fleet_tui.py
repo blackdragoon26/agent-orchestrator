@@ -1005,6 +1005,9 @@ class TestFleetTuiLayout(unittest.TestCase):
             )
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
+                # the bars are hidden by default: ``m`` shows them
+                await pilot.press("m")
+                await pilot.pause(0.05)
                 canvas = app.query_one("#graph")
                 renderable = canvas.render()
                 plain = getattr(renderable, "plain", str(renderable))
@@ -1061,6 +1064,9 @@ class TestFleetTuiLayout(unittest.TestCase):
             # narrow for the single 21-cell bars line
             async with app.run_test(size=(78, 30)) as pilot:
                 await pilot.pause(0.15)
+                # the bars are hidden by default: ``m`` shows them
+                await pilot.press("m")
+                await pilot.pause(0.05)
                 canvas = app.query_one("#graph")
                 w, _h = canvas.canvas_size()
                 self.assertGreaterEqual(w, 14)
@@ -1088,6 +1094,9 @@ class TestFleetTuiLayout(unittest.TestCase):
             )
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
+                # the bars are hidden by default: ``m`` shows them
+                await pilot.press("m")
+                await pilot.pause(0.05)
                 canvas = app.query_one("#graph")
                 plain = getattr(canvas.render(), "plain", "")
                 self.assertIn("cpu", plain)
@@ -2207,6 +2216,10 @@ class TestDetailsAgeLines(unittest.TestCase):
             _apply_result=None,
             log_reader=None,
             _log_lines=lambda task_id, attempt_id=None: [],
+            # the compact info line is pure formatting: no app state needed
+            _task_info_line=lambda summary: fleet_tui._task_info_line(
+                summary, "-", fleet_tui.DETAILS_WIDTH - 2
+            ),
         )
         return fleet_tui.FleetTuiApp._task_lines(fake, summary["id"])
 
@@ -2999,7 +3012,8 @@ class _FakeCockpit:
         return {"ok": True}
 
 
-def _cockpit_conversation(cid, project, title, age_s, now=2000.0, message_count=1):
+def _cockpit_conversation(cid, project, title, age_s, now=2000.0, message_count=1,
+                          total_tokens=0):
     return {
         "id": cid,
         "project": project,
@@ -3007,6 +3021,7 @@ def _cockpit_conversation(cid, project, title, age_s, now=2000.0, message_count=
         "created": now - age_s,
         "last_activity": now - age_s,
         "message_count": message_count,
+        "total_tokens": total_tokens,
     }
 
 
@@ -4577,6 +4592,9 @@ class TestStep1cFixes(unittest.TestCase):
         canvas._selection = None
         canvas._empty_lines = []
         canvas._provider_tags = True
+        # The box geometry this suite asserts (slot lines, widths) is the one
+        # with the metrics bars shown: ``m`` enables them at runtime.
+        canvas._show_metrics = True
         canvas._dirty = False
         return canvas
 
@@ -5776,6 +5794,322 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
 
         self._run_with(patches, check, client=_pooled_client(self.NOW))
 
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestPart2aPanels(unittest.TestCase):
+    """Part 2A on the running app: the ``m`` panel, info line and tokens."""
+
+    def _app(self, client=None, **kwargs):
+        kwargs.setdefault("projects_file", "/tmp/projects.json")
+        kwargs.setdefault("refresh", 60.0)
+        kwargs.setdefault("clock", lambda: 2000.0)
+        if kwargs.get("cache_dir") is None:
+            cache_dir = tempfile.mkdtemp(prefix="part2a-cache-")
+            self.addCleanup(shutil.rmtree, cache_dir, True)
+            kwargs["cache_dir"] = cache_dir
+        return fleet_tui.FleetTuiApp(client=client or _FakeClient(), **kwargs)
+
+    @staticmethod
+    def _plain(widget):
+        renderable = widget.render()
+        plain = getattr(renderable, "plain", None)
+        return plain if isinstance(plain, str) else str(renderable)
+
+    # -- item 1: metrics hidden by default, ``m`` toggles the panel ----------
+
+    def test_metrics_are_hidden_by_default_and_m_toggles_the_panel(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                plain = self._plain(app.query_one("#graph"))
+                # default: no bars, no percentages, no panel
+                self.assertNotIn("cpu", plain)
+                self.assertNotIn("mem", plain)
+                self.assertNotIn("\u25a0", plain)
+                self.assertNotIn("\u25a1", plain)
+                self.assertEqual(app.metrics_text(), "")
+                self.assertTrue(app.query_one("#metrics").has_class("hidden"))
+                # ``m`` shows the compact panel: one line per runner plus the
+                # token totals, short bars and percentages
+                await pilot.press("m")
+                await pilot.pause(0.05)
+                self.assertFalse(app.query_one("#metrics").has_class("hidden"))
+                lines = app.metrics_text().splitlines()
+                self.assertEqual(len(lines), 4, lines)
+                for fragment in ("cpu", "mem", "dsk"):
+                    self.assertIn(fragment, lines[0])
+                self.assertIn("%", lines[0])
+                self.assertIn("\u25a0", lines[0])   # a filled bar cell
+                self.assertIn("\u25a1", lines[0])   # an empty bar cell
+                self.assertTrue(lines[-1].startswith("tok"), lines[-1])
+                self.assertIn("cockpit", lines[-1])
+                self.assertIn("tasks", lines[-1])
+                # the box bars come back with the panel
+                self.assertIn("cpu", self._plain(app.query_one("#graph")))
+                # ``m`` again hides everything again
+                await pilot.press("m")
+                await pilot.pause(0.05)
+                self.assertEqual(app.metrics_text(), "")
+                self.assertTrue(app.query_one("#metrics").has_class("hidden"))
+                hidden = self._plain(app.query_one("#graph"))
+                self.assertNotIn("cpu", hidden)
+                self.assertNotIn("\u25a0", hidden)
+
+        asyncio.run(_run())
+
+    def test_metrics_panel_renders_cleanly_at_80x24_100x30_140x44(self):
+        async def _run():
+            for size in ((80, 24), (100, 30), (140, 44)):
+                app = self._app()
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause(0.1)
+                    await pilot.press("m")
+                    await pilot.pause(0.05)
+                    lines = app.metrics_text().splitlines()
+                    self.assertEqual(len(lines), 4, (size, lines))
+                    for line in lines:
+                        self.assertLessEqual(len(line), size[0] - 2, (size, line))
+                    for fragment in ("cpu", "mem", "dsk", "%"):
+                        self.assertIn(fragment, lines[0], size)
+                    # the rest of the screen is untouched
+                    self.assertGreaterEqual(len(app.query(fleet_tui.TaskChip)), 1, size)
+                    self.assertTrue(self._plain(app.query_one("#footer")).strip(), size)
+                    # the graph still draws its machine boxes beside the panel
+                    self.assertIn("vivobook", self._plain(app.query_one("#graph")), size)
+
+        asyncio.run(_run())
+
+    def test_metrics_panel_shows_the_cockpit_token_total_when_known(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "one", 30.0, total_tokens=28400)
+            )
+            cockpit.add_conversation(
+                _cockpit_conversation("c2", "alpha", "two", 60.0, total_tokens=1600)
+            )
+            app = self._app(cockpit_client=cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("m")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: "30k tok" in app.metrics_text(), timeout=3.0
+                    ),
+                    app.metrics_text(),
+                )
+                self.assertIn("cockpit 30k tok", app.metrics_text())
+
+        asyncio.run(_run())
+
+    # -- item 2: one compact info line for the selected task ----------------
+
+    def _projects_file(self, name, path):
+        folder = tempfile.mkdtemp(prefix="part2a-projects-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        target = os.path.join(folder, "projects.json")
+        with open(target, "w", encoding="utf-8") as handle:
+            json.dump({"projects": [{"name": name, "path": path}]}, handle)
+        return target
+
+    def test_selected_task_details_show_the_info_line(self):
+        async def _run():
+            client = _FakeClient()
+            for task in client._tasks:
+                if task["id"] != "t-rev":
+                    continue
+                task["attempts"][0].update({"model": "mistral-large", "tokens": 14000})
+                task["attempts"][1].update({"model": "claude-3", "tokens": 200})
+            projects = self._projects_file(
+                "agent-orchestrator", "~/Documents/projects/agent-orchestrator"
+            )
+            app = self._app(client, projects_file=projects)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app.select_task("t-rev")
+                await pilot.pause(0.05)
+                lines = app.detail_text().splitlines()
+                width = app.detail_panel_width()
+                info = lines[1]
+                # exactly one info line, inside the panel, carrying all four
+                # fields: tokens and the folder tail survive the clipping, the
+                # machine names keep their prefix (the per-field lines below
+                # carry them in full)
+                self.assertLessEqual(len(info), width, info)
+                self.assertIn("14.2k tok", info)
+                self.assertIn("\u2026rchestrator", info)   # ~/…/agent-orchestrator
+                self.assertEqual(info.count("\u00b7"), 3, info)   # four fields
+                self.assertTrue(info.startswith("wor"), info)   # worker1/…
+                self.assertTrue(info.split(" \u00b7 ")[1].startswith("viv"), info)
+                self.assertEqual(info.split(" \u00b7 ")[2], "14.2k tok", info)
+                # the per-field lines stay below it, in full
+                detail = app.detail_text()
+                self.assertIn("writer     worker1 (vibe)", detail)
+                self.assertIn("reviewer   vivobook (antigravity)", detail)
+
+        asyncio.run(_run())
+
+    def test_conversation_rows_end_with_the_token_total(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "big chat", 30.0, total_tokens=28400)
+            )
+            cockpit.add_conversation(
+                _cockpit_conversation("c2", "alpha", "small chat", 60.0, total_tokens=850)
+            )
+            cockpit.add_conversation(
+                _cockpit_conversation("c3", "alpha", "fresh chat", 90.0, total_tokens=0)
+            )
+            app = self._app(cockpit_client=cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("v")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: len(app.screen.query(fleet_tui.ConversationRow)) == 3,
+                    )
+                )
+                rows = {
+                    row.conversation_id(): self._plain(row)
+                    for row in app.screen.query(fleet_tui.ConversationRow)
+                }
+                self.assertTrue(rows["c1"].endswith("28.4k tok"), rows["c1"])
+                self.assertTrue(rows["c2"].endswith("850 tok"), rows["c2"])
+                self.assertTrue(rows["c3"].endswith("0 tok"), rows["c3"])
+                # the age still sits before the tokens
+                self.assertIn("30s ago", rows["c1"])
+                # and the tokens are dim, not part of the title
+                self.assertIn("big chat", rows["c1"])
+
+        asyncio.run(_run())
+
+    def test_conversation_row_without_a_token_count_reads_a_dash(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            # an older server: the row carries no total_tokens key at all
+            cockpit.add_conversation(
+                {
+                    "id": "c-legacy",
+                    "project": "alpha",
+                    "title": "legacy chat",
+                    "created": 1900.0,
+                    "last_activity": 1900.0,
+                    "message_count": 2,
+                }
+            )
+            app = self._app(cockpit_client=cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("v")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: len(app.screen.query(fleet_tui.ConversationRow)) == 1,
+                    )
+                )
+                plain = self._plain(app.screen.query(fleet_tui.ConversationRow)[0])
+                self.assertIn("legacy chat", plain)
+                self.assertTrue(plain.rstrip().endswith("-"), plain)
+
+        asyncio.run(_run())
+
+class TestPart2aFormatting(unittest.TestCase):
+    """Part 2A formatting helpers (no textual, so they run everywhere)."""
+
+    def test_compact_metrics_line_shows_percentages_and_dashes(self):
+        line = fleet_tui._machine_metrics_line(
+            {
+                "runner": "vivobook",
+                "load1": 2.0,
+                "cpu_count": 8,
+                "mem_available_mb": 2048,
+                "mem_total_mb": 16384,
+                "disk_used_mb": 50,
+                "disk_total_mb": 200,
+            }
+        )
+        # load 2/8 -> 1 of 4 cells, mem used 14336/16384 -> 4 of 4, disk 50/200
+        self.assertIn("cpu \u25a0\u25a1\u25a1\u25a1 25%", line)
+        self.assertIn("mem \u25a0\u25a0\u25a0\u25a0 88%", line)
+        self.assertIn("dsk \u25a0\u25a1\u25a1\u25a1 25%", line)
+        self.assertTrue(line.startswith("vivobook"), line)
+        # a runner that reports no metrics keeps empty bars and a dash
+        bare = fleet_tui._machine_metrics_line({"runner": "mac"})
+        self.assertIn("cpu \u25a1\u25a1\u25a1\u25a1 -", bare)
+        self.assertIn("dsk \u25a1\u25a1\u25a1\u25a1 -", bare)
+        # ascii mode uses # and . so the panel never needs unicode
+        ascii_line = fleet_tui._machine_metrics_line(
+            {"runner": "mac", "load1": 4.0, "cpu_count": 4}, ascii_only=True
+        )
+        self.assertIn("cpu #### 100%", ascii_line)
+        self.assertTrue(all(ord(ch) < 128 for ch in ascii_line), ascii_line)
+
+    def test_token_totals_format_compactly(self):
+        self.assertEqual(fleet_tui._fmt_tokens(0), "0 tok")
+        self.assertEqual(fleet_tui._fmt_tokens(850), "850 tok")
+        self.assertEqual(fleet_tui._fmt_tokens(28400), "28.4k tok")
+        self.assertEqual(fleet_tui._fmt_tokens(14000), "14k tok")
+        self.assertEqual(fleet_tui._fmt_tokens(2500000), "2.5M tok")
+        self.assertEqual(fleet_tui._fmt_tokens(None), "-")
+        self.assertEqual(fleet_tui._fmt_tokens("nope"), "-")
+
+    def test_info_line_carries_writer_reviewer_tokens_and_work_folder(self):
+        # a width that holds the labelled form: every field is on the one
+        # line, with the machine/model words intact
+        line = fleet_tui._task_info_line(
+            {
+                "worker_runner": "worker1",
+                "worker_provider": "vibe",
+                "worker_model": "mistral-large",
+                "reviewer_runner": "vivobook",
+                "reviewer_provider": "antigravity",
+                "reviewer_model": "claude-3",
+                "tokens": 14200,
+            },
+            "~/Documents/projects/agent-orchestrator",
+            140,
+        )
+        self.assertNotIn("\n", line)
+        self.assertIn("writer worker1/vibe/mistral-large", line)
+        self.assertIn("review vivobook/antigravity/claude-3", line)
+        self.assertIn("14.2k tok", line)
+        self.assertIn("~/Documents/projects/agent-orchestrator", line)
+        self.assertLessEqual(len(line), 140)
+
+    def test_info_line_degrades_to_dashes_without_tokens_or_reviewer(self):
+        line = fleet_tui._task_info_line(
+            {"worker_runner": "mac", "worker_provider": "claude"}, "-", 38
+        )
+        self.assertNotIn("\n", line)
+        self.assertIn("mac/claude", line)
+        self.assertIn("- · -", line)     # reviewer, tokens and folder unknown
+        self.assertLessEqual(len(line), 38)
+        empty = fleet_tui._task_info_line({}, "-", 38)
+        self.assertTrue(empty.strip(), "the info line must never be blank")
+        self.assertLessEqual(len(empty), 38)
+
+    def test_info_line_never_overflows_the_panel_at_any_width(self):
+        summary = {
+            "worker_runner": "oracle-main-fleet",
+            "worker_provider": "antigravity",
+            "worker_model": "gemini-2.5-pro",
+            "reviewer_runner": "vivobook",
+            "reviewer_provider": "vibe",
+            "reviewer_model": "mistral-large",
+            "tokens": 1234567,
+        }
+        folder = "~/Documents/projects/an-extremely-long-project-name-here"
+        for width in range(30, 121):
+            line = fleet_tui._task_info_line(summary, folder, width)
+            self.assertNotIn("\n", line)
+            self.assertLessEqual(len(line), width, (width, line))
+            # every field keeps a placeholder, so no field silently vanishes
+            self.assertEqual(line.count("\u00b7"), 3, (width, line))
+
+    # -- item 3: each conversation row ends with its token total ------------
 
 if __name__ == "__main__":
     unittest.main()

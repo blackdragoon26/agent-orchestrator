@@ -118,7 +118,14 @@ STATE_WORDS = {
 }
 
 # Runner metric keys copied onto machine boxes (all optional).
-METRIC_KEYS = ("load1", "cpu_count", "mem_available_mb", "mem_total_mb")
+METRIC_KEYS = (
+    "load1",
+    "cpu_count",
+    "mem_available_mb",
+    "mem_total_mb",
+    "disk_used_mb",
+    "disk_total_mb",
+)
 
 # Arrow animation tracks.
 _REVIEW_TRACK = ["·", "·", "·", "·", "·", "▸"]
@@ -558,6 +565,23 @@ def _state_since(task, attempts):
     return None
 
 
+def _attempt_tokens(attempts):
+    """The tokens the task's attempts recorded, or ``None`` when none did.
+
+    The queue records no token count per attempt yet: a runner that reports
+    one (``tokens`` on the attempt row) is summed here.  ``None`` keeps
+    "unknown" distinct from "no tokens spent" (``0``), so the TUI can show a
+    dash for the legacy tasks instead of a fake zero.
+    """
+    total = None
+    for attempt in attempts or []:
+        value = _number((attempt or {}).get("tokens"))
+        if value is None or value < 0:
+            continue
+        total = (total or 0.0) + value
+    return None if total is None else int(total)
+
+
 def _task_summary(task, now, applied_ids=None):
     task = task or {}
     attempts = list(task.get("attempts") or [])
@@ -583,9 +607,14 @@ def _task_summary(task, now, applied_ids=None):
         "worker_runner": (worker or {}).get("runner"),
         "worker_provider": (worker or {}).get("provider"),
         "worker_attempt_id": (worker or {}).get("id"),
+        # The model an attempt ran is optional (the queue records no model
+        # yet): it is passed through when an attempt carries one.
+        "worker_model": (worker or {}).get("model"),
         "reviewer_runner": (review or {}).get("runner"),
         "reviewer_provider": (review or {}).get("provider"),
         "reviewer_attempt_id": (review or {}).get("id"),
+        "reviewer_model": (review or {}).get("model"),
+        "tokens": _attempt_tokens(attempts),
         "worker_duration_s": _duration_s(worker, now),
         "review_duration_s": _duration_s(review, now),
         "state_since": state_since,
@@ -807,13 +836,15 @@ def _number(value):
 
 
 def metrics_bars(machine, cells=5):
-    """The cpu/mem bar state of one machine box.
+    """The cpu/mem/disk bar state of one machine.
 
-    Returns ``{"load": entry, "mem": entry}`` where each entry is ``None``
-    when the runner reported no such metric, else
+    Returns ``{"load": entry, "mem": entry, "disk": entry}`` where each entry
+    is ``None`` when the runner reported no such metric, else
     ``{"filled": int, "cells": int, "frac": float}``: ``load`` is
     ``load1 / cpu_count``, ``mem`` is ``(mem_total - mem_available) /
-    mem_total``.  Missing metrics render as grey empty cells.
+    mem_total`` and ``disk`` is ``disk_used_mb / disk_total_mb`` (both disk
+    keys are optional -- no runner reports them yet, so the disk bar reads
+    empty instead of guessing).  Missing metrics render as grey empty cells.
     """
     machine = machine or {}
     source = machine
@@ -827,7 +858,7 @@ def metrics_bars(machine, cells=5):
     except (TypeError, ValueError):
         cells = 5
     if cells <= 0:
-        return {"load": None, "mem": None}
+        return {"load": None, "mem": None, "disk": None}
 
     def entry(frac):
         if frac is None:
@@ -844,7 +875,16 @@ def metrics_bars(machine, cells=5):
     mem_frac = None
     if mem_total and mem_available is not None:
         mem_frac = (mem_total - mem_available) / mem_total
-    return {"load": entry(load_frac), "mem": entry(mem_frac)}
+    disk_total = _number(source.get("disk_total_mb"))
+    disk_used = _number(source.get("disk_used_mb"))
+    disk_frac = None
+    if disk_total and disk_used is not None:
+        disk_frac = disk_used / disk_total
+    return {
+        "load": entry(load_frac),
+        "mem": entry(mem_frac),
+        "disk": entry(disk_frac),
+    }
 
 
 def _arrow(task, agent_ids=None):

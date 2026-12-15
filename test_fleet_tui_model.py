@@ -286,8 +286,12 @@ class TestFleetTuiModel(unittest.TestCase):
         self.assertAlmostEqual(bars["mem"]["frac"], 0.875)
 
     def test_metrics_bars_missing_or_partial_metrics(self):
-        self.assertEqual(model.metrics_bars({}), {"load": None, "mem": None})
-        self.assertEqual(model.metrics_bars(None), {"load": None, "mem": None})
+        self.assertEqual(
+            model.metrics_bars({}), {"load": None, "mem": None, "disk": None}
+        )
+        self.assertEqual(
+            model.metrics_bars(None), {"load": None, "mem": None, "disk": None}
+        )
         # load without cpu_count -> unknown load bar, mem still works
         bars = model.metrics_bars({"load1": 3.0, "mem_total_mb": 1000, "mem_available_mb": 250})
         self.assertIsNone(bars["load"])
@@ -315,7 +319,9 @@ class TestFleetTuiModel(unittest.TestCase):
         # a runner without metrics has no keys and grey bars
         machine2 = [m for m in state["machines"] if m["runner"] == "mac"][0]
         self.assertNotIn("load1", machine2)
-        self.assertEqual(model.metrics_bars(machine2), {"load": None, "mem": None})
+        self.assertEqual(
+            model.metrics_bars(machine2), {"load": None, "mem": None, "disk": None}
+        )
 
     def test_visible_tasks_are_numbered_and_arrows_carry_labels(self):
         tasks, runners = _sample_data()

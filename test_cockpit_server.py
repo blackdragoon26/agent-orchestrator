@@ -982,7 +982,9 @@ class CockpitServerTest(unittest.TestCase):
         self.assertEqual(status, 201)
         conv = doc["conversation"]
         self.assertEqual(set(conv), {"id", "project", "title", "created", "last_activity",
-                                     "message_count", "pinned"})
+                                     "message_count", "pinned", "total_tokens"})
+        # a conversation that ran one turn reports that turn's spend
+        self.assertGreater(conv["total_tokens"], 0)
         self.assertEqual(conv["project"], "convproj")
         self.assertEqual(len(conv["id"]), 12)
         int(conv["id"], 16)
@@ -1048,6 +1050,10 @@ class CockpitServerTest(unittest.TestCase):
         status, doc = s.call("GET", "/v1/conversations", token=s.chat)
         conversations = doc["conversations"]
         self.assertIn(conv_id, [c["id"] for c in conversations])
+        # every row carries its conversation's token spend (the dedicated
+        # list test asserts the values)
+        row = [c for c in conversations if c["id"] == conv_id][0]
+        self.assertIn("total_tokens", row)
         # the pinned boss (created on first start in the first sidebar
         # project) is first in the unfiltered list
         self.assertTrue(conversations[0]["pinned"])
@@ -1065,6 +1071,39 @@ class CockpitServerTest(unittest.TestCase):
         self.assertEqual(projects["convproj"]["conversations"], 1)
         status, got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)
         self.assertEqual(len(got["messages"]), 4)
+
+    def test_conversations_list_reports_each_total_tokens(self):
+        """GET /v1/conversations carries every conversation's whole spend.
+
+        The TUI list renders one row per conversation with its token total at
+        the end, so the list answer must carry ``total_tokens`` itself --
+        never one request per row.
+        """
+        s = self.srv
+        s.set_stub_mode("ok")
+        self.ensure_local_project("tokenproj")
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "tokenproj", "message": "count my tokens"})
+        self.assertEqual(status, 201)
+        conv_id = doc["conversation"]["id"]
+        # the stub turn reports 10 input + 5 output tokens
+        self.assertEqual(doc["conversation"]["total_tokens"], 15)
+
+        status, listed = s.call("GET", "/v1/conversations?project=tokenproj",
+                                token=s.chat)
+        self.assertEqual(status, 200)
+        rows = {c["id"]: c for c in listed["conversations"]}
+        self.assertIn(conv_id, rows)
+        self.assertEqual(rows[conv_id]["total_tokens"], 15)
+        # every row carries the key, and an int (a 0, never a missing key)
+        for row in listed["conversations"]:
+            self.assertIn("total_tokens", row)
+            self.assertIsInstance(row["total_tokens"], int)
+        # the pinned boss never ran a turn: it reports a clean 0
+        boss = [row for row in listed["conversations"] if row["pinned"]]
+        self.assertTrue(boss)
+        for row in boss:
+            self.assertEqual(row["total_tokens"], 0)
 
     def test_create_conversation_without_message_then_first_send_has_preamble(self):
         s = self.srv
