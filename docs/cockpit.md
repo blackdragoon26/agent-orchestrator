@@ -11,7 +11,8 @@ module next to `fleet.py`, which it does not import or change.
 | `cockpit_server.py` | argparse CLI + threaded HTTP server (stdlib `http.server`), routes, git clone/init, queue registration, task-action execution |
 | `fleet_cockpit_store.py` | on-disk state: projects, conversations, message transcripts (atomic writes, 0700 dirs / 0600 files) |
 | `fleet_cockpit_pending.py` | the prepare/confirm pending store: one `threading.Lock`, injectable clock, lazy TTL, cap 64 (stdlib only, unit-tested without a server) |
-| `fleet_cockpit_vibe.py` | the vibe subprocess wrapper: create/resume one session per conversation, argv builder, JSON parsing, timeouts |
+| `fleet_cockpit_vibe.py` | the vibe subprocess wrapper: create/resume one session per conversation, argv builder, streaming JSONL parsing, live step callbacks, stop classification, timeouts |
+| `fleet_cockpit_chat.py` | the turn engine: one user message over many vibe runs, the single hidden runaway guard, transparent session rollover, the live turn board |
 | `fleet_cockpit_client.py` | `CockpitClient`, the client the TUI imports (urllib, same conventions as `queue_client.py`) |
 | `test_cockpit_*.py` | unittest suites, no network, temp dirs only |
 
@@ -35,7 +36,12 @@ request data and never contain a token.
   projects.json             0600   {"projects": [{name, repo, url, kind, created}]}
   conversations.json        0600   {"conversations": [{id, project, title, session_id,
                                                         created, last_activity, message_count,
-                                                        pinned: bool, tasks: [task id, ...]}]}
+                                                        pinned: bool, tasks: [task id, ...],
+                                                        user_turns, session_tokens, total_tokens,
+                                                        session_generation}]}
+  active_turns.json         0600   {"turns": {<conv-id>: {thinking, step, started_at,
+                                                            updated, phase}}} — live turns,
+                                   rewritten atomically; stale entries dropped on load
   conversations/<id>.jsonl  0600   one message per line, fsync'd append:
                                    {role, text, ts, stopped, usage}
   submit-spool.jsonl        0600   one {"session", "task_id"} line per fleet-submit
@@ -70,8 +76,8 @@ secret).
 | POST | `/v1/projects` | `{"name", "url": str\|null}` | `{"project": {...}}` 201 (200 when the same name+url exists) |
 | GET | `/v1/conversations?project=NAME` | — | `{"conversations": [...]}` — the pinned one first, also under a project filter |
 | POST | `/v1/conversations` | `{"project", "message": str\|null, "pinned": bool}` | `{"conversation", "reply": message\|null}` 201 |
-| GET | `/v1/conversations/{id}` | — | `{"conversation", "messages": [...], "tasks": [{"id", "status"}]}` |
-| POST | `/v1/conversations/{id}/messages` | `{"text"}` | `{"message", "conversation"}` (409 `{"error": "busy"}` while a turn is held) |
+| GET | `/v1/conversations/{id}` | — | `{"conversation", "messages": [...], "tasks": [{"id", "status"}], "turn": turn\|null}` |
+| POST | `/v1/conversations/{id}/messages` | `{"text", "async": bool}` (or `?async=1`) | `{"message", "conversation"}` 200; with `async` → `{"pending": true, "turn", "conversation"}` 202; 409 `{"error": "busy", "turn": turn\|null}` while a turn is held |
 | POST | `/v1/tasks/{id}/action` | `{"action", "note": str\|null}` | `{"pending", "expires_in", "summary"}` 201 |
 | POST | `/v1/tasks/{id}/confirm` | `{"pending"}` | `{"ok", "action", "task_id", "result"}` 200; 409 on any mismatch |
 | POST | `/v1/tasks/{id}/abort` | `{"pending"}` | `{"ok": true}` 200; 409 on unknown/expired/used |
@@ -88,6 +94,8 @@ project      {name, repo, url|null, kind: "remote"|"local", ready: bool, convers
 conversation {id, project, title, created, last_activity, message_count, pinned: bool}
 message      {role: "user"|"assistant"|"system", text, ts, stopped: bool,
               usage: {input_tokens, output_tokens, total_tokens}|null}
+turn         {thinking: true, step: int, started_at: float, updated: float,
+              phase: "model"|"tool"} | null      (null = the conversation is idle)
 task entry   {id, status}   (from GET /v1/conversations/{id}; "unknown" when the
                              queue cannot answer, skipped when it answers 404)
 ```
@@ -300,8 +308,16 @@ python3 cockpit_server.py --host 100.64.0.1 --port 8788 --home ~/.fleet-cockpit 
   --projects-root ~/cockpit-projects --runner-projects ~/.fleet-runner/projects.json \
   --allowed-remotes ~/.fleet-runner/allowed_remotes.json \
   --git-identity 'blackdragoon26 <sankalp.jha9643@gmail.com>' \
-  --max-turns 6 --max-tokens 60000 --time-limit 180 --turn-timeout 300
+  --max-turns 8 --max-tokens 90000 --time-limit 240 --turn-timeout 300
 ```
+
+`--max-turns`, `--max-tokens` and `--time-limit` are **accepted and
+superseded**: a user message no longer has per-message limits, so the values
+are ignored (the service unit does not have to be edited) and vibe is given
+the guard numbers as its chunk limits instead. `--runaway-tokens` (default
+2000000) and `--runaway-seconds` (default 1800) are the one hidden guard per
+message; `--rollover-tokens` (default 140000) is when the session is replaced
+transparently. `--turn-timeout` is still the hard per-subprocess kill.
 
 `--host` refuses wildcard/unresolvable addresses. `--tokens` must be 0600-ish
 with `[0-9a-f]{64}` digests. `--queue-submit-token` / `--queue-actions-token`
@@ -330,7 +346,7 @@ ExecStart=%h/fleet-runner/cockpit_server.py \
   --projects-root %h/cockpit-projects --runner-projects %h/.fleet-runner/projects.json \
   --allowed-remotes %h/.fleet-runner/allowed_remotes.json \
   --git-identity 'blackdragoon26 <sankalp.jha9643@gmail.com>' \
-  --max-turns 6 --max-tokens 60000 --time-limit 180 --turn-timeout 300
+  --max-turns 8 --max-tokens 90000 --time-limit 240 --turn-timeout 300
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -348,48 +364,89 @@ create or edit it.
 
 ## How a turn works
 
-`POST /v1/conversations` (with a message) or `POST .../messages` runs one vibe
-turn under a per-conversation lock (a second concurrent POST for the same id
-gets 409 `busy` immediately; different conversations run in parallel):
+`POST /v1/conversations` (with a message) or `POST .../messages` runs one user
+message under a per-conversation lock (a second concurrent POST for the same id
+gets 409 `busy` immediately, naming the live `turn`; different conversations
+run in parallel). One message is **not** one subprocess: `fleet_cockpit_chat`
+runs it over as many vibe runs as it needs.
+
+Each run is:
 
 - create: `vibe -p <prompt> --session-id <uuid> --workdir <repo> --model <alias>
-  --output json --output-dir <home>/turns/<conv>/<n> --max-turns N
-  --max-tokens N --time-limit N --auto-approve`
-- resume: `vibe -p <prompt> --resume <uuid> --output json --output-dir <dir>
-  --max-turns N --max-tokens N --time-limit N` (no `--workdir`/`--model` again)
+  --output streaming --output-dir <home>/turns/<conv>/<n> --max-turns 100
+  --max-tokens <runaway-tokens> --time-limit <runaway-seconds> --auto-approve`
+- resume: `vibe -p <prompt> --resume <uuid> --output streaming --output-dir
+  <dir> --max-turns 100 --max-tokens <runaway-tokens> --time-limit
+  <runaway-seconds>` (no `--workdir`/`--model` again)
 
 with `VIBE_HOME=<--vibe-home>`, cwd = the project repo, stdin `/dev/null`,
 `start_new_session=True`. The first message of a conversation is sent as
 `<preamble>\n\n<user text>` — the preamble (at most ~15 lines: project name,
 absolute repo path, branch, sorted top-level entry names capped at 40, one line
-about the fleet queue plus one paragraph saying tasks are created with
-`fleet-submit`, never with `git`/`fleet`/`curl`; never file contents) is built
-by `cockpit_server` and is
-never shown back: the stored user message is exactly what the caller sent.
-The reply is the joined text of the last `type == "message"`,
-`role == "assistant"` entry of vibe's JSON-array stdout; usage comes from
-`<output-dir>/export.json` when present. After the turn, the submit-spool
-lines of the conversation's session id are drained and recorded on the
-conversation (`tasks`).
+about the fleet queue plus the instruction to queue the work straight away with
+`fleet-submit` and read repository files only when the brief cannot be written
+without them; never file contents) is built by `cockpit_server` and is never
+shown back: the stored user message is exactly what the caller sent.
 
-Failure handling: exit 3 / SIGTERM / SIGINT records a `stopped: true` message
-with the last stderr line (`"stopped: <reason>"`) and answers 200; exit 1 with
-empty stdout answers 500 with the stderr tail and stores nothing; our own
-`--turn-timeout` kills the process group and stores `stopped: true`
-`"stopped: timeout"`; a `Tool call denied:` stderr line is not an error;
-stdout that is not a JSON array answers 500 `{"error": "vibe output unreadable"}`
-with the raw tail kept in the server log only.
+stdout is read as it arrives: Vibe 3.2.3 `--output streaming` prints **one JSON
+entry per line** (`/usr/bin/vibe --output streaming` on a one-line prompt emits,
+in order, a `message` entry with `role: "user"`, a `reasoning` entry, then a
+`message` entry with `role: "assistant"`; a tool call adds an `effect` entry
+carrying `detail.toolName`/`state.output`; `callback` exists for callbacks).
+Each new entry id of type `reasoning`/`effect`/`callback`/assistant `message` is
+one **step**, counted live and mirrored to `active_turns.json`; a repeated id
+updates its entry in place. The reply is the joined text of the last
+`role: "assistant"` message entry, and usage comes from
+`<output-dir>/export.json` (`usage`, `outcome`, `error.code`, `steps`).
+
+Auto-continue: when a run stops on a chunk limit (`turn_limit`, `token_limit`,
+`price_limit`, `deadline`, `length`, or a bare exit 3) while the message is
+inside the guard, the engine resumes the same session with `continue` and
+appends the text. No synthetic user row is stored and no limit wording ever
+reaches the transcript. Two consecutive continues that produce nothing end the
+message instead — a broken subprocess cannot loop forever.
+
+The single hidden guard: 2 000 000 tokens or 1800 s of wall clock per message
+(`--runaway-tokens`/`--runaway-seconds`). On a trip the engine answers with a
+plain-English note ("I stopped this message at the safety guard … say
+"continue" and I will pick the work back up") and `stopped: true`; raw
+`turn_limit`/`token_limit` strings are never exposed. Our own `--turn-timeout`
+kill is continued only when that run had produced steps, otherwise it stores
+the per-step time-limit note.
+
+Session rollover: when the current session has spent `--rollover-tokens`, or
+vibe answers a `context_too_long` error, the engine writes a bounded summary of
+the conversation into a **new** session (fresh uuid, `session_generation` +1,
+`session_tokens` reset, `total_tokens` kept), records a `role="system"` marker
+("started a fresh session - the earlier conversation was summarized and carried
+over") and answers the pending message seamlessly.
+
+Failure handling: exit 1/2 with empty stdout answers 500 with the stderr tail
+and stores nothing (a first message that fails leaves no conversation behind);
+a `Tool call denied:` stderr line is not an error; stdout with no parseable
+entry answers 500 `{"error": "vibe output unreadable"}` with the raw tail kept
+in the server log only. An asynchronous turn that fails stores a plain-English
+assistant message instead of raising into the request thread.
+
+Live state: `GET /v1/conversations/{id}` returns `turn` (or null), so a TUI can
+attach to a turn it did not start, and keep painting `thinking... (step N)`
+after leaving and re-entering the conversation. After the turn, the
+submit-spool lines of every session it used are drained and recorded on the
+conversation (`tasks`).
 
 ## Tests
 
 ```sh
-python3 -m unittest test_cockpit_store test_cockpit_vibe test_cockpit_server test_cockpit_client test_cockpit_pending -v
+python3 -m unittest test_cockpit_store test_cockpit_vibe test_cockpit_chat test_cockpit_server test_cockpit_client test_cockpit_pending -v
 python3 -m unittest discover -q
 ```
 
 plus the TUI half: `test_fleet_tui` (machine `P`/`U` two-press, Esc/selection
 aborts, the paused box word, the chat `tasks:` line, the pinned row first with
-`*`), `test_fleet_tui_model`, `test_fleet_tui_cache`, `test_fleet_tui_cli`.
+`*`, the multi-line `#chat-input`/`#newconv-input` — every pasted line kept,
+`Enter` sends, `Ctrl+J` newlines — and the live `thinking... (step N)` line
+surviving leaving and re-entering), `test_fleet_tui_model`, `test_fleet_tui_cache`,
+`test_fleet_tui_cli`.
 
 The suites need no network and no textual: the queue is a fake HTTP server
 in-process (or an injected fake), `--vibe-cmd` points at a stub script the

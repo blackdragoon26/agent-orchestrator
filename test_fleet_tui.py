@@ -61,8 +61,10 @@ if not HAVE_TEXTUAL:
     )
 
 if HAVE_TEXTUAL:
+    from textual import events
     from textual.geometry import Offset
 else:
+    events = sys.modules["textual.events"]
     Offset = sys.modules["textual.geometry"].Offset
 
 import fleet_tui
@@ -2724,6 +2726,8 @@ class _FakeCockpit:
         self.tasks = {}
         self.errors = {}
         self.send_gate = None
+        self.turn_gate = None
+        self.turns = {}
         self.send_replies = []
         self.pending_actions = {}
         self._next_pending = 0
@@ -2830,29 +2834,58 @@ class _FakeCockpit:
         conv = self.conversations.get(cid)
         if conv is None:
             raise fleet_tui.CockpitError(404, "no such conversation: %s" % cid)
+        entry = self.turns.get(cid)
+        if entry is not None:
+            if entry["gate"].is_set():
+                conv = self._finish_turn(cid, entry["text"], conv)["conversation"]
+            else:
+                # one poll, one step: the live counter moves while it runs
+                entry["step"] += 1
         return {
             "conversation": dict(conv),
             "messages": [dict(m) for m in self.messages.get(cid, [])],
             "tasks": [dict(t) for t in self.tasks.get(cid, [])],
+            "turn": self.turn_view(cid),
         }
 
-    def send_message(self, conversation_id, text):
-        self._record("send_message", (conversation_id, text))
+    def send_message(self, conversation_id, text, async_=False):
+        """Submit a message. ``async_`` is the server's 202 shape: the turn is
+        registered as live and every ``get_conversation`` poll advances its
+        step counter until ``turn_gate`` is set, when the reply lands."""
+        self._record("send_message", (conversation_id, text, bool(async_)))
         self._maybe_raise("send_message")
+        cid = str(conversation_id)
+        conv = self.conversations.get(cid)
+        if conv is None:
+            raise fleet_tui.CockpitError(404, "no such conversation: %s" % cid)
+        if async_:
+            gate = self.turn_gate or threading.Event()
+            if self.turn_gate is None:
+                gate.set()
+            self.turns[cid] = {"text": str(text), "step": 0, "gate": gate}
+            return {"pending": True, "turn": self.turn_view(cid),
+                    "conversation": dict(conv)}
         gate = self.send_gate
         if gate is not None:
             deadline = time.monotonic() + 5.0
             while not gate.is_set() and time.monotonic() < deadline:
                 time.sleep(0.01)
-        cid = str(conversation_id)
-        conv = self.conversations.get(cid)
-        if conv is None:
-            raise fleet_tui.CockpitError(404, "no such conversation: %s" % cid)
+        return self._finish_turn(cid, str(text), conv)
+
+    def turn_view(self, conversation_id):
+        entry = self.turns.get(str(conversation_id))
+        if entry is None:
+            return None
+        return {"thinking": True, "step": entry["step"], "started_at": self.now,
+                "updated": self.now}
+
+    def _finish_turn(self, cid, text, conv=None):
+        conv = self.conversations.get(cid) if conv is None else conv
         if self.send_replies:
             reply_text = self.send_replies.pop(0)
         else:
             reply_text = "pong: %s" % text
-        user_msg = {"role": "you", "text": str(text), "ts": self.now,
+        user_msg = {"role": "you", "text": text, "ts": self.now,
                     "stopped": None, "usage": None}
         reply = {"role": "assistant", "text": reply_text, "ts": self.now,
                  "stopped": None, "usage": None}
@@ -2861,6 +2894,7 @@ class _FakeCockpit:
         conv["message_count"] = len(self.messages[cid])
         conv["last_activity"] = self.now
         self.conversations[cid] = conv
+        self.turns.pop(cid, None)
         return {"message": dict(reply), "conversation": conv}
 
     # -- task actions (prepare / confirm / abort / log) -----------------------
@@ -3193,13 +3227,13 @@ class TestFleetTuiCockpit(unittest.TestCase):
 
     def test_chat_send_shows_thinking_then_reply_and_reenables_input(self):
         async def _run():
-            gate = asyncio.Event()
+            gate = threading.Event()
             cockpit = _FakeCockpit(now=2000.0)
             cockpit.add_conversation(
                 _cockpit_conversation("c1", "alpha", "chat one", 30.0),
                 messages=[{"role": "assistant", "text": "hi", "ts": 1999.0}],
             )
-            cockpit.send_gate = gate
+            cockpit.turn_gate = gate
             app = self._app(cockpit)
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
@@ -3209,40 +3243,48 @@ class TestFleetTuiCockpit(unittest.TestCase):
                 )
                 chat = app.screen
                 chat._retry_delay = 0
+                chat._poll_delay = 0
                 inp = chat.query_one("#chat-input")
                 await pilot.press(*list("ping"))
-                # press enter in the background: pilot.press waits for the
-                # screen queue, which stays busy while the fake is blocked
-                send_task = asyncio.create_task(pilot.press("enter"))
-                # send_message called exactly once, still blocked on the gate
+                await pilot.press("enter")
+                # sent asynchronously: one call, accepted straight away
                 self.assertTrue(
-                    await _until_sleep(lambda: len(cockpit.calls_of("send_message")) == 1)
+                    await _until(pilot, lambda: len(cockpit.calls_of("send_message")) == 1)
                 )
                 sends = cockpit.calls_of("send_message")
-                self.assertEqual(sends[0][1], ("c1", "ping"))
-                # thinking... visible while blocked, input disabled, user row there
+                self.assertEqual(sends[0][1], ("c1", "ping", True))
+                # the user row is there, thinking... is visible, input disabled
                 self.assertTrue(
-                    await _until_sleep(
-                        lambda: any("thinking..." in line for line in _chat_lines(app))
+                    await _until(
+                        pilot,
+                        lambda: any("thinking..." in line for line in _chat_lines(app)),
                     )
                 )
                 self.assertTrue(inp.disabled)
                 self.assertTrue(
                     any(line.startswith("You: ping") for line in _chat_lines(app))
                 )
-                gate.set()
+                # the live turn is polled: the step counter climbs past 1
                 self.assertTrue(
-                    await _until_sleep(
-                        lambda: any("pong: ping" in line for line in _chat_lines(app))
+                    await _until(
+                        pilot,
+                        lambda: any("thinking... (step" in line for line in _chat_lines(app)),
                     )
                 )
-                await asyncio.wait_for(send_task, 5.0)
+                gate.set()
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: any("pong: ping" in line for line in _chat_lines(app)),
+                    )
+                )
                 lines = _chat_lines(app)
                 self.assertFalse(any("thinking..." in line for line in lines))
                 self.assertTrue(any("pong: ping" in line for line in lines))
                 self.assertFalse(inp.disabled)
-                self.assertEqual(inp.value, "")
+                self.assertEqual(inp.text, "")
                 self.assertEqual(len(cockpit.calls_of("send_message")), 1)
+                self.assertIsNone(chat._poll_timer)
 
         asyncio.run(_run())
 
@@ -3254,35 +3296,236 @@ class TestFleetTuiCockpit(unittest.TestCase):
         until the reply landed (widget text alone does not catch that).
         """
         async def _run():
-            gate = asyncio.Event()
+            gate = threading.Event()
             cockpit = _FakeCockpit(now=2000.0)
             cockpit.add_conversation(
                 _cockpit_conversation("c1", "alpha", "chat one", 30.0), messages=[]
             )
-            cockpit.send_gate = gate
+            cockpit.turn_gate = gate
             app = self._app(cockpit)
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
                 await self._open_chat(pilot, app, cockpit)
+                app.screen._poll_delay = 0
                 await pilot.press(*list("ping"))
-                send_task = asyncio.create_task(pilot.press("enter"))
+                await pilot.press("enter")
                 self.assertTrue(
-                    await _until_sleep(
-                        lambda: len(cockpit.calls_of("send_message")) == 1
-                    )
-                )
-                self.assertTrue(
-                    await _until_sleep(
+                    await _until(
+                        pilot,
                         lambda: "You: ping" in _painted_text(app)
-                        and "thinking..." in _painted_text(app)
+                        and "thinking..." in _painted_text(app),
                     ),
                     "rows never reached the compositor while the turn was in flight",
                 )
                 gate.set()
                 self.assertTrue(
-                    await _until_sleep(lambda: "pong: ping" in _painted_text(app))
+                    await _until(pilot, lambda: "pong: ping" in _painted_text(app))
                 )
-                await asyncio.wait_for(send_task, 5.0)
+
+        asyncio.run(_run())
+
+    def test_the_thinking_line_survives_leaving_and_re_entering_the_chat(self):
+        """The server owns the live turn: leaving the screen and coming back
+        must show ``thinking... (step N)`` again, not an idle conversation."""
+        async def _run():
+            gate = threading.Event()
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0), messages=[]
+            )
+            cockpit.turn_gate = gate
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._open_chat(pilot, app, cockpit)
+                app.screen._poll_delay = 0
+                await pilot.press(*list("ping"))
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: any("thinking... (step" in line for line in _chat_lines(app)),
+                    )
+                )
+                steps_before = [
+                    line for line in _chat_lines(app) if "thinking... (step" in line
+                ][-1]
+                # leave the conversation, then come straight back
+                await pilot.press("escape")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.ChatScreen),
+                    )
+                )
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: isinstance(app.screen, fleet_tui.ChatScreen))
+                )
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: any("thinking..." in line for line in _chat_lines(app)),
+                    ),
+                    "the live turn was lost on re-entry",
+                )
+                # still a live turn, so typing waits for it
+                self.assertTrue(app.screen.query_one("#chat-input").disabled)
+                gate.set()
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: any("pong: ping" in line for line in _chat_lines(app)),
+                    )
+                )
+                self.assertTrue(steps_before)
+
+        asyncio.run(_run())
+
+    def test_a_long_message_is_not_cut_by_a_client_timeout(self):
+        """The POST answers 202 at once, so the client never waits on the turn."""
+        async def _run():
+            gate = threading.Event()  # never set: the turn would block forever
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0), messages=[]
+            )
+            cockpit.turn_gate = gate
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._open_chat(pilot, app, cockpit)
+                app.screen._poll_delay = 0
+                await pilot.press("h", "i")
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: len(cockpit.calls_of("send_message")) == 1
+                        and len(cockpit.calls_of("get_conversation")) >= 2,
+                    )
+                )
+                # still attached and polling, with no error row anywhere
+                lines = _chat_lines(app)
+                self.assertFalse(any("error:" in line for line in lines))
+                self.assertTrue(any("thinking..." in line for line in lines))
+                app.screen._stop_polling()
+
+        asyncio.run(_run())
+
+    def test_chat_input_keeps_every_pasted_line_and_enter_sends(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0), messages=[]
+            )
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._open_chat(pilot, app, cockpit)
+                inp = app.screen.query_one("#chat-input")
+                self.assertIsInstance(inp, fleet_tui.ChatTextArea)
+                pasted = "first line\nsecond line\nthird line"
+                # a terminal paste arrives at the app and is forwarded once
+                app.post_message(events.Paste(pasted))
+                self.assertTrue(
+                    await _until(pilot, lambda: inp.text == pasted),
+                    "the paste did not keep every line: %r" % (inp.text,),
+                )
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: len(cockpit.calls_of("send_message")) == 1)
+                )
+                sends = cockpit.calls_of("send_message")
+                self.assertEqual(sends[0][1], ("c1", pasted, True))
+                # Enter sent the message: no stray newline is left behind
+                self.assertEqual(inp.text, "")
+
+        asyncio.run(_run())
+
+    def test_ctrl_j_inserts_a_newline_instead_of_sending(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0), messages=[]
+            )
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._open_chat(pilot, app, cockpit)
+                inp = app.screen.query_one("#chat-input")
+                await pilot.press("a", "b")
+                await pilot.press("ctrl+j")
+                await pilot.press("c")
+                self.assertTrue(
+                    await _until(pilot, lambda: inp.text == "ab\nc"),
+                    "ctrl+j did not insert a newline: %r" % (inp.text,),
+                )
+                self.assertEqual(len(cockpit.calls_of("send_message")), 0)
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: len(cockpit.calls_of("send_message")) == 1)
+                )
+                self.assertEqual(cockpit.calls_of("send_message")[0][1],
+                                 ("c1", "ab\nc", True))
+
+        asyncio.run(_run())
+
+    def test_the_new_conversation_input_is_multi_line_too(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit, project="alpha")
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("v")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
+                    )
+                )
+                await pilot.press("n")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: isinstance(app.screen, fleet_tui.NewConversationScreen),
+                    )
+                )
+                inp = app.screen.query_one("#newconv-input")
+                self.assertIsInstance(inp, fleet_tui.ChatTextArea)
+                pasted = "line one\nline two"
+                app.post_message(events.Paste(pasted))
+                self.assertTrue(await _until(pilot, lambda: inp.text == pasted))
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: len(cockpit.calls_of("create_conversation")) == 1)
+                )
+                self.assertEqual(cockpit.calls_of("create_conversation")[0][1],
+                                 ("alpha", pasted))
+                self.assertTrue(
+                    await _until(pilot, lambda: isinstance(app.screen, fleet_tui.ChatScreen))
+                )
+
+        asyncio.run(_run())
+
+    def test_the_multi_line_input_lays_out_cleanly_at_three_sizes(self):
+        async def _run():
+            for size in ((80, 24), (100, 30), (140, 44)):
+                cockpit = _FakeCockpit(now=2000.0)
+                cockpit.add_conversation(
+                    _cockpit_conversation("c1", "alpha", "chat one", 30.0),
+                    messages=[{"role": "assistant", "text": "hi", "ts": 1999.0}],
+                )
+                app = self._app(cockpit)
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause(0.1)
+                    await self._open_chat(pilot, app, cockpit)
+                    inp = app.screen.query_one("#chat-input")
+                    self.assertGreaterEqual(inp.size.height, 1, size)
+                    self.assertGreaterEqual(inp.size.width, 10, size)
+                    # the send button stays visible next to it
+                    send = app.screen.query_one("#chat-send")
+                    self.assertGreaterEqual(send.size.width, 8, size)
+                    self.assertLessEqual(inp.region.bottom, app.screen.size.height, size)
 
         asyncio.run(_run())
 
@@ -3379,7 +3622,7 @@ class TestFleetTuiCockpit(unittest.TestCase):
                 self.assertFalse(any("thinking..." in line for line in lines))
                 self.assertEqual(len(cockpit.calls_of("send_message")), 1)
                 # the typed text is kept and the input is usable again
-                self.assertEqual(inp.value, "keep me")
+                self.assertEqual(inp.text, "keep me")
                 self.assertFalse(inp.disabled)
 
         asyncio.run(_run())

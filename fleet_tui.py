@@ -62,8 +62,9 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
 from textual.screen import Screen
-from textual.widgets import Button, Input, Static
+from textual.widgets import Button, Input, Static, TextArea
 
 import fleet_tui_cache
 import fleet_tui_model
@@ -122,6 +123,7 @@ __all__ = [
     "ChatScreen",
     "LogScreen",
     "NoteScreen",
+    "ChatTextArea",
     "CockpitError",
     "COCKPIT_NOT_CONFIGURED",
     "sanitize_id",
@@ -2184,6 +2186,37 @@ class ConversationsScreen(Screen):
         self.app.pop_screen()
 
 
+class ChatTextArea(TextArea):
+    """The multi-line chat input: Enter submits, Ctrl+J inserts a newline.
+
+    ``TextArea`` inserts a newline on Enter by default, which is exactly wrong
+    here: Enter sends the message and every pasted line must survive intact.
+    Ctrl+J (``newline``) is the explicit newline key, matching the terminal's
+    own send/newline split, and a paste is left entirely to ``TextArea`` so it
+    keeps all its lines.
+    """
+
+    class Submitted(Message):
+        """The user pressed Enter: send this text."""
+
+        def __init__(self, text):
+            super().__init__()
+            self.text = str(text or "")
+
+    async def _on_key(self, event) -> None:
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.Submitted(self.text))
+            return
+        if event.key in ("ctrl+j", "newline"):
+            event.stop()
+            event.prevent_default()
+            self.insert("\n")
+            return
+        await super()._on_key(event)
+
+
 class NewConversationScreen(Screen):
     """One input for the first message of a new conversation.
 
@@ -2195,7 +2228,7 @@ class NewConversationScreen(Screen):
     NewConversationScreen { layout: vertical; }
     #newconv-root { height: 1fr; padding: 1 2; }
     #newconv-project { height: 1; color: $text-muted; }
-    #newconv-input { width: 1fr; }
+    #newconv-input { width: 1fr; height: 4; max-height: 6; }
     #newconv-error { height: 1; color: $error; }
     """
 
@@ -2210,7 +2243,8 @@ class NewConversationScreen(Screen):
     def compose(self) -> ComposeResult:
         with Vertical(id="newconv-root"):
             yield Static(Text(""), id="newconv-project")
-            yield Input(placeholder="first message, enter to send", id="newconv-input")
+            yield ChatTextArea(id="newconv-input",
+                               placeholder="first message, enter to send")
             yield Static(Text(""), id="newconv-error")
 
     async def on_mount(self) -> None:
@@ -2231,7 +2265,7 @@ class NewConversationScreen(Screen):
                 pass
         self._render_header()
         try:
-            self.query_one("#newconv-input", Input).focus()
+            self.query_one("#newconv-input", ChatTextArea).focus()
         except Exception:
             pass
 
@@ -2254,8 +2288,9 @@ class NewConversationScreen(Screen):
         except Exception:
             pass
 
-    async def on_input_submitted(self, event) -> None:
-        text = _clean(str(getattr(event, "value", "") or "")).strip()
+    async def on_chat_text_area_submitted(self, event) -> None:
+        """Enter in the multi-line input: create the conversation."""
+        text = str(getattr(event, "text", "") or "").strip()
         if not text or self._busy:
             return
         self._busy = True
@@ -2266,7 +2301,7 @@ class NewConversationScreen(Screen):
     def _set_busy(self, busy) -> None:
         """Disable the input while the create runs; re-enable it on failure."""
         try:
-            self.query_one("#newconv-input", Input).disabled = bool(busy)
+            self.query_one("#newconv-input", ChatTextArea).disabled = bool(busy)
         except Exception:
             pass
 
@@ -2308,11 +2343,17 @@ class NewConversationScreen(Screen):
 
 
 class ChatScreen(Screen):
-    """One conversation: the transcript plus an input line.
+    """One conversation: the transcript plus a multi-line input.
 
     Every ``CockpitClient`` call goes through ``asyncio.to_thread`` so the
     event loop never blocks.  ``esc`` pops back to the conversation list
     (which reloads); the transcript itself is always re-fetched on mount.
+
+    A message is sent asynchronously (202) and the screen then polls
+    ``GET /v1/conversations/{id}``: the server reports the live turn, so a
+    ``thinking... (step N)`` line keeps counting even for a long multi-step
+    answer, and it is still there when the user leaves the screen and comes
+    back (the poll starts again from the server's own state).
     """
 
     CSS = """
@@ -2322,12 +2363,16 @@ class ChatScreen(Screen):
     #chat-keys { width: 1fr; height: 1; text-align: right; color: $text-muted; }
     #chat-log { height: 1fr; padding: 0 1; }
     .chat-msg { width: 1fr; height: auto; }
-    #chat-bar { height: 3; padding: 0 1; }
-    #chat-input { width: 1fr; }
+    #chat-bar { height: 1fr; max-height: 7; padding: 0 1; }
+    #chat-input { width: 1fr; height: 3; max-height: 6; }
     #chat-send { width: auto; min-width: 8; height: 3; }
     """
 
     BINDINGS = [Binding("escape", "back", "Back", show=False)]
+
+    #: How often the screen asks the server for the live turn. One second is
+    #: the contract of the cockpit API; tests set ``_poll_delay`` to 0.
+    POLL_INTERVAL = 1.0
 
     def __init__(self, conversation=None, **kwargs):
         super().__init__(**kwargs)
@@ -2336,6 +2381,12 @@ class ChatScreen(Screen):
         self._sending = False
         # Delay before the single retry after a 409 (busy); tests set it to 0.
         self._retry_delay = 1.0
+        # Polling for a live turn: the timer, the pace and the row that shows
+        # "thinking... (step N)".
+        self._poll_delay = self.POLL_INTERVAL
+        self._poll_timer = None
+        self._thinking_row = None
+        self._turn = None
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="chat-header"):
@@ -2343,18 +2394,20 @@ class ChatScreen(Screen):
             yield Static(Text(""), id="chat-keys")
         yield VerticalScroll(id="chat-log")
         with Horizontal(id="chat-bar"):
-            yield Input(
-                placeholder="message the agent, enter to send", id="chat-input"
-            )
+            yield ChatTextArea(id="chat-input",
+                               placeholder="message the agent, enter to send")
             yield Button("send", id="chat-send")
 
     async def on_mount(self) -> None:
         self._render_header()
         try:
-            self.query_one("#chat-input", Input).focus()
+            self.query_one("#chat-input", ChatTextArea).focus()
         except Exception:
             pass
         _spawn(self, self._load_transcript())
+
+    def on_unmount(self) -> None:
+        self._stop_polling()
 
     def on_resize(self, event) -> None:
         self._render_header()
@@ -2394,10 +2447,13 @@ class ChatScreen(Screen):
         text = str(message.get("text") or "")
         if stopped:
             # "stopped" is a flag, not text: the stored reply already carries
-            # the reason ("stopped: timeout"), and a tool-only turn has none.
+            # the plain-English reason, and a tool-only turn has none.
             return (_clean(text) or "(stopped)", "dim italic")
         if role in ("you", "user"):
             return ("You: %s" % text, "bold cyan")
+        if role == "system":
+            # A fresh-session marker: context, not part of the conversation.
+            return (text, "dim italic")
         return (text, None)
 
     def _append_row(self, text, style=None):
@@ -2438,14 +2494,14 @@ class ChatScreen(Screen):
 
     async def _load_transcript(self) -> None:
         """Re-fetch the whole conversation and render it (never local state)."""
-        try:
-            log = self.query_one("#chat-log")
-            for child in list(log.children):
-                await _remove_widget(child)
-        except Exception:
-            pass
         client = self.app.cockpit()
         if client is None:
+            try:
+                log = self.query_one("#chat-log")
+                for child in list(log.children):
+                    await _remove_widget(child)
+            except Exception:
+                pass
             self._append_row(COCKPIT_NOT_CONFIGURED, "dim")
             return
         try:
@@ -2461,6 +2517,18 @@ class ChatScreen(Screen):
             self.app._set_status("cockpit: %s" % (exc,))
             self._append_row("error: %s" % _clean(str(exc)), "red")
             return
+        await self._render_data(data)
+
+    async def _render_data(self, data) -> None:
+        """Clear the log and paint one whole conversation answer, then attach
+        to its live turn (if the server is still working on it)."""
+        try:
+            log = self.query_one("#chat-log")
+            for child in list(log.children):
+                await _remove_widget(child)
+        except Exception:
+            pass
+        self._thinking_row = None
         data = data or {}
         conversation = dict(data.get("conversation") or {})
         if conversation:
@@ -2492,25 +2560,36 @@ class ChatScreen(Screen):
             labels = labels[-5:]
             if labels:
                 self._append_row("tasks: %s" % ", ".join(labels), "dim")
+        turn = data.get("turn")
+        if isinstance(turn, dict) and turn.get("thinking", True):
+            # Leaving the screen and coming back must not hide the turn: the
+            # server is the source of truth for it.
+            self._attach_turn(turn)
+        elif self._sending:
+            # The turn we were showing is gone and nothing replaced it.
+            self._finish_send()
         self._scroll_end()
 
     # ------------------------------------------------------------------
     # Sending
     # ------------------------------------------------------------------
 
-    async def on_input_submitted(self, event) -> None:
-        await self._send(getattr(event, "value", "") or "")
+    async def on_chat_text_area_submitted(self, event) -> None:
+        """Enter in the multi-line input sends the message."""
+        await self._send(getattr(event, "text", "") or "")
 
     async def on_button_pressed(self, event) -> None:
         button = getattr(event, "button", None)
         if getattr(button, "id", None) != "chat-send":
             return
         try:
-            value = self.query_one("#chat-input", Input).value
+            value = self.query_one("#chat-input", ChatTextArea).text
         except Exception:
             value = ""
         await self._send(value)
 
+    # Each user message keeps every line it was typed (or pasted) with: only
+    # the outer whitespace and the control characters are dropped.
     async def _send(self, text) -> None:
         text = _clean(str(text or "")).strip()
         if not text or self._sending:
@@ -2523,21 +2602,27 @@ class ChatScreen(Screen):
             return
         self._sending = True
         try:
-            input_widget = self.query_one("#chat-input", Input)
-            input_widget.disabled = True
+            self.query_one("#chat-input", ChatTextArea).disabled = True
         except Exception:
             pass
         # The user row appears immediately, then a dim "thinking..." row.
         self._append_message({"role": "you", "text": text})
-        thinking = self._append_row("thinking...", "dim italic")
+        thinking = self._append_row(self._thinking_text(None), "dim italic")
+        self._thinking_row = thinking
         self._scroll_end()
-        _spawn(self, self._attempt(text, allow_retry=True, thinking=thinking))
+        _spawn(self, self._submit(text, thinking, allow_retry=True))
 
-    async def _attempt(self, text, allow_retry, thinking) -> None:
+    async def _submit(self, text, thinking, allow_retry) -> None:
+        """Ask the server to start the turn (202) and attach to it.
+
+        The POST returns as soon as the turn is accepted, so a message that
+        takes many minutes never trips a client timeout; the polling loop
+        paints the live step counter and the reply.
+        """
         client = self.app.cockpit()
         try:
             result = await asyncio.to_thread(
-                client.send_message, self.conversation_id, text
+                client.send_message, self.conversation_id, text, True
             )
         except CockpitError as exc:
             status = 0
@@ -2546,10 +2631,22 @@ class ChatScreen(Screen):
             except (TypeError, ValueError):
                 status = 0
             message = _cockpit_error_message(exc)
-            if status == 409 and allow_retry:
-                # Busy: keep "thinking...", retry exactly once after the delay.
-                self._schedule_retry(text, thinking)
-                return
+            if status == 409:
+                turn = None
+                payload = getattr(exc, "payload", None)
+                if callable(payload):
+                    candidate = payload("turn")
+                    if isinstance(candidate, dict):
+                        turn = candidate
+                if turn is not None:
+                    # The server named its live turn: attach instead of failing.
+                    self._attach_turn(turn, thinking)
+                    self.app._set_status("cockpit: %s" % message)
+                    return
+                if allow_retry:
+                    # Busy: keep "thinking...", retry exactly once.
+                    self._schedule_retry(text, thinking)
+                    return
             self._finish_send()
             if status == 409:
                 self._replace_row(thinking, "busy: still working", "dim")
@@ -2570,31 +2667,135 @@ class ChatScreen(Screen):
             self.app._set_status("cockpit: %s" % (exc,))
             self._scroll_end()
             return
-        self._finish_send()
-        try:
-            self.query_one("#chat-input", Input).value = ""
-        except Exception:
-            pass
         result = result or {}
-        message = dict(result.get("message") or {})
         conversation = result.get("conversation")
         if conversation:
             self.conversation = dict(conversation)
             self._render_header()
-        row_text, row_style = self._message_style(message)
-        self._replace_row(thinking, row_text, row_style)
+        self._finish_send()
+        try:
+            self.query_one("#chat-input", ChatTextArea).text = ""
+        except Exception:
+            pass
+        turn = result.get("turn")
+        if isinstance(turn, dict):
+            self._attach_turn(turn, thinking)
+            return
+        message = dict(result.get("message") or {})
+        if message:
+            # A synchronous server answered with the finished message.
+            row_text, row_style = self._message_style(message)
+            self._replace_row(thinking, row_text, row_style)
+            self._thinking_row = None
+            self._scroll_end()
+            return
+        self._attach_turn({"thinking": True, "step": 0}, thinking)
+
+    # -- the live turn ----------------------------------------------------
+
+    @staticmethod
+    def _thinking_text(turn):
+        """``thinking...`` before the first step, then ``thinking... (step N)``."""
+        step = 0
+        if isinstance(turn, dict):
+            value = turn.get("step")
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                step = value
+        if step > 0:
+            return "thinking... (step %d)" % step
+        return "thinking..."
+
+    def _attach_turn(self, turn, thinking=None) -> None:
+        """Show the live turn and start polling it (idempotent)."""
+        self._turn = dict(turn or {})
+        row = thinking if thinking is not None else self._thinking_row
+        text = self._thinking_text(self._turn)
+        if row is None:
+            row = self._append_row(text, "dim italic")
+        else:
+            self._replace_row(row, text, "dim italic")
+        self._thinking_row = row
+        self._sending = True
+        try:
+            self.query_one("#chat-input", ChatTextArea).disabled = True
+        except Exception:
+            pass
         self._scroll_end()
+        self._start_polling()
+
+    def _start_polling(self) -> None:
+        if self._poll_timer is not None:
+            return
+        try:
+            delay = float(getattr(self, "_poll_delay", self.POLL_INTERVAL) or 0.0)
+        except (TypeError, ValueError):
+            delay = self.POLL_INTERVAL
+        self._poll_timer = self.set_interval(max(0.01, delay), self._poll_once)
+
+    def _stop_polling(self) -> None:
+        timer = self._poll_timer
+        self._poll_timer = None
+        if timer is None:
+            return
+        try:
+            timer.stop()
+        except Exception:
+            pass
+
+    async def _poll_once(self) -> None:
+        """One poll of the conversation: update the step line or finish.
+
+        The server's ``turn`` is the only source of truth, so a turn that is
+        still running keeps painting after the user left and re-entered."""
+        client = self.app.cockpit()
+        if client is None or not self.conversation_id:
+            self._stop_polling()
+            return
+        try:
+            data = await asyncio.to_thread(
+                client.get_conversation, self.conversation_id
+            )
+        except CockpitError as exc:
+            status = 0
+            try:
+                status = int(getattr(exc, "status", 0) or 0)
+            except (TypeError, ValueError):
+                status = 0
+            if status == 404:
+                self._stop_polling()
+                self._finish_send()
+                self._replace_row(self._thinking_row, "error: this conversation is gone",
+                                  "red")
+                self._thinking_row = None
+            # Any other failure keeps the line as it is and retries.
+            return
+        except Exception:
+            return
+        data = data or {}
+        turn = data.get("turn")
+        if isinstance(turn, dict) and turn.get("thinking", True):
+            self._turn = dict(turn)
+            self._replace_row(self._thinking_row,
+                              self._thinking_text(self._turn), "dim italic")
+            return
+        # The turn is over: paint the transcript it produced. The repaint
+        # runs as its own task because removing widgets awaits the message
+        # pump, which a timer callback must not block on.
+        self._stop_polling()
+        self._turn = None
+        self._finish_send()
+        _spawn(self, self._render_data(data))
 
     def _finish_send(self) -> None:
         self._sending = False
         try:
-            self.query_one("#chat-input", Input).disabled = False
+            self.query_one("#chat-input", ChatTextArea).disabled = False
         except Exception:
             pass
 
     def _keep_typed_text(self, text) -> None:
         try:
-            self.query_one("#chat-input", Input).value = text
+            self.query_one("#chat-input", ChatTextArea).text = text
         except Exception:
             pass
 
@@ -2602,7 +2803,7 @@ class ChatScreen(Screen):
         def fire():
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(self._attempt(text, False, thinking))
+                loop.create_task(self._submit(text, thinking, False))
             except Exception:
                 pass
 
