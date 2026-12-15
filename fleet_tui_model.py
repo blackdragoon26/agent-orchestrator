@@ -582,6 +582,26 @@ def _attempt_tokens(attempts):
     return None if total is None else int(total)
 
 
+def _task_folder_field(task, attempts, key):
+    """A task's own ``workdir`` / ``repo``: the task payload first, then the
+    latest attempt that recorded one.
+
+    The queue names a task's checkout two ways -- an explicit ``workdir`` /
+    ``repo`` on the task, or the same field on the attempt that ran it.  Either
+    has to reach the TUI *before* it falls back to the registered project's
+    path, or a task working in a worktree (or in an unregistered repo) shows
+    ``-`` or the wrong folder.
+    """
+    candidates = [(task or {}).get(key)]
+    candidates.extend(
+        (attempt or {}).get(key) for attempt in reversed(list(attempts or []))
+    )
+    for value in candidates:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 def _task_summary(task, now, applied_ids=None):
     task = task or {}
     attempts = list(task.get("attempts") or [])
@@ -598,6 +618,10 @@ def _task_summary(task, now, applied_ids=None):
         "id": task_id,
         "applied": applied,
         "project": task.get("project"),
+        # The task's own checkout, when the queue recorded one: the work
+        # folder resolves from here before any project map is consulted.
+        "workdir": _task_folder_field(task, attempts, "workdir"),
+        "repo": _task_folder_field(task, attempts, "repo"),
         "status": task.get("status"),
         "task": task.get("task") or "",
         "paths": task.get("paths") or "",

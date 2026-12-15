@@ -1404,6 +1404,17 @@ class CockpitState:
             return lock
 
 
+def _token_total(value):
+    """A token count as a non-negative ``int``; missing or bad data reads 0."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if value != value or value in (float("inf"), float("-inf")) or value < 0:
+        return 0
+    return int(value)
+
+
 def conversation_view(conversation):
     return {
         "id": conversation["id"],
@@ -1415,8 +1426,8 @@ def conversation_view(conversation):
         "pinned": bool(conversation.get("pinned", False)),
         # The conversation's whole token spend (every session, including the
         # ones a rollover replaced); 0 for conversations that have not run a
-        # turn yet.
-        "total_tokens": conversation.get("total_tokens", 0),
+        # turn yet, or whose stored count is missing or unusable.
+        "total_tokens": _token_total(conversation.get("total_tokens")),
     }
 
 

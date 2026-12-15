@@ -794,6 +794,51 @@ class TestPooledAttempts(unittest.TestCase):
         self.assertEqual([row["id"] for row in finished_rows], ["t-done"])
 
 
+class TestTaskWorkFolder(unittest.TestCase):
+    """Blocking 2: a task's own ``workdir`` / ``repo`` reach the summary."""
+
+    NOW = 2000.0
+
+    def _task(self):
+        return {
+            "id": "t-wd",
+            "project": "unregistered-project",
+            "status": "reviewing",
+            "created": 100.0,
+            "workdir": "/home/me/worktrees/part2a",
+            "attempts": [
+                {"id": "w1", "kind": "worker", "runner": "worker1",
+                 "provider": "vibe", "status": "done",
+                 "started": self.NOW - 200.0, "ended": self.NOW - 100.0},
+                {"id": "r1", "kind": "review", "runner": "vivobook",
+                 "provider": "vibe", "status": "done",
+                 "started": self.NOW - 90.0, "ended": self.NOW - 60.0,
+                 "repo": "~/checkouts/other"},
+            ],
+        }
+
+    def test_the_payload_field_wins_and_an_attempt_fills_the_gap(self):
+        summary = model._task_summary(self._task(), self.NOW)
+        # the task payload's workdir, and the review attempt's repo
+        self.assertEqual(summary["workdir"], "/home/me/worktrees/part2a")
+        self.assertEqual(summary["repo"], "~/checkouts/other")
+
+    def test_the_task_payload_beats_any_attempt_and_blanks_are_ignored(self):
+        task = self._task()
+        task["repo"] = "  spaced-repo  "
+        summary = model._task_summary(task, self.NOW)
+        self.assertEqual(summary["repo"], "spaced-repo")
+        task["workdir"] = "   "
+        task["attempts"][0]["workdir"] = "/from/the/attempt"
+        summary = model._task_summary(task, self.NOW)
+        self.assertEqual(summary["workdir"], "/from/the/attempt")
+
+    def test_nothing_recorded_stays_none(self):
+        summary = model._task_summary({"id": "t-nil", "attempts": []}, self.NOW)
+        self.assertIsNone(summary["workdir"])
+        self.assertIsNone(summary["repo"])
+
+
 class TestReservedAllProject(unittest.TestCase):
     """Item 2: a project named ``all`` never collides with the all tab."""
 

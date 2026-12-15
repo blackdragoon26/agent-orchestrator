@@ -5800,7 +5800,15 @@ class TestPart2aPanels(unittest.TestCase):
     """Part 2A on the running app: the ``m`` panel, info line and tokens."""
 
     def _app(self, client=None, **kwargs):
-        kwargs.setdefault("projects_file", "/tmp/projects.json")
+        if "projects_file" not in kwargs:
+            # Never read the host's own projects file: an empty temp one keeps
+            # every 2A test independent of this machine's state.
+            folder = tempfile.mkdtemp(prefix="part2a-projects-")
+            self.addCleanup(shutil.rmtree, folder, True)
+            path = os.path.join(folder, "projects.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump({"projects": []}, handle)
+            kwargs["projects_file"] = path
         kwargs.setdefault("refresh", 60.0)
         kwargs.setdefault("clock", lambda: 2000.0)
         if kwargs.get("cache_dir") is None:
@@ -5837,14 +5845,16 @@ class TestPart2aPanels(unittest.TestCase):
                 self.assertFalse(app.query_one("#metrics").has_class("hidden"))
                 lines = app.metrics_text().splitlines()
                 self.assertEqual(len(lines), 4, lines)
+                # the token totals come first, so a screen with more runners
+                # than the panel can hold never clips them
+                self.assertTrue(lines[0].startswith("tok"), lines[0])
+                self.assertIn("cockpit", lines[0])
+                self.assertIn("tasks", lines[0])
                 for fragment in ("cpu", "mem", "dsk"):
-                    self.assertIn(fragment, lines[0])
-                self.assertIn("%", lines[0])
-                self.assertIn("\u25a0", lines[0])   # a filled bar cell
-                self.assertIn("\u25a1", lines[0])   # an empty bar cell
-                self.assertTrue(lines[-1].startswith("tok"), lines[-1])
-                self.assertIn("cockpit", lines[-1])
-                self.assertIn("tasks", lines[-1])
+                    self.assertIn(fragment, lines[1])
+                self.assertIn("%", lines[1])
+                self.assertIn("\u25a0", lines[1])   # a filled bar cell
+                self.assertIn("\u25a1", lines[1])   # an empty bar cell
                 # the box bars come back with the panel
                 self.assertIn("cpu", self._plain(app.query_one("#graph")))
                 # ``m`` again hides everything again
@@ -5870,8 +5880,9 @@ class TestPart2aPanels(unittest.TestCase):
                     self.assertEqual(len(lines), 4, (size, lines))
                     for line in lines:
                         self.assertLessEqual(len(line), size[0] - 2, (size, line))
+                    self.assertTrue(lines[0].startswith("tok"), (size, lines[0]))
                     for fragment in ("cpu", "mem", "dsk", "%"):
-                        self.assertIn(fragment, lines[0], size)
+                        self.assertIn(fragment, lines[1], size)
                     # the rest of the screen is untouched
                     self.assertGreaterEqual(len(app.query(fleet_tui.TaskChip)), 1, size)
                     self.assertTrue(self._plain(app.query_one("#footer")).strip(), size)
@@ -5903,6 +5914,46 @@ class TestPart2aPanels(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_metrics_panel_sums_the_task_tokens_into_one_line(self):
+        async def _run():
+            client = _FakeClient()
+            for task in client._tasks:
+                if task["id"] == "t-write":
+                    task["attempts"][0]["tokens"] = 14000
+                elif task["id"] == "t-rev":
+                    task["attempts"][0]["tokens"] = 200
+            app = self._app(client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("m")
+                await pilot.pause(0.05)
+                totals = app.metrics_text().splitlines()[0]
+                # the task totals are the sum of every summary's tokens, on the
+                # first line, with one space either side of the separator
+                self.assertTrue(totals.startswith("tok"), totals)
+                self.assertIn("cockpit - \u00b7 tasks 14.2k tok", totals)
+                self.assertNotIn("  tasks", totals, totals)
+
+        asyncio.run(_run())
+
+    def test_footer_and_help_document_the_metrics_toggle(self):
+        async def _run():
+            for size in ((80, 24), (100, 30)):
+                app = self._app()
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause(0.1)
+                    footer = self._plain(app.query_one("#footer"))
+                    # ``m`` survives the clip at 80 columns: the footer is
+                    # ordered so the panel toggle comes early
+                    self.assertIn("m: metrics", footer, (size, footer))
+                    self.assertLessEqual(len(footer), size[0], (size, footer))
+                    await pilot.press("?")
+                    await pilot.pause(0.05)
+                    help_text = self._plain(app.screen.query_one("#help-content"))
+                    self.assertIn("m      metrics panel", help_text, size)
+
+        asyncio.run(_run())
+
     # -- item 2: one compact info line for the selected task ----------------
 
     def _projects_file(self, name, path):
@@ -5912,6 +5963,40 @@ class TestPart2aPanels(unittest.TestCase):
         with open(target, "w", encoding="utf-8") as handle:
             json.dump({"projects": [{"name": name, "path": path}]}, handle)
         return target
+
+    def test_task_level_workdir_and_repo_beat_the_project_map(self):
+        async def _run():
+            client = _FakeClient()
+            workdir = os.path.join(os.path.expanduser("~"), "wt", "fleet-part2a")
+            for task in client._tasks:
+                if task["id"] == "t-ready":
+                    # an explicit worktree on a project the projects file does
+                    # not know at all
+                    task["workdir"] = workdir
+                elif task["id"] == "t-write":
+                    # the same field on the attempt that ran the task, given
+                    # as a project *name* instead of a path
+                    task["attempts"][0]["repo"] = "elsewhere-repo"
+            projects = self._projects_file(
+                "elsewhere-repo", "/srv/checkouts/elsewhere-repo"
+            )
+            app = self._app(client, projects_file=projects)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app.select_task("t-ready")
+                await pilot.pause(0.05)
+                self.assertIn(
+                    "~/wt/fleet-part2a", app.task_info_text(), app.task_info_text()
+                )
+                await app.select_task("t-write")
+                await pilot.pause(0.05)
+                self.assertIn(
+                    "/srv/checkouts/elsewhere-repo",
+                    app.task_info_text(),
+                    app.task_info_text(),
+                )
+
+        asyncio.run(_run())
 
     def test_selected_task_details_show_the_info_line(self):
         async def _run():
@@ -5929,24 +6014,28 @@ class TestPart2aPanels(unittest.TestCase):
                 await pilot.pause(0.1)
                 await app.select_task("t-rev")
                 await pilot.pause(0.05)
-                lines = app.detail_text().splitlines()
-                width = app.detail_panel_width()
-                info = lines[1]
-                # exactly one info line, inside the panel, carrying all four
-                # fields: tokens and the folder tail survive the clipping, the
-                # machine names keep their prefix (the per-field lines below
-                # carry them in full)
-                self.assertLessEqual(len(info), width, info)
-                self.assertIn("14.2k tok", info)
-                self.assertIn("\u2026rchestrator", info)   # ~/…/agent-orchestrator
+                # the info line lives on the full-width strip above the task
+                # list, not crushed inside the 38-column details box
+                info = app.task_info_text()
+                self.assertLessEqual(len(info), app.task_info_width(), info)
+                self.assertGreater(
+                    app.task_info_width(), app.detail_panel_width(), info
+                )
+                self.assertNotIn("\u2026", info, info)   # nothing clipped away
                 self.assertEqual(info.count("\u00b7"), 3, info)   # four fields
-                self.assertTrue(info.startswith("wor"), info)   # worker1/…
-                self.assertTrue(info.split(" \u00b7 ")[1].startswith("viv"), info)
-                self.assertEqual(info.split(" \u00b7 ")[2], "14.2k tok", info)
-                # the per-field lines stay below it, in full
-                detail = app.detail_text()
-                self.assertIn("writer     worker1 (vibe)", detail)
-                self.assertIn("reviewer   vivobook (antigravity)", detail)
+                # every field in full, models included: breaking the model
+                # extraction in fleet_tui_model fails right here
+                self.assertIn("writer worker1/vibe/mistral-large", info)
+                self.assertIn("review vivobook/antigravity/claude-3", info)
+                self.assertIn("14.2k tok", info)
+                self.assertIn("~/Documents/projects/agent-orchestrator", info)
+                # and it is not duplicated inside the details panel
+                detail = app.detail_text().splitlines()
+                self.assertNotIn(info, detail)
+                self.assertEqual(detail[0], "#2 t-rev", detail[0])
+                # the per-field lines stay in the panel, in full
+                self.assertIn("writer     worker1 (vibe)", app.detail_text())
+                self.assertIn("reviewer   vivobook (antigravity)", app.detail_text())
 
         asyncio.run(_run())
 
@@ -6016,6 +6105,49 @@ class TestPart2aPanels(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_conversation_row_fits_narrow_widths_and_keeps_the_tokens(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation(
+                    "c-wide",
+                    "agent-orchestrator",
+                    "a conversation with a deliberately long title",
+                    30.0,
+                    total_tokens=999900,
+                )
+            )
+            for size in ((80, 24), (56, 24), (44, 20)):
+                app = self._app(cockpit_client=cockpit)
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause(0.1)
+                    await pilot.press("v")
+                    self.assertTrue(
+                        await _until(
+                            pilot,
+                            lambda: len(app.screen.query(fleet_tui.ConversationRow)) == 1,
+                        )
+                    )
+                    row = app.screen.query(fleet_tui.ConversationRow)[0]
+                    plain = self._plain(row)
+                    # a ten-cell token count ("999.9k tok") never overflows the
+                    # row, and it is never the column that gets clipped away
+                    self.assertLessEqual(len(plain), size[0] - 2, (size, plain))
+                    self.assertTrue(plain.endswith("999.9k tok"), (size, plain))
+                    # the dim span covers exactly the count, nothing else
+                    text = row._row_text
+                    dims = [
+                        (span.start, span.end)
+                        for span in text.spans
+                        if span.style == "dim"
+                    ]
+                    self.assertEqual(len(dims), 1, (size, dims))
+                    start, end = dims[0]
+                    self.assertEqual(text.plain[start:end], "999.9k tok", size)
+
+        asyncio.run(_run())
+
+
 class TestPart2aFormatting(unittest.TestCase):
     """Part 2A formatting helpers (no textual, so they run everywhere)."""
 
@@ -6055,6 +6187,27 @@ class TestPart2aFormatting(unittest.TestCase):
         self.assertEqual(fleet_tui._fmt_tokens(2500000), "2.5M tok")
         self.assertEqual(fleet_tui._fmt_tokens(None), "-")
         self.assertEqual(fleet_tui._fmt_tokens("nope"), "-")
+
+    def test_actor_keeps_a_model_without_a_runner_or_provider(self):
+        # an attempt that recorded a model but no machine still names it
+        self.assertEqual(fleet_tui._actor(None, None, "mistral-large"),
+                         "?/mistral-large")
+        self.assertEqual(fleet_tui._actor("vivobook", None, "claude-3"),
+                         "vivobook/claude-3")
+        self.assertEqual(fleet_tui._actor(None, None, None), "-")
+
+    def test_info_line_survives_a_bad_or_tiny_width(self):
+        summary = {
+            "worker_runner": "worker1",
+            "worker_provider": "vibe",
+            "tokens": 14000,
+        }
+        for width in (None, "wide", 0, 1, 5, 12, 20, 28):
+            line = fleet_tui._task_info_line(summary, "~/Documents/projects/x", width)
+            self.assertIsInstance(line, str)
+            self.assertNotIn("\n", line)
+            if isinstance(width, int) and width > 0:
+                self.assertLessEqual(len(line), width, (width, line))
 
     def test_info_line_carries_writer_reviewer_tokens_and_work_folder(self):
         # a width that holds the labelled form: every field is on the one
@@ -6108,8 +6261,6 @@ class TestPart2aFormatting(unittest.TestCase):
             self.assertLessEqual(len(line), width, (width, line))
             # every field keeps a placeholder, so no field silently vanishes
             self.assertEqual(line.count("\u00b7"), 3, (width, line))
-
-    # -- item 3: each conversation row ends with its token total ------------
 
 if __name__ == "__main__":
     unittest.main()

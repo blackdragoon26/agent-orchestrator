@@ -1105,6 +1105,17 @@ class CockpitServerTest(unittest.TestCase):
         for row in boss:
             self.assertEqual(row["total_tokens"], 0)
 
+    def test_conversation_view_never_publishes_a_null_token_count(self):
+        """An explicit null (or bad) stored count reads 0, never ``None``."""
+        base = {"id": "abc123456789", "project": "p"}
+        for value in (None, -5, float("nan"), "nope", object()):
+            view = cockpit_server.conversation_view(dict(base, total_tokens=value))
+            self.assertEqual(view["total_tokens"], 0, value)
+        view = cockpit_server.conversation_view(dict(base, total_tokens="14200"))
+        self.assertEqual(view["total_tokens"], 14200)
+        # a row that never carried the key at all still reports a clean 0
+        self.assertEqual(cockpit_server.conversation_view(dict(base))["total_tokens"], 0)
+
     def test_create_conversation_without_message_then_first_send_has_preamble(self):
         s = self.srv
         s.set_stub_mode("ok")

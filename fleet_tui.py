@@ -589,6 +589,23 @@ def _kv(label, value):
     return "%-11s%s" % (str(label), flat)
 
 
+def _token_count(value):
+    """A token count as a non-negative ``int``, or ``None`` when it is not one.
+
+    A sum over payloads must never turn a missing, non-finite or negative
+    count into a real number (``nan`` would poison the whole total).
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")) or number < 0:
+        return None
+    return int(number)
+
+
 def _fmt_tokens(value):
     """A token count for a row/info line: ``0 tok``, ``850 tok``, ``28.4k tok``.
 
@@ -697,9 +714,12 @@ def _info_line(parts, width, ascii_only=False, keep=()):
             values[index] = _clip_path(values[index], limit, ascii_only)
         else:
             values[index] = _clip(values[index], limit, ascii_only)
-    return _clean(glue.join(
+    line = _clean(glue.join(
         label + value for label, value in zip(labels, values)
     ))
+    # Below the sum of the per-field floors the line cannot hold every field;
+    # clip it so a very narrow panel never gets a line that overflows.
+    return _clip(line, width, ascii_only)
 
 
 def _short_home(path):
@@ -721,12 +741,14 @@ def _actor(runner, provider=None, model=None):
     runner = str(runner or "").strip()
     provider = str(provider or "").strip()
     model = str(model or "").strip()
-    if not runner and not provider:
+    if not runner and not provider and not model:
         return "-"
     text = runner or "?"
     if provider:
         text = "%s/%s" % (text, provider)
     if model:
+        # The model an attempt ran is a field of its own: it survives an
+        # attempt the queue recorded without a runner or a provider.
         text = "%s/%s" % (text, model)
     return text
 
@@ -741,6 +763,10 @@ def _task_info_line(summary, work_folder="-", width=0, ascii_only=False):
     field stays on the line; one the queue never recorded reads ``-``.
     """
     summary = summary or {}
+    try:
+        width = max(0, int(width))
+    except (TypeError, ValueError):
+        width = 0
     parts = [
         (
             "writer",
@@ -761,15 +787,14 @@ def _task_info_line(summary, work_folder="-", width=0, ascii_only=False):
         ("", _fmt_tokens(summary.get("tokens"))),
         ("", work_folder),
     ]
-    line = _info_line(parts, width, ascii_only, keep=(2, 3))
-    if len(_info_line(parts, 1 << 16, ascii_only)) > max(0, int(width)):
-        # The panel is narrow: the labels would eat the values, so they go
-        # first and the fixed order (writer, reviewer, tokens, folder) speaks
-        # for itself.
-        line = _info_line(
-            [("", value) for _label, value in parts], width, ascii_only, keep=(2, 3)
-        )
-    return line
+    wide = _info_line(parts, 1 << 16, ascii_only)
+    if len(wide) <= width:
+        return wide
+    # The panel is narrow: the labels would eat the values, so they go first
+    # and the fixed order (writer, reviewer, tokens, folder) speaks for itself.
+    return _info_line(
+        [("", value) for _label, value in parts], width, ascii_only, keep=(2, 3)
+    )
 
 
 def _metric_number(machine, raw, key):
@@ -2195,30 +2220,45 @@ class ConversationRow(Static):
         # The conversation's whole token spend, right-aligned at the row end
         # ("28.4k tok"); "-" when the server did not send a count.
         tokens = _fmt_tokens(conv.get("total_tokens"))
-        width = max(20, int(width))
+        try:
+            width = int(width)
+        except (TypeError, ValueError):
+            width = 80
+        width = max(16, width)
+        gap = 2
+        # Fixed-width right-hand columns; optional ones (age, then project)
+        # are dropped whole when the row cannot hold them *and* a title, so
+        # the token count is never the thing that falls off a narrow row.
+        title_min = 10
+        tok_w = len(tokens)
+        room = width - tok_w - gap
+        show_age = room - len(ago) - gap >= title_min
+        if show_age:
+            room -= len(ago) + gap
         proj_w = min(24, max(8, len(project)))
-        ago_w = 8
-        tok_w = 9
-        # The title gets up to 60 columns (140-wide screen), the rest of the row
-        # keeps the project and the right-aligned age and tokens visible.
-        title_w = min(60, max(10, width - proj_w - ago_w - tok_w - 8))
-        line = "%-*s  %-*s  %*s  %*s" % (
-            title_w,
-            _truncate(title, title_w, self.ascii_only),
-            proj_w,
-            _truncate(project, proj_w, self.ascii_only),
-            ago_w,
-            ago,
-            tok_w,
-            tokens,
-        )
-        text = Text(_truncate(_clean(line), width, self.ascii_only))
+        show_project = room - proj_w - gap >= title_min
+        if show_project:
+            room -= proj_w + gap
+        title_w = min(60, room)
+        parts = [("%-*s" % (title_w, _truncate(title, title_w, self.ascii_only)))]
+        if show_project:
+            parts.append("%-*s" % (proj_w, _truncate(project, proj_w, self.ascii_only)))
+        if show_age:
+            parts.append("%*s" % (len(ago), ago))
+        parts.append("%*s" % (tok_w, tokens))
+        plain = _truncate(_clean("  ".join(parts)), width, self.ascii_only)
+        text = Text(plain)
         if selected:
             text.stylize("bold")
-        # The token total is context, not the point of the row: dim it.
-        start = len(text.plain) - len(tokens)
-        if start >= 0:
-            text.stylize("dim", start, len(text.plain))
+        # The token total is context, not the point of the row: dim it -- but
+        # only the cells it really occupies, and only when the count survived
+        # the clip (a clipped tail is a fragment, not the count).
+        start = len(plain) - tok_w
+        if plain.endswith(tokens) and start >= 0:
+            text.stylize("dim", start, len(plain))
+        # The exact Text this row painted (spans included), kept so a caller
+        # can inspect the cells instead of re-parsing the widget's visual.
+        self._row_text = text
         try:
             self.update(text)
         except Exception:
@@ -3274,6 +3314,7 @@ class FleetTuiApp(App):
 #details { width: 40; height: 1fr; border: solid $surface-lighten-2; }
 #detail-scroll { width: 1fr; height: 1fr; }
 #detail-content { width: 1fr; height: auto; text-wrap: nowrap; text-overflow: ellipsis; }
+#task-info { width: 1fr; height: 1; padding: 0 1; color: $text-muted; }
 #task-panel { height: 30%; min-height: 6; max-height: 17; border-top: solid $surface-lighten-2; }
 #task-list { height: 1fr; }
 #status { width: 1fr; height: 1; padding: 0 1; color: $text-muted; }
@@ -3393,6 +3434,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._apply_in_flight_task = None
         self._detail_plain = ""
         self._status_text = ""
+        # The selected task's info strip (writer, reviewer, tokens, folder) on
+        # its own full-width line above the task list.
+        self._task_info_plain = ""
         # The compact metrics panel (cpu/mem/disk bars + token totals) is
         # hidden until ``m``: the default screen stays clean.
         self._show_metrics = False
@@ -3487,6 +3531,25 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         except Exception:
             return self._detail_plain
 
+    def task_info_text(self) -> str:
+        """Plain text currently rendered in the full-width task info strip."""
+        renderable = None
+        try:
+            renderable = self.query_one("#task-info", Static).render()
+        except Exception:
+            renderable = None
+        if renderable is None:
+            return self._task_info_plain
+        if isinstance(renderable, str):
+            return renderable
+        plain = getattr(renderable, "plain", None)
+        if isinstance(plain, str):
+            return plain
+        try:
+            return str(renderable)
+        except Exception:
+            return self._task_info_plain
+
     def task_row_width(self) -> int:
         """Usable width (cells) of one task row line (the list is full width)."""
         width = 0
@@ -3515,6 +3578,25 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         """
         return max(10, DETAILS_WIDTH - 2)
 
+    def task_info_width(self) -> int:
+        """Usable width (cells) of the full-width task info strip.
+
+        The strip spans the main pane, so the four task fields have roughly
+        three times the room the details panel gives them; the fallback is the
+        screen width less the frame border and the strip's own padding.
+        """
+        width = 0
+        try:
+            width = int(self.query_one("#task-info").content_region.width)
+        except Exception:
+            width = 0
+        if width <= 0:
+            try:
+                width = int(self.screen.size.width) - 4
+            except Exception:
+                width = 76
+        return max(10, width)
+
     # ------------------------------------------------------------------
     # Layout
     # ------------------------------------------------------------------
@@ -3531,6 +3613,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                     with Vertical(id="details"):
                         with VerticalScroll(id="detail-scroll"):
                             yield Static(Text(""), id="detail-content")
+                # The selected task's one info line, on its own full-width
+                # strip: writer, reviewer, tokens and work folder stay readable
+                # instead of being clipped inside the 38-column details box.
+                yield Static(Text(""), id="task-info")
                 with Vertical(id="task-panel"):
                     yield VerticalScroll(id="task-list")
             yield Static(Text(""), id="metrics", classes="hidden")
@@ -3586,6 +3672,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # eat the graph on a small terminal), so re-apply it on resize.
         self._resize_sidebar()
         self._render_status()
+        # The info strip's width follows the window too, so re-clip it here.
+        self._render_task_info()
 
     async def on_event(self, event) -> None:
         # Any key other than the armed one aborts a pending task action
@@ -4399,17 +4487,45 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             footer = self.query_one("#footer", Static)
         except Exception:
             return
-        # Exactly one line of key help (plus the current filter); the status
-        # line above it carries the messages.
-        keys = _clean(
-            "?: help  v: chat  c/r/e: task  l: log  P/U: machine  f: filter [%s]"
-            "  p: project  a: apply  m: metrics  q: quit" % self._state_filter
-        )
         try:
             width = int(self.screen.size.width) - 2
         except Exception:
             width = 0
-        footer.update(Text(_truncate(keys, width, self.ascii_only)))
+        footer.update(Text(self._footer_keys(width)))
+
+    def _footer_keys(self, width) -> str:
+        """The one-line key help, fitted to ``width`` cells.
+
+        The keys keep their reading order; when the line is wider than the
+        footer, whole segments are dropped from the least useful end (a
+        clipped key name is worse than a missing one).  The panel toggle, the
+        filter and the quit key are the ones that survive an 80-column
+        terminal, so ``m`` is never invisible just because the window is small.
+        """
+        segments = [
+            ("?: help", 0),
+            ("v: chat", 6),
+            ("m: metrics", 7),
+            ("f: filter [%s]" % self._state_filter, 4),
+            ("c/r/e: task", 5),
+            ("l: log", 3),
+            ("P/U: machine", 8),
+            ("p: project", 2),
+            ("a: apply", 1),
+        ]
+        tail = "q: quit"
+        kept = list(segments)
+        while True:
+            line = " ".join([text for text, _rank in kept] + [tail])
+            if width <= 0 or len(line) <= width:
+                return _truncate(line, width, self.ascii_only)
+            droppable = [
+                index for index, (_text, rank) in enumerate(kept) if rank
+            ]
+            if not droppable:
+                return _truncate(line, width, self.ascii_only)
+            lowest = min(droppable, key=lambda index: kept[index][1])
+            kept = [item for index, item in enumerate(kept) if index != lowest]
 
     # ------------------------------------------------------------------
     # Compact metrics panel (hidden by default; ``m`` toggles it)
@@ -4427,24 +4543,28 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         return self._metrics_plain
 
     def _metrics_lines(self):
-        """The panel lines: one per machine, then the token totals."""
+        """The panel lines: the token totals first, then one per machine.
+
+        The totals go first so a screen with more runners than the panel's
+        height can hold still shows them; the bars are the rows that clip.
+        """
         machines = list(self._drawn_machines or self._all_machines)
-        lines = [
+        lines = [self._token_totals_line()]
+        lines.extend(
             _machine_metrics_line(machine, self.ascii_only) for machine in machines
-        ]
-        lines.append(self._token_totals_line())
+        )
         return lines
 
     def _token_totals_line(self):
         """``tok  cockpit 28.4k · tasks 14.2k`` (``-`` when unknown)."""
         task_tokens = None
         for summary in (self._all_summaries or {}).values():
-            value = (summary or {}).get("tokens")
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                task_tokens = (task_tokens or 0) + int(value)
+            value = _token_count((summary or {}).get("tokens"))
+            if value is not None:
+                task_tokens = (task_tokens or 0) + value
         sep = " | " if self.ascii_only else " · "
         return _clean(
-            "tok  cockpit %s%s tasks %s"
+            "tok  cockpit %s%stasks %s"
             % (
                 _fmt_tokens(self._cockpit_tokens),
                 sep,
@@ -4506,10 +4626,14 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         total = 0
         seen = False
         for conversation in conversations or []:
-            value = (conversation or {}).get("total_tokens")
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                total += int(value)
-                seen = True
+            try:
+                value = _token_count((conversation or {}).get("total_tokens"))
+            except Exception:
+                continue
+            if value is None:
+                continue
+            total += value
+            seen = True
         # An answer without any token field leaves the total unknown rather
         # than claiming a zero spend.
         self._cockpit_tokens = total if seen else None
@@ -4591,6 +4715,40 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             except Exception:
                 pass
             content.update(renderable)
+        self._render_task_info()
+
+    def _selected_task_summary(self):
+        """The summary of the selected task, or ``None`` when none is selected."""
+        selected = self.selected or {}
+        if selected.get("kind") != "task":
+            return None
+        task_id = selected.get("task_id")
+        if task_id is None:
+            return None
+        return (self._all_summaries or {}).get(task_id)
+
+    def _render_task_info(self) -> None:
+        """Paint the full-width strip: the selected task's four-field line."""
+        summary = self._selected_task_summary()
+        if summary:
+            text = self._task_info_line(summary)
+        else:
+            text = "no task selected"
+        text = _truncate(_clean(text), self.task_info_width(), self.ascii_only)
+        self._task_info_plain = text
+        try:
+            strip = self.query_one("#task-info", Static)
+        except Exception:
+            return
+        renderable = Text(text)
+        try:
+            renderable.no_wrap = True
+        except Exception:
+            pass
+        try:
+            strip.update(renderable)
+        except Exception:
+            pass
 
     def _detail_lines(self):
         selected = self.selected
@@ -4738,29 +4896,53 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         return lines
 
     def _projects_file_entries(self):
-        """The runner's projects file entries (``{name, path}``), read once.
+        """The runner's projects file entries (``{name, path}``), cached.
 
         Resolving a task's work folder needs the real checkout path, which
         the queue does not carry (it only registers a project name and url):
         the runner's own projects file is the only local source.  Reading it
-        happens in the detail worker thread, and a missing or unreadable file
-        simply reads as no entries.
+        happens in the detail worker thread; the cache is keyed by the file's
+        mtime, so an edited projects file is picked up on the next detail
+        paint instead of being frozen for the whole session.
         """
-        if self._projects_file_cache is None:
-            self._projects_file_cache = self._read_projects_file()
-        return self._projects_file_cache
+        try:
+            mtime = os.stat(self._projects_file_path()).st_mtime
+        except (OSError, TypeError, ValueError):
+            mtime = None
+        cache = self._projects_file_cache
+        if cache is None or cache[0] != mtime:
+            cache = (mtime, tuple(self._read_projects_file()))
+            self._projects_file_cache = cache
+        return cache[1]
 
     def _work_folder(self, summary):
-        """The task's work folder: the project's checkout path, else ``-``.
+        """The task's work folder, else ``-``.
 
-        Sources, in order: the project's ``path`` in the runner's projects
-        file, then the queue's registered project entry (only when its url is
-        a filesystem path -- an https remote is not a work folder and is
-        never shown).  A path under the home directory is shortened with
-        ``~``; anything unknown reads ``-``.
+        Sources, in order: the task's own ``workdir`` / ``repo`` (an explicit
+        path is used as-is -- a worktree or an unregistered repo still shows),
+        then the project's ``path`` in the runner's projects file, then the
+        queue's registered project entry (only when its url is a filesystem
+        path -- an https remote is not a work folder and is never shown).  A
+        path under the home directory is shortened with ``~``; anything
+        unknown reads ``-``.
         """
-        project = str((summary or {}).get("project") or "")
-        if not project:
+        summary = summary or {}
+        # The task's own fields win: a task can name a worktree, or a repo the
+        # project map does not know at all.  A bare repo *name* (not a path)
+        # is used as a lookup key against the project sources below.
+        names = []
+        for key in ("workdir", "repo"):
+            value = summary.get(key)
+            if not isinstance(value, str) or not value.strip():
+                continue
+            value = value.strip()
+            if value.startswith("/") or value.startswith("~"):
+                return _short_home(os.path.expanduser(value))
+            names.append(value)
+        project = str(summary.get("project") or "")
+        if project:
+            names.append(project)
+        if not names:
             return "-"
         for entry in list(self._projects_file_entries()) + list(self._projects_raw or []):
             if isinstance(entry, dict):
@@ -4768,25 +4950,26 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 path = entry.get("path") or entry.get("url")
             else:
                 name, path = str(entry or ""), None
-            if name != project or not isinstance(path, str) or not path:
+            if name not in names or not isinstance(path, str) or not path:
                 continue
             if path.startswith("/") or path.startswith("~"):
                 return _short_home(os.path.expanduser(path))
         return "-"
 
     def _task_info_line(self, summary):
-        """One line with the task's writer, reviewer, tokens and work folder.
+        """The full-width info-strip line for one task summary.
 
-        ``writer vivobook/vibe · review oracle/claude · 14.2k tok ·
-        ~/Documents/projects/fleet-run`` -- every field stays on this single
-        line at any panel width (the longest value is clipped first), and a
-        field the queue never recorded reads ``-`` (legacy tasks carry no
-        model and no token count).
+        ``writer vivobook/vibe/mistral-large · review oracle/claude/claude-3 ·
+        14.2k tok · ~/Documents/projects/fleet-run`` -- the strip spans the
+        window, so the machine names, the models, the token count and the work
+        folder stay readable instead of being crushed into a 38-column panel.
+        Every field stays on the single line; one the queue never recorded
+        reads ``-`` (legacy tasks carry no model and no token count).
         """
         return _task_info_line(
             summary,
             self._work_folder(summary),
-            self.detail_panel_width(),
+            self.task_info_width(),
             self.ascii_only,
         )
 
@@ -4847,8 +5030,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             state_value = state_word
         lines = [
             head,
-            # One compact info line: writer, reviewer, tokens used, work folder.
-            self._task_info_line(summary),
+            # The four-field info line lives on its own full-width strip
+            # (#task-info), never crushed inside this narrow panel.
             _kv("project", summary.get("project") or "-"),
             _kv("writer", writer_desc),
             _kv("reviewer", reviewer_desc),
@@ -5680,10 +5863,15 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     # Misc helpers
     # ------------------------------------------------------------------
 
-    def _read_projects_file(self):
+    def _projects_file_path(self):
+        """The projects file this app resolves work folders from (``""``)."""
         path = self.projects_file
         if not path and self.settings is not None:
             path = getattr(self.settings, "projects_file", None)
+        return str(path or "")
+
+    def _read_projects_file(self):
+        path = self._projects_file_path()
         if not path:
             return []
         try:
