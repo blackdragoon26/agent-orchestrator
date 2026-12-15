@@ -34,6 +34,11 @@ CHUNK_STOP_REASONS = frozenset({"turn_limit", "token_limit", "price_limit",
                                 "deadline", "length", "limit"})
 # The export's error.code for a prompt that no longer fits the model window.
 CONTEXT_ERROR_CODE = "context_too_long"
+# Phrases that mean the same thing when a provider reports it in
+# error.message or on stderr instead of as a structured code.
+CONTEXT_PHRASES = ("context_too_long", "context too long", "context length",
+                   "context window", "maximum context", "prompt is too long",
+                   "prompt too long", "too many tokens")
 PREVIEW_CHARS = 4000
 
 
@@ -223,6 +228,37 @@ def read_usage(output_dir):
     return read_export(output_dir).get("usage")
 
 
+def looks_context_too_long(info, stderr=None):
+    """True when a run failed because the prompt no longer fits the model's
+    window.
+
+    The structured ``error.code`` is not the only place a provider says this,
+    so ``error.message`` and the child's stderr are matched against the usual
+    phrasings too. Any other failure keeps its own meaning."""
+    info = info or {}
+    if (info.get("error_code") or "") == CONTEXT_ERROR_CODE:
+        return True
+    haystacks = ((info.get("error_code") or ""), (info.get("error_message") or ""),
+                 (stderr or ""))
+    for haystack in haystacks:
+        text = haystack.lower()
+        if not text:
+            continue
+        for phrase in CONTEXT_PHRASES:
+            if phrase in text:
+                return True
+    return False
+
+
+def clear_export(output_dir):
+    """Remove <output_dir>/export.json so a run can never read the export a
+    previous run wrote there."""
+    try:
+        os.unlink(os.path.join(str(output_dir), "export.json"))
+    except OSError:
+        pass
+
+
 def _kill_process_group(proc):
     try:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -238,8 +274,13 @@ class _StreamReader(threading.Thread):
 
     stdout lines are parsed as streaming entries: every new step entry bumps
     ``steps`` and is handed to ``on_step(step, entry)`` (a callback that raises
-    never breaks the read). Everything the child printed is kept as a bounded
-    preview for error tails.
+    never breaks the read). The last ``PREVIEW_CHARS`` characters the child
+    printed are kept as an error tail, and every field below is read under a
+    lock: a leaked descendant can hold the pipe open long after the run ended,
+    so another thread may look at this reader while it is still writing.
+
+    ``stop_callbacks()`` ends the callback stream: the turn this reader belongs
+    to is over, so a lingering reader must never report into a later turn.
     """
 
     def __init__(self, stream, on_step=None, parse=True):
@@ -251,17 +292,36 @@ class _StreamReader(threading.Thread):
         self.positions = {}
         self.steps = 0
         self.finished = threading.Event()
-        self._preview = []
-        self._preview_chars = 0
+        self._lock = threading.Lock()
+        self._live = threading.Event()
+        self._live.set()
+        self._preview = ""
 
     def _remember(self, line):
-        if self._preview_chars >= PREVIEW_CHARS:
-            return
-        self._preview.append(line)
-        self._preview_chars += len(line) + 1
+        """Keep a rolling tail of what was printed, never just the head."""
+        entry = line + "\n"
+        with self._lock:
+            tail_text = self._preview + entry
+            if len(tail_text) > PREVIEW_CHARS:
+                tail_text = tail_text[-PREVIEW_CHARS:]
+            self._preview = tail_text
 
     def preview(self):
-        return "\n".join(self._preview)
+        """The last ``PREVIEW_CHARS`` characters the pipe produced."""
+        with self._lock:
+            return self._preview.rstrip("\n")
+
+    def stop_callbacks(self):
+        """No more ``on_step`` calls: this reader's turn is finished."""
+        self._live.clear()
+
+    def entries_snapshot(self):
+        with self._lock:
+            return list(self.entries)
+
+    def step_count(self):
+        with self._lock:
+            return int(self.steps)
 
     def run(self):
         try:
@@ -288,27 +348,37 @@ class _StreamReader(threading.Thread):
         except ValueError:
             return
         entries = payload if isinstance(payload, list) else [payload]
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            key = entry.get("id")
-            if isinstance(key, str) and key in self.positions:
-                self.entries[self.positions[key]] = entry
-                continue
-            if isinstance(key, str):
-                self.positions[key] = len(self.entries)
-            self.entries.append(entry)
-            if not is_step_entry(entry):
-                continue
-            self.steps += 1
-            if self.on_step is not None:
-                try:
-                    self.on_step(self.steps, entry)
-                except Exception:
-                    pass
+        calls = []
+        with self._lock:
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                key = entry.get("id")
+                if isinstance(key, str) and key in self.positions:
+                    self.entries[self.positions[key]] = entry
+                    continue
+                if isinstance(key, str):
+                    self.positions[key] = len(self.entries)
+                self.entries.append(entry)
+                if not is_step_entry(entry):
+                    continue
+                self.steps += 1
+                calls.append((self.steps, entry))
+        if self.on_step is None:
+            return
+        for step, entry in calls:
+            # The callback runs outside the lock (the board takes its own), and
+            # never after the turn it belongs to has finished.
+            if not self._live.is_set():
+                return
+            try:
+                self.on_step(step, entry)
+            except Exception:
+                pass
 
     def reply(self):
-        return reply_from_entries(self.entries)
+        with self._lock:
+            return reply_from_entries(list(self.entries))
 
 
 class VibeRunner:
@@ -319,7 +389,10 @@ class VibeRunner:
     ``--max-turns``/``--max-tokens``/``--time-limit`` are the per-subprocess
     chunk limits: the server passes its runaway-guard numbers here, so vibe
     never stops a message on its own tiny defaults and the caller's loop sees a
-    chunk boundary it may continue past."""
+    chunk boundary it may continue past. Every call also takes an optional
+    ``budget`` (what the message's guard has *left*), so the limits and the
+    hard kill shrink with each continued chunk and a long message can never
+    outspend or outlast the guard."""
 
     def __init__(self, cmd, vibe_home, model, max_turns, max_tokens, time_limit,
                  turn_timeout, environ=None):
@@ -336,7 +409,8 @@ class VibeRunner:
             raise ValueError("turn timeout must be positive")
         self._environ = os.environ if environ is None else environ
 
-    def build_create_argv(self, session_id, workdir, prompt, output_dir):
+    def build_create_argv(self, session_id, workdir, prompt, output_dir,
+                          max_tokens=None, time_limit=None):
         return self.cmd + [
             "-p", prompt,
             "--session-id", str(session_id),
@@ -345,12 +419,13 @@ class VibeRunner:
             "--output", "streaming",
             "--output-dir", str(output_dir),
             "--max-turns", str(self.max_turns),
-            "--max-tokens", str(self.max_tokens),
-            "--time-limit", str(self.time_limit),
+            "--max-tokens", str(self._limit(max_tokens, self.max_tokens)),
+            "--time-limit", str(self._limit(time_limit, self.time_limit)),
             "--auto-approve",
         ]
 
-    def build_resume_argv(self, session_id, prompt, output_dir):
+    def build_resume_argv(self, session_id, prompt, output_dir, max_tokens=None,
+                          time_limit=None):
         # --workdir and --model are decided by the create call; vibe refuses
         # or ignores them on resume, so they are not passed again.
         return self.cmd + [
@@ -359,31 +434,62 @@ class VibeRunner:
             "--output", "streaming",
             "--output-dir", str(output_dir),
             "--max-turns", str(self.max_turns),
-            "--max-tokens", str(self.max_tokens),
-            "--time-limit", str(self.time_limit),
+            "--max-tokens", str(self._limit(max_tokens, self.max_tokens)),
+            "--time-limit", str(self._limit(time_limit, self.time_limit)),
         ]
+
+    @staticmethod
+    def _limit(value, fallback):
+        """One positive chunk limit: the per-run override when it is sane, else
+        the runner's own setting."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            return int(fallback)
+        return max(1, int(value))
+
+    @staticmethod
+    def _timeout(value, fallback):
+        """One positive wall-clock timeout: never longer than the runner's."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            return float(fallback)
+        return max(0.01, min(float(value), float(fallback)))
 
     def _env(self):
         env = dict(self._environ)
         env["VIBE_HOME"] = self.vibe_home
         return env
 
-    def create(self, session_id, workdir, prompt, output_dir, on_step=None):
-        """Start a new session in workdir and run the prompt."""
-        return self._run(self.build_create_argv(session_id, workdir, prompt, output_dir),
-                         workdir, output_dir, on_step)
+    def create(self, session_id, workdir, prompt, output_dir, on_step=None,
+               budget=None):
+        """Start a new session in workdir and run the prompt.
 
-    def resume(self, session_id, workdir, prompt, output_dir, on_step=None):
+        ``budget`` is what the caller's guard has left for this run:
+        ``max_tokens``/``time_limit`` (vibe's own chunk limits) and
+        ``turn_timeout`` (our hard kill). None keeps the runner's settings."""
+        budget = budget or {}
+        argv = self.build_create_argv(session_id, workdir, prompt, output_dir,
+                                      max_tokens=budget.get("max_tokens"),
+                                      time_limit=budget.get("time_limit"))
+        return self._run(argv, workdir, output_dir, on_step,
+                         turn_timeout=budget.get("turn_timeout"))
+
+    def resume(self, session_id, workdir, prompt, output_dir, on_step=None,
+               budget=None):
         """Continue the session; workdir is only the process cwd (the session
-        already remembers its own)."""
-        return self._run(self.build_resume_argv(session_id, prompt, output_dir),
-                         workdir, output_dir, on_step)
+        already remembers its own). ``budget`` as in create()."""
+        budget = budget or {}
+        argv = self.build_resume_argv(session_id, prompt, output_dir,
+                                      max_tokens=budget.get("max_tokens"),
+                                      time_limit=budget.get("time_limit"))
+        return self._run(argv, workdir, output_dir, on_step,
+                         turn_timeout=budget.get("turn_timeout"))
 
-    def _run(self, argv, workdir, output_dir, on_step=None):
+    def _run(self, argv, workdir, output_dir, on_step=None, turn_timeout=None):
         os.makedirs(os.path.dirname(str(output_dir)), mode=0o700, exist_ok=True)
         os.chmod(os.path.dirname(str(output_dir)), 0o700)
         os.makedirs(output_dir, mode=0o700, exist_ok=True)
         os.chmod(output_dir, 0o700)
+        # Never read a previous run's export.json as this run's answer.
+        clear_export(output_dir)
         proc = subprocess.Popen(
             argv,
             cwd=str(workdir),
@@ -400,7 +506,7 @@ class VibeRunner:
         err_reader.start()
         timed_out = False
         try:
-            proc.wait(timeout=self.turn_timeout)
+            proc.wait(timeout=self._timeout(turn_timeout, self.turn_timeout))
         except subprocess.TimeoutExpired:
             timed_out = True
             _kill_process_group(proc)
@@ -414,22 +520,27 @@ class VibeRunner:
         deadline = time.monotonic() + KILL_GRACE
         for thread in (out_reader, err_reader):
             thread.join(max(0.0, deadline - time.monotonic()))
+        # The turn is over for this reader: a leaked descendant still draining
+        # its pipe must not report steps into whatever runs next.
+        out_reader.stop_callbacks()
         # A reader still waiting on a descriptor a descendant kept open is left
         # to its own daemon thread: it closes its pipe when that write end
         # finally goes away. Joining (or closing from here) would trade the
         # hang for a deadlock, and the turn must answer now.
         if timed_out:
-            return TurnResult("", True, read_usage(output_dir), stop_reason="timeout",
-                              steps=out_reader.steps)
+            # Whatever the run did answer before the kill is still the user's.
+            return TurnResult(out_reader.reply() or "", True, read_usage(output_dir),
+                              stop_reason="timeout", steps=out_reader.step_count())
         return self._finish(proc.returncode, out_reader, err_reader.preview(),
                             output_dir)
 
     def _finish(self, returncode, out_reader, stderr, output_dir):
         info = read_export(output_dir)
         stopped_codes = STOPPED_EXIT_CODES + tuple(-s for s in STOPPED_SIGNALS)
-        context_too_long = info.get("error_code") == CONTEXT_ERROR_CODE
-        steps = max(out_reader.steps, info.get("steps") or 0)
+        context_too_long = looks_context_too_long(info, stderr)
+        steps = max(out_reader.step_count(), info.get("steps") or 0)
         reply = out_reader.reply() or ""
+        outcome = info.get("outcome")
         if context_too_long:
             # The prompt no longer fits the model window: a stop the caller
             # answers with a fresh session, whatever exit code vibe chose.
@@ -437,20 +548,26 @@ class VibeRunner:
                               stop_reason="context_too_long",
                               context_too_long=True, steps=steps)
         if returncode in stopped_codes:
-            reason = info.get("outcome")
+            reason = outcome
             if not reason:
                 reason = ("limit" if returncode in STOPPED_EXIT_CODES
                           else "interrupted")
             return TurnResult(reply, True, info.get("usage"), stop_reason=reason,
-                              context_too_long=context_too_long, steps=steps)
+                              steps=steps)
         if returncode == 0:
+            if outcome in CHUNK_STOP_REASONS:
+                # Exit 0 with a chunk stop (turn_limit/token_limit/length/
+                # deadline): vibe stopped on its own chunk limit rather than
+                # finishing, so the caller continues the message exactly as it
+                # does for exit 3.
+                return TurnResult(reply, True, info.get("usage"),
+                                  stop_reason=outcome, steps=steps)
             # Any parsed entry means the run spoke our format; a turn whose
             # assistant entry carries no text is an empty reply, not a
             # failure. A "Tool call denied:" line in stderr is not an error
             # either: the reply is kept as-is.
-            if out_reader.entries:
-                return TurnResult(reply, False, info.get("usage"),
-                                  context_too_long=context_too_long, steps=steps)
+            if out_reader.entries_snapshot():
+                return TurnResult(reply, False, info.get("usage"), steps=steps)
             raise VibeFailure("vibe output unreadable",
                               raw=tail(out_reader.preview()) + "\n" + tail(stderr))
         detail = tail(stderr) or ("vibe exited with status %d" % returncode)

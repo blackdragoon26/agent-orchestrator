@@ -2228,7 +2228,7 @@ class NewConversationScreen(Screen):
     NewConversationScreen { layout: vertical; }
     #newconv-root { height: 1fr; padding: 1 2; }
     #newconv-project { height: 1; color: $text-muted; }
-    #newconv-input { width: 1fr; height: 4; max-height: 6; }
+    #newconv-input { width: 1fr; height: 4; }
     #newconv-error { height: 1; color: $error; }
     """
 
@@ -2290,7 +2290,9 @@ class NewConversationScreen(Screen):
 
     async def on_chat_text_area_submitted(self, event) -> None:
         """Enter in the multi-line input: create the conversation."""
-        text = str(getattr(event, "text", "") or "").strip()
+        # Same hygiene as ChatScreen._send: control characters out, outer
+        # whitespace off, every real line kept.
+        text = _clean(str(getattr(event, "text", "") or "")).strip()
         if not text or self._busy:
             return
         self._busy = True
@@ -2314,8 +2316,12 @@ class NewConversationScreen(Screen):
             self._set_error(COCKPIT_NOT_CONFIGURED)
             return
         try:
+            # The first turn is asynchronous too: the server answers 202 while
+            # the message runs, so a long first message never sits on the
+            # client's turn timeout. The chat screen opens at once and shows
+            # the live "thinking... (step N)" line from the server's turn.
             result = await asyncio.to_thread(
-                client.create_conversation, project, text
+                client.create_conversation, project, text, async_=True
             )
         except CockpitError as exc:
             self._busy = False
@@ -2363,8 +2369,8 @@ class ChatScreen(Screen):
     #chat-keys { width: 1fr; height: 1; text-align: right; color: $text-muted; }
     #chat-log { height: 1fr; padding: 0 1; }
     .chat-msg { width: 1fr; height: auto; }
-    #chat-bar { height: 1fr; max-height: 7; padding: 0 1; }
-    #chat-input { width: 1fr; height: 3; max-height: 6; }
+    #chat-bar { height: auto; max-height: 7; padding: 0 1; }
+    #chat-input { width: 1fr; height: 3; }
     #chat-send { width: auto; min-width: 8; height: 3; }
     """
 
@@ -2385,6 +2391,8 @@ class ChatScreen(Screen):
         # "thinking... (step N)".
         self._poll_delay = self.POLL_INTERVAL
         self._poll_timer = None
+        # One poll in flight at a time: a slow one is never stacked.
+        self._polling = False
         self._thinking_row = None
         self._turn = None
 
@@ -2746,11 +2754,17 @@ class ChatScreen(Screen):
         """One poll of the conversation: update the step line or finish.
 
         The server's ``turn`` is the only source of truth, so a turn that is
-        still running keeps painting after the user left and re-entered."""
+        still running keeps painting after the user left and re-entered. A poll
+        slower than the interval must not stack (that would spawn duplicate
+        repaints), and a poll that lands after the screen is gone must not
+        touch its widgets."""
+        if self._polling:
+            return
         client = self.app.cockpit()
         if client is None or not self.conversation_id:
             self._stop_polling()
             return
+        self._polling = True
         try:
             data = await asyncio.to_thread(
                 client.get_conversation, self.conversation_id
@@ -2770,6 +2784,10 @@ class ChatScreen(Screen):
             # Any other failure keeps the line as it is and retries.
             return
         except Exception:
+            return
+        finally:
+            self._polling = False
+        if not self.is_mounted:
             return
         data = data or {}
         turn = data.get("turn")

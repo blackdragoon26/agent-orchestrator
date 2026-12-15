@@ -380,6 +380,21 @@ class SessionAccountingTest(unittest.TestCase):
         with self.assertRaises(UnknownConversation):
             self.store.rollover_session("deadbeefdead", "x")
 
+    def test_add_usage_can_charge_the_session_only_its_own_share(self):
+        """A message that rolled over charges the whole turn to total_tokens
+        and only its post-rollover share to session_tokens."""
+        self.store.add_usage(self.conversation["id"], 150)
+        entry = self.store.rollover_session(self.conversation["id"], "session-2")
+        self.assertEqual(entry["session_tokens"], 0)
+        entry = self.store.add_usage(self.conversation["id"], 200,
+                                     session_tokens=50)
+        self.assertEqual(entry["session_tokens"], 50)
+        self.assertEqual(entry["total_tokens"], 350)
+        with self.assertRaises(ValueError):
+            self.store.add_usage(self.conversation["id"], 1, session_tokens=-1)
+        with self.assertRaises(ValueError):
+            self.store.add_usage(self.conversation["id"], 1, session_tokens="lots")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -178,14 +178,25 @@ class CockpitClient:
         return self._list(self._request("GET", path), "conversations",
                           "GET /v1/conversations")
 
-    def create_conversation(self, project, message=None, pinned=False):
+    def create_conversation(self, project, message=None, pinned=False,
+                            async_=False):
         """POST /v1/conversations {"project", "message": str|null,
         "pinned": bool} -> {"conversation": {...}, "reply": message|null}.
         ``pinned`` keeps at most one pinned (boss) conversation: pinning a
-        second one unpins the first server-side."""
-        return self._request("POST", "/v1/conversations",
-                             {"project": project, "message": message,
-                              "pinned": bool(pinned)},
+        second one unpins the first server-side.
+
+        With ``async_`` the server answers 202 immediately --
+        {"pending": True, "turn": {...}, "conversation": {...}} -- and the
+        first turn runs in the background: poll get_conversation for the live
+        ``thinking``/``step`` state and the reply, so a long first message
+        never hits the client's turn timeout. The synchronous answer (201 with
+        ``reply``) is kept for every existing caller."""
+        body = {"project": project, "message": message, "pinned": bool(pinned)}
+        if async_:
+            body["async"] = True
+            return self._request("POST", "/v1/conversations", body,
+                                 timeout=self._timeout)
+        return self._request("POST", "/v1/conversations", body,
                              timeout=self._turn_timeout)
 
     def get_conversation(self, conversation_id):

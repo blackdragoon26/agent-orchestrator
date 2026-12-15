@@ -273,6 +273,87 @@ class CockpitClientTest(unittest.TestCase):
                 self.assertNotIn(self.srv.chat, str(value))
 
 
+class CockpitClientAsyncTurnTest(unittest.TestCase):
+    """The asynchronous turn surface the TUI depends on: ``send_message(...,
+    async_=True)``, ``create_conversation(..., async_=True)`` and the live turn
+    carried by a 409 busy, so the chat never blocks on a running turn."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.srv = Cockpit(Path(cls._tmp.name) / "srv", queue_url=None, remotes=())
+        cls.srv.wait_listening()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        self.token_file = self.srv.tmp / "client.token"
+        self.token_file.write_text(self.srv.chat + "\n")
+        os.chmod(self.token_file, 0o600)
+        self.client = CockpitClient(self.srv.base, str(self.token_file))
+        self.reset("ok")
+        status, doc = self.srv.call("POST", "/v1/projects", token=self.srv.chat,
+                                    body={"name": "asyncproj", "url": None})
+        self.assertIn(status, (200, 201), doc)
+
+    def reset(self, mode):
+        for name in ("started", "release"):
+            path = self.srv.stub_home / name
+            if path.exists():
+                path.unlink()
+        self.srv.set_stub_mode(mode)
+
+    def wait_for(self, predicate, seconds=15.0):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            value = predicate()
+            if value:
+                return value
+            time.sleep(0.05)
+        return None
+
+    def test_an_async_message_answers_202_and_names_its_live_turn(self):
+        self.reset("slowturn")
+        conv_id = self.client.create_conversation("asyncproj", None)["conversation"]["id"]
+        accepted = self.client.send_message(conv_id, "take your time", async_=True)
+        self.assertTrue(accepted["pending"])
+        self.assertTrue(accepted["turn"]["thinking"])
+        # a second message while the turn runs is a 409 that carries the live
+        # turn: the TUI re-attaches to it instead of showing an error
+        with self.assertRaises(CockpitError) as cm:
+            self.client.send_message(conv_id, "again")
+        self.assertEqual(cm.exception.status, 409)
+        turn = cm.exception.payload("turn")
+        self.assertIsInstance(turn, dict)
+        self.assertTrue(turn["thinking"])
+        self.assertEqual(cm.exception.payload("missing", "fallback"), "fallback")
+        (self.srv.stub_home / "release").write_text("")
+        self.assertTrue(self.wait_for(
+            lambda: self.client.get_conversation(conv_id)["turn"] is None))
+        got = self.client.get_conversation(conv_id)
+        self.assertEqual(got["messages"][-1]["text"], "slow answer")
+
+    def test_an_async_first_turn_answers_at_once_with_a_live_turn(self):
+        self.reset("slowturn")
+        created = self.client.create_conversation("asyncproj", "the long first one",
+                                                  async_=True)
+        self.assertTrue(created["pending"])
+        self.assertIsNone(created["reply"])
+        self.assertTrue(created["turn"]["thinking"])
+        conv_id = created["conversation"]["id"]
+        self.assertIsNotNone(
+            self.wait_for(lambda: (self.srv.stub_home / "started").exists()),
+            "the first turn never started")
+        (self.srv.stub_home / "release").write_text("")
+        self.assertTrue(self.wait_for(
+            lambda: self.client.get_conversation(conv_id)["turn"] is None))
+        got = self.client.get_conversation(conv_id)
+        self.assertEqual([m["role"] for m in got["messages"]], ["user", "assistant"])
+
+
 class CockpitClientActionsTest(unittest.TestCase):
     """The task-action methods (prepare/confirm/abort/log) against a real
     cockpit_server.py subprocess with a fake queue that counts requests."""

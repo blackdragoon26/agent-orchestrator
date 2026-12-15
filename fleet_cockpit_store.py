@@ -424,13 +424,23 @@ class CockpitStore:
             self._save(self.conversations_path, doc)
             return dict(message), dict(entry)
 
-    def add_usage(self, conversation_id, tokens):
+    def add_usage(self, conversation_id, tokens, session_tokens=None):
         """Add one turn's token spend to the conversation: ``session_tokens``
         (the current vibe session) and ``total_tokens`` (every session of this
-        conversation). Negative or non-int values are refused. Returns the
-        updated entry."""
+        conversation). ``session_tokens`` is the share of ``tokens`` that
+        belongs to the session still current at the end of the turn (it
+        defaults to the whole turn): a message that rolled its session over
+        charges the fresh session only its own share, so the rollover threshold
+        is not re-triggered by the previous session's spend. Negative or
+        non-int values are refused. Returns the updated entry."""
         if isinstance(tokens, bool) or not isinstance(tokens, (int, float)) or tokens < 0:
             raise ValueError("tokens must be a non-negative number")
+        if session_tokens is None:
+            session_tokens = tokens
+        if (isinstance(session_tokens, bool)
+                or not isinstance(session_tokens, (int, float))
+                or session_tokens < 0):
+            raise ValueError("session tokens must be a non-negative number")
         with self._lock:
             doc = self._load(self.conversations_path, "conversations")
             entry = None
@@ -440,7 +450,8 @@ class CockpitStore:
                     break
             if entry is None:
                 raise UnknownConversation(conversation_id)
-            entry["session_tokens"] = counter(entry, "session_tokens") + int(tokens)
+            entry["session_tokens"] = (counter(entry, "session_tokens")
+                                       + int(session_tokens))
             entry["total_tokens"] = counter(entry, "total_tokens") + int(tokens)
             self._save(self.conversations_path, doc)
             return dict(entry)

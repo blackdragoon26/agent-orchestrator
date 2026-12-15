@@ -2801,13 +2801,17 @@ class _FakeCockpit:
                 convs.append(pinned)
         return convs
 
-    def create_conversation(self, project, message=None):
-        self._record("create_conversation", (project, message))
+    def create_conversation(self, project, message=None, pinned=False, async_=False):
+        """Create a conversation. ``async_`` is the server's 202 shape: the
+        first turn is registered as live, so the chat screen opens onto
+        ``thinking... (step N)`` and the reply lands when ``turn_gate`` is set
+        (immediately when the test set no gate)."""
+        self._record("create_conversation", (project, message, bool(async_)))
         self._maybe_raise("create_conversation")
         cid = "c%d" % self._next_id
         self._next_id += 1
         messages = []
-        if message:
+        if message and not async_:
             messages = [
                 {"role": "you", "text": str(message), "ts": self.now,
                  "stopped": None, "usage": None},
@@ -2825,6 +2829,14 @@ class _FakeCockpit:
         self.conversations[cid] = conv
         self.messages[cid] = messages
         self.tasks[cid] = []
+        if message and async_:
+            gate = self.turn_gate or threading.Event()
+            if self.turn_gate is None:
+                gate.set()
+            self.turns[cid] = {"text": str(message), "step": 0, "gate": gate,
+                               "reply": "reply to: %s" % message}
+            return {"conversation": dict(conv), "reply": None, "pending": True,
+                    "turn": self.turn_view(cid)}
         reply = dict(messages[-1]) if messages else None
         return {"conversation": dict(conv), "reply": reply}
 
@@ -2838,7 +2850,8 @@ class _FakeCockpit:
         entry = self.turns.get(cid)
         if entry is not None:
             if entry["gate"].is_set():
-                conv = self._finish_turn(cid, entry["text"], conv)["conversation"]
+                conv = self._finish_turn(cid, entry["text"], conv,
+                                         reply_text=entry.get("reply"))["conversation"]
             else:
                 # one poll, one step: the live counter moves while it runs
                 entry["step"] += 1
@@ -2880,11 +2893,11 @@ class _FakeCockpit:
         return {"thinking": True, "step": entry["step"], "started_at": self.now,
                 "updated": self.now}
 
-    def _finish_turn(self, cid, text, conv=None):
+    def _finish_turn(self, cid, text, conv=None, reply_text=None):
         conv = self.conversations.get(cid) if conv is None else conv
-        if self.send_replies:
+        if reply_text is None and self.send_replies:
             reply_text = self.send_replies.pop(0)
-        else:
+        if reply_text is None:
             reply_text = "pong: %s" % text
         user_msg = {"role": "you", "text": text, "ts": self.now,
                     "stopped": None, "usage": None}
@@ -3212,7 +3225,7 @@ class TestFleetTuiCockpit(unittest.TestCase):
                 )
                 creates = cockpit.calls_of("create_conversation")
                 self.assertEqual(len(creates), 1)
-                self.assertEqual(creates[0][1], ("alpha", "hello there"))
+                self.assertEqual(creates[0][1], ("alpha", "hello there", True))
                 # the chat shows the user row and the reply row
                 self.assertTrue(
                     await _until(
@@ -3366,7 +3379,8 @@ class TestFleetTuiCockpit(unittest.TestCase):
                 self.assertTrue(
                     await _until(
                         pilot,
-                        lambda: any("thinking..." in line for line in _chat_lines(app)),
+                        lambda: any("thinking... (step" in line
+                                    for line in _chat_lines(app)),
                     ),
                     "the live turn was lost on re-entry",
                 )
@@ -3501,9 +3515,129 @@ class TestFleetTuiCockpit(unittest.TestCase):
                     await _until(pilot, lambda: len(cockpit.calls_of("create_conversation")) == 1)
                 )
                 self.assertEqual(cockpit.calls_of("create_conversation")[0][1],
-                                 ("alpha", pasted))
+                                 ("alpha", pasted, True))
                 self.assertTrue(
                     await _until(pilot, lambda: isinstance(app.screen, fleet_tui.ChatScreen))
+                )
+
+        asyncio.run(_run())
+
+    def test_the_new_conversation_input_inserts_newlines_with_ctrl_j(self):
+        """The first-message input is the same multi-line widget: Ctrl+J makes
+        a new line and Enter is what creates the conversation."""
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit, project="alpha")
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("v")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
+                    )
+                )
+                await pilot.press("n")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: isinstance(app.screen, fleet_tui.NewConversationScreen),
+                    )
+                )
+                inp = app.screen.query_one("#newconv-input")
+                await pilot.press("a", "b")
+                await pilot.press("ctrl+j")
+                await pilot.press("c")
+                self.assertTrue(
+                    await _until(pilot, lambda: inp.text == "ab\nc"),
+                    "ctrl+j did not insert a newline: %r" % (inp.text,),
+                )
+                self.assertEqual(len(cockpit.calls_of("create_conversation")), 0)
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: len(cockpit.calls_of("create_conversation")) == 1)
+                )
+                self.assertEqual(cockpit.calls_of("create_conversation")[0][1],
+                                 ("alpha", "ab\nc", True))
+
+        asyncio.run(_run())
+
+    def test_the_new_conversation_input_lays_out_cleanly_at_three_sizes(self):
+        async def _run():
+            for size in ((80, 24), (100, 30), (140, 44)):
+                cockpit = _FakeCockpit(now=2000.0)
+                app = self._app(cockpit, project="alpha")
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause(0.1)
+                    await pilot.press("v")
+                    self.assertTrue(
+                        await _until(
+                            pilot,
+                            lambda: isinstance(app.screen, fleet_tui.ConversationsScreen),
+                        )
+                    )
+                    await pilot.press("n")
+                    self.assertTrue(
+                        await _until(
+                            pilot,
+                            lambda: isinstance(app.screen, fleet_tui.NewConversationScreen),
+                        )
+                    )
+                    inp = app.screen.query_one("#newconv-input")
+                    self.assertGreaterEqual(inp.size.height, 1, size)
+                    self.assertGreaterEqual(inp.size.width, 10, size)
+                    self.assertLessEqual(inp.region.bottom, app.screen.size.height, size)
+                    # the error line under it stays visible too
+                    err = app.screen.query_one("#newconv-error")
+                    self.assertLessEqual(err.region.bottom, app.screen.size.height, size)
+
+        asyncio.run(_run())
+
+    def test_the_first_message_is_sent_asynchronously_and_shows_the_live_turn(self):
+        """The first turn must not sit on the client's HTTP timeout: it is
+        submitted async and the chat opens straight onto the live line."""
+        async def _run():
+            gate = threading.Event()
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.turn_gate = gate
+            app = self._app(cockpit, project="alpha")
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("v")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
+                    )
+                )
+                await pilot.press("n")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: isinstance(app.screen, fleet_tui.NewConversationScreen),
+                    )
+                )
+                await pilot.press(*list("long one"))
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: isinstance(app.screen, fleet_tui.ChatScreen))
+                )
+                app.screen._poll_delay = 0
+                self.assertEqual(cockpit.calls_of("create_conversation")[0][1],
+                                 ("alpha", "long one", True))
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: any("thinking... (step" in line for line in _chat_lines(app)),
+                    ),
+                    "the live first turn was never painted",
+                )
+                self.assertTrue(app.screen.query_one("#chat-input").disabled)
+                gate.set()
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: any("reply to: long one" in line
+                                    for line in _chat_lines(app)),
+                    )
                 )
 
         asyncio.run(_run())

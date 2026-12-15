@@ -150,6 +150,22 @@ def phase_of(entry):
     return "model"
 
 
+def pid_alive(pid):
+    """True when ``pid`` names a process that still exists (ours or another
+    user's: a permission error means it is alive)."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def turn_view(entry):
     """A copy of one active-turn entry, or None (what the HTTP API returns)."""
     if not isinstance(entry, dict):
@@ -167,13 +183,18 @@ def turn_view(entry):
 class TurnBoard:
     """Live turns, one entry per conversation id:
     ``{"thinking": True, "step": N, "started_at": ts, "updated": ts,
-    "phase": "model"|"tool"}``.
+    "phase": "model"|"tool", "pid": owner}``.
 
     Every change mirrors the whole board to ``active_turns.json`` (0600,
-    atomic replace) so a TUI that leaves the screen and comes back — or a
-    server that restarted — still reads an honest live state. Entries older
-    than ``stale_after`` are dropped on load: nothing left them, because the
-    process that owned them is gone."""
+    atomic replace) so a TUI that leaves the screen and comes back still reads
+    an honest live state. An entry is only ever *live* while the server
+    process that wrote it runs, so:
+
+    * on load, an entry whose owner pid is gone (or that carries no owner at
+      all) is dropped — a crashed server left those, they can never finish;
+    * every read drops an entry older than ``stale_after`` too, so a wedged
+      turn cannot make the screen say ``thinking...`` for two hours.
+    """
 
     def __init__(self, path=None, clock=time.time,
                  stale_after=DEFAULT_STALE_TURN_SECONDS):
@@ -181,6 +202,7 @@ class TurnBoard:
         self._turns = {}
         self._clock = clock
         self._stale_after = float(stale_after)
+        self._pid = os.getpid()
         self.path = None if path is None else str(path)
         if self.path:
             self._load()
@@ -188,9 +210,16 @@ class TurnBoard:
     # -- reading ----------------------------------------------------------
 
     def get(self, conversation_id):
+        key = str(conversation_id)
         with self._lock:
-            entry = self._turns.get(str(conversation_id))
-            return dict(entry) if entry is not None else None
+            entry = self._turns.get(key)
+            if entry is None:
+                return None
+            if self._expired_locked(entry, self._clock()):
+                self._turns.pop(key, None)
+                self._mirror_locked()
+                return None
+            return dict(entry)
 
     def __getitem__(self, conversation_id):
         entry = self.get(conversation_id)
@@ -204,6 +233,7 @@ class TurnBoard:
     def snapshot(self):
         """{conversation_id: entry} for every live turn."""
         with self._lock:
+            self._expire_locked(self._clock())
             return {key: dict(value) for key, value in self._turns.items()}
 
     def view(self, conversation_id):
@@ -218,7 +248,7 @@ class TurnBoard:
         with self._lock:
             self._turns[str(conversation_id)] = {
                 "thinking": True, "step": 0, "started_at": now, "updated": now,
-                "phase": phase or "model"}
+                "phase": phase or "model", "pid": self._pid}
             self._mirror_locked()
 
     def advance(self, conversation_id, step, phase=None):
@@ -244,6 +274,23 @@ class TurnBoard:
 
     # -- persistence ------------------------------------------------------
 
+    def _expired_locked(self, entry, now):
+        """True when one entry is past its life: its turn cannot still run."""
+        updated = entry.get("updated")
+        if isinstance(updated, bool) or not isinstance(updated, (int, float)):
+            return True
+        return now - float(updated) > self._stale_after
+
+    def _expire_locked(self, now):
+        """Drop every entry past ``stale_after``; True when one was dropped."""
+        stale = [key for key, entry in self._turns.items()
+                 if self._expired_locked(entry, now)]
+        for key in stale:
+            self._turns.pop(key, None)
+        if stale:
+            self._mirror_locked()
+        return bool(stale)
+
     def _load(self):
         try:
             with open(self.path, "r", encoding="utf-8") as handle:
@@ -264,6 +311,14 @@ class TurnBoard:
             if now - float(updated) > self._stale_after:
                 # Orphaned: whatever owned this turn is gone.
                 continue
+            owner = entry.get("pid")
+            if isinstance(owner, bool) or not isinstance(owner, int) or owner <= 0:
+                # No owner recorded (an older server): nothing can finish it.
+                continue
+            if owner != self._pid and not pid_alive(owner):
+                # The server process that owned this turn is dead, so its
+                # worker thread died with it: the turn can never finish.
+                continue
             started = entry.get("started_at")
             if isinstance(started, bool) or not isinstance(started, (int, float)):
                 started = updated
@@ -273,7 +328,8 @@ class TurnBoard:
             phase = entry.get("phase")
             kept[key] = {"thinking": True, "step": int(step),
                          "started_at": float(started), "updated": float(updated),
-                         "phase": str(phase) if phase else "model"}
+                         "phase": str(phase) if phase else "model",
+                         "pid": int(owner)}
         with self._lock:
             self._turns.update(kept)
             # Rewrite without the dropped entries: a stale line must not
@@ -343,8 +399,11 @@ class ChatEngine:
         output_dir = os.path.join(self.turns_dir, conversation_id, str(user_turns + 1))
         self.board.start(conversation_id)
         try:
-            run = self._drive(conversation, project, repo, prompt, output_dir,
-                              started, create=first)
+            # ``text`` travels separately from ``prompt``: a rollover rebuilds
+            # one clean prompt from the raw message, so the preamble and the
+            # summary are never wrapped around an already-wrapped prompt.
+            run = self._drive(conversation, project, repo, prompt, text,
+                              output_dir, started, create=first)
         finally:
             self.board.finish(conversation_id)
         # The transcript is written only now: a failure before the first
@@ -354,14 +413,25 @@ class ChatEngine:
             conversation_id, "assistant", run.reply, stopped=run.stopped,
             usage=run.usage)
         if run.tokens:
-            self.store.add_usage(conversation_id, run.tokens)
+            # session_tokens takes only the part of the spend that belongs to
+            # the session still current at the end of the message: a rollover
+            # must never charge the fresh session with the old one's spend.
+            self.store.add_usage(conversation_id, run.tokens,
+                                 session_tokens=run.session_spend)
         return TurnRun(message, run.session_ids, run.sessions_used,
                        run.iterations, run.rollovers)
 
     # -- the loop ---------------------------------------------------------
 
-    def _drive(self, conversation, project, repo, prompt, output_dir, started,
-               create):
+    def _drive(self, conversation, project, repo, prompt, raw_text, output_dir,
+               started, create):
+        """Run one user message over as many subprocess runs as it needs.
+
+        ``prompt`` is what the next run receives; ``raw_text`` is the user's
+        message exactly as typed, kept apart so a rollover can always rebuild
+        one clean prompt (preamble + summary + message) instead of stacking a
+        second preamble on top of an already-wrapped one.
+        """
         cfg = self.config
         conversation_id = conversation["id"]
         session_id = conversation["session_id"]
@@ -378,23 +448,33 @@ class ChatEngine:
         iterations = 0
         empty_runs = 0
         rollovers = 0
+        # A rollover's fresh session id lives here until its first subprocess
+        # run answers: only then does the store point at it, so a rollover
+        # that fails leaves no permanent session swap and no marker row.
+        pending_session = None
         while True:
             if iterations >= cfg.max_iterations:
                 return self._result(
                     pieces, usage, tokens, session_ids, stopped=True,
                     iterations=iterations, rollovers=rollovers,
+                    session_spend=session_spend,
                     note=self._guard_note(tokens, started))
             # A session at or past the rollover threshold is replaced before
             # the next subprocess run: the user never restarts anything.
             if (rollovers < cfg.max_rollovers
                     and session_tokens + session_spend >= cfg.rollover_tokens):
-                session_id, prompt = self._rollover(conversation_id, project, repo,
-                                                    prompt, session_ids)
                 session_tokens = 0
                 session_spend = 0
                 rollovers += 1
                 create = True
+                pending_session = str(uuid4())
+                prompt = self._rollover_prompt(conversation_id, project, repo,
+                                               raw_text, pieces)
             iterations += 1
+            # Every subprocess run gets its own directory: a run that times out
+            # (or dies before writing) can never leave an export.json behind
+            # for the next run to read as its own.
+            run_dir = os.path.join(output_dir, str(iterations))
             state = {"steps": 0}
 
             def on_step(step, entry=None, _state=state, _base=steps_done):
@@ -402,14 +482,30 @@ class ChatEngine:
                 self.board.advance(conversation_id, _base + int(step),
                                    phase=phase_of(entry))
 
+            # Only the budget the message has left reaches the subprocess, so
+            # a multi-chunk message cannot outspend the guard.
+            budget = self._budget(tokens, started)
             if create:
-                result = self.vibe.create(session_id, repo, prompt, output_dir,
-                                          on_step=on_step)
+                result = self.vibe.create(
+                    session_id if pending_session is None else pending_session,
+                    repo, prompt, run_dir, on_step=on_step, budget=budget)
+                if pending_session is not None:
+                    # The fresh session really answered: now, and only now,
+                    # the conversation points at it and the transcript carries
+                    # the marker row.
+                    self.store.rollover_session(conversation_id, pending_session)
+                    self.store.append_message(conversation_id, "system",
+                                              ROLLOVER_MARKER)
+                    session_id = pending_session
+                    session_ids.append(pending_session)
+                    pending_session = None
             else:
-                result = self.vibe.resume(session_id, repo, prompt, output_dir,
-                                          on_step=on_step)
+                result = self.vibe.resume(session_id, repo, prompt, run_dir,
+                                          on_step=on_step, budget=budget)
             create = False
-            iteration_steps = state["steps"]
+            # A run that streamed nothing may still have made steps (a
+            # non-streaming tool-only chunk): the export counts those.
+            iteration_steps = max(state["steps"], int(result.steps or 0))
             result_usage = result.usage or {}
             spent = result_usage.get("total_tokens") or 0
             tokens += int(spent)
@@ -425,28 +521,32 @@ class ChatEngine:
             self.board.advance(conversation_id, steps_done)
             if not result.stopped:
                 return self._result(pieces, usage, tokens, session_ids,
-                                    iterations=iterations, rollovers=rollovers)
+                                    iterations=iterations, rollovers=rollovers,
+                                    session_spend=session_spend)
             if result.context_too_long:
                 if rollovers < cfg.max_rollovers:
                     # The prompt no longer fits: a fresh session with the
                     # summary carries the same message on, seamlessly.
-                    session_id, prompt = self._rollover(conversation_id, project,
-                                                        repo, prompt, session_ids)
                     session_tokens = 0
                     session_spend = 0
                     rollovers += 1
                     create = True
+                    pending_session = str(uuid4())
+                    prompt = self._rollover_prompt(conversation_id, project,
+                                                   repo, raw_text, pieces)
                     continue
                 return self._result(
                     pieces, usage, tokens, session_ids, stopped=True,
                     iterations=iterations, rollovers=rollovers,
+                    session_spend=session_spend,
                     note=STOPPED_NOTE % {"reason": "the conversation outgrew the "
                                                    "model's context window"})
             trip = self._trip(tokens, started)
             if trip is not None:
                 return self._result(pieces, usage, tokens, session_ids,
                                     stopped=True, iterations=iterations,
-                                    rollovers=rollovers, note=trip)
+                                    rollovers=rollovers,
+                                    session_spend=session_spend, note=trip)
             if result.stop_reason in CHUNK_STOP_REASONS:
                 if not progressed:
                     empty_runs += 1
@@ -454,6 +554,7 @@ class ChatEngine:
                         return self._result(
                             pieces, usage, tokens, session_ids, stopped=True,
                             iterations=iterations, rollovers=rollovers,
+                            session_spend=session_spend,
                             note=NO_PROGRESS_NOTE % {"count": empty_runs})
                 else:
                     empty_runs = 0
@@ -469,24 +570,27 @@ class ChatEngine:
                     continue
                 return self._result(pieces, usage, tokens, session_ids,
                                     stopped=True, iterations=iterations,
-                                    rollovers=rollovers, note=STEP_TIMEOUT_NOTE)
+                                    rollovers=rollovers,
+                                    session_spend=session_spend,
+                                    note=STEP_TIMEOUT_NOTE)
             return self._result(
                 pieces, usage, tokens, session_ids, stopped=True,
                 iterations=iterations, rollovers=rollovers,
+                session_spend=session_spend,
                 note=STOPPED_NOTE % {"reason": result.stop_reason or "stopped"})
 
     # -- pieces of the loop -----------------------------------------------
 
-    def _rollover(self, conversation_id, project, repo, prompt, session_ids):
-        """Start a fresh session for the conversation and return the prompt it
-        should receive: preamble + the carried-over summary + ``prompt``."""
+    def _rollover_prompt(self, conversation_id, project, repo, raw_text, pieces):
+        """The one prompt a fresh session receives: preamble + the carried-over
+        summary (including the partial pieces of this turn so far) + the raw
+        user message. Never a bare ``continue``, never a wrapped prompt."""
         cfg = self.config
-        messages = self.store.read_messages(conversation_id)
-        summary = build_summary(messages, cfg.summary_messages, cfg.summary_chars)
-        session_id = str(uuid4())
-        self.store.rollover_session(conversation_id, session_id)
-        self.store.append_message(conversation_id, "system", ROLLOVER_MARKER)
-        session_ids.append(session_id)
+        history = list(self.store.read_messages(conversation_id))
+        partial = "\n\n".join(piece for piece in pieces if piece)
+        if partial:
+            history.append({"role": "assistant", "text": partial})
+        summary = build_summary(history, cfg.summary_messages, cfg.summary_chars)
         header = self.preamble(project["name"], repo)
         parts = []
         if header:
@@ -494,9 +598,26 @@ class ChatEngine:
         if summary:
             parts.append("Earlier in this conversation (summary carried over):\n"
                          + summary)
-        if prompt:
-            parts.append(prompt)
-        return session_id, "\n\n".join(parts)
+        if raw_text:
+            parts.append(raw_text)
+        return "\n\n".join(parts)
+
+    def _budget(self, tokens, started):
+        """The budget the next subprocess may still use: what is left of the
+        hidden runaway guard in tokens and seconds, and a hard per-run timeout
+        that cannot outlive it."""
+        cfg = self.config
+        elapsed = max(0.0, self._clock() - started)
+        remaining_tokens = max(1, int(cfg.runaway_tokens) - int(tokens))
+        remaining_seconds = max(1, int(round(cfg.runaway_seconds - elapsed)))
+        timeout = float(remaining_seconds)
+        runner_timeout = getattr(self.vibe, "turn_timeout", None)
+        if (isinstance(runner_timeout, (int, float))
+                and not isinstance(runner_timeout, bool) and runner_timeout > 0):
+            timeout = min(timeout, float(runner_timeout))
+        return {"max_tokens": remaining_tokens, "time_limit": remaining_seconds,
+                "turn_timeout": max(1.0, timeout)}
+
 
     def _trip(self, tokens, started):
         """The plain-English note when the single hidden guard has tripped, or
@@ -514,20 +635,22 @@ class ChatEngine:
                              "minutes": minutes}
 
     def _result(self, pieces, usage, tokens, session_ids, stopped=False,
-                iterations=1, rollovers=0, note=None):
+                iterations=1, rollovers=0, note=None, session_spend=0):
         reply = "\n\n".join(piece for piece in pieces if piece)
         if note:
             reply = (reply + "\n\n" + note) if reply else note
         return _Progress(reply=reply, stopped=bool(stopped),
                          usage=(dict(usage) if tokens else None), tokens=tokens,
                          session_ids=session_ids, iterations=iterations,
-                         rollovers=rollovers, sessions_used=len(session_ids))
+                         rollovers=rollovers, sessions_used=len(session_ids),
+                         session_spend=session_spend)
+
 
 class _Progress:
     """The engine's internal result of one message (see TurnRun)."""
 
     def __init__(self, reply, stopped, usage, tokens, session_ids, iterations,
-                 rollovers, sessions_used):
+                 rollovers, sessions_used, session_spend=0):
         self.reply = reply
         self.stopped = stopped
         self.usage = usage
@@ -536,3 +659,6 @@ class _Progress:
         self.iterations = iterations
         self.rollovers = rollovers
         self.sessions_used = sessions_used
+        # The part of ``tokens`` the session current at the end of the message
+        # spent: what its session_tokens counter may take.
+        self.session_spend = int(session_spend)

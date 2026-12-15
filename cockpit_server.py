@@ -1312,19 +1312,21 @@ class _SessionEnvVibe(VibeRunner):
         self._submit_env = dict(submit_env or {})
         self._local = threading.local()
 
-    def create(self, session_id, workdir, prompt, output_dir, on_step=None):
+    def create(self, session_id, workdir, prompt, output_dir, on_step=None,
+               budget=None):
         self._local.session = str(session_id)
         try:
             return super().create(session_id, workdir, prompt, output_dir,
-                                  on_step=on_step)
+                                  on_step=on_step, budget=budget)
         finally:
             self._local.session = None
 
-    def resume(self, session_id, workdir, prompt, output_dir, on_step=None):
+    def resume(self, session_id, workdir, prompt, output_dir, on_step=None,
+               budget=None):
         self._local.session = str(session_id)
         try:
             return super().resume(session_id, workdir, prompt, output_dir,
-                                  on_step=on_step)
+                                  on_step=on_step, budget=budget)
         finally:
             self._local.session = None
 
@@ -1595,6 +1597,9 @@ def start_async_turn(state, conversation_id, text):
                                   name="cockpit-turn", daemon=True)
         thread.start()
     except BaseException:
+        # Nothing will run, so nothing may stay live on the board: a stuck
+        # "thinking..." entry disables the chat input for good.
+        state.active_turns.finish(conversation_id)
         try:
             lock.release()
         except RuntimeError:
@@ -1696,7 +1701,8 @@ def list_conversations(handler, body, role, groups):
 
 @route("POST", "/v1/conversations", r"/v1/conversations", {"chat", "actions"})
 def create_conversation(handler, body, role, groups):
-    error = require_keys(body, {"project", "message", "pinned"}, {"project", "message"})
+    error = require_keys(body, {"project", "message", "pinned", "async"},
+                         {"project", "message"})
     if error:
         raise HttpError(400, error)
     project_name = body["project"]
@@ -1710,6 +1716,7 @@ def create_conversation(handler, body, role, groups):
         raise HttpError(400, "message is too long")
     if not isinstance(pinned, bool):
         raise HttpError(400, "pinned must be a boolean")
+    wants_async = _wants_async(handler, body)
     state = handler.server.state
     try:
         state.store.get_project(project_name)
@@ -1719,6 +1726,18 @@ def create_conversation(handler, body, role, groups):
     if pinned:
         # At most one pinned conversation: pinning this one unpins the rest.
         conversation = state.store.pin_conversation(conversation["id"])
+    if message and wants_async:
+        # 202 straight away: the first turn runs in its own thread (a long
+        # first message must not sit on the client's HTTP timeout) and the
+        # chat screen opens onto the live "thinking... (step N)" line.
+        try:
+            conversation, turn = start_async_turn(state, conversation["id"], message)
+        except (VibeFailure, HttpError):
+            state.store.delete_conversation(conversation["id"])
+            raise
+        handler._reply(202, {"pending": True, "reply": None, "turn": turn,
+                             "conversation": conversation_view(conversation)})
+        return
     lock = state.conversation_lock(conversation["id"])
     with lock:
         reply = None

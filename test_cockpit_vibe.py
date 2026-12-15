@@ -17,8 +17,10 @@ from pathlib import Path
 
 from fleet_cockpit_vibe import (
     CHUNK_STOP_REASONS,
+    PREVIEW_CHARS,
     VibeFailure,
     VibeRunner,
+    _StreamReader,
     last_stderr_line,
     parse_entries,
     parse_reply,
@@ -146,9 +148,35 @@ if mode == "context":
     sys.exit(2)
 
 if mode == "steps":
-    write_lines([{"id": "r%d" % n, "type": "reasoning", "text": "step %d" % n}
-                 for n in range(1, 6)])
+    # Nothing that counts as a step is streamed (a user message is not a
+    # step): only the export's own step count knows how much work happened.
+    write_lines([{"id": "u1", "type": "message", "role": "user",
+                  "content": [{"type": "text", "text": "hi"}]}])
     write_export_outcome("finished")
+    sys.exit(0)
+
+if mode == "zerochunk":
+    # Exit 0 with a chunk stop: vibe hit its own per-run limit and still
+    # exited cleanly, which must still count as "stopped, continue me".
+    write_lines([
+        {"id": "a1", "type": "message", "role": "assistant",
+         "content": [{"type": "text", "text": "first part"}]},
+    ])
+    write_export_outcome("turn_limit")
+    sys.exit(0)
+
+if mode == "contextstderr":
+    # The provider reports the overflow on stderr instead of in export.json.
+    sys.stderr.write("error: the prompt is too long for this model\n")
+    sys.exit(1)
+
+if mode == "slowstream":
+    # Answers part of the turn, then hangs: our hard kill must keep the text.
+    write_lines([
+        {"id": "a1", "type": "message", "role": "assistant",
+         "content": [{"type": "text", "text": "partial answer"}]},
+    ])
+    time.sleep(30)
     sys.exit(0)
 
 sys.stdout.write(json.dumps(entries) + "\n")
@@ -390,11 +418,99 @@ class VibeRunnerTest(unittest.TestCase):
         self.assertEqual(result.steps, 4)
 
     def test_export_steps_are_used_when_the_run_streamed_nothing(self):
+        """The run streams no step entry at all: the export's count is the
+        only step evidence there is."""
         self.set_mode("steps")
         result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
         self.assertFalse(result.stopped)
         self.assertEqual(result.reply, "")
-        self.assertEqual(result.steps, 5)
+        self.assertEqual(result.steps, 4)
+
+    def test_exit_0_with_a_chunk_stop_outcome_is_a_stopped_turn(self):
+        """Exit 0 is not "finished" when the export names a chunk stop: the
+        caller must auto-continue exactly as it does for exit 3."""
+        self.set_mode("zerochunk")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertTrue(result.stopped)
+        self.assertEqual(result.stop_reason, "turn_limit")
+        self.assertIn(result.stop_reason, CHUNK_STOP_REASONS)
+        self.assertEqual(result.reply, "first part")
+        self.assertFalse(result.context_too_long)
+
+    def test_a_stale_export_never_leaks_into_the_next_run(self):
+        """Two runs sharing an output directory: the one that writes nothing
+        must not be credited with the previous run's usage."""
+        self.set_mode("ok")
+        first = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertEqual(first.usage["total_tokens"], 15)
+        self.assertTrue((self.out / "export.json").exists())
+        self.set_mode("nousage")
+        second = self.runner.resume("sid", str(self.workdir), "again", str(self.out))
+        self.assertIsNone(second.usage)
+        self.assertFalse((self.out / "export.json").exists())
+
+    def test_a_context_phrase_on_stderr_is_flagged_for_rollover(self):
+        """Not every provider uses the structured error.code."""
+        self.set_mode("contextstderr")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertTrue(result.context_too_long)
+        self.assertTrue(result.stopped)
+        self.assertEqual(result.stop_reason, "context_too_long")
+
+    def test_a_timeout_keeps_the_partial_reply(self):
+        self.set_mode("slowstream")
+        runner = VibeRunner([str(self.stub)], self.vibe_home, "test-model", 6, 60000, 180,
+                            0.4, environ=self.env)
+        result = runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertTrue(result.stopped)
+        self.assertEqual(result.stop_reason, "timeout")
+        self.assertEqual(result.reply, "partial answer")
+        self.assertGreaterEqual(result.steps, 1)
+
+    def test_a_budget_overrides_the_chunk_limits_for_one_run(self):
+        argv = self.runner.build_create_argv("sid", str(self.workdir), "go",
+                                             str(self.out), max_tokens=12,
+                                             time_limit=34)
+        self.assertEqual(argv[argv.index("--max-tokens") + 1], "12")
+        self.assertEqual(argv[argv.index("--time-limit") + 1], "34")
+        # a nonsense budget falls back to the runner's own numbers
+        argv = self.runner.build_create_argv("sid", str(self.workdir), "go",
+                                             str(self.out), max_tokens=0,
+                                             time_limit=None)
+        self.assertEqual(argv[argv.index("--max-tokens") + 1], "60000")
+        self.assertEqual(argv[argv.index("--time-limit") + 1], "180")
+        self.set_mode("ok")
+        self.runner.create("sid", str(self.workdir), "go", str(self.out),
+                           budget={"max_tokens": 5, "time_limit": 6,
+                                   "turn_timeout": 2.0})
+        called = self.calls()[-1]["argv"]
+        self.assertEqual(called[called.index("--max-tokens") + 1], "5")
+        self.assertEqual(called[called.index("--time-limit") + 1], "6")
+
+    def test_the_preview_keeps_a_rolling_tail(self):
+        """The tail of long output is what an error message needs, not the
+        first few lines of it."""
+        reader = _StreamReader(None, None, parse=False)
+        for number in range(300):
+            reader._remember("line %d %s" % (number, "x" * 80))
+        preview = reader.preview()
+        self.assertLessEqual(len(preview), PREVIEW_CHARS)
+        self.assertTrue(preview.endswith("x" * 80), preview[-40:])
+        self.assertIn("line 299", preview)
+        self.assertNotIn("line 0 ", preview)
+
+    def test_step_callbacks_stop_once_the_turn_is_over(self):
+        """A leaked descendant can keep reading after the run answered; it must
+        not report steps into whatever runs next."""
+        reader = _StreamReader(None, None)
+        seen = []
+        reader.on_step = lambda step, entry: seen.append(step)
+        reader._consume(json.dumps({"id": "r1", "type": "reasoning"}))
+        self.assertEqual(seen, [1])
+        reader.stop_callbacks()
+        reader._consume(json.dumps({"id": "r2", "type": "reasoning"}))
+        self.assertEqual(seen, [1])
+        self.assertEqual(reader.step_count(), 2)
 
     def test_read_export_reports_outcome_and_error_code(self):
         (self.out).mkdir(parents=True, exist_ok=True)

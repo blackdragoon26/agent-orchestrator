@@ -1390,6 +1390,72 @@ class ChatTurnOverHTTPTest(unittest.TestCase):
         self.wait_for(lambda: s.call("GET", "/v1/conversations/" + conv_id,
                                      token=s.chat)[1]["turn"] is None)
 
+    def test_an_async_first_turn_answers_202_with_a_live_turn(self):
+        """A long first message must not sit on the client's HTTP timeout: the
+        conversation is created, its turn runs in the background and the live
+        turn is readable straight away."""
+        s = self.srv
+        self.reset("ok")
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "asyncfirst", "url": None})
+        self.assertIn(status, (200, 201), doc)
+        # a non-boolean async is refused before anything is created
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "asyncfirst",
+                                   "message": "hi", "async": "yes"})
+        self.assertEqual(status, 400, doc)
+        self.reset("slowturn")
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "asyncfirst",
+                                   "message": "the long first one", "async": True})
+        self.assertEqual(status, 202, doc)
+        self.assertTrue(doc["pending"])
+        self.assertIsNone(doc["reply"])
+        self.assertTrue(doc["turn"]["thinking"])
+        conv_id = doc["conversation"]["id"]
+        self.assertIsNotNone(
+            self.wait_for(lambda: (s.stub_home / "started").exists()),
+            "the first turn never started")
+        live = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)[1]["turn"]
+        self.assertIsNotNone(live, "GET did not report the live first turn")
+        self.assertTrue(live["thinking"])
+        (s.stub_home / "release").write_text("")
+        done = self.wait_for(
+            lambda: s.call("GET", "/v1/conversations/" + conv_id,
+                           token=s.chat)[1]["turn"] is None)
+        self.assertTrue(done, "the first turn never finished")
+        got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)[1]
+        self.assertEqual([m["role"] for m in got["messages"]], ["user", "assistant"])
+        self.assertEqual(got["messages"][-1]["text"], "slow answer")
+        self.assertIsNone(got["turn"])
+
+
+class AsyncTurnBoardGuardTest(unittest.TestCase):
+    """The live-turn board is what disables the chat input: a turn that never
+    starts must never leave an entry behind."""
+
+    def test_a_thread_that_cannot_start_leaves_no_live_turn(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = tmp / "repo"
+        repo.mkdir()
+        store = CockpitStore(tmp / "home")
+        store.add_project("p", str(repo), None, "local")
+        conversation = store.create_conversation("p", "sid-1")
+        board = cockpit_server.TurnBoard()
+        state = cockpit_server.CockpitState(
+            store=store, vibe=object(), projects_root=str(tmp / "projects"),
+            turns_dir=str(tmp / "turns"), active_turns=board)
+        with mock.patch.object(cockpit_server.threading, "Thread",
+                               side_effect=RuntimeError("cannot start")):
+            with self.assertRaises(RuntimeError):
+                cockpit_server.start_async_turn(state, conversation["id"], "hi")
+        self.assertIsNone(board.get(conversation["id"]))
+        lock = state.conversation_lock(conversation["id"])
+        self.assertTrue(lock.acquire(blocking=False),
+                        "the conversation stayed locked after a failed start")
+        lock.release()
+
 
 class LocalProjectRollbackTest(unittest.TestCase):
     def test_a_store_failure_removes_the_new_directory(self):

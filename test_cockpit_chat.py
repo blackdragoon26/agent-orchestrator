@@ -10,6 +10,8 @@ import json
 import os
 import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,9 +59,11 @@ class FakeVibe:
         self.calls = []
         self.on_call = on_call
 
-    def _next(self, kind, session_id, workdir, prompt, output_dir, on_step):
+    def _next(self, kind, session_id, workdir, prompt, output_dir, on_step,
+              budget=None):
         record = {"kind": kind, "session": session_id, "prompt": prompt,
-                  "workdir": workdir, "output_dir": output_dir}
+                  "workdir": workdir, "output_dir": output_dir,
+                  "budget": dict(budget or {})}
         self.calls.append(record)
         if self.on_call is not None:
             self.on_call(record)
@@ -71,11 +75,15 @@ class FakeVibe:
                 on_step(step, {"type": "reasoning"})
         return script
 
-    def create(self, session_id, workdir, prompt, output_dir, on_step=None):
-        return self._next("create", session_id, workdir, prompt, output_dir, on_step)
+    def create(self, session_id, workdir, prompt, output_dir, on_step=None,
+               budget=None):
+        return self._next("create", session_id, workdir, prompt, output_dir,
+                          on_step, budget=budget)
 
-    def resume(self, session_id, workdir, prompt, output_dir, on_step=None):
-        return self._next("resume", session_id, workdir, prompt, output_dir, on_step)
+    def resume(self, session_id, workdir, prompt, output_dir, on_step=None,
+               budget=None):
+        return self._next("resume", session_id, workdir, prompt, output_dir,
+                          on_step, budget=budget)
 
 
 def usage(total, spent_input=None):
@@ -333,6 +341,160 @@ class RolloverTest(EngineFixture):
         self.assertTrue(run.message["stopped"])
         self.assertIn("context window", run.message["text"])
 
+    def test_the_fresh_session_is_not_charged_with_the_old_session_spend(self):
+        """A rollover leaves the brand new session's session_tokens holding
+        only its own spend, so the next message does not roll over again."""
+        conversation = self.conversation()
+        self.store.add_usage(conversation["id"], 150)
+        config = ChatConfig(rollover_tokens=140)
+        engine, vibe = self.engine([finished("first answer", total=100),
+                                    finished("second answer", total=60)],
+                                   config=config)
+        engine.run(conversation["id"], "first message")
+        self.assertEqual(vibe.calls[0]["kind"], "create")
+        entry = self.store.get_conversation(conversation["id"])
+        self.assertEqual(entry["session_generation"], 1)
+        self.assertEqual(entry["session_tokens"], 100)   # the new session only
+        self.assertEqual(entry["total_tokens"], 250)     # 150 + 100
+
+        conversation_engine, vibe2 = self.engine([finished("third answer", total=50)],
+                                                 config=config)
+        conversation_engine.run(conversation["id"], "second message")
+        # no spurious rollover: the same session is resumed, no preamble again
+        self.assertEqual([call["kind"] for call in vibe2.calls], ["resume"])
+        self.assertEqual(vibe2.calls[0]["session"], vibe.calls[0]["session"])
+        self.assertNotIn("PREAMBLE", vibe2.calls[0]["prompt"])
+        entry = self.store.get_conversation(conversation["id"])
+        self.assertEqual(entry["session_generation"], 1)
+        self.assertEqual(entry["session_tokens"], 150)
+
+    def test_a_mid_turn_rollover_carries_the_message_not_continue(self):
+        """A rollover in the middle of auto-continue must send the user's own
+        message (with the partial answer so far) to the fresh session, never a
+        bare "continue"."""
+        conversation = self.conversation()
+        config = ChatConfig(rollover_tokens=50)
+        engine, vibe = self.engine([
+            stopped("part one", "turn_limit", total=100, steps=2),
+            finished("part two", total=100, steps=1),
+        ], config=config)
+        run = engine.run(conversation["id"], "build the whole thing")
+
+        self.assertEqual([call["kind"] for call in vibe.calls], ["create", "create"])
+        self.assertNotEqual(vibe.calls[1]["session"], vibe.calls[0]["session"])
+        prompt = vibe.calls[1]["prompt"]
+        self.assertNotEqual(prompt.strip(), "continue")
+        self.assertEqual(prompt.count("build the whole thing"), 1)
+        self.assertEqual(prompt.count("PREAMBLE proj"), 1)
+        self.assertIn("part one", prompt)          # the partial answer came along
+        self.assertEqual(run.message["text"], "part one\n\npart two")
+        self.assertEqual(run.rollovers, 1)
+        entry = self.store.get_conversation(conversation["id"])
+        self.assertEqual(entry["session_id"], vibe.calls[1]["session"])
+        self.assertIn("system", self.roles(conversation))
+
+    def test_a_first_message_rollover_wraps_the_preamble_once(self):
+        """Rolling over on the very first message must not stack the preamble
+        and the message on top of an already-wrapped prompt."""
+        conversation = self.conversation()
+        engine, vibe = self.engine([
+            stopped("", "context_too_long", total=10, steps=0, context=True),
+            finished("answered", total=10),
+        ])
+        run = engine.run(conversation["id"], "the very first message")
+        self.assertEqual([call["kind"] for call in vibe.calls], ["create", "create"])
+        first, second = vibe.calls[0]["prompt"], vibe.calls[1]["prompt"]
+        self.assertEqual(first.count("PREAMBLE proj"), 1)
+        self.assertEqual(second.count("PREAMBLE proj"), 1)
+        self.assertEqual(second.count("the very first message"), 1)
+        self.assertEqual(run.message["text"], "answered")
+        self.assertFalse(run.message["stopped"])
+
+    def test_a_second_rollover_still_wraps_the_preamble_once(self):
+        conversation = self.conversation()
+        config = ChatConfig(rollover_tokens=50)
+        engine, vibe = self.engine([
+            stopped("", "context_too_long", total=60, steps=0, context=True),
+            stopped("", "context_too_long", total=60, steps=0, context=True),
+            finished("done", total=10),
+        ], config=config)
+        run = engine.run(conversation["id"], "one long request")
+        self.assertEqual(len(vibe.calls), 3)
+        for call in vibe.calls:
+            self.assertEqual(call["prompt"].count("PREAMBLE proj"), 1, call["prompt"])
+            self.assertEqual(call["prompt"].count("one long request"), 1, call["prompt"])
+        self.assertFalse(run.message["stopped"])
+        self.assertEqual(run.rollovers, 2)
+
+    def test_a_failed_rollover_leaves_the_session_and_the_marker_alone(self):
+        """A rollover whose fresh session fails must not have swapped the
+        session or written its marker row into the transcript."""
+        conversation = self.conversation()
+
+        def boom(record):
+            raise VibeFailure("vibe output unreadable", raw="raw tail")
+
+        engine, vibe = self.engine([
+            stopped("", "context_too_long", total=10, steps=0, context=True),
+            boom,
+        ])
+        with self.assertRaises(VibeFailure):
+            engine.run(conversation["id"], "the long one")
+        self.assertEqual(len(vibe.calls), 2)
+        entry = self.store.get_conversation(conversation["id"])
+        self.assertEqual(entry["session_id"], "session-1")
+        self.assertEqual(entry["session_generation"], 0)
+        self.assertEqual(self.messages(conversation), [])
+        self.assertIsNone(self.board.get(conversation["id"]))
+
+
+class OutputDirTest(EngineFixture):
+    def test_every_subprocess_run_has_its_own_output_directory(self):
+        """A run that dies without writing its export must never leave the
+        previous run's export.json where the next run would read it."""
+        conversation = self.conversation()
+        engine, vibe = self.engine([
+            stopped("one", "turn_limit", total=100),
+            finished("two", total=100),
+        ])
+        engine.run(conversation["id"], "go")
+        first, second = vibe.calls[0]["output_dir"], vibe.calls[1]["output_dir"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(os.path.dirname(first), os.path.dirname(second))
+        # turns/<conversation>/<turn>/<run>
+        self.assertEqual(os.path.basename(os.path.dirname(first)), "1")
+
+
+class RemainingBudgetTest(EngineFixture):
+    def test_a_continued_run_only_gets_what_the_guard_has_left(self):
+        conversation = self.conversation()
+        config = ChatConfig(runaway_tokens=1000, runaway_seconds=600.0)
+
+        def slow(record):
+            self.clock.advance(120.0)
+            return stopped("a", "turn_limit", total=300)
+
+        engine, vibe = self.engine([slow, finished("b", total=100)], config=config)
+        run = engine.run(conversation["id"], "long job")
+        self.assertFalse(run.message["stopped"])
+        first, second = vibe.calls[0]["budget"], vibe.calls[1]["budget"]
+        self.assertEqual(first["max_tokens"], 1000)
+        self.assertEqual(first["time_limit"], 600)
+        self.assertEqual(first["turn_timeout"], 600.0)
+        # the continuation sees the remaining budget, not the full guard
+        self.assertEqual(second["max_tokens"], 700)       # 1000 - 300 spent
+        self.assertEqual(second["time_limit"], 480)       # 600 - 120 elapsed
+        self.assertEqual(second["turn_timeout"], 480.0)   # capped by what is left
+        self.assertEqual(run.message["usage"]["total_tokens"], 400)
+
+    def test_the_hard_kill_is_capped_by_the_runner_timeout(self):
+        conversation = self.conversation()
+        config = ChatConfig(runaway_tokens=1000, runaway_seconds=600.0)
+        engine, vibe = self.engine([finished("ok", total=10)], config=config)
+        vibe.turn_timeout = 30.0
+        engine.run(conversation["id"], "go")
+        self.assertEqual(vibe.calls[0]["budget"]["turn_timeout"], 30.0)
+
 
 class PreambleTest(EngineFixture):
     def test_the_preamble_sends_the_agent_to_fleet_submit_first(self):
@@ -398,15 +560,47 @@ class LiveTurnTest(EngineFixture):
     def test_stale_entries_are_dropped_on_load(self):
         path = self.tmp / "active_turns.json"
         path.write_text(json.dumps({"turns": {
-            "old": {"thinking": True, "step": 4, "started_at": 10.0, "updated": 10.0},
+            "old": {"thinking": True, "step": 4, "started_at": 10.0, "updated": 10.0,
+                    "pid": os.getpid()},
             "fresh": {"thinking": True, "step": 1, "started_at": 999.0,
-                      "updated": 999.0},
+                      "updated": 999.0, "pid": os.getpid()},
         }}))
         board = TurnBoard(path, clock=FakeClock(1000.0), stale_after=60.0)
         self.assertIsNone(board.get("old"))
         self.assertEqual(board.get("fresh")["step"], 1)
         # the orphan is gone from the file too
         self.assertNotIn("old", json.loads(path.read_text())["turns"])
+
+    def test_entries_from_a_dead_server_are_dropped_on_load(self):
+        """A crashed server leaves its live turns in active_turns.json; its
+        worker threads died with it, so those entries can never finish."""
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        path = self.tmp / "active_turns.json"
+        path.write_text(json.dumps({"turns": {
+            "orphan": {"thinking": True, "step": 2, "started_at": 999.0,
+                       "updated": 999.0, "pid": dead.pid},
+            "unowned": {"thinking": True, "step": 1, "started_at": 999.0,
+                        "updated": 999.0},
+            "mine": {"thinking": True, "step": 1, "started_at": 999.0,
+                     "updated": 999.0, "pid": os.getpid()},
+        }}))
+        board = TurnBoard(path, clock=FakeClock(1000.0), stale_after=600.0)
+        self.assertIsNone(board.get("orphan"))
+        self.assertIsNone(board.get("unowned"))
+        self.assertEqual(board.get("mine")["step"], 1)
+        self.assertEqual(sorted(json.loads(path.read_text())["turns"]), ["mine"])
+
+    def test_an_entry_expires_at_read_time(self):
+        board = TurnBoard(clock=self.clock, stale_after=60.0)
+        board.start("c1")
+        board.advance("c1", 2)
+        self.assertEqual(board.get("c1")["step"], 2)
+        self.clock.advance(61.0)
+        self.assertIsNone(board.get("c1"))
+        self.assertIsNone(board.view("c1"))
+        self.assertNotIn("c1", board)
+        self.assertEqual(board.snapshot(), {})
 
     def test_the_board_ignores_a_missing_or_corrupt_file(self):
         broken = self.tmp / "broken.json"
