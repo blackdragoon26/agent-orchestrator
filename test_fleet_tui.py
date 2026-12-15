@@ -358,7 +358,7 @@ async def _click_canvas_for(pilot, app, point, expect):
 
 
 async def _cycle_filter_to_all(pilot, app):
-    """The default filter is ``active``; cycle f -> recent -> all."""
+    """The default filter is ``running``; cycle f -> recent -> all."""
     await pilot.press("f")
     await pilot.pause(0.05)
     await pilot.press("f")
@@ -477,7 +477,7 @@ class TestFleetTuiPilot(unittest.TestCase):
                 await pilot.click(app.query_one("#proj-all"))
                 await pilot.pause(0.05)
                 self.assertEqual(app.active_project, "all")
-                # The default filter is "active", so a ready task is hidden
+                # The default filter is "running", so a ready task is hidden
                 # until the filter is cycled to "all".
                 await _cycle_filter_to_all(pilot, app)
                 self.assertGreaterEqual(len(app.query("#task-t-ready")), 1)
@@ -596,7 +596,7 @@ class TestFleetTuiPilot(unittest.TestCase):
                 )
 
                 # 9. Press 'p' to cycle the project and 'f' x4 to cycle the
-                #    filter and wrap back to active
+                #    filter and wrap back to running
                 before_proj = app.active_project
                 await pilot.press("p")
                 await pilot.pause(0.05)
@@ -604,7 +604,7 @@ class TestFleetTuiPilot(unittest.TestCase):
                 self.assertEqual(app.state_filter, "all")
                 await pilot.press("f")
                 await pilot.pause(0.05)
-                self.assertEqual(app.state_filter, "active")
+                self.assertEqual(app.state_filter, "running")
                 await pilot.press("f")
                 await pilot.pause(0.05)
                 self.assertEqual(app.state_filter, "recent")
@@ -613,7 +613,7 @@ class TestFleetTuiPilot(unittest.TestCase):
                 self.assertEqual(app.state_filter, "all")
                 await pilot.press("f")
                 await pilot.pause(0.05)
-                self.assertEqual(app.state_filter, "active")
+                self.assertEqual(app.state_filter, "running")
 
                 # 10. Mouse scroll inside scrollable containers works without error
                 detail_scroll = app.query_one("#detail-scroll")
@@ -839,14 +839,14 @@ class TestFleetTuiLayout(unittest.TestCase):
             )
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
-                # Default filter is "active": escalated shows, ready does not.
-                self.assertEqual(app.state_filter, "active")
+                # Default filter is "running": escalated shows, ready does not.
+                self.assertEqual(app.state_filter, "running")
                 self.assertEqual(len(app.query("#task-t-esc")), 1)
                 self.assertEqual(len(app.query("#task-t-ready")), 0)
                 footer = app.query_one("#footer")
                 footer_render = footer.render()
                 footer_text = getattr(footer_render, "plain", str(footer_render))
-                self.assertIn("f: filter [active]", footer_text)
+                self.assertIn("f: filter [running]", footer_text)
 
                 await pilot.press("f")
                 await pilot.pause(0.05)
@@ -863,7 +863,7 @@ class TestFleetTuiLayout(unittest.TestCase):
 
                 await pilot.press("f")
                 await pilot.pause(0.05)
-                self.assertEqual(app.state_filter, "active")
+                self.assertEqual(app.state_filter, "running")
                 # ... and cycling back hides it again while escalated stays.
                 self.assertEqual(len(app.query("#task-t-ready")), 0)
                 self.assertEqual(len(app.query("#task-t-esc")), 1)
@@ -1174,7 +1174,7 @@ class TestFleetTuiHardening(unittest.TestCase):
             )
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
-                # ready tasks are hidden under the default "active" filter
+                # ready tasks are hidden under the default "running" filter
                 await _cycle_filter_to_all(pilot, app)
                 # Open the poisoned task's detail panel.
                 await pilot.click(app.query_one("#task-t-ready"))
@@ -1367,10 +1367,10 @@ class TestFleetTuiPolish(unittest.TestCase):
             )
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
-                self.assertEqual(app.state_filter, "active")
+                self.assertEqual(app.state_filter, "running")
                 # Pressed back to back (no waiting for a refresh): the cycle
-                # active -> recent -> all -> active must be deterministic.
-                expected = ["recent", "all", "active", "recent"]
+                # running -> recent -> all -> running must be deterministic.
+                expected = ["recent", "all", "running", "recent"]
                 for want in expected:
                     await pilot.press("f")
                     await pilot.pause(0.05)
@@ -1510,7 +1510,7 @@ class TestFleetTuiPolish(unittest.TestCase):
                 await app.select_task(long_id)
                 await pilot.pause(0.05)
                 # Details panel: the ``#N <id>`` line is truncated with an ellipsis.
-                # (active filter: t-write, t-rev, long -> the long id is #3)
+                # (running filter: t-write, t-rev, long -> the long id is #3)
                 detail = app.detail_text()
                 first_line = detail.splitlines()[0]
                 width = app.detail_panel_width()
@@ -1581,7 +1581,7 @@ class TestFleetTuiFooterAndSelfReviewArrows(unittest.TestCase):
                 self.assertTrue(plain.strip(), "footer is empty at startup")
                 self.assertNotIn("\n", plain, "footer must be exactly one line")
                 self.assertIn("?: help", plain)
-                self.assertIn("f: filter [active]", plain)
+                self.assertIn("f: filter [running]", plain)
                 self.assertIn("p: project", plain)
                 self.assertIn("q: quit", plain)
 
@@ -1872,12 +1872,12 @@ class TestReadablePolish(unittest.TestCase):
                     ),
                     "the last-finished rows never appeared",
                 )
-                # default filter "active" matches nothing -> empty state
-                self.assertEqual(app.state_filter, "active")
+                # default filter "running" matches nothing -> empty state
+                self.assertEqual(app.state_filter, "running")
                 canvas = app.query_one("#graph")
                 plain = getattr(canvas.render(), "plain", "")
                 self.assertIn("nothing running", plain)
-                self.assertIn("filter: active", plain)
+                self.assertIn("filter: running", plain)
                 # the bottom panel shows the heading and exactly the last 5
                 # finished tasks, newest first, from the full list
                 heading = app.query_one("#last-finished")
@@ -2604,7 +2604,7 @@ class TestFleetTuiBackgroundRefresh(unittest.TestCase):
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(1.0)
                 self.assertEqual(client.count(), 3)  # the mount fetch finished
-                self.assertEqual(app.state_filter, "active")
+                self.assertEqual(app.state_filter, "running")
                 self.assertEqual(len(app.query("#task-t-ready")), 0)
                 self.assertEqual(len(app.query(fleet_tui.TaskChip)), 2)
 
@@ -2791,6 +2791,15 @@ class _FakeCockpit:
     def add_project(self, name, url=None):
         self._record("add_project", (name, url))
         self._maybe_raise("add_project")
+        return self._new_project(name, url)
+
+    def create_project(self, name, url=None):
+        """The TUI's create path: POST /v1/projects with the name and url."""
+        self._record("create_project", (name, url))
+        self._maybe_raise("create_project")
+        return self._new_project(name, url)
+
+    def _new_project(self, name, url):
         project = {"name": str(name), "repo": str(name), "url": url, "kind": "git",
                    "ready": True, "conversations": 0}
         self.projects.append(dict(project))
@@ -3013,7 +3022,7 @@ class _FakeCockpit:
 
 
 def _cockpit_conversation(cid, project, title, age_s, now=2000.0, message_count=1,
-                          total_tokens=0):
+                          total_tokens=0, model="mistral-large-4"):
     return {
         "id": cid,
         "project": project,
@@ -3022,6 +3031,7 @@ def _cockpit_conversation(cid, project, title, age_s, now=2000.0, message_count=
         "last_activity": now - age_s,
         "message_count": message_count,
         "total_tokens": total_tokens,
+        "model": model,
     }
 
 
@@ -3999,8 +4009,8 @@ class TestFleetTuiCockpit(unittest.TestCase):
                 )
                 rows = list(app.screen.query(fleet_tui.ConversationRow))
                 lines = [_widget_plain(row) for row in rows]
-                # pinned first with the "*", before everything else
-                self.assertTrue(lines[0].startswith("* boss"))
+                # pinned first, marked with the star, before everything else
+                self.assertTrue(lines[0].startswith("\u2605 boss"), lines[0])
                 self.assertIn("alpha", lines[0])
                 self.assertIn("newer chat", lines[1])
                 self.assertIn("older chat", lines[2])
@@ -4023,7 +4033,7 @@ class TestFleetTuiCockpit(unittest.TestCase):
                 )
                 rows = list(app.screen.query(fleet_tui.ConversationRow))
                 first = _widget_plain(rows[0])
-                self.assertTrue(first.startswith("* boss"), first)
+                self.assertTrue(first.startswith("\u2605 boss"), first)
 
         asyncio.run(_run())
 
@@ -5392,7 +5402,7 @@ class TestP2TuiBatch(unittest.TestCase):
             client = GatedClient()
             app = self._app(client, refresh=0.4)
             expected = {
-                "active": ["t-write", "t-rev"],
+                "running": ["t-write", "t-rev"],
                 "recent": ["t-write", "t-rev", "t-ready"],
                 "all": ["t-write", "t-rev", "t-ready"],
             }
@@ -5458,7 +5468,7 @@ class TestP2TuiBatch(unittest.TestCase):
                         await _wait_until(pilot, lambda: client.calls_made() >= 3)
                     )
                     self.assertTrue(
-                        await _wait_until(pilot, lambda: rows_on_screen() == expected["active"])
+                        await _wait_until(pilot, lambda: rows_on_screen() == expected["running"])
                     )
                     # Shut the gate: the next fetch is now in flight.
                     client.gate.clear()
@@ -5545,7 +5555,7 @@ class TestP2TuiBatch(unittest.TestCase):
                     )
                     check(
                         {
-                            "active": ["t-write", "t-rev", "t-new"],
+                            "running": ["t-write", "t-rev", "t-new"],
                             "recent": ["t-write", "t-rev", "t-ready", "t-new"],
                             "all": ["t-write", "t-rev", "t-ready", "t-new"],
                         }
@@ -6261,6 +6271,427 @@ class TestPart2aFormatting(unittest.TestCase):
             self.assertLessEqual(len(line), width, (width, line))
             # every field keeps a placeholder, so no field silently vanishes
             self.assertEqual(line.count("\u00b7"), 3, (width, line))
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestPart2bChatProjectsAndTabs(unittest.TestCase):
+    """Part 2B: the chat model and copy buttons, the pinned-boss star, the
+    ``+ new project`` modal and the three visible filter tabs."""
+
+    @staticmethod
+    def _app(cockpit=None, client=None, project="all", **kwargs):
+        return fleet_tui.FleetTuiApp(
+            client=client if client is not None else _FakeClient(),
+            projects_file="/tmp/projects.json",
+            refresh=60.0,
+            clock=lambda: 2000.0,
+            cockpit_client=cockpit,
+            project=project,
+            **kwargs,
+        )
+
+    async def _open_chat(self, pilot, app, rows=1):
+        await pilot.press("v")
+        self.assertTrue(
+            await _until(
+                pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)
+            )
+        )
+        self.assertTrue(
+            await _until(
+                pilot, lambda: len(app.screen.query(fleet_tui.ConversationRow)) == rows
+            )
+        )
+        await pilot.press("enter")
+        self.assertTrue(
+            await _until(pilot, lambda: isinstance(app.screen, fleet_tui.ChatScreen))
+        )
+
+    async def _open_new_project(self, pilot, app):
+        await pilot.press("plus")
+        self.assertTrue(
+            await _until(pilot, lambda: isinstance(app.screen, fleet_tui.NewProjectScreen))
+        )
+        return app.screen
+
+    def _plain(self, widget):
+        return _widget_plain(widget)
+
+    def _error_text(self, app):
+        """The modal's error line, or "" while the modal is not on screen."""
+        try:
+            return self._plain(app.screen.query_one("#newproj-error"))
+        except Exception:
+            return ""
+
+    # -- item 1: the chat header's model and the per-message copy button ------
+
+    def test_chat_header_shows_the_model_and_every_message_has_a_copy_button(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            raw = "first line\nsecond line\n\nfourth line"
+            cockpit.add_conversation(
+                _cockpit_conversation("c-model", "alpha", "boss", 30.0,
+                                      model="mistral-large-4"),
+                messages=[
+                    {"role": "user", "text": raw, "ts": 1980.0, "stopped": None},
+                    {"role": "assistant", "text": "the answer", "ts": 1981.0,
+                     "stopped": None},
+                ],
+            )
+            app = self._app(cockpit)
+            copied = []
+            async with app.run_test(size=(100, 30)) as pilot:
+                await self._open_chat(pilot, app)
+                self.assertTrue(
+                    await _until(pilot, lambda: len(_chat_lines(app)) == 2),
+                    _chat_lines(app),
+                )
+                # the model name sits small/dim in the header, beside the title
+                model = self._plain(app.screen.query_one("#chat-model"))
+                self.assertEqual(model, "mistral-large-4")
+                header = self._plain(app.screen.query_one("#chat-title"))
+                self.assertIn("chat", header)
+                self.assertIn("alpha", header)
+                self.assertIn("boss", header)
+                # one copy button per message, each carrying the exact raw text
+                buttons = list(app.screen.query(fleet_tui.CopyButton))
+                self.assertEqual(len(buttons), 2, buttons)
+                self.assertEqual([b.copy_text for b in buttons], [raw, "the answer"])
+                self.assertEqual(self._plain(buttons[0]).strip(), "copy")
+                # clicking one copies that message's exact text, newlines and all
+                app.copy_to_clipboard = copied.append
+                await pilot.click(buttons[0])
+                self.assertTrue(await _until(pilot, lambda: bool(copied)))
+                self.assertEqual(copied, [raw])
+                self.assertEqual(app._status_text, "copied")
+
+        asyncio.run(_run())
+
+    def test_a_message_block_copies_its_own_text_not_the_neighbours(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c-two", "alpha", "chat", 30.0),
+                messages=[
+                    {"role": "user", "text": "one", "ts": 1980.0, "stopped": None},
+                    {"role": "assistant", "text": "two\nlines", "ts": 1981.0,
+                     "stopped": None},
+                ],
+            )
+            app = self._app(cockpit)
+            copied = []
+            async with app.run_test(size=(100, 30)) as pilot:
+                await self._open_chat(pilot, app)
+                self.assertTrue(await _until(pilot, lambda: len(_chat_lines(app)) == 2))
+                app.copy_to_clipboard = copied.append
+                buttons = list(app.screen.query(fleet_tui.CopyButton))
+                await pilot.click(buttons[1])
+                self.assertTrue(await _until(pilot, lambda: bool(copied)))
+                self.assertEqual(copied, ["two\nlines"])
+
+        asyncio.run(_run())
+
+    # -- item 2: the pinned boss keeps its star and the top slot ---------------
+
+    def test_the_pinned_boss_is_first_with_a_star_and_its_model(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            boss = _cockpit_conversation("c-boss", "alpha", "boss", 9000.0)
+            boss["pinned"] = True
+            cockpit.add_conversation(boss)
+            cockpit.add_conversation(
+                _cockpit_conversation("c-new", "alpha", "newer chat", 30.0)
+            )
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("v")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: len(app.screen.query(fleet_tui.ConversationRow)) == 2,
+                    )
+                )
+                rows = list(app.screen.query(fleet_tui.ConversationRow))
+                first = self._plain(rows[0])
+                self.assertTrue(first.startswith("\u2605 boss"), first)
+                self.assertIn("newer chat", self._plain(rows[1]))
+
+        asyncio.run(_run())
+
+    # -- item 3: the "+ new project" line and the modal ------------------------
+
+    def test_new_project_line_is_at_the_bottom_of_the_sidebar(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                sidebar = app.query_one("#sidebar")
+                row = app.query_one("#new-project", fleet_tui.NewProjectRow)
+                self.assertIn("+ new project", self._plain(row))
+                self.assertIs(sidebar.children[-1], row)
+                # project rows are above it, never below
+                names = [r.project_name for r in sidebar.query(fleet_tui.ProjectRow)]
+                self.assertTrue(names, "no project rows at all")
+                last_row_index = max(
+                    sidebar.children.index(r)
+                    for r in sidebar.query(fleet_tui.ProjectRow)
+                )
+                self.assertEqual(last_row_index, len(sidebar.children) - 2)
+
+        asyncio.run(_run())
+
+    def test_plus_key_and_the_sidebar_line_open_the_new_project_modal(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("plus")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: isinstance(app.screen, fleet_tui.NewProjectScreen),
+                    )
+                )
+                await pilot.press("escape")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.NewProjectScreen),
+                    )
+                )
+                # clicking the sidebar line opens the same modal
+                await pilot.click("#new-project")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: isinstance(app.screen, fleet_tui.NewProjectScreen),
+                    )
+                )
+
+        asyncio.run(_run())
+
+    def test_new_project_modal_posts_name_and_url_then_selects_it(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            client = _SlowClient(delay=0.0)
+            app = self._app(cockpit, client=client)
+            url = "https://github.com/blackdragoon26/gamma"
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open_new_project(pilot, app)
+                screen.query_one("#newproj-name", fleet_tui.Input).value = "gamma"
+                screen.query_one("#newproj-url", fleet_tui.Input).value = url
+                await pilot.pause(0.05)
+                calls_before = client.count()
+                await pilot.click("#newproj-create")
+                self.assertTrue(
+                    await _until(pilot, lambda: cockpit.calls_of("create_project"),
+                                 timeout=5.0),
+                    "POST /v1/projects was never called",
+                )
+                name, sent_url = cockpit.calls_of("create_project")[0][1]
+                self.assertEqual((name, sent_url), ("gamma", url))
+                # the modal closes and the view is refreshed (a real fetch)
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.NewProjectScreen),
+                    )
+                )
+                self.assertTrue(
+                    await _until(pilot, lambda: client.count() > calls_before, timeout=5.0),
+                    "the project list was never refreshed",
+                )
+                self.assertTrue(
+                    await _until(pilot, lambda: app.active_project == "gamma", timeout=5.0),
+                    app.active_project,
+                )
+                self.assertIn("created", app._status_text)
+                # once the queue reports the new project, a refresh paints its row
+                client._projects = list(client._projects) + [
+                    {"name": "gamma", "repo": "gamma", "ready": True}
+                ]
+                await app._rebuild()
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: "gamma" in [
+                            r.project_name for r in app.query(fleet_tui.ProjectRow)
+                        ],
+                    ),
+                    [r.project_name for r in app.query(fleet_tui.ProjectRow)],
+                )
+
+        asyncio.run(_run())
+
+    def test_new_project_modal_without_a_url_sends_null(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open_new_project(pilot, app)
+                screen.query_one("#newproj-name", fleet_tui.Input).value = "delta"
+                await pilot.pause(0.05)
+                await pilot.click("#newproj-create")
+                self.assertTrue(
+                    await _until(pilot, lambda: cockpit.calls_of("create_project"),
+                                 timeout=5.0)
+                )
+                self.assertEqual(cockpit.calls_of("create_project")[0][1],
+                                 ("delta", None))
+
+        asyncio.run(_run())
+
+    def test_new_project_modal_refuses_blank_and_all_without_calling_the_server(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open_new_project(pilot, app)
+                # a blank name never reaches the server
+                await pilot.click("#newproj-create")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: "required" in self._error_text(app)
+                    )
+                )
+                self.assertEqual(cockpit.calls_of("create_project"), [])
+                # the reserved tab label is refused inline too, input kept
+                name = screen.query_one("#newproj-name", fleet_tui.Input)
+                name.value = "all"
+                # a Textual button ignores a click inside its own active
+                # effect, so re-click like a person would: after the flash
+                await pilot.pause(0.25)
+                await pilot.click("#newproj-create")
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: "reserved" in self._error_text(app)
+                    )
+                )
+                self.assertEqual(cockpit.calls_of("create_project"), [])
+                self.assertIs(app.screen, screen)
+                self.assertEqual(name.value, "all")
+
+        asyncio.run(_run())
+
+    def test_new_project_modal_shows_a_server_error_and_keeps_the_input(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.errors["create_project"] = fleet_tui.CockpitError(
+                409, "project conflict"
+            )
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open_new_project(pilot, app)
+                field = screen.query_one("#newproj-name", fleet_tui.Input)
+                field.value = "taken"
+                await pilot.pause(0.05)
+                await pilot.click("#newproj-create")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: "conflict" in self._error_text(app),
+                        timeout=5.0,
+                    ),
+                    self._error_text(app),
+                )
+                self.assertIs(app.screen, screen)
+                self.assertEqual(field.value, "taken")
+
+        asyncio.run(_run())
+
+    # -- item 4: the three visible, clickable filter tabs ---------------------
+
+    def test_filter_tabs_are_visible_clickable_and_repaint_from_memory(self):
+        async def _run():
+            client = _SlowClient(delay=0.01)
+            app = self._app(client=client)
+            async with app.run_test(size=(100, 30)) as pilot:
+                self.assertTrue(
+                    await _until(pilot, lambda: len(app.query(fleet_tui.TaskChip)) == 2)
+                )
+                # all three tabs are visible, in cycle order
+                tabs = list(app.query(fleet_tui.FilterTab))
+                self.assertEqual([t.filter_name for t in tabs],
+                                 ["running", "recent", "all"])
+                for tab in tabs:
+                    self.assertTrue(self._plain(tab).strip(), tab)
+                # the default tab is bracketed and highlighted, footer agrees
+                self.assertIn("running", self._plain(app.query_one("#ftab-running")))
+                self.assertTrue(app.query_one("#ftab-running").has_class("active"))
+                self.assertIn("f: filter [running]",
+                              self._plain(app.query_one("#footer")))
+                calls = client.count()
+                # clicking "recent" switches the filter and repaints from memory
+                await pilot.click("#ftab-recent")
+                self.assertTrue(
+                    await _until(pilot, lambda: app.state_filter == "recent")
+                )
+                self.assertEqual(client.count(), calls,
+                                 "a tab click must never call the client")
+                self.assertTrue(app.query_one("#ftab-recent").has_class("active"))
+                self.assertFalse(app.query_one("#ftab-running").has_class("active"))
+                self.assertIn("f: filter [recent]",
+                              self._plain(app.query_one("#footer")))
+                self.assertTrue(
+                    await _until(pilot, lambda: len(app.query(fleet_tui.TaskChip)) == 3),
+                    [r.task_id for r in app.query(fleet_tui.TaskChip)],
+                )
+                # "all" is its own tab
+                await pilot.click("#ftab-all")
+                self.assertTrue(await _until(pilot, lambda: app.state_filter == "all"))
+                self.assertTrue(app.query_one("#ftab-all").has_class("active"))
+                self.assertEqual(client.count(), calls)
+                # clicking back to "running" restores the first tab
+                await pilot.click("#ftab-running")
+                self.assertTrue(
+                    await _until(pilot, lambda: app.state_filter == "running")
+                )
+                self.assertTrue(
+                    await _until(pilot, lambda: len(app.query(fleet_tui.TaskChip)) == 2)
+                )
+                # ``f`` cycles those exact three tabs, still with no client call
+                for want in ("recent", "all", "running"):
+                    await pilot.press("f")
+                    self.assertTrue(
+                        await _until(pilot, lambda want=want: app.state_filter == want),
+                        want,
+                    )
+                    self.assertTrue(app.query_one("#ftab-" + want).has_class("active"))
+                self.assertEqual(client.count(), calls)
+
+        asyncio.run(_run())
+
+    def test_filter_tabs_still_work_at_80x24(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                for name in ("running", "recent", "all"):
+                    tab = app.query_one("#ftab-" + name, fleet_tui.FilterTab)
+                    self.assertTrue(self._plain(tab).strip(), (name, tab))
+                await pilot.click("#ftab-all")
+                self.assertTrue(await _until(pilot, lambda: app.state_filter == "all"))
+                self.assertTrue(app.query_one("#ftab-all").has_class("active"))
+
+        asyncio.run(_run())
+
+    def test_an_old_active_filter_name_still_reads_as_running(self):
+        """Backward compatibility: a caller that still passes ``active``."""
+        async def _run():
+            app = self._app()
+            app.state_filter = "active"
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                self.assertEqual(app.state_filter, "running")
+                self.assertTrue(app.query_one("#ftab-running").has_class("active"))
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

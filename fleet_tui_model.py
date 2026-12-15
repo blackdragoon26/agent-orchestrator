@@ -31,6 +31,23 @@ STATE_FILTERS = (
 
 ACTIVE_STATES = frozenset({"running", "reviewing", "review_pending", "queued"})
 
+# The three visible filter tabs, in the order ``f`` cycles them. ``active``
+# is the old internal name of the first one: it still reads as ``running``,
+# so an existing caller (or a remembered setting) keeps working unchanged.
+STATE_TABS = ("running", "recent", "all")
+STATE_FILTER_ALIASES = {"active": "running"}
+
+
+def normalize_state_filter(value):
+    """The canonical filter name for a tab: ``active`` -> ``running``.
+
+    A blank value means ``all``. Every other name (a single status such as
+    ``ready``) is passed through lowercased and unchanged.
+    """
+    name = str(value or "").strip().lower()
+    return STATE_FILTER_ALIASES.get(name, name) or "all"
+
+
 # ``all`` labels the "every project" tab and is therefore reserved: a real
 # project with that name is labelled ``all (project)`` instead, so the two
 # tabs never render identically and each one filters to its own rows.
@@ -356,16 +373,21 @@ def project_filter(label):
 
 
 def filter_tasks(tasks, project="all", state_filter="all"):
-    """Tasks visible on one project tab under one state filter."""
+    """Tasks visible on one project tab under one state filter.
+
+    ``running`` (and its old name ``active``) means the active states,
+    ``all`` means everything, and any other name filters by exact status.
+    """
     name = project_filter(project)
+    state_filter = normalize_state_filter(state_filter) if state_filter else "all"
     visible = []
     for task in tasks or []:
         task = task or {}
         if name is not None and task.get("project") != name:
             continue
         status = task.get("status")
-        if state_filter and state_filter != "all":
-            if state_filter == "active":
+        if state_filter != "all":
+            if state_filter == "running":
                 if status not in ACTIVE_STATES:
                     continue
             elif status != state_filter:

@@ -894,6 +894,27 @@ class TestReservedAllProject(unittest.TestCase):
             model.project_name(model.ALL_PROJECT_LABEL), model.ALL_PROJECT
         )
 
+    def test_the_running_tab_and_its_old_active_name_select_the_same_rows(self):
+        """The visible tabs are running/recent/all; ``active`` still works."""
+        tasks = [
+            {"id": "q", "project": "p", "status": "queued"},
+            {"id": "r", "project": "p", "status": "running"},
+            {"id": "rev", "project": "p", "status": "reviewing"},
+            {"id": "ready", "project": "p", "status": "ready"},
+            {"id": "done", "project": "p", "status": "done"},
+        ]
+        for name in ("running", "active"):
+            self.assertEqual(
+                [t["id"] for t in model.filter_tasks(tasks, state_filter=name)],
+                ["q", "r", "rev"],
+                name,
+            )
+        self.assertEqual(model.STATE_TABS, ("running", "recent", "all"))
+        self.assertEqual(model.normalize_state_filter("active"), "running")
+        self.assertEqual(model.normalize_state_filter("ACTIVE"), "running")
+        self.assertEqual(model.normalize_state_filter(""), "all")
+        self.assertEqual(model.normalize_state_filter("ready"), "ready")
+
 
 if __name__ == "__main__":
     unittest.main()

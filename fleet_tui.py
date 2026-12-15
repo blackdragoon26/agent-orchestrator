@@ -165,12 +165,24 @@ _GLYPHS_ASCII = {
     "dot": "o", "arrow": "->",
 }
 
-# The ``f`` key cycles these filters, in this order; the default is "active".
-FILTER_CYCLE = ("active", "recent", "all")
+# The three visible filter tabs, in the order the ``f`` key cycles them; the
+# default is the first one.  ``active`` -- the old internal name of
+# ``running`` -- still reads as ``running`` (``fleet_tui_model.
+# normalize_state_filter``), so an old caller or a remembered setting works.
+FILTER_CYCLE = fleet_tui_model.STATE_TABS
 ACTIVE_FILTER_STATES = frozenset(
     {"queued", "running", "reviewing", "review_pending", "escalated"}
 )
 RECENT_WINDOW_S = 24 * 3600.0
+
+# The pinned (boss) conversation's marker in the conversation list: a star,
+# or a plain asterisk when the terminal must stay ASCII.
+PIN_MARK = "\u2605"
+PIN_MARK_ASCII = "*"
+
+# The sidebar's clickable "new project" line (the ``+`` key opens the same
+# modal). The sidebar reserves room for it so it is not the row that clips.
+NEW_PROJECT_LABEL = "+ new project"
 
 # Width (columns) of the left project sidebar and of the right-hand details
 # panel: bordered boxes, so the inner content widths are WIDTH - 2.
@@ -915,27 +927,29 @@ def _slot_keys(machines):
 def _visible_tasks(tasks, project, state_filter, now):
     """Tasks shown under one project tab and one state filter.
 
-    ``active`` = queued/running/reviewing/review_pending/escalated,
-    ``recent`` = activity within the last 24 h, ``all`` = everything.
-    ``project`` is a sidebar tab label: the reserved ``all`` tab shows every
-    project, while a real project named ``all`` carries the disambiguated
-    label from ``fleet_tui_model.project_label``.
+    ``running`` (the old name ``active`` still reads as it) = queued/running/
+    reviewing/review_pending/escalated, ``recent`` = activity within the last
+    24 h, ``all`` = everything.  ``project`` is a sidebar tab label: the
+    reserved ``all`` tab shows every project, while a real project named
+    ``all`` carries the disambiguated label from
+    ``fleet_tui_model.project_label``.
     """
     name = fleet_tui_model.project_filter(project)
+    state_filter = fleet_tui_model.normalize_state_filter(state_filter)
     visible = []
     for task in tasks or []:
         task = task or {}
         if name is not None and task.get("project") != name:
             continue
         status = task.get("status")
-        if state_filter == "active":
+        if state_filter == "running":
             if status not in ACTIVE_FILTER_STATES:
                 continue
         elif state_filter == "recent":
             activity = _task_activity_ts(task)
             if activity is None or (now - activity) > RECENT_WINDOW_S:
                 continue
-        elif state_filter and state_filter != "all":
+        elif state_filter != "all":
             # any other value filters by exact status (model semantics)
             if status != state_filter:
                 continue
@@ -999,6 +1013,71 @@ class ProjectRow(Static):
 
     async def action_select(self) -> None:
         await self.app.set_project(self.project_name)
+
+
+class NewProjectRow(Static):
+    """The clickable ``+ new project`` line at the bottom of the sidebar.
+
+    A click opens the same modal the ``+`` key opens. It is not focusable:
+    the sidebar's cursor stays on the project rows, and ``+`` is the keyboard
+    route to the same screen.
+    """
+
+    can_focus = False
+
+    def __init__(self, ascii_only=False, width=12, **kwargs):
+        self.ascii_only = bool(ascii_only)
+        super().__init__(Text(""), **kwargs)
+        self.add_class("new-project-row")
+        self.update_row(width)
+
+    def update_row(self, width=12) -> None:
+        """Re-render the line, clipped to the sidebar's inner width."""
+        text = Text(_truncate(NEW_PROJECT_LABEL, max(4, int(width)), self.ascii_only))
+        text.stylize("bold #22d3ee")
+        try:
+            self.update(text)
+        except Exception:
+            self._pending_text = text
+
+    async def on_click(self, event: events.Click) -> None:
+        self.app.action_new_project()
+
+
+class FilterTab(Static):
+    """One visible filter tab in the task pane: running, recent or all.
+
+    A click switches the filter at once: the app re-derives the visible rows
+    from the raw data already in memory (no client call), so the repaint stays
+    instant. The active tab is bracketed and carries the ``active`` class, so
+    the selection reads even in a terminal without colour.
+    """
+
+    can_focus = False
+
+    def __init__(self, name, **kwargs):
+        self.filter_name = str(name)
+        super().__init__(Text(""), **kwargs)
+        self.add_class("filter-tab")
+        self.update_tab(False)
+
+    def update_tab(self, active) -> None:
+        """Paint the tab: bracketed and bold while it is the active filter."""
+        label = "[%s]" % self.filter_name if active else " %s " % self.filter_name
+        text = Text(label)
+        if active:
+            text.stylize("bold")
+        try:
+            self.update(text)
+        except Exception:
+            self._pending_text = text
+        try:
+            self.set_class(bool(active), "active")
+        except Exception:
+            pass
+
+    async def on_click(self, event: events.Click) -> None:
+        await self.app.set_state_filter(self.filter_name)
 
 
 class Sidebar(VerticalScroll):
@@ -2184,8 +2263,9 @@ def _spawn(owner, coro):
 class ConversationRow(Static):
     """One conversation row in the list: ``<title>  <project>  <ago>  <tokens>``.
 
-    A pinned (boss) conversation carries a leading ``*`` before its title.
-    The conversation's total token spend sits dim at the end of the row.
+    A pinned (boss) conversation carries a leading star (``*`` in ASCII)
+    before its title. The conversation's total token spend sits dim at the
+    end of the row.
     Rows are not focusable: the screen owns the cursor (up/down + enter),
     and a click opens the row directly.
     """
@@ -2206,7 +2286,8 @@ class ConversationRow(Static):
         conv = self.conversation
         title = _clean(str(conv.get("title") or conv.get("id") or "?"))
         if conv.get("pinned"):
-            title = "* " + title
+            # A visible star (an asterisk in ASCII) marks the pinned boss.
+            title = "%s %s" % (PIN_MARK_ASCII if self.ascii_only else PIN_MARK, title)
         project = _clean(str(conv.get("project") or "-"))
         if now is None:
             try:
@@ -2279,8 +2360,8 @@ class ConversationsScreen(Screen):
     """The conversation list (``c`` from the fleet view).
 
     Header: the project name (or ``all projects``) plus a right-aligned key
-    line.  Body: one row per conversation, the pinned boss first (marked
-    ``*``), then newest first; ``n`` starts a new conversation, ``enter``/click
+    line.  Body: one row per conversation, the pinned boss first (marked with
+    a star), then newest first; ``n`` starts a new conversation, ``enter``/click
     opens one, ``r`` reloads, ``esc`` goes back.
     """
 
@@ -2653,6 +2734,182 @@ class NewConversationScreen(Screen):
         self.app.pop_screen()
 
 
+class NewProjectScreen(Screen):
+    """The ``+`` modal: a project name plus an optional GitHub url.
+
+    Enter (in either field) or the create button calls ``POST /v1/projects``
+    through ``asyncio.to_thread``, so the event loop never blocks; Esc
+    cancels. A blank name and the reserved ``all`` are refused inline before
+    any network call, and a server error (400/403/409/offline) is shown in the
+    same line with everything typed still in place.
+    """
+
+    CSS = """
+    NewProjectScreen { layout: vertical; }
+    #newproj-root { height: 1fr; padding: 1 2; }
+    #newproj-title { height: 1; text-style: bold; }
+    #newproj-name { width: 1fr; height: 3; }
+    #newproj-url { width: 1fr; height: 3; }
+    #newproj-hint { height: 1; color: $text-muted; }
+    #newproj-error { height: 1; color: $error; }
+    """
+
+    BINDINGS = [Binding("escape", "back", "Cancel", show=False)]
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._busy = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="newproj-root"):
+            yield Static(Text("new project"), id="newproj-title")
+            yield Input(placeholder="project name (required)", id="newproj-name")
+            yield Input(placeholder="github url (optional)", id="newproj-url")
+            yield Static(Text("enter: create   esc: cancel"), id="newproj-hint")
+            yield Static(Text(""), id="newproj-error")
+            create = Button("create", id="newproj-create")
+            # Never take focus: the name field keeps it, so Enter still submits
+            # and a second click works after an inline error.
+            create.can_focus = False
+            yield create
+
+    async def on_mount(self) -> None:
+        try:
+            self.query_one("#newproj-name", Input).focus()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Fields
+    # ------------------------------------------------------------------
+
+    def _value(self, widget_id):
+        try:
+            return str(self.query_one(widget_id, Input).value or "")
+        except Exception:
+            return ""
+
+    def _set_error(self, text) -> None:
+        try:
+            self.query_one("#newproj-error", Static).update(Text(_clean(text)))
+        except Exception:
+            pass
+
+    def _set_busy(self, busy) -> None:
+        """Disable the fields while the create runs; re-enable them on failure."""
+        for widget_id in ("#newproj-name", "#newproj-url"):
+            try:
+                self.query_one(widget_id, Input).disabled = bool(busy)
+            except Exception:
+                pass
+
+    @staticmethod
+    def validate_name(name):
+        """The inline error for a project name, or None when it is usable.
+
+        Only the two rules the modal owns: the name may not be blank, and the
+        sidebar reserves ``all`` for its "every project" tab. Everything else
+        (the character set, a conflicting name, a bad url) is the server's
+        call, and its 400/409 message is shown here verbatim.
+        """
+        if not name:
+            return "error: a project name is required"
+        if name == fleet_tui_model.ALL_PROJECT:
+            return 'error: "%s" is reserved for the every-project tab' % name
+        return None
+
+    # ------------------------------------------------------------------
+    # Submitting
+    # ------------------------------------------------------------------
+
+    async def on_input_submitted(self, event) -> None:
+        await self.action_submit()
+
+    async def on_button_pressed(self, event) -> None:
+        if getattr(getattr(event, "button", None), "id", None) != "newproj-create":
+            return
+        await self.action_submit()
+
+    async def action_submit(self) -> None:
+        """Validate locally, then create the project off the event loop."""
+        if self._busy:
+            return
+        name = self._value("#newproj-name").strip()
+        url = self._value("#newproj-url").strip()
+        error = self.validate_name(name)
+        if error:
+            self._set_error(error)
+            return
+        client = self.app.cockpit()
+        if client is None:
+            self._set_error(COCKPIT_NOT_CONFIGURED)
+            return
+        self._set_error("")
+        self._busy = True
+        self._set_busy(True)
+        _spawn(self, self._create(client, name, url or None))
+
+    async def _create(self, client, name, url) -> None:
+        try:
+            project = await asyncio.to_thread(client.create_project, name, url)
+        except CockpitError as exc:
+            self._busy = False
+            self._set_busy(False)
+            message = _cockpit_error_message(exc)
+            self._set_error("error: %s" % message)
+            self.app._set_status("cockpit: %s" % message)
+            return
+        except Exception as exc:
+            self._busy = False
+            self._set_busy(False)
+            self._set_error("error: %s" % _clean(str(exc)))
+            self.app._set_status("cockpit: %s" % (exc,))
+            return
+        self._busy = False
+        self._set_busy(False)
+        app = self.app
+        # Pop first (the pop must not be awaited from this screen's own pump),
+        # then refresh the sidebar and select the new project.
+        app.pop_screen()
+        await app.new_project_created(project)
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+
+class CopyButton(Button):
+    """The compact ``copy`` button of one transcript message.
+
+    It carries the message's exact raw text (every newline intact) so a press
+    copies what the server stored, not the display-cleaned row. It never takes
+    focus: copying a message must not pull the cursor out of the chat input.
+    """
+
+    #: A copy is a mouse affordance: the input keeps the keyboard.
+    can_focus = False
+
+    def __init__(self, text, **kwargs):
+        super().__init__("copy", **kwargs)
+        self.copy_text = str(text or "")
+        self.add_class("chat-copy")
+
+
+class ChatMessage(Horizontal):
+    """One transcript message: its text plus that message's own copy button."""
+
+    def __init__(self, text, style=None, raw="", **kwargs):
+        super().__init__(**kwargs)
+        self.row_text = str(text or "")
+        self.row_style = style
+        self.copy_text = str(raw or "")
+        self.add_class("chat-block")
+
+    def compose(self) -> ComposeResult:
+        yield Static(Text(_clean(self.row_text), style=self.row_style),
+                     classes="chat-msg")
+        yield CopyButton(self.copy_text)
+
+
 class ChatScreen(Screen):
     """One conversation: the transcript plus a multi-line input.
 
@@ -2671,9 +2928,13 @@ class ChatScreen(Screen):
     ChatScreen { layout: vertical; }
     #chat-header { height: 1; padding: 0 1; }
     #chat-title { width: auto; height: 1; text-style: bold; }
+    #chat-model { width: auto; height: 1; padding: 0 2; color: $text-muted; text-style: dim; }
     #chat-keys { width: 1fr; height: 1; text-align: right; color: $text-muted; }
     #chat-log { height: 1fr; padding: 0 1; }
+    .chat-block { width: 1fr; height: auto; }
     .chat-msg { width: 1fr; height: auto; }
+    .chat-copy { width: 8; min-width: 8; height: 1; padding: 0; border: none; color: $text-muted; background: $surface; }
+    .chat-copy:hover { background: $boost; }
     #chat-bar { height: auto; max-height: 7; padding: 0 1; }
     #chat-input { width: 1fr; height: 3; }
     #chat-send { width: auto; min-width: 8; height: 3; }
@@ -2704,6 +2965,9 @@ class ChatScreen(Screen):
     def compose(self) -> ComposeResult:
         with Horizontal(id="chat-header"):
             yield Static(Text(""), id="chat-title")
+            # The model the conversation's session is pinned to, small and dim
+            # beside the title (the server always answers a model name).
+            yield Static(Text(""), id="chat-model")
             yield Static(Text(""), id="chat-keys")
         yield VerticalScroll(id="chat-log")
         with Horizontal(id="chat-bar"):
@@ -2733,10 +2997,23 @@ class ChatScreen(Screen):
         conv = self.conversation
         title = _clean(str(conv.get("title") or conv.get("id") or "conversation"))
         project = _clean(str(conv.get("project") or ""))
+        ascii_only = bool(getattr(self.app, "ascii_only", False))
+        sep = " | " if ascii_only else " \u00b7 "
+        # ``chat · <project> · <title>``: the project only when it says
+        # something the title does not.
+        parts = ["chat"]
         if project and project != title:
-            title = "%s (%s)" % (title, project)
+            parts.append(project)
+        parts.append(title)
         try:
-            self.query_one("#chat-title", Static).update(Text(title))
+            self.query_one("#chat-title", Static).update(Text(sep.join(parts)))
+        except Exception:
+            pass
+        model = _clean(str(conv.get("model") or ""))
+        try:
+            self.query_one("#chat-model", Static).update(
+                Text(model, style="dim") if model else Text("")
+            )
         except Exception:
             pass
         try:
@@ -2746,7 +3023,7 @@ class ChatScreen(Screen):
         keys = _clean("esc: back")
         try:
             self.query_one("#chat-keys", Static).update(
-                Text(_truncate(keys, width, getattr(self.app, "ascii_only", False)))
+                Text(_truncate(keys, width, ascii_only))
             )
         except Exception:
             pass
@@ -2782,8 +3059,44 @@ class ChatScreen(Screen):
         return row
 
     def _append_message(self, message) -> None:
+        """Mount one message block: its row plus that message's copy button.
+
+        The button carries the message's exact raw text (newlines intact) so a
+        press copies what the server stored, never the display-cleaned row.
+        """
+        message = message or {}
         text, style = self._message_style(message)
-        self._append_row(text, style)
+        try:
+            log = self.query_one("#chat-log")
+        except Exception:
+            return None
+        block = ChatMessage(text, style, str(message.get("text") or ""))
+        result = log.mount(block)
+        if result is not None:
+            # fire-and-forget: the block paints on the next frame either way
+            pass
+        return block
+
+    def _replace_with_message(self, row, message) -> None:
+        """Swap a transient row (the dim ``thinking...`` line) for a message."""
+        if row is not None:
+            try:
+                row.remove()
+            except Exception:
+                pass
+        self._append_message(message)
+        self._thinking_row = None
+        self._scroll_end()
+
+    def _copy_message(self, text) -> None:
+        """Copy one message's raw text via OSC 52; a missing clipboard never
+        crashes the screen."""
+        try:
+            self.app.copy_to_clipboard(str(text or ""))
+        except Exception:
+            self.app._set_status("copy: the clipboard is not available")
+            return
+        self.app._set_status("copied")
 
     def _replace_row(self, row, text, style=None) -> None:
         if row is None:
@@ -2893,13 +3206,16 @@ class ChatScreen(Screen):
 
     async def on_button_pressed(self, event) -> None:
         button = getattr(event, "button", None)
-        if getattr(button, "id", None) != "chat-send":
+        widget_id = getattr(button, "id", None)
+        if widget_id == "chat-send":
+            try:
+                value = self.query_one("#chat-input", ChatTextArea).text
+            except Exception:
+                value = ""
+            await self._send(value)
             return
-        try:
-            value = self.query_one("#chat-input", ChatTextArea).text
-        except Exception:
-            value = ""
-        await self._send(value)
+        if isinstance(button, CopyButton):
+            self._copy_message(button.copy_text)
 
     # Each user message keeps every line it was typed (or pasted) with: only
     # the outer whitespace and the control characters are dropped.
@@ -2996,11 +3312,10 @@ class ChatScreen(Screen):
             return
         message = dict(result.get("message") or {})
         if message:
-            # A synchronous server answered with the finished message.
-            row_text, row_style = self._message_style(message)
-            self._replace_row(thinking, row_text, row_style)
-            self._thinking_row = None
-            self._scroll_end()
+            # A synchronous server answered with the finished message: the
+            # transient "thinking..." row becomes the message block (with its
+            # own copy button).
+            self._replace_with_message(thinking, message)
             return
         self._attach_turn({"thinking": True, "step": 0}, thinking)
 
@@ -3315,7 +3630,8 @@ class FleetTuiApp(App):
 #detail-scroll { width: 1fr; height: 1fr; }
 #detail-content { width: 1fr; height: auto; text-wrap: nowrap; text-overflow: ellipsis; }
 #task-info { width: 1fr; height: 1; padding: 0 1; color: $text-muted; }
-#task-panel { height: 30%; min-height: 6; max-height: 17; border-top: solid $surface-lighten-2; }
+#task-panel { height: 30%; min-height: 7; max-height: 17; border-top: solid $surface-lighten-2; }
+#task-tabs { height: 1; padding: 0 1; }
 #task-list { height: 1fr; }
 #status { width: 1fr; height: 1; padding: 0 1; color: $text-muted; }
 #footer { width: 1fr; height: 1; padding: 0 1; color: $text-muted; }
@@ -3324,6 +3640,13 @@ ProjectRow { width: 1fr; height: 1; padding: 0 1; }
 ProjectRow:hover { background: $boost; }
 ProjectRow:focus { background: $boost; }
 ProjectRow.active { background: $primary; }
+
+NewProjectRow { width: 1fr; height: 1; padding: 0 1; color: $text-muted; }
+NewProjectRow:hover { background: $boost; }
+
+FilterTab { width: auto; height: 1; margin: 0 1 0 0; color: $text-muted; }
+FilterTab:hover { background: $boost; }
+FilterTab.active { color: $text; background: $primary; }
 
 GraphCanvas { width: 1fr; height: 1fr; overflow-x: hidden; overflow-y: hidden; }
 
@@ -3342,6 +3665,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     BINDINGS = [
         Binding("q", "quit", "Quit", show=False),
         Binding("v", "open_conversations", "Conversations", show=False),
+        Binding("plus", "new_project", "New project", show=False),
         Binding("c", "task_cancel", "Cancel task", show=False),
         Binding("r", "task_requeue", "Requeue task", show=False),
         Binding("e", "task_note_requeue", "Note+requeue", show=False),
@@ -3379,7 +3703,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self.projects_file = projects_file
         self.settings = settings
         self._active_project = str(project or "all")
-        self._state_filter = "active"
+        self._state_filter = FILTER_CYCLE[0]
         try:
             refresh_value = float(refresh)
         except (TypeError, ValueError):
@@ -3508,7 +3832,18 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
 
     @state_filter.setter
     def state_filter(self, value) -> None:
-        self._state_filter = str(value or "all")
+        # ``active`` is the old name of the ``running`` tab: it reads as it.
+        self._state_filter = fleet_tui_model.normalize_state_filter(value)
+
+    async def set_state_filter(self, name) -> None:
+        """Switch the state filter (a tab click) and repaint from memory.
+
+        The rows are re-derived from the raw data already in hand, so a tab
+        click never waits for the client and the <200 ms repaint holds.
+        """
+        self._abort_pending_action()
+        self._state_filter = fleet_tui_model.normalize_state_filter(name)
+        await self._refresh_local()
 
     def detail_text(self) -> str:
         """Plain text currently rendered in the side detail panel."""
@@ -3618,6 +3953,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 # instead of being clipped inside the 38-column details box.
                 yield Static(Text(""), id="task-info")
                 with Vertical(id="task-panel"):
+                    # The three visible state-filter tabs: a click (or ``f``)
+                    # switches the filter and repaints the rows at once.
+                    with Horizontal(id="task-tabs"):
+                        for name in FILTER_CYCLE:
+                            yield FilterTab(name, id="ftab-" + name)
                     yield VerticalScroll(id="task-list")
             yield Static(Text(""), id="metrics", classes="hidden")
             yield Static(Text(""), id="status")
@@ -3637,6 +3977,16 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             # The sidebar is the primary project control: focus it so
             # Home/End/PgUp/PgDn scroll it immediately.
             self.query_one("#sidebar").focus()
+        except Exception:
+            pass
+        # The clickable "new project" line is mounted once, before any row,
+        # so every project row that follows is mounted *before* it and it
+        # stays at the bottom of the sidebar.
+        try:
+            sidebar = self.query_one("#sidebar", Sidebar)
+            result = sidebar.mount(NewProjectRow(self.ascii_only, id="new-project"))
+            if result is not None:
+                await result
         except Exception:
             pass
         # Startup paint from the local snapshot cache: a local file read plus a
@@ -3737,6 +4087,32 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     def open_chat(self, conversation) -> None:
         """Push the chat screen for one conversation."""
         self.push_screen(ChatScreen(conversation=conversation))
+
+    def action_new_project(self) -> None:
+        """``+`` (or the sidebar's ``+ new project`` line): open the modal.
+
+        A modal has focus while it is open, so the key never fires behind it;
+        the app-level binding only acts on the fleet view.
+        """
+        if not self._is_main_screen():
+            return
+        self.push_screen(NewProjectScreen())
+
+    async def new_project_created(self, project) -> None:
+        """Refresh the project list and select a project just created.
+
+        Called by ``NewProjectScreen`` once ``POST /v1/projects`` answered:
+        the sidebar is re-fetched from the server, the new project is
+        selected (its rows are re-derived from memory) and a one-line status
+        confirms it.
+        """
+        name = str(project.get("name") or "") if isinstance(project, dict) else ""
+        await self._rebuild()
+        if name:
+            await self.set_project(name)
+            self._set_status("project %s created" % name)
+        else:
+            self._set_status("project created")
 
     # ------------------------------------------------------------------
     # Timers
@@ -4092,8 +4468,19 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         await self._sync_logos()
         # The metrics panel (when shown) follows the same fresh data.
         self._render_metrics()
+        # The active tab is part of the same paint as the rows it filters.
+        self._render_filter_tabs()
         # Every input of the footer (filter, screen width) can change here.
         self._render_footer()
+
+    def _render_filter_tabs(self) -> None:
+        """Highlight the tab matching the current filter (in place)."""
+        for name in FILTER_CYCLE:
+            try:
+                tab = self.query_one("#ftab-" + name, FilterTab)
+            except Exception:
+                continue
+            tab.update_tab(name == self._state_filter)
 
     def _empty_lines_for(self, visible):
         """The centred graph lines when the visible task list is empty."""
@@ -4158,6 +4545,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         longest = 0
         for name in names:
             longest = max(longest, len(str(name)))
+        # The "new project" line is a fixed label: reserve room for it so the
+        # sidebar's widest terminal never clips it for lack of a long name.
+        longest = max(longest, len(NEW_PROJECT_LABEL))
         inner = max(SIDEBAR_WIDTH - 4, min(longest + 3, 30))
         css = inner + 4
         try:
@@ -4221,7 +4611,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                     width=inner,
                     ascii_only=self.ascii_only,
                 )
-                result = sidebar.mount(row)
+                # Mount every project row *before* the "new project" line, so
+                # that line always stays at the bottom of the sidebar.
+                result = sidebar.mount(row, before=self._new_project_widget())
                 if result is not None:
                     await result
                 existing[name] = row
@@ -4230,6 +4622,17 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 row.project_name == self._active_project,
                 inner,
             )
+        try:
+            self.query_one("#new-project", NewProjectRow).update_row(inner)
+        except Exception:
+            pass
+
+    def _new_project_widget(self):
+        """The sidebar's clickable "new project" line, or None before mount."""
+        try:
+            return self.query_one("#new-project", NewProjectRow)
+        except Exception:
+            return None
 
     def _focused_widget(self):
         """The widget that currently has focus, or None."""
@@ -4505,6 +4908,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         segments = [
             ("?: help", 0),
             ("v: chat", 6),
+            ("+: new project", 7),
             ("m: metrics", 7),
             ("f: filter [%s]" % self._state_filter, 4),
             ("c/r/e: task", 5),
@@ -5112,14 +5516,16 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         await self._refresh_local()
 
     async def action_cycle_filter(self) -> None:
-        # Deterministic cycle active -> recent -> all -> active: the state
+        # Deterministic cycle running -> recent -> all -> running: the state
         # change happens synchronously, before any await, so rapid presses can
-        # never be dropped or reordered.
+        # never be dropped or reordered. ``active`` (the old name of the first
+        # tab) maps cleanly onto ``running``.
         cycle = FILTER_CYCLE
         # A filter change aborts any pending task action.
         self._abort_pending_action()
+        current = fleet_tui_model.normalize_state_filter(self._state_filter)
         try:
-            index = cycle.index(self._state_filter)
+            index = cycle.index(current)
         except ValueError:
             index = -1
         self._state_filter = cycle[(index + 1) % len(cycle)]
@@ -5531,13 +5937,15 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "keys",
             "  ?/esc  close this help",
             "  v      conversations (cockpit chat with a project agent)",
+            "  +      new project (name + optional GitHub url)",
+            "  click  a task-pane tab (running/recent/all) filters at once",
             "  c      cancel selected task (press twice)",
             "  r      requeue selected task (press twice)",
             "  e      note + requeue selected task (press twice)",
             "  l      full log of the selected task",
             "  P      pause the selected machine (press twice)",
             "  U      resume the selected machine (press twice)",
-            "  f      filter active -> recent -> all",
+            "  f      filter running -> recent -> all (or click a tab)",
             "  m      metrics panel (cpu/mem/disk bars + token totals)",
             "  p      cycle project (sidebar is primary)",
             "  a      apply ready task (press twice)",
