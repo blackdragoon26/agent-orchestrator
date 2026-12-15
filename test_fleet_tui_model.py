@@ -900,15 +900,36 @@ class TestReservedAllProject(unittest.TestCase):
             {"id": "q", "project": "p", "status": "queued"},
             {"id": "r", "project": "p", "status": "running"},
             {"id": "rev", "project": "p", "status": "reviewing"},
+            {"id": "pend", "project": "p", "status": "review_pending"},
+            {"id": "esc", "project": "p", "status": "escalated"},
             {"id": "ready", "project": "p", "status": "ready"},
             {"id": "done", "project": "p", "status": "done"},
         ]
         for name in ("running", "active"):
             self.assertEqual(
                 [t["id"] for t in model.filter_tasks(tasks, state_filter=name)],
-                ["q", "r", "rev"],
+                ["q", "r", "rev", "pend", "esc"],
                 name,
             )
+        # escalated is active in one place only: the tab and the badge set
+        self.assertIn("escalated", model.ACTIVE_STATES)
+        self.assertEqual(
+            model.ACTIVE_STATES,
+            frozenset({"queued", "running", "reviewing", "review_pending",
+                       "escalated"}),
+        )
+        # the ``status:`` form is the way to one exact status, ``running`` too
+        self.assertEqual(
+            [t["id"] for t in model.filter_tasks(tasks, state_filter="status:running")],
+            ["r"],
+        )
+        self.assertEqual(
+            [t["id"] for t in model.filter_tasks(tasks, state_filter="status:escalated")],
+            ["esc"],
+        )
+        self.assertEqual(model.exact_status_filter("status:running"), "running")
+        self.assertIsNone(model.exact_status_filter("running"))
+        self.assertIsNone(model.exact_status_filter("status:"))
         self.assertEqual(model.STATE_TABS, ("running", "recent", "all"))
         self.assertEqual(model.normalize_state_filter("active"), "running")
         self.assertEqual(model.normalize_state_filter("ACTIVE"), "running")

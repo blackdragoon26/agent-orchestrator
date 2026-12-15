@@ -2740,6 +2740,7 @@ class _FakeCockpit:
         self.tasks = {}
         self.errors = {}
         self.send_gate = None
+        self.create_gate = None
         self.turn_gate = None
         self.turns = {}
         self.send_replies = []
@@ -2797,6 +2798,10 @@ class _FakeCockpit:
         """The TUI's create path: POST /v1/projects with the name and url."""
         self._record("create_project", (name, url))
         self._maybe_raise("create_project")
+        # A closed gate holds the POST in flight (a slow git-clone create).
+        gate = self.create_gate
+        if gate is not None:
+            gate.wait(5.0)
         return self._new_project(name, url)
 
     def _new_project(self, name, url):
@@ -3019,6 +3024,24 @@ class _FakeCockpit:
         self._maybe_raise("abort_machine_action")
         self.machine_pendings.pop(pending, None)
         return {"ok": True}
+
+
+class _SyncReplyCockpit(_FakeCockpit):
+    """A server that answers ``POST .../messages`` with the finished message.
+
+    An older (synchronous) cockpit returns ``{"message": ...}`` and no live
+    ``turn``; the chat screen must paint that reply as its own message block,
+    copy button and all.
+    """
+
+    def send_message(self, conversation_id, text, async_=False):
+        self._record("send_message", (conversation_id, text, bool(async_)))
+        self._maybe_raise("send_message")
+        cid = str(conversation_id)
+        conv = self.conversations.get(cid)
+        if conv is None:
+            raise fleet_tui.CockpitError(404, "no such conversation: %s" % cid)
+        return self._finish_turn(cid, str(text), conv)
 
 
 def _cockpit_conversation(cid, project, title, age_s, now=2000.0, message_count=1,
@@ -6323,6 +6346,13 @@ class TestPart2bChatProjectsAndTabs(unittest.TestCase):
         except Exception:
             return ""
 
+    def _chat_status(self, app):
+        """The chat screen's own status line (what the user actually sees)."""
+        try:
+            return self._plain(app.screen.query_one("#chat-status"))
+        except Exception:
+            return ""
+
     # -- item 1: the chat header's model and the per-message copy button ------
 
     def test_chat_header_shows_the_model_and_every_message_has_a_copy_button(self):
@@ -6363,7 +6393,17 @@ class TestPart2bChatProjectsAndTabs(unittest.TestCase):
                 await pilot.click(buttons[0])
                 self.assertTrue(await _until(pilot, lambda: bool(copied)))
                 self.assertEqual(copied, [raw])
-                self.assertEqual(app._status_text, "copied")
+                # the confirmation is on THIS screen: the app's #status bar is
+                # behind the full-screen chat, so it never showed anything
+                self.assertTrue(
+                    await _until(pilot, lambda: "copied" in self._chat_status(app)),
+                    self._chat_status(app),
+                )
+                self.assertEqual(self._chat_status(app), "copied")
+                self.assertIn("copied", _painted_text(app))
+                # and the clicked row's own button says so too
+                self.assertEqual(self._plain(buttons[0]).strip(), "copied")
+                self.assertEqual(self._plain(buttons[1]).strip(), "copy")
 
         asyncio.run(_run())
 
@@ -6689,6 +6729,281 @@ class TestPart2bChatProjectsAndTabs(unittest.TestCase):
                 await pilot.pause(0.1)
                 self.assertEqual(app.state_filter, "running")
                 self.assertTrue(app.query_one("#ftab-running").has_class("active"))
+
+        asyncio.run(_run())
+
+    # -- the fixed review findings: visible copy, safe Esc, header, tabs -------
+
+    def test_a_long_conversation_title_keeps_the_model_and_keys_visible(self):
+        """A long auto-generated title clips itself, never the header's ends."""
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            long_title = ("a summary of a long first message that keeps going "
+                          "and going until it is far too wide for any header")
+            cockpit.add_conversation(
+                _cockpit_conversation("c-long", "alpha", long_title, 30.0,
+                                      model="mistral-large-4"),
+                messages=[{"role": "assistant", "text": "hi", "ts": 1999.0,
+                           "stopped": None}],
+            )
+            for size in ((80, 24), (100, 30), (140, 44)):
+                app = self._app(cockpit)
+                async with app.run_test(size=size) as pilot:
+                    await self._open_chat(pilot, app)
+                    self.assertTrue(
+                        await _until(pilot, lambda: len(_chat_lines(app)) == 1)
+                    )
+                    title = self._plain(app.screen.query_one("#chat-title"))
+                    # the model and the key hint survive every size
+                    self.assertEqual(
+                        self._plain(app.screen.query_one("#chat-model")),
+                        "mistral-large-4", size,
+                    )
+                    self.assertEqual(
+                        self._plain(app.screen.query_one("#chat-keys")),
+                        "esc: back", size,
+                    )
+                    self.assertLessEqual(len(title), size[0] - 2, (size, title))
+                    self.assertNotIn(long_title, title, size)
+                    self.assertIn("\u2026", title, size)
+                    # and the painted header line carries all three cells
+                    header = _painted_text(app).splitlines()[0]
+                    self.assertIn("mistral-large-4", header, size)
+                    self.assertIn("esc: back", header, size)
+                    self.assertLessEqual(len(header), size[0], (size, header))
+
+        asyncio.run(_run())
+
+    def test_a_clipboard_failure_is_reported_on_the_chat_screen(self):
+        """No clipboard: the error is visible on the chat and nothing crashes."""
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c-clip", "alpha", "boss", 30.0),
+                messages=[{"role": "assistant", "text": "the answer", "ts": 1999.0,
+                           "stopped": None}],
+            )
+            app = self._app(cockpit)
+
+            def refuse(text):
+                raise RuntimeError("no clipboard backend")
+
+            app.copy_to_clipboard = refuse
+            async with app.run_test(size=(100, 30)) as pilot:
+                await self._open_chat(pilot, app)
+                self.assertTrue(
+                    await _until(pilot, lambda: len(_chat_lines(app)) == 1)
+                )
+                button = app.screen.query_one(fleet_tui.CopyButton)
+                await pilot.click(button)
+                self.assertTrue(
+                    await _until(
+                        pilot, lambda: "clipboard" in self._chat_status(app)
+                    ),
+                    self._chat_status(app),
+                )
+                self.assertIn("not available", self._chat_status(app))
+                self.assertIn("clipboard", _painted_text(app))
+                # the screen is intact: transcript, button and app all still up
+                self.assertEqual(_chat_lines(app), ["the answer"])
+                self.assertEqual(self._plain(button).strip(), "copy")
+                self.assertIsInstance(app.screen, fleet_tui.ChatScreen)
+                self.assertTrue(app.is_running)
+
+        asyncio.run(_run())
+
+    def test_a_sent_message_and_its_reply_each_keep_a_copy_button(self):
+        """Both the synchronous and the asynchronous reply get a CopyButton."""
+        async def _run():
+            # (a) the async server: the reply lands through a poll
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c-async", "alpha", "chat", 30.0),
+                messages=[{"role": "assistant", "text": "hi", "ts": 1999.0,
+                           "stopped": None}],
+            )
+            app = self._app(cockpit)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await self._open_chat(pilot, app)
+                self.assertTrue(
+                    await _until(pilot, lambda: len(_chat_lines(app)) == 1)
+                )
+                chat = app.screen
+                chat._poll_delay = 0
+                chat._retry_delay = 0
+                await pilot.press(*list("ping"))
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: len(_chat_lines(app)) == 3),
+                    _chat_lines(app),
+                )
+                self.assertEqual(
+                    [b.copy_text for b in chat.query(fleet_tui.CopyButton)],
+                    ["hi", "ping", "pong: ping"],
+                )
+
+            # (b) an older, synchronous server answers with the finished message
+            sync = _SyncReplyCockpit(now=2000.0)
+            sync.add_conversation(
+                _cockpit_conversation("c-sync", "alpha", "chat", 30.0),
+                messages=[{"role": "assistant", "text": "hi", "ts": 1999.0,
+                           "stopped": None}],
+            )
+            app = self._app(sync)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await self._open_chat(pilot, app)
+                self.assertTrue(
+                    await _until(pilot, lambda: len(_chat_lines(app)) == 1)
+                )
+                chat = app.screen
+                chat._retry_delay = 0
+                await pilot.press(*list("ping"))
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: len(_chat_lines(app)) == 3),
+                    _chat_lines(app),
+                )
+                texts = [b.copy_text for b in chat.query(fleet_tui.CopyButton)]
+                self.assertEqual(texts, ["hi", "ping", "pong: ping"])
+                self.assertFalse(any("thinking..." in line
+                                     for line in _chat_lines(app)))
+
+        asyncio.run(_run())
+
+    def test_escape_while_the_project_create_is_in_flight_never_pops_again(self):
+        """Esc mid-POST: the late answer refreshes, it never pops the user."""
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            gate = threading.Event()
+            cockpit.create_gate = gate
+            client = _SlowClient(delay=0.0)
+            app = self._app(cockpit, client=client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open_new_project(pilot, app)
+                screen.query_one("#newproj-name", fleet_tui.Input).value = "gamma"
+                await pilot.pause(0.05)
+                await pilot.click("#newproj-create")
+                self.assertTrue(
+                    await _until(pilot, lambda: cockpit.calls_of("create_project")),
+                    "POST /v1/projects was never called",
+                )
+                # the POST is still in flight: fields and button are disabled
+                self.assertTrue(
+                    screen.query_one("#newproj-create", fleet_tui.Button).disabled
+                )
+                # Esc leaves the modal while the create is still running
+                await pilot.press("escape")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.NewProjectScreen),
+                    )
+                )
+                # the user moves on to the conversation list
+                await pilot.press("v")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: isinstance(app.screen, fleet_tui.ConversationsScreen),
+                    )
+                )
+                calls_before = client.count()
+                # the create now completes: no second pop, no crash
+                gate.set()
+                self.assertTrue(
+                    await _until(pilot, lambda: client.count() > calls_before,
+                                 timeout=5.0),
+                    "the project list was never refreshed",
+                )
+                self.assertIsInstance(app.screen, fleet_tui.ConversationsScreen)
+                self.assertTrue(app.is_running)
+                # the cancelled modal never stole the view it left behind
+                self.assertEqual(app.active_project, "all")
+
+        asyncio.run(_run())
+
+    def test_the_new_project_line_is_never_clipped(self):
+        """``+ new project`` fits whole at 80x24 and up (never ``+ new proje…``)."""
+        async def _run():
+            for size in ((80, 24), (100, 30), (140, 44)):
+                app = self._app()
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause(0.1)
+                    row = app.query_one("#new-project", fleet_tui.NewProjectRow)
+                    self.assertEqual(self._plain(row), "+ new project", size)
+                    self.assertNotIn("\u2026", self._plain(row), size)
+                    self.assertIn("+ new project", _painted_text(app), size)
+
+        asyncio.run(_run())
+
+    def test_all_shows_a_task_older_than_a_day_that_recent_hides(self):
+        """``recent`` is the last 24 h; ``all`` still reveals the older row."""
+        async def _run():
+            stale = _finished_task("t-stale", status="done", age_s=100000.0)
+            fresh = _finished_task("t-fresh", status="done", age_s=100.0)
+            app = self._app(client=_client_with([stale, fresh]))
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                self.assertTrue(
+                    await _until(pilot, lambda: len(app.query(fleet_tui.TaskChip)) > 0)
+                )
+                self.assertNotIn(
+                    "t-stale", [row.task_id for row in app.query(fleet_tui.TaskChip)]
+                )
+                # recent: the 24 h window hides it, the newer one stays
+                await pilot.click("#ftab-recent")
+                self.assertTrue(
+                    await _until(pilot, lambda: app.state_filter == "recent")
+                )
+                await pilot.pause(0.05)
+                visible = [row.task_id for row in app.query(fleet_tui.TaskChip)]
+                self.assertIn("t-fresh", visible, visible)
+                self.assertNotIn("t-stale", visible, visible)
+                # all: the same row is there
+                await pilot.click("#ftab-all")
+                self.assertTrue(await _until(pilot, lambda: app.state_filter == "all"))
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: "t-stale" in [row.task_id
+                                              for row in app.query(fleet_tui.TaskChip)],
+                    ),
+                    [row.task_id for row in app.query(fleet_tui.TaskChip)],
+                )
+
+        asyncio.run(_run())
+
+    def test_the_new_project_modal_wraps_a_long_error_and_refocuses_the_name(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            long_error = ("url must start with https://github.com/blackdragoon26/ "
+                          "because that prefix is the only one this cockpit clones")
+            cockpit.errors["create_project"] = fleet_tui.CockpitError(400, long_error)
+            app = self._app(cockpit)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open_new_project(pilot, app)
+                field = screen.query_one("#newproj-name", fleet_tui.Input)
+                field.value = "eps"
+                await pilot.pause(0.05)
+                await pilot.click("#newproj-create")
+                self.assertTrue(
+                    await _until(pilot, lambda: "prefix" in self._error_text(app),
+                                 timeout=5.0),
+                    self._error_text(app),
+                )
+                # the whole server message is shown, wrapped, still on screen
+                error = screen.query_one("#newproj-error")
+                self.assertIn("only one this cockpit clones", self._plain(error))
+                self.assertGreaterEqual(error.size.height, 2)
+                self.assertLessEqual(error.region.bottom, app.screen.size.height)
+                # the button is usable again and the cursor is back in the name
+                self.assertFalse(field.disabled)
+                self.assertFalse(
+                    screen.query_one("#newproj-create", fleet_tui.Button).disabled
+                )
+                self.assertIs(app.screen.focused, field)
 
         asyncio.run(_run())
 

@@ -170,9 +170,10 @@ _GLYPHS_ASCII = {
 # ``running`` -- still reads as ``running`` (``fleet_tui_model.
 # normalize_state_filter``), so an old caller or a remembered setting works.
 FILTER_CYCLE = fleet_tui_model.STATE_TABS
-ACTIVE_FILTER_STATES = frozenset(
-    {"queued", "running", "reviewing", "review_pending", "escalated"}
-)
+# The active states behind the ``running`` tab and the per-project badge: one
+# definition only (``fleet_tui_model.ACTIVE_STATES``), so ``escalated`` can
+# never be active in the tab and idle in the badge (or the reverse).
+ACTIVE_FILTER_STATES = fleet_tui_model.ACTIVE_STATES
 RECENT_WINDOW_S = 24 * 3600.0
 
 # The pinned (boss) conversation's marker in the conversation list: a star,
@@ -929,20 +930,24 @@ def _visible_tasks(tasks, project, state_filter, now):
 
     ``running`` (the old name ``active`` still reads as it) = queued/running/
     reviewing/review_pending/escalated, ``recent`` = activity within the last
-    24 h, ``all`` = everything.  ``project`` is a sidebar tab label: the
-    reserved ``all`` tab shows every project, while a real project named
-    ``all`` carries the disambiguated label from
-    ``fleet_tui_model.project_label``.
+    24 h, ``status:<name>`` = one exact status, ``all`` = everything.
+    ``project`` is a sidebar tab label: the reserved ``all`` tab shows every
+    project, while a real project named ``all`` carries the disambiguated
+    label from ``fleet_tui_model.project_label``.
     """
     name = fleet_tui_model.project_filter(project)
     state_filter = fleet_tui_model.normalize_state_filter(state_filter)
+    exact = fleet_tui_model.exact_status_filter(state_filter)
     visible = []
     for task in tasks or []:
         task = task or {}
         if name is not None and task.get("project") != name:
             continue
         status = task.get("status")
-        if state_filter == "running":
+        if exact is not None:
+            if status != exact:
+                continue
+        elif state_filter == "running":
             if status not in ACTIVE_FILTER_STATES:
                 continue
         elif state_filter == "recent":
@@ -2751,7 +2756,7 @@ class NewProjectScreen(Screen):
     #newproj-name { width: 1fr; height: 3; }
     #newproj-url { width: 1fr; height: 3; }
     #newproj-hint { height: 1; color: $text-muted; }
-    #newproj-error { height: 1; color: $error; }
+    #newproj-error { height: auto; max-height: 3; color: $error; }
     """
 
     BINDINGS = [Binding("escape", "back", "Cancel", show=False)]
@@ -2795,13 +2800,25 @@ class NewProjectScreen(Screen):
         except Exception:
             pass
 
+    def _focus_name(self) -> None:
+        """Put the cursor back in the name field after an inline error."""
+        try:
+            self.query_one("#newproj-name", Input).focus()
+        except Exception:
+            pass
+
     def _set_busy(self, busy) -> None:
-        """Disable the fields while the create runs; re-enable them on failure."""
+        """Disable the fields and the create button while the create runs."""
+        busy = bool(busy)
         for widget_id in ("#newproj-name", "#newproj-url"):
             try:
-                self.query_one(widget_id, Input).disabled = bool(busy)
+                self.query_one(widget_id, Input).disabled = busy
             except Exception:
                 pass
+        try:
+            self.query_one("#newproj-create", Button).disabled = busy
+        except Exception:
+            pass
 
     @staticmethod
     def validate_name(name):
@@ -2839,10 +2856,12 @@ class NewProjectScreen(Screen):
         error = self.validate_name(name)
         if error:
             self._set_error(error)
+            self._focus_name()
             return
         client = self.app.cockpit()
         if client is None:
             self._set_error(COCKPIT_NOT_CONFIGURED)
+            self._focus_name()
             return
         self._set_error("")
         self._busy = True
@@ -2850,24 +2869,47 @@ class NewProjectScreen(Screen):
         _spawn(self, self._create(client, name, url or None))
 
     async def _create(self, client, name, url) -> None:
+        # Capture the app before the await: Esc can pop this modal while the
+        # POST is still in flight, and ``self.app`` raises once it is gone.
+        app = self.app
         try:
             project = await asyncio.to_thread(client.create_project, name, url)
         except CockpitError as exc:
-            self._busy = False
-            self._set_busy(False)
             message = _cockpit_error_message(exc)
-            self._set_error("error: %s" % message)
-            self.app._set_status("cockpit: %s" % message)
+            if self.is_mounted:
+                self._busy = False
+                self._set_busy(False)
+                self._set_error("error: %s" % message)
+                self._focus_name()
+            app._set_status("cockpit: %s" % message)
             return
         except Exception as exc:
-            self._busy = False
-            self._set_busy(False)
-            self._set_error("error: %s" % _clean(str(exc)))
-            self.app._set_status("cockpit: %s" % (exc,))
+            if self.is_mounted:
+                self._busy = False
+                self._set_busy(False)
+                self._set_error("error: %s" % _clean(str(exc)))
+                self._focus_name()
+            app._set_status("cockpit: %s" % (exc,))
+            return
+        if not self.is_mounted or app.screen is not self:
+            # Esc left this modal while the POST was in flight: the project
+            # may still exist, so refresh the list behind the user -- but never
+            # pop again (that would close whatever screen they are on now).
+            created = str(project.get("name") or "") if isinstance(project, dict) else ""
+            try:
+                await app._rebuild()
+            except Exception:
+                pass
+            try:
+                if created:
+                    app._set_status("project %s created" % created)
+                else:
+                    app._set_status("project created")
+            except Exception:
+                pass
             return
         self._busy = False
         self._set_busy(False)
-        app = self.app
         # Pop first (the pop must not be awaited from this screen's own pump),
         # then refresh the sidebar and select the new project.
         app.pop_screen()
@@ -2927,10 +2969,11 @@ class ChatScreen(Screen):
     CSS = """
     ChatScreen { layout: vertical; }
     #chat-header { height: 1; padding: 0 1; }
-    #chat-title { width: auto; height: 1; text-style: bold; }
+    #chat-title { width: 1fr; height: 1; text-style: bold; }
     #chat-model { width: auto; height: 1; padding: 0 2; color: $text-muted; text-style: dim; }
-    #chat-keys { width: 1fr; height: 1; text-align: right; color: $text-muted; }
+    #chat-keys { width: auto; height: 1; text-align: right; color: $text-muted; }
     #chat-log { height: 1fr; padding: 0 1; }
+    #chat-status { height: 1; padding: 0 1; color: $text-muted; }
     .chat-block { width: 1fr; height: auto; }
     .chat-msg { width: 1fr; height: auto; }
     .chat-copy { width: 8; min-width: 8; height: 1; padding: 0; border: none; color: $text-muted; background: $surface; }
@@ -2961,6 +3004,9 @@ class ChatScreen(Screen):
         self._polling = False
         self._thinking_row = None
         self._turn = None
+        # The chat's own one-line status (copy confirmations, clipboard
+        # errors): the app's status bar is behind this full-screen screen.
+        self._chat_status_text = ""
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="chat-header"):
@@ -2970,6 +3016,7 @@ class ChatScreen(Screen):
             yield Static(Text(""), id="chat-model")
             yield Static(Text(""), id="chat-keys")
         yield VerticalScroll(id="chat-log")
+        yield Static(Text(""), id="chat-status")
         with Horizontal(id="chat-bar"):
             yield ChatTextArea(id="chat-input",
                                placeholder="message the agent, enter to send")
@@ -2997,6 +3044,7 @@ class ChatScreen(Screen):
         conv = self.conversation
         title = _clean(str(conv.get("title") or conv.get("id") or "conversation"))
         project = _clean(str(conv.get("project") or ""))
+        model = _clean(str(conv.get("model") or ""))
         ascii_only = bool(getattr(self.app, "ascii_only", False))
         sep = " | " if ascii_only else " \u00b7 "
         # ``chat · <project> · <title>``: the project only when it says
@@ -3005,22 +3053,31 @@ class ChatScreen(Screen):
         if project and project != title:
             parts.append(project)
         parts.append(title)
+        keys = _clean("esc: back")
         try:
-            self.query_one("#chat-title", Static).update(Text(sep.join(parts)))
+            width = int(self.size.width) - 2
+        except Exception:
+            width = 0
+        # The title is the only flexible cell of the header: it is clipped to
+        # what the model (#chat-model carries two cells of padding either
+        # side) and the key hint leave, so a long auto-generated title can
+        # never push them off an 80-column terminal.
+        headline = sep.join(parts)
+        title_width = 0
+        if width > 0:
+            title_width = width - (len(model) + 4 if model else 0) - len(keys)
+            if title_width > 0:
+                headline = _truncate(headline, title_width, ascii_only)
+        try:
+            self.query_one("#chat-title", Static).update(Text(headline))
         except Exception:
             pass
-        model = _clean(str(conv.get("model") or ""))
         try:
             self.query_one("#chat-model", Static).update(
                 Text(model, style="dim") if model else Text("")
             )
         except Exception:
             pass
-        try:
-            width = int(self.size.width) - 2
-        except Exception:
-            width = 0
-        keys = _clean("esc: back")
         try:
             self.query_one("#chat-keys", Static).update(
                 Text(_truncate(keys, width, ascii_only))
@@ -3058,7 +3115,7 @@ class ChatScreen(Screen):
             pass
         return row
 
-    def _append_message(self, message) -> None:
+    def _append_message(self, message) -> "ChatMessage | None":
         """Mount one message block: its row plus that message's copy button.
 
         The button carries the message's exact raw text (newlines intact) so a
@@ -3088,15 +3145,42 @@ class ChatScreen(Screen):
         self._thinking_row = None
         self._scroll_end()
 
-    def _copy_message(self, text) -> None:
-        """Copy one message's raw text via OSC 52; a missing clipboard never
-        crashes the screen."""
+    def _set_chat_status(self, text, error=False) -> None:
+        """Paint this screen's own status line: the confirmation the user sees.
+
+        ``ChatScreen`` covers the whole terminal, so the app's ``#status`` bar
+        is behind it -- a copy confirmation written there was invisible.
+        """
+        self._chat_status_text = _clean(str(text or ""))
+        try:
+            widget = self.query_one("#chat-status", Static)
+        except Exception:
+            return
+        try:
+            widget.update(Text(self._chat_status_text,
+                               style="bold red" if error else "dim"))
+        except Exception:
+            pass
+
+    def _copy_message(self, text, button=None) -> None:
+        """Copy one message's raw text via OSC 52 and say so on this screen.
+
+        A missing clipboard never crashes the screen: the failure is reported
+        in the same visible line. The clicked button also keeps a ``copied``
+        label, so the row itself confirms the press.
+        """
         try:
             self.app.copy_to_clipboard(str(text or ""))
         except Exception:
-            self.app._set_status("copy: the clipboard is not available")
+            self._set_chat_status("copy: the clipboard is not available",
+                                  error=True)
             return
-        self.app._set_status("copied")
+        self._set_chat_status("copied")
+        if button is not None:
+            try:
+                button.label = "copied"
+            except Exception:
+                pass
 
     def _replace_row(self, row, text, style=None) -> None:
         if row is None:
@@ -3215,7 +3299,7 @@ class ChatScreen(Screen):
             await self._send(value)
             return
         if isinstance(button, CopyButton):
-            self._copy_message(button.copy_text)
+            self._copy_message(button.copy_text, button)
 
     # Each user message keeps every line it was typed (or pasted) with: only
     # the outer whitespace and the control characters are dropped.
@@ -3230,6 +3314,8 @@ class ChatScreen(Screen):
             self._scroll_end()
             return
         self._sending = True
+        # A new message replaces whatever the last copy said.
+        self._set_chat_status("")
         try:
             self.query_one("#chat-input", ChatTextArea).disabled = True
         except Exception:
@@ -4559,6 +4645,21 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             css = min(css, max(SIDEBAR_WIDTH, cap))
         return css, max(4, css - 4)
 
+    @staticmethod
+    def _new_project_width(css_width, inner):
+        """The label width of the sidebar's ``+ new project`` line.
+
+        Project rows clip to ``inner`` (name plus badge column), but this label
+        is a fixed 13 cells: it gets the sidebar's real content width (its CSS
+        width minus the right border and one spare cell) whenever that is
+        wider, so ``+ new project`` never renders as ``+ new proje…``.
+        """
+        try:
+            css_width = int(css_width)
+        except (TypeError, ValueError):
+            css_width = SIDEBAR_WIDTH
+        return max(int(inner), min(css_width - 2, len(NEW_PROJECT_LABEL)))
+
     def _resize_sidebar(self) -> None:
         """Re-apply the sidebar width (and row widths) after a screen resize."""
         try:
@@ -4576,6 +4677,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 row.project_name == self._active_project,
                 inner,
             )
+        new_project = self._new_project_widget()
+        if new_project is not None:
+            new_project.update_row(self._new_project_width(css_width, inner))
 
     async def _sync_sidebar(self, names) -> None:
         """Update the project sidebar rows in place (mount/remove only the diff)."""
@@ -4623,7 +4727,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 inner,
             )
         try:
-            self.query_one("#new-project", NewProjectRow).update_row(inner)
+            self.query_one("#new-project", NewProjectRow).update_row(
+                self._new_project_width(css_width, inner)
+            )
         except Exception:
             pass
 

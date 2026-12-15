@@ -29,13 +29,32 @@ STATE_FILTERS = (
     "cancelled",
 )
 
-ACTIVE_STATES = frozenset({"running", "reviewing", "review_pending", "queued"})
+# Every state that counts as active: the ``running`` tab, the per-project
+# badge and ``filter_tasks`` read this one set, so ``escalated`` can never be
+# active in one place and idle in another. ``fleet_tui.ACTIVE_FILTER_STATES``
+# is an alias of it, not a second copy.
+ACTIVE_STATES = frozenset(
+    {"queued", "running", "reviewing", "review_pending", "escalated"}
+)
 
 # The three visible filter tabs, in the order ``f`` cycles them. ``active``
 # is the old internal name of the first one: it still reads as ``running``,
 # so an existing caller (or a remembered setting) keeps working unchanged.
 STATE_TABS = ("running", "recent", "all")
 STATE_FILTER_ALIASES = {"active": "running"}
+
+# ``status:<name>`` filters by one exact status: the ``running`` tab means the
+# active states (``ACTIVE_STATES``), so this is the way to ask for a bare
+# ``status == running`` row.
+STATUS_FILTER_PREFIX = "status:"
+
+
+def exact_status_filter(value):
+    """The exact status a ``status:<name>`` filter selects, or None."""
+    text = str(value or "").strip().lower()
+    if text.startswith(STATUS_FILTER_PREFIX):
+        return text[len(STATUS_FILTER_PREFIX):] or None
+    return None
 
 
 def normalize_state_filter(value):
@@ -375,18 +394,25 @@ def project_filter(label):
 def filter_tasks(tasks, project="all", state_filter="all"):
     """Tasks visible on one project tab under one state filter.
 
-    ``running`` (and its old name ``active``) means the active states,
-    ``all`` means everything, and any other name filters by exact status.
+    ``running`` (and its old name ``active``) means the active states from
+    ``ACTIVE_STATES`` -- queued/running/reviewing/review_pending/escalated --
+    ``all`` means everything, ``status:<name>`` matches one exact status (the
+    way to ask for a bare ``running`` row), and any other name filters by
+    exact status too.
     """
     name = project_filter(project)
     state_filter = normalize_state_filter(state_filter) if state_filter else "all"
+    exact = exact_status_filter(state_filter)
     visible = []
     for task in tasks or []:
         task = task or {}
         if name is not None and task.get("project") != name:
             continue
         status = task.get("status")
-        if state_filter != "all":
+        if exact is not None:
+            if status != exact:
+                continue
+        elif state_filter != "all":
             if state_filter == "running":
                 if status not in ACTIVE_STATES:
                     continue
