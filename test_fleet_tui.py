@@ -4506,5 +4506,337 @@ class TestStep1cFixes(unittest.TestCase):
         asyncio.run(_run())
 
 
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestP2TuiBatch(unittest.TestCase):
+    """The p2-tui batch: pooled attempts, a project named ``all``, the local
+    filter repaint, and the untested ``_default_apply`` path."""
+
+    NOW = 2000.0
+
+    def _app(self, client, **kwargs):
+        kwargs.setdefault("projects_file", "/tmp/projects.json")
+        kwargs.setdefault("refresh", 600.0)
+        kwargs.setdefault("clock", lambda: self.NOW)
+        # Hermetic: never read or write the shared on-disk snapshot cache.
+        kwargs.setdefault("cache_dir", tempfile.mkdtemp(prefix="p2tui-cache-"))
+        return fleet_tui.FleetTuiApp(client=client, **kwargs)
+
+    # -- 1. pooled attempts ------------------------------------------------
+
+    def _pool_client(self):
+        """worker1/vibe runs two live attempts; a third task finished there."""
+        client = _FakeClient()
+        client._runners = [
+            {
+                "runner": "worker1",
+                "arch": "arm64",
+                "online": True,
+                "paused": False,
+                "providers": ["vibe"],
+                "roles": ["work", "review"],
+                "health": {"ok": True},
+                "active_attempts": [
+                    {"attempt_id": "worker_22223333", "task_id": "t-second",
+                     "kind": "worker", "provider": "vibe", "started": self.NOW - 30.0},
+                    {"attempt_id": "worker_11114444", "task_id": "t-first",
+                     "kind": "worker", "provider": "vibe", "started": self.NOW - 90.0},
+                ],
+            }
+        ]
+
+        def task(task_id, attempt_id, started, status):
+            return {
+                "id": task_id,
+                "project": "agent-orchestrator",
+                "status": status,
+                "task": "pooled %s" % task_id,
+                "attempts": [
+                    {
+                        "id": attempt_id,
+                        "kind": "worker",
+                        "runner": "worker1",
+                        "provider": "vibe",
+                        "status": "launching" if status == "running" else "done",
+                        "started": started,
+                        "ended": None if status == "running" else started + 60.0,
+                    }
+                ],
+            }
+
+        client._tasks = [
+            task("t-first", "worker_11114444", self.NOW - 90.0, "running"),
+            task("t-second", "worker_22223333", self.NOW - 30.0, "running"),
+            task("t-finished", "worker_5555ffff", self.NOW - 400.0, "done"),
+        ]
+        client._projects = [{"name": "agent-orchestrator"}]
+        return client
+
+    def test_pooled_runner_shows_one_row_per_live_attempt(self):
+        async def _run():
+            app = self._app(self._pool_client())
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.15)
+                canvas = app.query_one("#graph")
+                lines = [
+                    "".join(ch for ch, _style in line["cells"])
+                    for line in canvas._boxes["worker1"]["lines"]
+                    if line.get("port")
+                ]
+                self.assertEqual(len(lines), 2, lines)
+                for text in lines:
+                    self.assertIn("vibe", text)
+                # two rows of the same provider, distinguishable by the
+                # attempt suffix and nothing else
+                self.assertNotEqual(lines[0], lines[1])
+                self.assertIn("4444", lines[0])
+                self.assertIn("3333", lines[1])
+                # two live rows in the task list, the finished task is not one
+                rows = [row.task_id for row in app.query(fleet_tui.TaskChip)]
+                self.assertEqual(rows, ["t-first", "t-second"])
+                # the finished attempt lives under "last finished"
+                app._state_filter = "ready"
+                await app._refresh_local()
+                await pilot.pause(0.05)
+                self.assertEqual(
+                    [row.task_id for row in app.query(fleet_tui.TaskChip)],
+                    ["t-finished"],
+                )
+                self.assertEqual(len(app.query("#last-finished")), 1)
+
+        asyncio.run(_run())
+
+    def test_default_apply_passes_task_id_and_repo_through(self):
+        async def _run():
+            import json
+            import queue_apply
+            import types
+
+            tmp = tempfile.mkdtemp(prefix="p2tui-apply-")
+            repo = os.path.join(tmp, "repo")
+            os.makedirs(repo)
+            projects_file = os.path.join(tmp, "projects.json")
+            with open(projects_file, "w", encoding="utf-8") as handle:
+                json.dump({"projects": [{"name": "fleet-src", "path": repo}]}, handle)
+            seen = {}
+
+            def fake_apply(task_id, **kwargs):
+                # The process boundary: everything queue_apply would have
+                # done to the repo is stubbed, but its inputs are recorded.
+                seen["task_id"] = task_id
+                seen.update(kwargs)
+                path = None
+                with open(kwargs["projects"], "r", encoding="utf-8") as handle:
+                    for entry in json.load(handle)["projects"]:
+                        if entry["name"] == "fleet-src":
+                            path = entry["path"]
+                seen["repo"] = path
+                kwargs["stderr"].write("refusing: base_sha is not present locally")
+                return 3
+
+            settings = types.SimpleNamespace(
+                url="http://queue.invalid:8788",
+                token_file="/tmp/token",
+                projects_file=projects_file,
+            )
+            original = queue_apply.apply
+            queue_apply.apply = fake_apply
+            try:
+                app = self._app(
+                    _FakeClient(), projects_file=None, settings=settings
+                )
+                async with app.run_test(size=(140, 44)) as pilot:
+                    await pilot.pause(0.15)
+                    await _cycle_filter_to_all(pilot, app)
+                    await app.select_task("t-ready")
+                    await pilot.pause(0.05)
+                    # two-press state: the first press only arms
+                    await pilot.press("a")
+                    await pilot.pause(0.05)
+                    self.assertEqual(app._armed_apply[0], "t-ready")
+                    self.assertEqual(seen, {})
+                    # the second press runs the real _default_apply
+                    await pilot.press("a")
+                    await pilot.pause(0.2)
+                    # task id, repo and the settings pass through unchanged
+                    self.assertEqual(seen["task_id"], "t-ready")
+                    self.assertEqual(seen["repo"], repo)
+                    self.assertEqual(seen["queue"], settings.url)
+                    self.assertEqual(seen["token_file"], settings.token_file)
+                    self.assertEqual(seen["projects"], settings.projects_file)
+                    # the non-zero exit is reported and the selection is kept
+                    self.assertEqual(app._apply_result[0], "t-ready")
+                    self.assertEqual(app._apply_result[1], 3)
+                    self.assertIn("rc=3", app._status_text)
+                    self.assertIn("base_sha is not present", app._status_text)
+                    self.assertEqual((app.selected or {}).get("task_id"), "t-ready")
+                    self.assertIn("t-ready", app.detail_text())
+            finally:
+                queue_apply.apply = original
+
+        asyncio.run(_run())
+
+    def test_default_apply_reports_a_zero_exit_and_captured_output(self):
+        async def _run():
+            import queue_apply
+            import types
+
+            seen = {}
+
+            def fake_apply(task_id, **kwargs):
+                seen["task_id"] = task_id
+                kwargs["stdout"].write("applied %s to /tmp/repo" % task_id)
+                return 0
+
+            settings = types.SimpleNamespace(
+                url="http://queue.invalid:8788",
+                token_file="/tmp/token",
+                projects_file="/tmp/projects.json",
+            )
+            original = queue_apply.apply
+            queue_apply.apply = fake_apply
+            try:
+                app = self._app(_FakeClient(), settings=settings)
+                rc, output = app._default_apply("t-ready")
+                self.assertEqual((rc, seen["task_id"]), (0, "t-ready"))
+                self.assertIn("applied t-ready", output)
+            finally:
+                queue_apply.apply = original
+
+        asyncio.run(_run())
+
+    # -- 2. a project named ``all`` ---------------------------------------
+
+    def test_project_named_all_renders_two_working_tabs(self):
+        async def _run():
+            client = _FakeClient()
+            client._tasks = [
+                {"id": "t-every", "project": "myprod", "status": "running",
+                 "task": "myprod task", "attempts": []},
+                {"id": "t-real-all", "project": "all", "status": "running",
+                 "task": "the project actually named all", "attempts": []},
+            ]
+            client._runners = []
+            client._projects = [{"name": "myprod"}, {"name": "all"}]
+            app = self._app(client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.15)
+                await _cycle_filter_to_all(pilot, app)
+                sidebar = app.query_one("#sidebar", fleet_tui.Sidebar)
+                names = [row.project_name for row in sidebar.query(fleet_tui.ProjectRow)]
+                self.assertEqual(names, ["all", "all (project)", "myprod"])
+                self.assertEqual(len(set(names)), len(names))
+                # the all tab shows both projects
+                self.assertEqual(
+                    [row.task_id for row in app.query(fleet_tui.TaskChip)],
+                    ["t-every", "t-real-all"],
+                )
+                await pilot.click(list(sidebar.query(fleet_tui.ProjectRow))[1])
+                await pilot.pause(0.1)
+                self.assertEqual(app.active_project, "all (project)")
+                self.assertEqual(
+                    [row.task_id for row in app.query(fleet_tui.TaskChip)],
+                    ["t-real-all"],
+                )
+                await pilot.click(app.query_one("#proj-myprod"))
+                await pilot.pause(0.1)
+                self.assertEqual(app.active_project, "myprod")
+                self.assertEqual(
+                    [row.task_id for row in app.query(fleet_tui.TaskChip)],
+                    ["t-every"],
+                )
+                # every-project tab again: the whole list
+                await pilot.click(app.query_one("#proj-all"))
+                await pilot.pause(0.1)
+                self.assertEqual(
+                    [row.task_id for row in app.query(fleet_tui.TaskChip)],
+                    ["t-every", "t-real-all"],
+                )
+
+        asyncio.run(_run())
+
+    # -- 4. f repaints the rows, not only the header -----------------------
+
+    def test_filter_key_repaints_rows_at_once_and_header_never_leads(self):
+        async def _run():
+            class SlowClient(_FakeClient):
+                def status(self):
+                    time.sleep(0.6)
+                    return list(self._tasks)
+
+                def list_runners(self):
+                    time.sleep(0.6)
+                    return list(self._runners)
+
+                def list_projects(self):
+                    time.sleep(0.6)
+                    return list(self._projects)
+
+            client = SlowClient()
+            app = self._app(
+                client, cache_dir=tempfile.mkdtemp(prefix="p2tui-cache-")
+            )
+            expected = {
+                "active": {"t-write", "t-rev"},
+                "recent": {"t-write", "t-rev", "t-ready"},
+                "all": {"t-write", "t-rev", "t-ready"},
+            }
+            paints = []
+            marks = []
+            real_footer = app._render_footer
+            real_sync = app._sync_task_rows
+
+            def footer_spy():
+                paints.append(
+                    (
+                        app._state_filter,
+                        tuple(
+                            sorted(row.task_id for row in app.query(fleet_tui.TaskChip))
+                        ),
+                    )
+                )
+                return real_footer()
+
+            async def sync_spy(summaries, finished=None):
+                await real_sync(summaries, finished)
+                marks.append(time.perf_counter())
+
+            app._render_footer = footer_spy
+            app._sync_task_rows = sync_spy
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(2.6)  # three slow client calls + apply
+                self.assertEqual(len(app.query(fleet_tui.TaskChip)), 2)
+                paints.clear()
+                marks.clear()
+                # a background refresh is in flight while `f` is pressed
+                began = time.perf_counter()
+                await pilot.press("f")
+                await pilot.pause(0.02)
+                self.assertTrue(marks, "f painted no rows at all")
+                self.assertLess(
+                    marks[0] - began,
+                    0.2,
+                    "f took %.3fs to repaint the rows" % (marks[0] - began),
+                )
+                self.assertEqual(app.state_filter, "recent")
+                self.assertEqual(
+                    sorted(row.task_id for row in app.query(fleet_tui.TaskChip)),
+                    sorted(expected["recent"]),
+                )
+                # every paint of the header agreed with the rows on screen
+                self.assertTrue(paints, "f painted no header")
+                for state_filter, rows in paints:
+                    self.assertEqual(
+                        set(rows),
+                        expected[state_filter],
+                        "header claimed %r while the rows showed %r"
+                        % (state_filter, rows),
+                    )
+                # the background refresh corrects the rows, never refetches
+                # on the key press (the client is only called on its timer)
+                await pilot.pause(2.2)
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()

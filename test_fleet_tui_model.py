@@ -561,5 +561,189 @@ class _patch_env:
         return False
 
 
+class TestPooledAttempts(unittest.TestCase):
+    """Item 1: a pooled runner shows one slot row per live attempt."""
+
+    NOW = 2000.0
+
+    def _runner(self, providers=("vibe",)):
+        return {
+            "runner": "worker1",
+            "arch": "arm64",
+            "online": True,
+            "paused": False,
+            "providers": list(providers),
+            "roles": ["work", "review"],
+            "health": {"ok": True},
+        }
+
+    def _task(self, task_id, attempt_id, started, status="running", kind="worker"):
+        return {
+            "id": task_id,
+            "project": "agent-orchestrator",
+            "status": status,
+            "attempts": [
+                {
+                    "id": attempt_id,
+                    "kind": kind,
+                    "runner": "worker1",
+                    "provider": "vibe",
+                    "status": "launching",
+                    "started": started,
+                    "ended": None,
+                }
+            ],
+        }
+
+    def test_two_live_attempts_of_one_runner_and_provider_keep_two_rows(self):
+        tasks = [
+            self._task("t-second", "worker_22223333aaaa", self.NOW - 30.0),
+            self._task("t-first", "worker_11114444bbbb", self.NOW - 90.0),
+        ]
+        state = model.build_graph_state(
+            tasks, [self._runner()], project="all", now=self.NOW
+        )
+        machine = state["machines"][0]
+        self.assertEqual(len(machine["slots"]), 2)
+        self.assertEqual(
+            [slot["task_id"] for slot in machine["slots"]], ["t-first", "t-second"]
+        )
+        # both rows are the same provider, told apart by the attempt suffix
+        self.assertEqual({slot["provider"] for slot in machine["slots"]}, {"vibe"})
+        labels = [slot["attempt_label"] for slot in machine["slots"]]
+        self.assertEqual(labels, ["bbbb", "aaaa"])
+        self.assertEqual(len({slot["agent_id"] for slot in machine["slots"]}), 2)
+        self.assertEqual(
+            [slot["role"] for slot in machine["slots"]], ["worker", "worker"]
+        )
+
+    def test_attempt_suffixes_grow_until_they_differ(self):
+        self.assertEqual(
+            model._attempt_labels(["worker_aa11", "worker_bb11"]), ["aa11", "bb11"]
+        )
+        # the last four characters collide: the suffix grows, never repeats
+        self.assertEqual(
+            model._attempt_labels(["worker_99991111", "review_00001111"]),
+            ["91111", "01111"],
+        )
+        self.assertEqual(
+            model._attempt_labels(["aaa_1111", "bbb_1111"]), ["a_1111", "b_1111"]
+        )
+        self.assertEqual(model._attempt_labels(["worker_1111"]), ["1111"])
+        self.assertEqual(model._attempt_labels(["", ""]), ["1", "2"])
+
+    def test_single_attempt_per_runner_is_unchanged(self):
+        single = model.build_graph_state(
+            [self._task("t-one", "worker_77778888", self.NOW - 10.0)],
+            [self._runner(("vibe", "antigravity"))],
+            project="all",
+            now=self.NOW,
+        )
+        slots = single["machines"][0]["slots"]
+        # provider order is kept, one row each, exactly as before pooling
+        self.assertEqual(
+            [(slot["provider"], slot["role"]) for slot in slots],
+            [("vibe", "worker"), ("antigravity", "idle")],
+        )
+        self.assertNotIn("attempt_label", slots[0])
+        self.assertEqual(slots[0]["agent_id"], "worker1:vibe")
+        # the plain shape (no live attempt at all) is untouched too
+        idle = model.build_graph_state(
+            [], [self._runner(("vibe",))], project="all", now=self.NOW
+        )
+        self.assertEqual(
+            [slot["role"] for slot in idle["machines"][0]["slots"]], ["idle"]
+        )
+        self.assertNotIn("attempt_label", idle["machines"][0]["slots"][0])
+
+    def test_pooled_attempts_never_hide_the_last_finished_task(self):
+        finished = {
+            "id": "t-done",
+            "project": "agent-orchestrator",
+            "status": "done",
+            "attempts": [
+                {
+                    "id": "worker_5555ffff",
+                    "kind": "worker",
+                    "runner": "worker1",
+                    "provider": "vibe",
+                    "status": "done",
+                    "started": self.NOW - 400.0,
+                    "ended": self.NOW - 300.0,
+                }
+            ],
+        }
+        tasks = [
+            self._task("t-first", "worker_11114444", self.NOW - 90.0),
+            self._task("t-second", "worker_22223333", self.NOW - 30.0),
+            finished,
+        ]
+        state = model.build_graph_state(
+            tasks, [self._runner()], project="all", now=self.NOW
+        )
+        self.assertEqual(len(state["machines"][0]["slots"]), 2)
+        # the finished attempt is not a live slot; it is the last-finished row
+        finished_rows = model.last_finished(
+            [model._task_summary(task, self.NOW) for task in tasks], 5
+        )
+        self.assertEqual([row["id"] for row in finished_rows], ["t-done"])
+
+
+class TestReservedAllProject(unittest.TestCase):
+    """Item 2: a project named ``all`` never collides with the all tab."""
+
+    def _tasks(self):
+        return [
+            {"id": "t-every", "project": "myprod", "status": "running",
+             "attempts": []},
+            {"id": "t-all", "project": "all", "status": "running",
+             "attempts": []},
+            {"id": "t-all-done", "project": "all", "status": "ready",
+             "attempts": []},
+        ]
+
+    def test_the_two_tabs_are_distinguishable_and_filter_their_own_rows(self):
+        tasks = self._tasks()
+        projects = model.extract_projects(tasks, [])
+        self.assertEqual(projects, ["all", "all (project)", "myprod"])
+        self.assertEqual(model.project_label("all"), model.ALL_PROJECT_LABEL)
+        self.assertEqual(model.project_label("myprod"), "myprod")
+        self.assertEqual(model.project_name("all (project)"), "all")
+
+        every = model.build_graph_state(tasks, [], project="all", now=2000.0)
+        self.assertEqual(
+            [task["id"] for task in every["tasks"]], ["t-every", "t-all", "t-all-done"]
+        )
+        self.assertEqual(every["active_project"], "all")
+
+        real = model.build_graph_state(
+            tasks, [], project="all (project)", now=2000.0
+        )
+        self.assertEqual([task["id"] for task in real["tasks"]], ["t-all", "t-all-done"])
+        self.assertEqual(real["counts"]["running"], 1)
+        self.assertEqual(real["counts"]["ready"], 1)
+        self.assertEqual(real["active_project"], "all (project)")
+        self.assertEqual(real["projects"], projects)
+
+        other = model.build_graph_state(tasks, [], project="myprod", now=2000.0)
+        self.assertEqual([task["id"] for task in other["tasks"]], ["t-every"])
+
+    def test_filter_tasks_resolves_the_reserved_label(self):
+        tasks = self._tasks()
+        self.assertEqual(
+            [t["id"] for t in model.filter_tasks(tasks, project="all")],
+            ["t-every", "t-all", "t-all-done"],
+        )
+        self.assertEqual(
+            [t["id"] for t in model.filter_tasks(tasks, project="all (project)")],
+            ["t-all", "t-all-done"],
+        )
+        # the label never leaks into the task filter itself
+        self.assertEqual(model.project_name("all"), "all")
+        self.assertEqual(
+            model.project_name(model.ALL_PROJECT_LABEL), model.ALL_PROJECT
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

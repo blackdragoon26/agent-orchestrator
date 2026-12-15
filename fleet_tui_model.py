@@ -31,6 +31,12 @@ STATE_FILTERS = (
 
 ACTIVE_STATES = frozenset({"running", "reviewing", "review_pending", "queued"})
 
+# ``all`` labels the "every project" tab and is therefore reserved: a real
+# project with that name is labelled ``all (project)`` instead, so the two
+# tabs never render identically and each one filters to its own rows.
+ALL_PROJECT = "all"
+ALL_PROJECT_LABEL = "all (project)"
+
 # Tasks that count as "finished" for the TUI's last-finished list:
 # applied/cancelled/dropped/rejected, and ready/done (never active states).
 FINISHED_STATES = frozenset(
@@ -287,7 +293,12 @@ def read_applied_ids(path=None):
 
 
 def extract_projects(tasks, runners, registered_projects=None):
-    """``["all"]`` plus every unique project name, case-insensitively sorted."""
+    """``["all"]`` plus every unique project, case-insensitively sorted.
+
+    ``all`` is reserved for the "every project" tab, so a real project with
+    that name is labelled ``all (project)`` (see ``project_label``): the two
+    tabs stay different and each one filters to the right rows.
+    """
     names = set()
     for task in tasks or []:
         name = (task or {}).get("project")
@@ -302,15 +313,48 @@ def extract_projects(tasks, runners, registered_projects=None):
         name = project.get("name") if isinstance(project, dict) else project
         if name:
             names.add(str(name))
-    return ["all"] + sorted(names, key=str.lower)
+    return [ALL_PROJECT] + [
+        project_label(name) for name in sorted(names, key=str.lower)
+    ]
+
+
+def project_label(name):
+    """The sidebar tab label of a real project name.
+
+    ``all`` belongs to the "every project" tab, so a project actually named
+    ``all`` shows as ``all (project)`` -- deterministic, and no new glyph.
+    """
+    name = str(name or "")
+    return ALL_PROJECT_LABEL if name == ALL_PROJECT else name
+
+
+def project_name(label):
+    """The project name a tab label stands for: ``all (project)`` -> ``all``."""
+    return ALL_PROJECT if str(label or "") == ALL_PROJECT_LABEL else str(label or "")
+
+
+def project_filter(label):
+    """The project a tab label filters on; ``None`` means every project.
+
+    The reserved ``all`` tab is the only label that means "every project";
+    a real project named ``all`` reaches this function as
+    ``ALL_PROJECT_LABEL`` and filters on its own name.
+    """
+    label = str(label or "")
+    if label == ALL_PROJECT_LABEL:
+        return ALL_PROJECT
+    if label == ALL_PROJECT:
+        return None
+    return label or None
 
 
 def filter_tasks(tasks, project="all", state_filter="all"):
     """Tasks visible on one project tab under one state filter."""
+    name = project_filter(project)
     visible = []
     for task in tasks or []:
         task = task or {}
-        if project and project != "all" and task.get("project") != project:
+        if name is not None and task.get("project") != name:
             continue
         status = task.get("status")
         if state_filter and state_filter != "all":
@@ -338,9 +382,10 @@ def build_graph_state(tasks, runners, projects=None, project="all",
     runners = list(runners or [])
     project_names = extract_projects(tasks, runners, projects)
 
+    wanted = project_filter(project)
     project_tasks = [
         task for task in tasks
-        if not project or project == "all" or (task or {}).get("project") == project
+        if wanted is None or (task or {}).get("project") == wanted
     ]
     counts = {status: 0 for status in COUNTED_STATUSES}
     for task in project_tasks:
@@ -545,8 +590,15 @@ def _task_summary(task, now, applied_ids=None):
 
 
 def _active_attempts(project_tasks, now):
-    """``(runner, provider)`` -> active slot info for running/reviewing tasks."""
-    active = {}
+    """One entry per live attempt of the running/reviewing tasks.
+
+    Keyed by the attempt, never by ``(runner, provider)``: a pooled runner
+    running two attempts for the same provider keeps both, so each attempt
+    gets its own row (the runners' own ``active_attempts`` payload shows the
+    same shape).  Entries are ordered by the attempt's start time.
+    """
+    active = []
+    seen = set()
     for task in project_tasks:
         task = task or {}
         status = task.get("status")
@@ -563,18 +615,70 @@ def _active_attempts(project_tasks, now):
         runner, provider = attempt.get("runner"), attempt.get("provider")
         if not runner or not provider:
             continue
-        active[(runner, provider)] = {
+        attempt_id = attempt.get("id")
+        key = (str(attempt_id), task.get("id")) if attempt_id else (task.get("id"), kind)
+        if key in seen:
+            continue
+        seen.add(key)
+        active.append({
+            "runner": runner,
+            "provider": provider,
             "role": kind,
             "task_id": task.get("id"),
-            "attempt_id": attempt.get("id"),
+            "attempt_id": attempt_id,
             "status": attempt.get("status") or status,
             "elapsed_s": _duration_s(attempt, now),
-        }
+            "started": _number(attempt.get("started")) or 0.0,
+        })
+    active.sort(key=lambda entry: entry["started"])
     return active
+
+
+def _attempt_labels(attempt_ids):
+    """Short, unique attempt-id suffixes, aligned with ``attempt_ids``.
+
+    A pooled runner shows one row per live attempt; the suffix is what lets
+    the operator tell two rows of the same provider apart without a new
+    glyph.  Suffixes grow from four characters until they differ (an empty
+    or duplicated id falls back to its 1-based ordinal).
+    """
+    ids = [str(attempt_id or "") for attempt_id in attempt_ids]
+    size = 4
+    limit = max([len(attempt_id) for attempt_id in ids] or [size])
+    while size < limit:
+        suffixes = [attempt_id[-size:] for attempt_id in ids]
+        if len(set(suffixes)) == len(suffixes):
+            break
+        size += 1
+    labels = []
+    for index, attempt_id in enumerate(ids, start=1):
+        label = attempt_id[-size:] if attempt_id else ""
+        if not label or labels.count(label):
+            label = str(index)
+        labels.append(label)
+    return labels
+
+
+def _idle_slot(runner, provider):
+    """An idle provider slot, before any live attempt is folded in."""
+    return {
+        "agent_id": "%s:%s" % (runner, provider),
+        "runner": runner,
+        "provider": provider,
+        "brand": provider_info(provider)["brand"],
+        "role": "idle",
+        "task_id": None,
+        "attempt_id": None,
+        "status": "idle",
+        "elapsed_s": None,
+    }
 
 
 def _machines(runners, project_tasks, now):
     active = _active_attempts(project_tasks, now)
+    live_by_runner = {}
+    for entry in active:
+        live_by_runner.setdefault(entry["runner"], []).append(entry)
     machines = []
     for runner in runners:
         runner = runner or {}
@@ -582,21 +686,30 @@ def _machines(runners, project_tasks, now):
         health = runner.get("health") or {}
         slots = []
         for provider in runner.get("providers") or []:
-            slot = {
-                "agent_id": "%s:%s" % (name, provider),
-                "runner": name,
-                "provider": provider,
-                "brand": provider_info(provider)["brand"],
-                "role": "idle",
-                "task_id": None,
-                "attempt_id": None,
-                "status": "idle",
-                "elapsed_s": None,
-            }
-            current = active.get((name, provider))
-            if current is not None:
-                slot.update(current)
-            slots.append(slot)
+            # Provider order is unchanged; the attempts of one provider keep
+            # their start order, so a pooled runner shows one row per live
+            # attempt and the pre-pool shape (one attempt per runner) is
+            # exactly as before.
+            live = [
+                entry for entry in live_by_runner.get(name, [])
+                if entry["provider"] == provider
+            ]
+            if not live:
+                slots.append(_idle_slot(name, provider))
+                continue
+            labels = _attempt_labels(
+                [entry.get("attempt_id") for entry in live]
+            ) if len(live) > 1 else [None] * len(live)
+            for entry, label in zip(live, labels):
+                slot = _idle_slot(name, provider)
+                for key in ("role", "task_id", "attempt_id", "status", "elapsed_s"):
+                    slot[key] = entry[key]
+                if label is not None:
+                    # Only a pooled row needs a disambiguating suffix; a
+                    # single live attempt is labelled exactly as before.
+                    slot["attempt_label"] = label
+                    slot["agent_id"] = "%s:%s:%s" % (name, provider, label)
+                slots.append(slot)
         machine = {
             "runner": name,
             "arch": runner.get("arch"),

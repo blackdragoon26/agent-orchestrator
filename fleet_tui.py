@@ -612,11 +612,15 @@ def _visible_tasks(tasks, project, state_filter, now):
 
     ``active`` = queued/running/reviewing/review_pending/escalated,
     ``recent`` = activity within the last 24 h, ``all`` = everything.
+    ``project`` is a sidebar tab label: the reserved ``all`` tab shows every
+    project, while a real project named ``all`` carries the disambiguated
+    label from ``fleet_tui_model.project_label``.
     """
+    name = fleet_tui_model.project_filter(project)
     visible = []
     for task in tasks or []:
         task = task or {}
-        if project and project != "all" and task.get("project") != project:
+        if name is not None and task.get("project") != name:
             continue
         status = task.get("status")
         if state_filter == "active":
@@ -1130,11 +1134,17 @@ class GraphCanvas(Static):
             head = [(dot, "bold " + color), (" ", None)]
             tag_cells = [(ch, info["color"]) for ch in info["tag"]]
             badge_cells = [(info["badge"], info["color"])]
+            # A pooled runner draws one row per live attempt; the attempt-id
+            # suffix is what tells two rows of the same provider apart (a
+            # word, not a new glyph).  A lone attempt carries no suffix, so
+            # the pre-pool slot line is unchanged.
+            label = _clean(str(slot.get("attempt_label") or ""))
+            suffix = [(" ", None), (label, "#64748b")] if label else []
             # The provider word (tag) is the primary head; the single-cell
             # badge glyph is the fallback head (logos mode: the rendered logo
             # replaces it).
-            primary = head + (tag_cells if self._provider_tags else badge_cells)
-            secondary = head + badge_cells
+            primary = head + (tag_cells if self._provider_tags else badge_cells) + suffix
+            secondary = head + badge_cells + suffix
             cells = primary + ([(" ", None), (word, color)] if word else [])
             slot_lines.append(
                 {
@@ -3293,13 +3303,16 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         names = list(all_state.get("projects") or ["all"])
         # Per-project badge: the count of its active tasks (queued/running/
         # reviewing/review_pending/escalated) over all tasks, not just the
-        # visible slice.
+        # visible slice.  Keyed by the sidebar label, so a real project named
+        # ``all`` keeps its own badge next to the every-project total.
         badges = {}
         for summary in all_summaries.values():
             if summary.get("status") in ACTIVE_FILTER_STATES:
-                project = str(summary.get("project") or "?")
+                project = fleet_tui_model.project_label(
+                    str(summary.get("project") or "?")
+                )
                 badges[project] = badges.get(project, 0) + 1
-        badges["all"] = sum(badges.values())
+        badges[fleet_tui_model.ALL_PROJECT] = sum(badges.values())
         return {
             "all_summaries": all_summaries,
             "all_machines": all_machines,
@@ -3928,12 +3941,18 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         for slot in machine.get("slots") or []:
             slot = slot or {}
             if slot.get("task_id"):
+                provider_text = slot.get("provider") or "?"
+                label = slot.get("attempt_label")
+                if label:
+                    # A pooled runner has several live attempts of the same
+                    # provider: the attempt suffix tells the lines apart.
+                    provider_text = "%s %s" % (provider_text, label)
                 lines.append(
                     _kv(
                         "slot",
                         "%s %s (%s)"
                         % (
-                            slot.get("provider") or "?",
+                            provider_text,
                             slot.get("role") or "idle",
                             _fmt_duration(slot.get("elapsed_s")),
                         ),
@@ -4116,8 +4135,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
 
     async def action_cycle_filter(self) -> None:
         # Deterministic cycle active -> recent -> all -> active: the state
-        # change and the footer update happen synchronously, before any
-        # await, so rapid presses can never be dropped or reordered.
+        # change happens synchronously, before any await, so rapid presses can
+        # never be dropped or reordered.
         cycle = FILTER_CYCLE
         # A filter change aborts any pending task action.
         self._abort_pending_action()
@@ -4126,9 +4145,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         except ValueError:
             index = -1
         self._state_filter = cycle[(index + 1) % len(cycle)]
-        self._render_footer()
         # Local only: re-derive the visible rows from the raw data already in
-        # memory (no client call) and repaint immediately.
+        # memory (no client call) and repaint immediately.  The footer names
+        # the filter, so it is painted by _apply_view *after* the rows: the
+        # header never claims a filter the rows do not show yet.
         await self._refresh_local()
 
     def action_show_logs(self) -> None:
