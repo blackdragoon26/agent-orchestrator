@@ -30,7 +30,6 @@ Public API:
 """
 
 import math
-import time
 
 __all__ = [
     "MAP_COLORS",
@@ -122,9 +121,11 @@ _ASCII_GLYPHS = {
 }
 
 # 5x3 block letters: crisp, compact (29 cells for all of FLEET) and readable
-# even on a phone, where the full 5x7 shapes would not fit.
+# even on a phone, where the full 5x7 shapes would not fit.  Read the rows top
+# to bottom: ``F`` is the top bar, a shorter middle bar, then the stem (an
+# inverted middle and bottom bar would read as ``C``).
 _FONT = {
-    "F": ("#####", "#    ", "#### "),
+    "F": ("#####", "#### ", "#    "),
     "L": ("#    ", "#    ", "#####"),
     "E": ("#####", "###  ", "#####"),
     "T": ("#####", "  #  ", "  #  "),
@@ -138,7 +139,9 @@ _LIVE_TASK_STATES = ("running", "reviewing")
 # Attempt statuses that mean "this attempt is still in flight".
 _LIVE_ATTEMPT_STATES = ("launching", "running", "reviewing")
 
-_HINT_DEFAULT = "g/esc: close  ?: help"
+# The map has no help panel of its own, so its hint only advertises the keys
+# it really binds (``g``, Esc and ``q`` all close it).
+_HINT_DEFAULT = "g/esc: close"
 
 
 # ----------------------------------------------------------------------
@@ -230,8 +233,10 @@ def _fraction(value):
 
 def _cpu_fraction(runner):
     """The load fraction a runner reports (``load1 / cpu_count``), or ``None``."""
-    runner = runner or {}
-    health = runner.get("health") or {}
+    runner = runner if isinstance(runner, dict) else {}
+    health = runner.get("health")
+    if not isinstance(health, dict):
+        health = {}
     load1 = _number(runner.get("load1"))
     if load1 is None:
         load1 = _number(health.get("load1"))
@@ -243,39 +248,84 @@ def _cpu_fraction(runner):
     return _fraction(load1 / cpu_count)
 
 
+def _live_attempts(task):
+    """The in-flight attempts of one task.
+
+    ``active_attempts`` is the explicit in-flight list some payloads send, so
+    an entry without a status still counts there; the ``attempts`` history is
+    only live while its own status says so.
+    """
+    active = task.get("active_attempts")
+    if isinstance(active, list):
+        return [
+            attempt for attempt in active
+            if isinstance(attempt, dict)
+            and not attempt.get("ended")
+            and str(attempt.get("status") or "") in _LIVE_ATTEMPT_STATES + ("",)
+        ]
+    attempts = task.get("attempts")
+    if isinstance(attempts, list):
+        return [
+            attempt for attempt in attempts
+            if isinstance(attempt, dict)
+            and not attempt.get("ended")
+            and str(attempt.get("status") or "") in _LIVE_ATTEMPT_STATES
+        ]
+    return []
+
+
 def _active_tasks(tasks, now=None):
-    """``[{task_id, runner, provider, kind}]`` for every attempt still in flight."""
+    """``[{task_id, runner, provider, kind}]`` for every attempt still in flight.
+
+    A task that carries its placement on itself (``runner``/``provider`` with
+    no attempt list at all) counts too: the shape varies between payloads, the
+    dot on the machine must not.
+    """
     active = []
     for task in tasks or []:
         if not isinstance(task, dict):
             continue
         if str(task.get("status") or "") not in _LIVE_TASK_STATES:
             continue
-        for attempt in task.get("attempts") or []:
-            if not isinstance(attempt, dict):
-                continue
-            if str(attempt.get("status") or "") not in _LIVE_ATTEMPT_STATES:
-                continue
-            if attempt.get("ended"):
-                continue
+        task_id = str(task.get("id") or "")
+        placed = False
+        for attempt in _live_attempts(task):
             runner = str(attempt.get("runner") or "")
             if not runner:
                 continue
+            placed = True
             active.append(
                 {
-                    "task_id": str(task.get("id") or ""),
+                    "task_id": task_id,
                     "runner": runner,
                     "provider": str(attempt.get("provider") or ""),
                     "kind": str(attempt.get("kind") or "worker"),
+                }
+            )
+        if placed or "attempts" in task or "active_attempts" in task:
+            continue
+        # No attempt list at all: the placement is on the task itself.
+        runner = str(task.get("runner") or "")
+        if runner:
+            active.append(
+                {
+                    "task_id": task_id,
+                    "runner": runner,
+                    "provider": str(task.get("provider") or ""),
+                    "kind": str(task.get("kind") or "worker"),
                 }
             )
     return active
 
 
 def provider_brand(provider):
-    """The provider row entry a provider name belongs to (mistral by default)."""
+    """The provider row entry a provider name belongs to.
+
+    An unknown or empty provider falls back to the first row (``mistral``);
+    ``antigravity`` runs on Gemini, so it joins the ``gemini`` box.
+    """
     key = str(provider or "").strip().lower()
-    if "gemini" in key:
+    if "gemini" in key or "antigravity" in key:
         return "gemini"
     if "claude" in key or "anthropic" in key:
         return "claude"
@@ -506,6 +556,19 @@ def _line(canvas, y, start, end, glyphs, char=None):
         canvas.put(y, column, char)
 
 
+def _walk(start, end):
+    """The columns from ``start`` to ``end`` inclusive, in travel order.
+
+    A dot always moves from the source column toward its destination, so an
+    edge that runs right to left is walked right to left (a plain
+    ``range(min, max)`` would send the dot backwards).
+    """
+    start, end = int(start), int(end)
+    if start <= end:
+        return range(start, end + 1)
+    return range(start, end - 1, -1)
+
+
 def _spark_bars(machine, histories, ascii_only=False):
     """The sparkline a machine box draws: its history, else one flat sample."""
     name = str((machine or {}).get("name") or "")
@@ -623,7 +686,8 @@ def render_map(state, width=80, height=24, frame=0, ascii_only=False,
     )[0]
     _box(canvas, queue_x, y, queue_w, glyphs)
     canvas.put(y + 1, queue_x + 1, _center_pad(
-        _truncate(_queue_text(state.get("queue"), glyphs), queue_w - 4), queue_w - 2
+        _truncate(_queue_text(state.get("queue"), glyphs), queue_w - 4, ascii_only),
+        queue_w - 2,
     ))
     canvas.color(y + 1, queue_x + 1, queue_x + queue_w - 1, MAP_COLORS["queue"])
     y += 3
@@ -634,7 +698,7 @@ def render_map(state, width=80, height=24, frame=0, ascii_only=False,
 
     geometry = _boxes_in_row(width, per_row, gap=2, max_w=46)
     machine_cells = {}
-    branch_rows = []
+    row_centers = []
     drawn = 0
     for _row_index in range(allowed_rows):
         row_machines = machines[drawn:drawn + per_row]
@@ -646,7 +710,8 @@ def render_map(state, width=80, height=24, frame=0, ascii_only=False,
         for column in centers:
             canvas.put(y, column, glyphs["tt"])
         canvas.put(y, center, glyphs["x"] if center in centers else glyphs["bt"])
-        branch_rows.append(y)
+        branch_row = y
+        row_centers.append(centers)
         y += 1
         for index, machine in enumerate(row_machines):
             x, boxw, box_center = geometry[index]
@@ -663,28 +728,32 @@ def render_map(state, width=80, height=24, frame=0, ascii_only=False,
             spare = area - len(left) - 1
             spark = bars[-min(len(bars), 8, spare):] if spare >= 1 else ""
             content = left + (" " + spark if spark else "")
-            canvas.put(y + 1, x + 1, " " + _truncate(content, inner - 2).ljust(inner - 2))
+            canvas.put(y + 1, x + 1,
+                       " " + _truncate(content, inner - 2, ascii_only).ljust(inner - 2))
             canvas.color(y + 1, x + 2, x + 3,
                          MAP_COLORS["online"] if online else MAP_COLORS["offline"])
             if spark:
                 spark_start = x + 2 + len(left) + 1
                 canvas.color(y + 1, spark_start, spark_start + len(spark),
                              MAP_COLORS["spark"])
-            machine_cells.setdefault(name, (boxw, box_center, y))
+            machine_cells.setdefault(name, (boxw, box_center, branch_row))
             drawn += 1
         y += 3
 
-    # The merge line: every machine box joins the provider row.
+    # The merge line: the machine boxes join the provider row.  Only the boxes
+    # on the last machine row sit directly above it, so only their columns get
+    # a connector -- an earlier row's column would leave an orphan ``┴``.
     provider_boxes = _boxes_in_row(width, len(PROVIDER_ORDER), gap=2, max_w=30)
     provider_centers = [box[2] for box in provider_boxes]
-    machine_centers = [cell[1] for cell in machine_cells.values()] or [center]
+    last_row_centers = list(row_centers[-1]) if row_centers else [center]
     merge_row = y
-    _line(canvas, y, min(provider_centers + machine_centers + [center]),
-          max(provider_centers + machine_centers + [center]), glyphs)
-    for column in machine_centers:
+    span = provider_centers + last_row_centers + [center]
+    _line(canvas, y, min(span), max(span), glyphs)
+    for column in last_row_centers:
         canvas.put(y, column, glyphs["bt"])
     for column in provider_centers:
-        canvas.put(y, column, glyphs["x"] if column in machine_centers else glyphs["tt"])
+        canvas.put(y, column,
+                   glyphs["x"] if column in last_row_centers else glyphs["tt"])
     y += 1
 
     # The provider row: rounded boxes, text badges in the brand colour.
@@ -708,27 +777,24 @@ def render_map(state, width=80, height=24, frame=0, ascii_only=False,
         canvas.color(y, 1, 1 + len(painted), MAP_COLORS["hint"])
 
     # Running tasks: a dot walking the path you -> queue -> its machine ->
-    # its provider.  Idle frames draw no dots at all, so the edges stay calm.
+    # its provider, always in that travel order.  Idle frames draw no dots at
+    # all, so the edges stay calm.
     dots = []
     for index, entry in enumerate(active):
         cell = machine_cells.get(str(entry.get("runner") or ""))
         if cell is None:
             continue
-        machine_center = cell[1]
-        provider_column = provider_boxes[min(
-            len(provider_boxes) - 1,
-            PROVIDER_ORDER.index(provider_brand(entry.get("provider"))),
-        )][2]
+        machine_center, branch_row = cell[1], cell[2]
+        brand = str(entry.get("brand") or "").strip().lower()
+        if brand not in PROVIDER_ORDER:
+            brand = provider_brand(entry.get("provider"))
+        provider_column = provider_boxes[PROVIDER_ORDER.index(brand)][2]
         path = [(you_row, center), (trunk_row, center)]
         path.extend(
-            (branch_rows[0], column)
-            for column in range(min(center, machine_center),
-                                max(center, machine_center) + 1)
+            (branch_row, column) for column in _walk(center, machine_center)
         )
         path.extend(
-            (merge_row, column)
-            for column in range(min(machine_center, provider_column),
-                                max(machine_center, provider_column) + 1)
+            (merge_row, column) for column in _walk(machine_center, provider_column)
         )
         row, column = path[(frame + index * 3) % len(path)]
         canvas.put(row, column, glyphs["dot"] if index == 0 else glyphs["dot2"])

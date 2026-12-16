@@ -96,6 +96,19 @@ def _title_rows(frame, block="\u2588"):
             and set(line.strip()) <= set(block) | {" "}]
 
 
+def _dot_walk(state, width=80, height=24):
+    """The cells the first running task's dot visits, in travel order."""
+    cells = []
+    for frame in range(240):
+        dot = fleet_tui_map.render_map(
+            state, width=width, height=height, frame=frame
+        ).dots[0]
+        if cells and dot == cells[0]:
+            break
+        cells.append(dot)
+    return cells
+
+
 def _assert_fits(test, frame, width, height):
     """Every line inside ``width`` cells, at most ``height`` lines, no wide char."""
     test.assertLessEqual(frame.height, height, "frame is taller than the screen")
@@ -120,6 +133,22 @@ class TestMapRender(unittest.TestCase):
         block_rows = [row for row in rows if row and set(row) <= set("\u2588 ")]
         self.assertEqual(len(block_rows), 3, rows[:5])
         self.assertEqual(len(block_rows[0].split()), 5, "FLEET is five letters")
+        # Every block row, letter by letter: an inverted F (top bar, stem,
+        # bottom bar) would read 'CLEET' and still pass a shape-free check.
+        self.assertEqual(fleet_tui_map._FONT["F"], ("#####", "#### ", "#    "))
+        expected = [
+            " ".join(fleet_tui_map._FONT[letter][index] for letter in "FLEET").rstrip()
+            for index in range(3)
+        ]
+        painted = [
+            "".join("#" if char == "\u2588" else " " for char in row).rstrip()
+            for row in block_rows
+        ]
+        self.assertEqual(painted, expected, frame.plain)
+        # The F is the first letter: its five columns are the F glyph exactly.
+        self.assertEqual(painted[0][:5], "#####")
+        self.assertEqual(painted[1][:5], "#### ")
+        self.assertEqual(painted[2][:5], "#    ")
         # The nodes, top to bottom.
         self.assertIn("you", frame.plain)
         self.assertIn("queue", frame.plain)
@@ -213,13 +242,120 @@ class TestMapRender(unittest.TestCase):
             self.assertTrue(frame.dots, "a running task draws no dot")
             for row, column in frame.dots:
                 self.assertLess(row, frame.height)
-                self.assertLessEqual(column, len(frame.lines[row]))
+                self.assertLess(column, len(frame.lines[row]),
+                                "the dot sits past the end of its line")
         placed = {frame.dots for frame in frames}
         self.assertGreaterEqual(
             len(placed), 4, "the dots barely moved: %s" % (sorted(placed),)
         )
         # Each dot sits on a cell the edges actually use (it replaced a glyph).
         self.assertNotEqual(frames[0].lines, frames[1].lines)
+
+    def test_the_dot_never_walks_backwards_on_a_right_to_left_edge(self):
+        center = 40
+        cases = [
+            # vivobook is left of centre: the branch edge runs right to left.
+            ("vivobook", "vibe", "the branch edge"),
+            # worker1 sits on the trunk column and mistral left of it: the
+            # merge edge runs right to left.
+            ("worker1", "vibe", "the merge edge"),
+        ]
+        for runner, provider, label in cases:
+            with self.subTest(edge=label):
+                state = fleet_tui_map.build_map_state(
+                    [_running_task("t-1", runner, provider)], _runners(), now=200.0
+                )
+                cells = _dot_walk(state)
+                rows = [row for row, _column in cells]
+                # you -> queue (two vertical cells), the branch row, the merge
+                # row: four distinct rows, always in this order.
+                self.assertEqual(len(set(rows)), 4, cells)
+                branch_row, merge_row = rows[2], rows[-1]
+                branch = [column for row, column in cells if row == branch_row]
+                merge = [column for row, column in cells if row == merge_row]
+                self.assertEqual(branch[0], center, "the dot starts at the trunk")
+                self.assertEqual(merge[0], branch[-1],
+                                 "the dot must drop through its machine")
+                for name, columns in (("branch", branch), ("merge", merge)):
+                    steps = [later - earlier
+                             for earlier, later in zip(columns, columns[1:])]
+                    self.assertTrue(
+                        all(step < 0 for step in steps),
+                        "%s (%s) walked backwards: %s" % (label, name, columns),
+                    )
+
+    def test_online_and_offline_dots_keep_their_own_colours(self):
+        frame = fleet_tui_map.render_map(
+            _state(), width=80, height=24, histories=_histories()
+        )
+        by_colour = {}
+        for row, start, end, colour in frame.spans:
+            by_colour.setdefault(colour, []).append((row, start, end))
+        online = by_colour.get(fleet_tui_map.MAP_COLORS["online"], [])
+        # #64748b is also the hint colour: keep only the machine's own dot cell.
+        offline = [
+            span for span in by_colour.get(fleet_tui_map.MAP_COLORS["offline"], [])
+            if frame.lines[span[0]][span[1]] == "\u25cb"
+        ]
+        # Two machines are online, one is not: one dot span each, in its colour.
+        self.assertEqual(len(online), 2, online)
+        self.assertEqual(len(offline), 1, offline)
+        self.assertEqual(len({start for _row, start, _end in online}), 2,
+                         "the two online dots share a column")
+        for row, start, end in online:
+            self.assertEqual(end - start, 1)
+            self.assertEqual(frame.lines[row][start], "\u25cf")
+        for row, start, end in offline:
+            self.assertEqual(end - start, 1)
+            self.assertEqual(frame.lines[row][start], "\u25cb")
+        # The queue's own dots are painted in the queue colour, not the
+        # machine colours, so the two rows can never blur together.
+        queue_spans = by_colour.get(fleet_tui_map.MAP_COLORS["queue"], [])
+        self.assertTrue(queue_spans, "the queue box is not queue-coloured")
+        queue_rows = {row for row, _start, _end in queue_spans}
+        self.assertFalse(
+            queue_rows & {row for row, _start, _end in online},
+            "the queue box and the machine boxes share a row",
+        )
+
+    def test_a_second_machine_row_leaves_no_orphan_merge_connector(self):
+        runners = [{"runner": "r%d" % index, "online": True} for index in range(4)]
+        state = fleet_tui_map.build_map_state([], runners, now=200.0)
+        # Wide enough that a first-row machine column is not also a provider
+        # column: that is where an orphan connector would show.
+        frame = fleet_tui_map.render_map(state, width=140, height=44)
+        _assert_fits(self, frame, 140, 44)
+        lines = list(frame.lines)
+        provider_row = next(
+            index for index, line in enumerate(lines) if "\u256d" in line
+        )
+        merge_line = lines[provider_row - 1]
+        # Only the one machine on the last row sits above the merge line: the
+        # three on the first row must not leave a connector dangling below.
+        self.assertEqual(merge_line.count("\u2534"), 1, merge_line)
+
+    def test_ascii_only_never_emits_a_unicode_ellipsis(self):
+        runners = [
+            {"runner": "a-very-long-machine-name", "online": True},
+            {"runner": "another-long-machine-name", "online": False},
+        ]
+        state = fleet_tui_map.build_map_state(
+            [_running_task("t-1", "a-very-long-machine-name", "vibe")],
+            runners,
+            now=200.0,
+        )
+        clipped = False
+        for width in (24, 30, 40, 60):
+            with self.subTest(width=width):
+                frame = fleet_tui_map.render_map(
+                    state, width=width, height=24, ascii_only=True
+                )
+                _assert_fits(self, frame, width, 24)
+                self.assertNotIn("\u2026", frame.plain, "a unicode ellipsis in ascii mode")
+                for char in frame.plain:
+                    self.assertLess(ord(char), 128, "non-ASCII %r" % (char,))
+                clipped = clipped or "~" in frame.plain
+        self.assertTrue(clipped, "no ASCII clip marker at any narrow width")
 
     def test_idle_edges_are_static(self):
         idle = fleet_tui_map.build_map_state(
@@ -384,12 +520,53 @@ class TestBuildMapState(unittest.TestCase):
     def test_provider_brand_mapping(self):
         self.assertEqual(fleet_tui_map.provider_brand("vibe"), "mistral")
         self.assertEqual(fleet_tui_map.provider_brand("mistral"), "mistral")
-        self.assertEqual(fleet_tui_map.provider_brand("antigravity"), "mistral")
+        # Antigravity runs on Gemini: it belongs in the Gemini box.
+        self.assertEqual(fleet_tui_map.provider_brand("antigravity"), "gemini")
+        self.assertEqual(fleet_tui_map.provider_brand("Antigravity"), "gemini")
         self.assertEqual(fleet_tui_map.provider_brand("gemini"), "gemini")
         self.assertEqual(fleet_tui_map.provider_brand("Gemini-CLI"), "gemini")
         self.assertEqual(fleet_tui_map.provider_brand("claude"), "claude")
         self.assertEqual(fleet_tui_map.provider_brand("anthropic"), "claude")
         self.assertEqual(fleet_tui_map.provider_brand(None), "mistral")
+        self.assertEqual(fleet_tui_map.provider_brand(""), "mistral")
+
+    def test_active_attempts_and_top_level_placement_are_drawn(self):
+        tasks = [
+            # The explicit in-flight list, without a per-attempt status.
+            {"id": "t-a", "status": "running",
+             "active_attempts": [{"runner": "vivobook", "provider": "antigravity"}]},
+            # No attempt list at all: the placement is on the task.
+            {"id": "t-b", "status": "running", "runner": "worker1",
+             "provider": "claude"},
+            # An empty in-flight list still means "no attempt right now".
+            {"id": "t-c", "status": "running", "active_attempts": []},
+            # A finished top-level task is not drawn either.
+            {"id": "t-d", "status": "applied", "runner": "oracle-main",
+             "provider": "claude"},
+        ]
+        state = fleet_tui_map.build_map_state(tasks, _runners(), now=200.0)
+        self.assertEqual(
+            [(entry["task_id"], entry["runner"], entry["provider"], entry["brand"])
+             for entry in state["active"]],
+            [("t-a", "vivobook", "antigravity", "gemini"),
+             ("t-b", "worker1", "claude", "claude")],
+        )
+        frame = fleet_tui_map.render_map(state, width=80, height=24)
+        self.assertEqual(len(frame.dots), 2, "both placements must draw a dot")
+
+    def test_a_malformed_health_blob_never_raises(self):
+        runners = [
+            {"runner": "odd", "online": True, "health": "boom",
+             "load1": 2.0, "cpu_count": 4},
+            {"runner": "worse", "online": True, "health": ["boom"], "load1": 2.0},
+            {"runner": "flat", "online": True, "health": 7},
+        ]
+        state = fleet_tui_map.build_map_state([], runners, now=200.0)
+        self.assertAlmostEqual(state["machines"][0]["cpu"], 0.5)
+        self.assertIsNone(state["machines"][1]["cpu"])
+        self.assertIsNone(state["machines"][2]["cpu"])
+        frame = fleet_tui_map.render_map(state, width=80, height=24)
+        _assert_fits(self, frame, 80, 24)
 
     def test_finished_attempts_and_junk_payloads_are_ignored(self):
         tasks = [

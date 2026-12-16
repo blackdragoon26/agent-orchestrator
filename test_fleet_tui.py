@@ -70,6 +70,7 @@ else:
 
 import fleet_tui
 import fleet_tui_cache
+import fleet_tui_map
 import fleet_tui_model
 
 
@@ -7148,9 +7149,16 @@ class TestFleetTuiMap(unittest.TestCase):
         async def _run():
             app = self._app(splash=True)
             async with app.run_test(size=(80, 24)) as pilot:
-                await pilot.pause(0.02)
-                if not isinstance(app.screen, fleet_tui.MapScreen):
-                    self.skipTest("the splash already dismissed")
+                # The splash must really be up: a click cannot skip a screen
+                # that never opened, so this fails rather than skips.
+                opened = await _wait_until(
+                    pilot,
+                    lambda: isinstance(app.screen, fleet_tui.MapScreen),
+                    timeout=1.0,
+                )
+                self.assertTrue(opened, "the splash never opened MapScreen")
+                self.assertIsInstance(app.screen, fleet_tui.MapScreen)
+                self.assertTrue(app.screen.splash)
                 await pilot.click()
                 self.assertTrue(
                     await _wait_until(
@@ -7166,8 +7174,20 @@ class TestFleetTuiMap(unittest.TestCase):
 
     def test_splash_auto_dismisses_within_its_budget(self):
         async def _run():
-            app = self._app(splash=True, splash_seconds=0.15)
+            app = self._app(splash=True, splash_seconds=0.5)
             async with app.run_test(size=(80, 24)) as pilot:
+                # It is really open first -- the absence below would otherwise
+                # pass even if the splash never opened at all.
+                opened = await _wait_until(
+                    pilot,
+                    lambda: isinstance(app.screen, fleet_tui.MapScreen),
+                    timeout=1.0,
+                )
+                self.assertTrue(opened, "the splash never opened MapScreen")
+                self.assertIsInstance(app.screen, fleet_tui.MapScreen)
+                self.assertTrue(app.screen.splash)
+                self.assertEqual(app.screen.splash_seconds, 0.5)
+                began = time.perf_counter()
                 self.assertTrue(
                     await _wait_until(
                         pilot,
@@ -7176,6 +7196,106 @@ class TestFleetTuiMap(unittest.TestCase):
                     ),
                     "the splash never auto-dismissed",
                 )
+                # It waits for its budget, then goes: never hangs around.
+                self.assertGreaterEqual(time.perf_counter() - began, 0.3)
+                self.assertLess(time.perf_counter() - began, 2.0)
+                self.assertIs(app.screen, app._main_screen)
+                self.assertTrue(app.is_running)
+
+        asyncio.run(_run())
+
+    def test_animation_ticks_never_overwrite_the_cpu_history(self):
+        # The 8-sample sparkline must hold 8 distinct readings taken on data
+        # refreshes, not 8 copies of the frame a tick happened to paint.
+        def _state():
+            return fleet_tui_map.build_map_state(
+                [], [{"runner": "vivobook", "online": True}], now=2000.0
+            )
+
+        history = fleet_tui_map.SparkHistory(size=8)
+        for value in (0.05, 0.2, 0.45, 0.7):
+            history.push(value)
+        histories = {"vivobook": history}
+        screen = fleet_tui.MapScreen(
+            state_provider=_state, histories=histories, interval=0.01
+        )
+        for _tick in range(20):
+            screen._tick()
+        # Nothing sampled the same reading 20 times, and the map still paints
+        # the history it was handed.
+        self.assertEqual(screen._history, histories)
+        self.assertIs(screen._history["vivobook"], history)
+        self.assertEqual(history.values, [0.05, 0.2, 0.45, 0.7])
+        self.assertIn(history.bars(), screen.map_text())
+        self.assertIsNotNone(screen._frame_obj)
+        self.assertGreater(screen._frame, 0)
+
+    def test_reopening_the_map_keeps_the_cpu_history(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.2)
+                self.assertTrue(app._map_history, "no cpu sample was recorded")
+                history = app._map_history
+                sampled = {name: list(entry.values)
+                           for name, entry in history.items()}
+                self.assertTrue(any(sampled.values()), sampled)
+                await pilot.press("g")
+                await pilot.pause(0.05)
+                self.assertIsInstance(app.screen, fleet_tui.MapScreen)
+                self.assertIs(app.screen._history, history,
+                              "the map made its own history instead of the app's")
+                # Animation ticks while the map is open record nothing.
+                before = {name: list(entry.values)
+                          for name, entry in history.items()}
+                await pilot.pause(1.0)
+                self.assertEqual(
+                    before,
+                    {name: list(entry.values) for name, entry in history.items()},
+                    "an animation tick recorded a cpu sample",
+                )
+                await pilot.press("escape")
+                await pilot.pause(0.05)
+                self.assertIs(app.screen, app._main_screen)
+                await pilot.press("g")
+                await pilot.pause(0.05)
+                self.assertIsInstance(app.screen, fleet_tui.MapScreen)
+                # Reopening reuses the same histories: no reset to one sample.
+                self.assertIs(app.screen._history, history)
+                self.assertEqual(
+                    {name: list(entry.values) for name, entry in history.items()},
+                    before,
+                    "reopening the map reset the cpu history",
+                )
+                await pilot.press("escape")
+                await pilot.pause(0.05)
+
+        asyncio.run(_run())
+
+    def test_the_map_swallows_the_dashboard_keys(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                project, state_filter = app._active_project, app._state_filter
+                metrics = app._show_metrics
+                await pilot.press("g")
+                await pilot.pause(0.05)
+                self.assertIsInstance(app.screen, fleet_tui.MapScreen)
+                for key in ("p", "f", "m", "?", "enter", "a"):
+                    await pilot.press(key)
+                    await pilot.pause(0.02)
+                # The dashboard underneath is untouched: no project/filter
+                # cycle, no metrics toggle, no help panel, no action armed.
+                self.assertIsInstance(app.screen, fleet_tui.MapScreen)
+                self.assertEqual(app._active_project, project)
+                self.assertEqual(app._state_filter, state_filter)
+                self.assertEqual(app._show_metrics, metrics)
+                self.assertIsNone(app._pending_action)
+                self.assertEqual(list(app.screen.query(fleet_tui.HelpPanel)), [])
+                # And the map still closes on its own keys.
+                await pilot.press("q")
+                await pilot.pause(0.05)
                 self.assertIs(app.screen, app._main_screen)
                 self.assertTrue(app.is_running)
 

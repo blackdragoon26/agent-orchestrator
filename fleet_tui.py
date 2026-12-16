@@ -60,6 +60,7 @@ Public API:
 import asyncio
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -199,6 +200,9 @@ SIDEBAR_WIDTH = 16
 DETAILS_WIDTH = 40
 
 _ID_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
+
+# Cells in one machine's rolling cpu sparkline on the map (and in the splash).
+MAP_HISTORY_SIZE = 8
 
 
 def sanitize_id(value):
@@ -3734,11 +3738,15 @@ class MapScreen(Screen):
     ``splash_seconds`` (2 s by default).  Opened with ``g`` it stays until
     ``g``, Esc or ``q``.  The animation timer stops on unmount, so a closed map
     costs no idle cpu.
+
+    The cpu sparkline is fed by the *app* (``histories``), one sample per data
+    refresh, so animation ticks never overwrite it and closing and reopening
+    the map keeps the history it had built up.
     """
 
     CSS = """
     MapScreen { layout: vertical; }
-    #map-body { width: 1fr; height: 1fr; padding: 0 1; }
+    #map-body { width: 1fr; height: 1fr; }
     """
 
     BINDINGS = [
@@ -3747,6 +3755,10 @@ class MapScreen(Screen):
         Binding("q", "close", "Close", show=False),
     ]
 
+    # The keys its own bindings close it with; every other key is swallowed
+    # while the map is up (see ``on_key``).
+    CLOSE_KEYS = ("g", "escape", "q")
+
     def __init__(
         self,
         state_provider=None,
@@ -3754,7 +3766,7 @@ class MapScreen(Screen):
         splash=False,
         splash_seconds=2.0,
         ascii_only=False,
-        history_size=8,
+        histories=None,
         interval=0.25,
         **kwargs
     ):
@@ -3773,17 +3785,18 @@ class MapScreen(Screen):
         self.splash_seconds = seconds if 0 < seconds <= 2.0 else 2.0
         self.ascii_only = bool(ascii_only)
         try:
-            self._history_size = max(1, int(history_size))
-        except (TypeError, ValueError):
-            self._history_size = 8
-        try:
             interval = float(interval)
         except (TypeError, ValueError):
             interval = 0.25
-        self._interval = interval if interval > 0 else 0.25
-        # One rolling cpu history per machine name, kept while this screen
-        # lives: reopening the map starts from the fresh reading.
-        self._history = {}
+        # A timer is never scheduled with a non-positive or infinite interval
+        # (textual would divide by it).
+        if not math.isfinite(interval) or interval <= 0:
+            interval = 0.25
+        self._interval = interval
+        # One rolling cpu history per machine name.  The app owns the dict and
+        # hands the same one to every map it opens (so the history survives a
+        # close/reopen); a bare ``MapScreen`` gets its own empty one.
+        self._history = histories if isinstance(histories, dict) else {}
         self._frame = 0
         self._timer = None
         self._splash_timer = None
@@ -3824,18 +3837,6 @@ class MapScreen(Screen):
                 self._state = state
         return self._state or {}
 
-    def _sample(self, state) -> None:
-        """Fold this frame's cpu reading into every machine's history."""
-        for machine in state.get("machines") or []:
-            if not isinstance(machine, dict):
-                continue
-            name = str(machine.get("name") or "")
-            history = self._history.get(name)
-            if history is None:
-                history = fleet_tui_map.SparkHistory(size=self._history_size)
-                self._history[name] = history
-            history.push(machine.get("cpu"))
-
     def map_text(self) -> str:
         """Plain text of the map currently painted (one line per row)."""
         try:
@@ -3849,14 +3850,16 @@ class MapScreen(Screen):
             return self._frame_obj.plain
         return ""
 
-    def _paint(self) -> None:
+    def _paint(self, size=None) -> None:
+        """Repaint for ``size`` (a ``(width, height)`` pair) or the current one."""
         state = self._state_now()
-        self._sample(state)
-        try:
-            size = self.size
-            width, height = int(size.width), int(size.height)
-        except Exception:
-            width, height = 80, 24
+        if size is None:
+            try:
+                widget_size = self.size
+                size = (int(widget_size.width), int(widget_size.height))
+            except Exception:
+                size = (80, 24)
+        width, height = size
         frame = fleet_tui_map.render_map(
             state,
             width=width or 80,
@@ -3871,6 +3874,15 @@ class MapScreen(Screen):
             self.query_one("#map-body", Static).update(_map_text(frame))
         except Exception:
             pass
+
+    def on_resize(self, event) -> None:
+        """Repaint for the new viewport: the picture is drawn to exact cells."""
+        size = getattr(event, "size", None)
+        try:
+            size = (int(size.width), int(size.height))
+        except Exception:
+            size = None
+        self._paint(size)
 
     def _tick(self) -> None:
         if self._dismissed:
@@ -3911,14 +3923,25 @@ class MapScreen(Screen):
     def on_key(self, event) -> None:
         # The splash is skipped by ANY key: it is shown for a moment, never a
         # gate in front of the dashboard.
-        if not self.splash:
+        if self.splash:
+            self._swallow(event)
+            self._pop()
             return
+        key = str(getattr(event, "key", "") or "")
+        if key in self.CLOSE_KEYS:
+            # Its own bindings close it; let the binding dispatch them.
+            return
+        # Every other key (a task action, a filter, the help panel) acts on
+        # the dashboard hidden underneath, so it is swallowed here instead.
+        self._swallow(event)
+
+    @staticmethod
+    def _swallow(event) -> None:
         try:
             event.prevent_default()
             event.stop()
         except Exception:
             pass
-        self._pop()
 
     def on_click(self, event) -> None:
         if not self.splash:
@@ -4086,6 +4109,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._tasks_raw = []
         self._runners_raw = []
         self._projects_raw = []
+        # One rolling cpu history per machine for the map's sparkline, owned
+        # here (not by a screen) so it survives opening and closing the map.
+        # Sampled only when new runner data is applied, never per animation
+        # tick: 8 real readings, not 8 copies of one frame.
+        self._map_history = {}
         self._frame = 0
         self._apply_result = None
         # Two-step apply confirmation: (task_id, armed_at) or None, plus the
@@ -4450,6 +4478,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 splash=True,
                 splash_seconds=self.splash_seconds,
                 ascii_only=self.ascii_only,
+                histories=self._map_history,
             )
         )
 
@@ -4461,6 +4490,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             MapScreen(
                 state_provider=self._map_state,
                 ascii_only=self.ascii_only,
+                histories=self._map_history,
             )
         )
 
@@ -4559,6 +4589,33 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         except (TypeError, ValueError):
             self._updated_ts = None
         self._updated_stale = False
+        self._record_map_history()
+
+    def _record_map_history(self) -> None:
+        """Record one cpu sample per machine from the runner data in hand.
+
+        Called when new runner data is applied (the startup cache load and
+        every finished refresh) -- never from the 0.25 s animation tick -- so
+        the map's rolling history holds distinct readings and the sparkline
+        shows a real trend instead of one reading copied eight times.
+        """
+        try:
+            machines = fleet_tui_map.build_map_state(
+                self._tasks_raw, self._runners_raw, now=self._now()
+            ).get("machines") or []
+        except Exception:
+            return
+        for machine in machines:
+            if not isinstance(machine, dict):
+                continue
+            name = str(machine.get("name") or "")
+            if not name:
+                continue
+            history = self._map_history.get(name)
+            if history is None:
+                history = fleet_tui_map.SparkHistory(size=MAP_HISTORY_SIZE)
+                self._map_history[name] = history
+            history.push(machine.get("cpu"))
 
     def _set_status(self, text) -> None:
         self._status_text = _clean(text)
@@ -4691,6 +4748,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._tasks_raw = list(payload.get("tasks") or [])
         self._runners_raw = list(payload.get("runners") or [])
         self._projects_raw = list(payload.get("projects") or [])
+        # New runner data: one fresh cpu reading for the map's sparkline (the
+        # animation tick never samples).
+        self._record_map_history()
         applied = payload.get("applied_ids")
         if applied is not None:
             try:
