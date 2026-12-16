@@ -68,16 +68,30 @@ contract:
   gone) and no 600 s review cap: for a review lease the runner sets
   `ORCH_REVIEW_TIMELIMIT` to `max(ORCH_RUNAWAY_SECONDS, work_limit - 60)`, and
   an explicit operator `ORCH_REVIEW_TIMELIMIT` / `ORCH_VIBE_TIMELIMIT` still
-  wins.
+  wins. An explicitly set `ORCH_RUNAWAY_SECONDS` is honoured as is (a bigger
+  `work_limit` never raises it back), and the runner's own review watchdog runs
+  `120 s` above that timelimit, so the adapter's `--time-limit` plus
+  `_vibe_loop.py`'s 60 s grace and its plain-words guard line always land first:
+  an 1800 s review is never killed at 600 s. `workers/_scrub.sh`'s `time_limit`
+  follows the lease's `ORCH_WORK_LIMIT` in both directions (a 2400 s lease is
+  never clamped back to 1800 s), else the guard's seconds.
 - `workers/_vibe_loop.py` drives both Vibe adapters (`workers/vibe.sh`,
   `workers/vibe_review.sh`). The first chunk starts a session
   (`--session-id <uuid>`) in a fresh `0700 --output-dir` and runs the prompt
   with what is left of the guard as `--max-tokens` / `--time-limit`; a chunk
   that stops on a limit (vibe exit 3, or an `export.json` outcome of
   `turn_limit` / `token_limit` / `length` / `deadline`) is continued silently
-  with `vibe --resume <uuid> -p "continue"` and the remaining budget. Three
+  with `vibe --resume <uuid> -p "continue"` and the remaining budget; the
+  resumed chunk keeps `--trust` / `--auto-approve` (the CLI applies
+  `--auto-approve` to a resumed session) and carries what is left of
+  `--max-price`, which is cumulative. A `price_limit` stop is never continued:
+  the run ends with `stopped at the price cap (--max-price X)`. Three
   consecutive chunks that spend nothing stop the loop. Small `--max-turns` /
-  `--max-tokens` values never reach vibe from a worker or a review.
+  `--max-tokens` values never reach vibe from a worker or a review. Chunk
+  stdout/stderr are inherited, not buffered, so output streams live and a kill
+  keeps the tail; `SIGTERM`/`SIGINT` on the loop kill the active chunk's
+  process group (its own session) and remove the temp `vibe-chunks-*`
+  directory, so no orphaned `vibe` edits the worktree after a cancel.
 - when the guard trips, the adapter stops with one plain-words line on stderr
   — `stopped at runaway safety guard (2000000 tokens / 1800s)`, or
   `stopped after 3 chunks with no progress` — and the runner records a

@@ -4,12 +4,17 @@ bounded no-progress cap and one plain-words stop line.
 
 Run from the repo root: python3 -m unittest -q test_vibe_loop
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -40,7 +45,7 @@ outcome = os.environ.get("FAKE_OUTCOME", "token_limit")
 if not final and outcome != "none":
     path = os.path.join(output_dir, "export.json")
     with open(path, "w", encoding="utf-8") as handle:
-        json.dump({"outcome": outcome,
+        json.dump({"outcome": outcome, "cost_usd": float(os.environ.get("FAKE_COST", "0")),
                    "usage": {"input_tokens": tokens, "output_tokens": 0,
                              "total_tokens": tokens}}, handle)
     os.chmod(path, 0o600)
@@ -112,21 +117,19 @@ class ExportAndDecisionTest(unittest.TestCase):
             path.write_text(json.dumps(doc), encoding="utf-8")
 
     def test_read_export_tolerates_missing_and_broken_files(self):
-        self.assertEqual(self.loop.read_export(str(self.dir)),
-                         {"outcome": None, "tokens": 0})
+        missing = {"outcome": None, "tokens": 0, "cost": 0.0}
+        self.assertEqual(self.loop.read_export(str(self.dir)), missing)
         self.write_export("{not json")
-        self.assertEqual(self.loop.read_export(str(self.dir)),
-                         {"outcome": None, "tokens": 0})
+        self.assertEqual(self.loop.read_export(str(self.dir)), missing)
         self.write_export({"outcome": 5, "usage": "x"})
-        self.assertEqual(self.loop.read_export(str(self.dir)),
-                         {"outcome": None, "tokens": 0})
+        self.assertEqual(self.loop.read_export(str(self.dir)), missing)
 
-    def test_read_export_reads_the_outcome_and_the_tokens(self):
-        self.write_export({"outcome": "token_limit",
+    def test_read_export_reads_the_outcome_the_tokens_and_the_cost(self):
+        self.write_export({"outcome": "token_limit", "cost_usd": 0.0125,
                            "usage": {"input_tokens": 10, "output_tokens": 5,
                                      "total_tokens": 15}})
         self.assertEqual(self.loop.read_export(str(self.dir)),
-                         {"outcome": "token_limit", "tokens": 15})
+                         {"outcome": "token_limit", "tokens": 15, "cost": 0.0125})
         # no total_tokens: input + output
         self.write_export({"usage": {"input_tokens": 7, "output_tokens": 3}})
         self.assertEqual(self.loop.read_export(str(self.dir))["tokens"], 10)
@@ -135,6 +138,15 @@ class ExportAndDecisionTest(unittest.TestCase):
         self.assertEqual(self.loop.read_export(str(self.dir))["tokens"], 0)
         self.write_export({"usage": {"input_tokens": "9", "output_tokens": 1}})
         self.assertEqual(self.loop.read_export(str(self.dir))["tokens"], 0)
+        # a chunk hard-killed before the completion count: keep the input half
+        self.write_export({"usage": {"input_tokens": 900}})
+        self.assertEqual(self.loop.read_export(str(self.dir))["tokens"], 900)
+        self.write_export({"usage": {"output_tokens": None, "input_tokens": 42}})
+        self.assertEqual(self.loop.read_export(str(self.dir))["tokens"], 42)
+        # a cost of the wrong type or a negative one is never counted
+        for bad in (True, "1.5", None, -2):
+            self.write_export({"cost_usd": bad})
+            self.assertEqual(self.loop.read_export(str(self.dir))["cost"], 0.0, bad)
 
     def test_chunk_stop_reasons(self):
         self.assertTrue(self.loop.chunk_stopped(3, None))       # vibe's time limit
@@ -143,16 +155,35 @@ class ExportAndDecisionTest(unittest.TestCase):
         self.assertFalse(self.loop.chunk_stopped(0, None))
         self.assertFalse(self.loop.chunk_stopped(0, "completed"))
         self.assertFalse(self.loop.chunk_stopped(1, None))
+        # the operator's spend cap is not a limit to buy more chunks with
+        self.assertNotIn("price_limit", self.loop.CHUNK_STOP_REASONS)
+        self.assertFalse(self.loop.chunk_stopped(0, "price_limit"))
+
+    def test_a_price_limit_stop_never_auto_continues(self):
+        # under --max-price, a chunk that stopped at the cap ends the run
+        action, used, _, reason = self.decide(outcome="price_limit", price_cap=0.5)
+        self.assertEqual(action, "stop")
+        self.assertEqual(used, 1000)
+        self.assertEqual(reason, "stopped at the price cap (--max-price 0.5)")
+        # exit 3 alone would be a continue-able limit: the price cap still wins
+        action, _, _, reason = self.decide(exit_code=3, outcome="price_limit",
+                                           price_cap=0.5)
+        self.assertEqual((action, reason),
+                         ("stop", "stopped at the price cap (--max-price 0.5)"))
+        # with no cap set there is nothing to bypass: a spent chunk continues
+        action, _, _, _ = self.decide(exit_code=3, outcome=None)
+        self.assertEqual(action, "continue")
 
     def decide(self, **over):
         kwargs = {"exit_code": 3, "outcome": None, "chunk_tokens": 1000,
                   "used_tokens": 0, "elapsed": 10, "max_tokens": 2000000,
-                  "max_seconds": 1800, "no_progress": 0}
+                  "max_seconds": 1800, "no_progress": 0, "price_cap": None}
         kwargs.update(over)
         return self.loop.decide(
             kwargs["exit_code"], kwargs["outcome"], kwargs["chunk_tokens"],
             kwargs["used_tokens"], kwargs["elapsed"], kwargs["max_tokens"],
-            kwargs["max_seconds"], kwargs["no_progress"])
+            kwargs["max_seconds"], kwargs["no_progress"],
+            price_cap=kwargs["price_cap"])
 
     def test_decide_continues_under_the_guard(self):
         action, used, no_progress, reason = self.decide()
@@ -194,14 +225,29 @@ class ExportAndDecisionTest(unittest.TestCase):
         self.assertIn("--trust", create)
         self.assertIn("--auto-approve", create)
         self.assertNotIn("--max-turns", create)
-        resume = self.loop.build_argv(args, True, "sid", "/out2", 1500, 900)
+        resume = self.loop.build_argv(args, True, "sid", "/out2", 1500, 900, "0.2")
         self.assertEqual(resume[:4], ["vibe", "-p", "continue", "--resume"])
         self.assertEqual(resume[resume.index("--resume") + 1], "sid")
-        for gone in ("--workdir", "--session-id", "--model", "--max-price",
-                     "--trust", "--auto-approve"):
+        # the CLI takes --workdir/--model/--thinking for new sessions only,
+        # while --auto-approve and --trust apply to a resumed session and
+        # --max-price is the run's cumulative cap: those three go on both
+        for gone in ("--workdir", "--session-id", "--model", "--thinking"):
             self.assertNotIn(gone, resume, gone)
+        self.assertIn("--trust", resume)
+        self.assertIn("--auto-approve", resume)
+        self.assertEqual(resume[resume.index("--max-price") + 1], "0.2")
         self.assertEqual(resume[resume.index("--max-tokens") + 1], "1500")
         self.assertEqual(resume[resume.index("--time-limit") + 1], "900")
+        # no cap requested: no --max-price on either chunk
+        bare = self.loop.parse_args(["--vibe", "vibe", "--workdir", "/wt",
+                                     "--prompt", "do it"])
+        for argv in (self.loop.build_argv(bare, False, "sid", "/o", 10, 20),
+                     self.loop.build_argv(bare, True, "sid", "/o", 10, 20)):
+            self.assertNotIn("--max-price", argv)
+        # the money amount stays a plain decimal
+        self.assertEqual(self.loop.format_price(0.5), "0.5")
+        self.assertEqual(self.loop.format_price(0.020000), "0.02")
+        self.assertEqual(self.loop.format_price(0.0), "0")
 
 
 class LoopRunTest(unittest.TestCase):
@@ -253,8 +299,11 @@ class LoopRunTest(unittest.TestCase):
         # remaining budgets shrink chunk by chunk, never a tiny token cap
         self.assertEqual([c[c.index("--max-tokens") + 1] for c in calls],
                          ["2000000", "1999000", "1998000"])
-        self.assertEqual([c[c.index("--time-limit") + 1] for c in calls],
-                         ["1800", "1800", "1800"])
+        # a slow machine may cross a whole second between two spawns: the
+        # budget only ever shrinks by a tick, never by a chunk
+        for value in [c[c.index("--time-limit") + 1] for c in calls]:
+            self.assertGreaterEqual(int(value), 1795)
+            self.assertLessEqual(int(value), 1800)
         # the chunk outputs are forwarded, the last verdict included
         self.assertIn("chunk 1", proc.stdout)
         self.assertIn('{"verdict":"pass"}', proc.stdout)
@@ -299,6 +348,159 @@ class LoopRunTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(len(self.calls()), 2)
         self.assertIn("--resume", self.calls()[1])
+
+    def test_the_price_cap_ends_the_run_after_one_chunk(self):
+        proc = self.run_loop("--max-price", "0.5",
+                             env={"FAKE_OUTCOME": "price_limit", "FAKE_EXIT": "3"})
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stderr,
+                         "stopped at the price cap (--max-price 0.5)\n")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_a_spent_price_cap_stops_before_the_next_chunk(self):
+        # the cap was spent by chunk 1: no second chunk is started without it
+        proc = self.run_loop("--max-price", "0.5",
+                             env={"FAKE_OUTCOME": "turn_limit", "FAKE_EXIT": "0",
+                                  "FAKE_TOKENS": "1000", "FAKE_COST": "0.5"})
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stderr,
+                         "stopped at the price cap (--max-price 0.5)\n")
+        self.assertEqual(len(self.calls()), 1)
+
+
+# Stand-in for a `vibe` that is still working: it reports its pid and one line,
+# then sleeps far longer than the test waits.
+SLEEPER = r'''#!/usr/bin/env python3
+import os
+import sys
+import time
+
+with open(os.environ["FAKE_PID"], "w", encoding="utf-8") as handle:
+    handle.write(str(os.getpid()))
+sys.stdout.write("chunk started\n")
+sys.stdout.flush()
+time.sleep(float(os.environ.get("FAKE_SLEEP", "120")))
+'''
+
+
+class StreamingAndSignalTest(unittest.TestCase):
+    """The loop inherits stdout/stderr and installs SIGTERM/SIGINT handlers: a
+    chunk's output is visible while the run is still going, and a killed loop
+    takes its chunk down with it instead of orphaning `vibe`."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="vibe-loop-signal-")
+        self.addCleanup(tmp.cleanup)
+        self.t = Path(tmp.name).resolve()
+        bin_dir = self.t / "bin"
+        bin_dir.mkdir()
+        self.vibe = bin_dir / "vibe"
+        self.vibe.write_text(SLEEPER, encoding="utf-8")
+        self.vibe.chmod(0o755)
+        self.workdir = self.t / "wt"
+        self.workdir.mkdir()
+        self.prompt = self.t / "prompt.txt"
+        self.prompt.write_text("Do the work.\n", encoding="utf-8")
+        self.pidfile = self.t / "child.pid"
+        self.chunk_root = self.t / "chunks"
+        self.chunk_root.mkdir()
+
+    def _wait_until(self, predicate, timeout=60.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def _chunk_dirs(self):
+        return [p for p in self.chunk_root.iterdir() if p.name.startswith("vibe-chunks-")]
+
+    def _child_gone(self, pid, timeout=10.0):
+        def gone():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except OSError:
+                return True
+            return False
+        return self._wait_until(gone, timeout)
+
+    def test_output_streams_while_the_chunk_runs_and_a_signal_kills_it(self):
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum):
+                if self.pidfile.exists():
+                    self.pidfile.unlink()
+                proc = subprocess.Popen(
+                    [sys.executable, str(HELPER), "--vibe", str(self.vibe),
+                     "--workdir", str(self.workdir), "--prompt-file", str(self.prompt)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    env={**os.environ, "FAKE_PID": str(self.pidfile),
+                         "FAKE_SLEEP": "120", "TMPDIR": str(self.chunk_root)})
+                try:
+                    # the chunk's own line arrives while the run is still going:
+                    # the loop inherits stdout instead of buffering a whole chunk
+                    ready, _, _ = select.select([proc.stdout], [], [], 60)
+                    self.assertTrue(ready, "no output while the chunk was running")
+                    self.assertEqual(proc.stdout.readline(), "chunk started\n")
+                    self.assertIsNone(proc.poll())
+                    self.assertTrue(self._wait_until(self.pidfile.exists))
+                    child = int(self.pidfile.read_text())
+                    self.assertTrue(self._chunk_dirs(), "no vibe-chunks-* directory")
+                    proc.send_signal(signum)
+                    self.assertEqual(proc.wait(timeout=60), 128 + signum)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=10)
+                    proc.stdout.close()
+                stderr = proc.stderr.read()
+                proc.stderr.close()
+                self.assertNotIn("Traceback", stderr)
+                self.assertTrue(self._child_gone(child), "the chunk survived the signal")
+                # the temp chunk directory is gone with the loop
+                self.assertEqual(self._chunk_dirs(), [])
+
+
+class HardKillTest(unittest.TestCase):
+    """A chunk that outlives its own --time-limit is killed as a group and the
+    plain-words guard line is printed, so the runner can name the stop."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="vibe-loop-hardkill-")
+        self.addCleanup(tmp.cleanup)
+        self.t = Path(tmp.name).resolve()
+        self.stub = self.t / "vibe"
+        self.stub.write_text("#!/usr/bin/env python3\n"
+                             "import time\ntime.sleep(30)\n", encoding="utf-8")
+        self.stub.chmod(0o755)
+        self.workdir = self.t / "wt"
+        self.workdir.mkdir()
+        self.prompt = self.t / "prompt.txt"
+        self.prompt.write_text("Do the work.\n", encoding="utf-8")
+
+    def test_run_chunk_kills_a_chunk_that_outlives_its_limit(self):
+        loop = load_helper()
+        with mock.patch.object(loop, "HARD_KILL_GRACE", 0.2), \
+                mock.patch.object(loop, "KILL_GRACE", 0.5):
+            code = loop.run_chunk([str(self.stub)], str(self.workdir), 0)
+        self.assertEqual(code, loop.HARD_KILL_EXIT)
+
+    def test_the_hard_kill_prints_the_plain_words_guard_line(self):
+        loop = load_helper()
+        stderr = io.StringIO()
+        args = loop.parse_args(["--vibe", str(self.stub), "--workdir",
+                                str(self.workdir), "--prompt-file", str(self.prompt),
+                                "--guard-seconds", "1"])
+        with mock.patch.object(loop, "HARD_KILL_GRACE", 0.2), \
+                mock.patch.object(loop, "KILL_GRACE", 0.5), \
+                mock.patch.object(loop, "install_signal_handlers", lambda: None), \
+                contextlib.redirect_stderr(stderr):
+            code = loop.run(args)
+        self.assertEqual(code, loop.HARD_KILL_EXIT)
+        self.assertEqual(stderr.getvalue(),
+                         "stopped at runaway safety guard (2000000 tokens / 1s)\n")
 
 
 if __name__ == "__main__":
