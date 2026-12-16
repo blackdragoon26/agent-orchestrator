@@ -17,6 +17,7 @@ from pathlib import Path
 
 from fleet_cockpit_vibe import (
     CHUNK_STOP_REASONS,
+    ConfirmWaits,
     PREVIEW_CHARS,
     VibeFailure,
     VibeRunner,
@@ -169,6 +170,17 @@ if mode == "contextstderr":
     # The provider reports the overflow on stderr instead of in export.json.
     sys.stderr.write("error: the prompt is too long for this model\n")
     sys.exit(1)
+
+if mode == "slowbrief":
+    # Answers quickly, then keeps working a little past our hard kill: a turn
+    # blocked on the human's y/n must survive exactly this.
+    write_lines([
+        {"id": "a1", "type": "message", "role": "assistant",
+         "content": [{"type": "text", "text": "answered while waiting"}]},
+    ])
+    time.sleep(2.5)
+    write_export()
+    sys.exit(0)
 
 if mode == "slowstream":
     # Answers part of the turn, then hangs: our hard kill must keep the text.
@@ -584,6 +596,65 @@ class VibeRunnerTest(unittest.TestCase):
         self.assertEqual(tail(""), "")
         self.assertEqual(last_stderr_line("a\n\nb \n"), "b")
         self.assertEqual(last_stderr_line(""), "")
+
+
+class ConfirmWaitClockTest(unittest.TestCase):
+    """The shared clock that says a conversation is waiting on its human."""
+
+    def setUp(self):
+        self.now = 100.0
+        self.waits = ConfirmWaits(clock=lambda: self.now)
+
+    def test_a_wait_is_open_until_it_is_answered(self):
+        self.assertFalse(self.waits.waiting("c1"))
+        self.waits.begin("c1")
+        self.assertTrue(self.waits.waiting("c1"))
+        self.now += 300.0
+        self.assertEqual(self.waits.paused("c1"), 300.0)
+        self.waits.end("c1")
+        self.assertFalse(self.waits.waiting("c1"))
+        # the time it banked stays banked, and no more is counted
+        self.assertEqual(self.waits.paused("c1"), 300.0)
+        self.now += 60.0
+        self.assertEqual(self.waits.paused("c1"), 300.0)
+        self.assertEqual(self.waits.paused("c2"), 0.0)
+
+    def test_begin_twice_is_one_wait_and_forget_clears_it(self):
+        self.waits.begin("c1")
+        self.now += 10.0
+        self.waits.begin("c1")  # a second card in the same conversation
+        self.now += 10.0
+        self.assertEqual(self.waits.paused("c1"), 20.0)
+        self.waits.end("c1")
+        self.assertEqual(self.waits.paused("c1"), 20.0)
+        self.waits.begin("c1")
+        self.waits.forget("c1")
+        self.assertEqual(self.waits.paused("c1"), 0.0)
+        self.assertFalse(self.waits.waiting("c1"))
+
+
+class ConfirmWaitKillTest(VibeRunnerTest):
+    """A run blocked on a pending y/n is never hard-killed for the wait."""
+
+    def test_a_waiting_turn_outlives_the_hard_kill(self):
+        self.set_mode("slowbrief")
+        started = time.monotonic()
+        result = self.runner.create("sid-wait", str(self.workdir), "do it",
+                                    str(self.out / "wait"),
+                                    budget={"turn_timeout": 1.0,
+                                            "waiting": lambda: True})
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.stop_reason, None)
+        self.assertEqual(result.reply, "answered while waiting")
+        self.assertGreater(elapsed, 2.0)
+
+    def test_the_same_run_is_killed_when_nobody_is_waiting(self):
+        self.set_mode("slowbrief")
+        result = self.runner.create("sid-kill", str(self.workdir), "do it",
+                                    str(self.out / "kill"),
+                                    budget={"turn_timeout": 0.5})
+        self.assertEqual(result.stop_reason, "timeout")
+        self.assertTrue(result.stopped)
 
 
 if __name__ == "__main__":

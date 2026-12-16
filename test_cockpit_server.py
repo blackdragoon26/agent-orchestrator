@@ -3087,8 +3087,9 @@ class TestAdminBoss(unittest.TestCase):
         self.assertIsNone(doc["confirm"])
         status, doc = self.srv.call("GET", "/v1/admin/pending/" + card["id"], token=token)
         self.assertEqual((status, doc["status"]), (200, "done"))
-        self.assertIn("fleet-cockpit: would run: systemctl --user is-active "
-                      "fleet-cockpit.service", doc["output"])
+        self.assertIn("fleet-cockpit: restart handed to a detached helper",
+                      doc["output"])
+        self.assertIn("would run: detached helper", doc["output"])
         # the card is gone from the conversation, and a second answer is a 409
         status, doc = self.srv.call("GET", "/v1/conversations/" + boss["id"],
                                     token=self.srv.chat)
@@ -3162,6 +3163,207 @@ class TestAdminBoss(unittest.TestCase):
         status, doc = self.srv.call("GET", "/v1/conversations/" + boss["id"],
                                     token=self.srv.chat)
         self.assertIsNone(doc["confirm"])
+
+    def test_the_boss_admin_token_may_read_the_machines_list(self):
+        _, record = self.boss_env()
+        token = record["admin"]["FLEET_ADMIN_TOKEN"]
+        status, doc = self.srv.call("GET", "/v1/machines", token=token)
+        self.assertEqual(status, 200, doc)
+        self.assertIn("machines", doc)
+        # a bare request is still refused, and so is a chat token on admin
+        status, _ = self.srv.call("GET", "/v1/machines", token=None)
+        self.assertEqual(status, 401)
+        status, _ = self.srv.call("GET", "/v1/admin/pending/" + "0" * 32,
+                                  token=token)
+        self.assertEqual(status, 404)  # the admin token reaches its own routes
+
+    def test_the_boss_submits_a_normal_task_without_any_card(self):
+        """A plain coding task is not an admin action: no y/n, ever."""
+        boss, _record = self.boss_env()
+        self.srv.set_stub_mode("submit")
+        try:
+            status, doc = self.srv.call(
+                "POST", "/v1/conversations/%s/messages" % boss["id"],
+                token=self.srv.chat, body={"text": "queue that fix please"})
+            self.assertEqual(status, 200, doc)
+        finally:
+            self.srv.set_stub_mode("admin")
+        status, doc = self.srv.call("GET", "/v1/conversations/" + boss["id"],
+                                    token=self.srv.chat)
+        self.assertIsNone(doc["confirm"])  # submitting never asks to approve
+        self.assertTrue(doc["tasks"])      # and the task really landed
+
+    def test_an_unpinned_conversation_is_never_shown_a_card(self):
+        boss, record = self.boss_env()
+        token = record["admin"]["FLEET_ADMIN_TOKEN"]
+        status, doc = self.admin_call(token, "restart", {"service": "fleet-queue"})
+        self.assertEqual(status, 202, doc)
+        card = doc["confirm"]
+        # the card is on the board and on the boss's conversation
+        status, doc = self.srv.call("GET", "/v1/conversations/" + boss["id"],
+                                    token=self.srv.chat)
+        self.assertEqual(doc["confirm"]["id"], card["id"])
+        # a second pinned conversation takes the pin away from the first
+        other, _record = self.boss_env()
+        self.assertNotEqual(other["id"], boss["id"])
+        status, doc = self.srv.call("GET", "/v1/conversations/" + boss["id"],
+                                    token=self.srv.chat)
+        self.assertIsNone(doc["confirm"])
+        # and the powers are gone with the pin: the old token reaches nothing,
+        # and another boss cannot answer this conversation's card
+        status, doc = self.srv.call("GET", "/v1/admin/pending/" + card["id"],
+                                    token=token)
+        self.assertEqual(status, 403)
+        status, _ = self.srv.call("POST", "/v1/conversations/%s/confirm" % other["id"],
+                                  token=self.srv.chat,
+                                  body={"confirm_id": card["id"],
+                                        "decision": "cancel"})
+        self.assertEqual(status, 404)
+
+
+class _AdminQueue:
+    """A queue stand-in for the admin ops: machines, tasks, typed actions."""
+
+    def __init__(self, runners=None, tasks=None, export=None, reject=None):
+        self.runners = list(runners if runners is not None else [
+            {"runner": "vivobook", "online": True, "paused": False,
+             "health": {"ok": True}, "task_id": None},
+            {"runner": "worker1", "online": True, "paused": False,
+             "health": {"ok": True}, "task_id": None},
+        ])
+        self.tasks = list(tasks if tasks is not None else [])
+        self.exported = export
+        self.reject = reject
+        self.calls = []
+
+    def _maybe_reject(self, what):
+        if self.reject is not None:
+            raise self.reject
+
+    def list_runners(self):
+        self._maybe_reject("runners")
+        return [dict(runner) for runner in self.runners]
+
+    def runner_action(self, runner, action):
+        self._maybe_reject("action")
+        self.calls.append((action, runner))
+
+    def list_tasks(self):
+        self._maybe_reject("tasks")
+        return [dict(task) for task in self.tasks]
+
+    def task(self, task_id):
+        self._maybe_reject("task")
+        return {"id": task_id, "status": "ready", "base_sha": "a" * 40}
+
+    def export_task(self, task_id):
+        self._maybe_reject("export")
+        return dict(self.exported or {"patch": b"", "digest": "",
+                                     "base_sha": "", "tree_id": ""})
+
+
+class _AdminState:
+    """Only what QueueAdminOps reads off the server state."""
+
+    class _Turns:
+        @staticmethod
+        def snapshot():
+            return {}
+
+    def __init__(self, queue):
+        self.queue_actions = queue
+        self.active_turns = _AdminState._Turns()
+
+
+class TestAdminOps(unittest.TestCase):
+    """The queue side of the admin actions: counts, tasks, a strict pre-flight."""
+
+    def ops(self, queue):
+        return cockpit_server.QueueAdminOps(_AdminState(queue))
+
+    def test_status_reports_the_queue_task_counts(self):
+        queue = _AdminQueue(tasks=[{"id": "t1", "status": "ready"},
+                                   {"id": "t2", "status": "running"},
+                                   {"id": "t3", "status": "running"}])
+        out = self.ops(queue).status()
+        self.assertIn("2 machine(s)", out)
+        self.assertIn("queue: 3 task(s) -- ready 1, running 2", out)
+
+    def test_status_still_answers_when_the_task_list_cannot_be_read(self):
+        class NoTasks(_AdminQueue):
+            def list_tasks(self):
+                raise cockpit_server.QueueUnreachable("no task list")
+
+        out = self.ops(NoTasks()).status()
+        self.assertIn("2 machine(s)", out)
+        self.assertIn("queue: task counts unavailable", out)
+
+    def test_a_status_whose_machines_cannot_be_read_is_a_502(self):
+        queue = _AdminQueue(reject=cockpit_server.QueueRejected(500, "nope"))
+        with self.assertRaises(cockpit_server.AdminError) as caught:
+            self.ops(queue).status()
+        self.assertEqual(caught.exception.status, 502)
+
+    def test_preflight_refuses_an_empty_machine_list(self):
+        with self.assertRaises(cockpit_server.AdminError) as caught:
+            self.ops(_AdminQueue(runners=[])).preflight()
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn("no machine", caught.exception.message)
+
+    def test_preflight_needs_a_real_health_reading(self):
+        for health in (None, {}, {"ok": False}, {"detail": "fine"}, "ok"):
+            queue = _AdminQueue(runners=[{"runner": "vivobook", "online": True,
+                                          "paused": False, "health": health,
+                                          "task_id": None}])
+            with self.assertRaises(cockpit_server.AdminError) as caught:
+                self.ops(queue).preflight()
+            self.assertIn("health is not ok", caught.exception.message)
+        healthy = _AdminQueue(runners=[{"runner": "vivobook", "online": True,
+                                        "paused": False,
+                                        "health": {"ok": True}, "task_id": None}])
+        self.assertTrue(self.ops(healthy).preflight())
+
+    def test_preflight_refuses_a_busy_or_offline_machine(self):
+        for runner, expected in (
+                ({"runner": "worker1", "online": False, "paused": False,
+                  "health": {"ok": True}, "task_id": None}, "offline"),
+                ({"runner": "worker1", "online": True, "paused": False,
+                  "health": {"ok": True}, "task_id": "t-9"}, "t-9")):
+            with self.assertRaises(cockpit_server.AdminError) as caught:
+                self.ops(_AdminQueue(runners=[runner])).preflight()
+            self.assertIn(expected, caught.exception.message)
+
+    def test_the_task_and_its_export_come_through_the_queue(self):
+        queue = _AdminQueue(export={"patch": b"--- a\n", "digest": "d" * 64,
+                                    "base_sha": "a" * 40, "tree_id": "b" * 40})
+        ops = self.ops(queue)
+        self.assertEqual(ops.task("t-1")["status"], "ready")
+        self.assertEqual(ops.export("t-1")["patch"], b"--- a\n")
+
+    def test_a_missing_task_is_a_404_and_an_unready_export_a_409(self):
+        queue = _AdminQueue(reject=cockpit_server.QueueRejected(404, "unknown"))
+        with self.assertRaises(cockpit_server.AdminError) as caught:
+            self.ops(queue).task("t-1")
+        self.assertEqual(caught.exception.status, 404)
+        queue = _AdminQueue(reject=cockpit_server.QueueRejected(409, "not ready"))
+        with self.assertRaises(cockpit_server.AdminError) as caught:
+            self.ops(queue).export("t-1")
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_an_unreachable_queue_is_a_502(self):
+        queue = _AdminQueue(reject=cockpit_server.QueueUnreachable("down"))
+        for call in (lambda: self.ops(queue).runners(),
+                     lambda: self.ops(queue).task("t-1"),
+                     lambda: self.ops(queue).export("t-1")):
+            with self.assertRaises(cockpit_server.AdminError) as caught:
+                call()
+            self.assertEqual(caught.exception.status, 502)
+
+    def test_the_machines_view_is_read_only(self):
+        queue = _AdminQueue()
+        out = self.ops(queue).machines()
+        self.assertIn("vivobook", out)
+        self.assertEqual(queue.calls, [])
 
 
 if __name__ == "__main__":

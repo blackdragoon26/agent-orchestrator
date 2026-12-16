@@ -661,5 +661,78 @@ class HelpersTest(unittest.TestCase):
                 ChatConfig(**kwargs)
 
 
+class ConfirmWaitTest(EngineFixture):
+    """A message waiting on the human's y/n is not a runaway message.
+
+    The boss's admin actions park the turn on a plain-words card for up to 600
+    seconds. That is the human thinking, so the hidden guard must not count it
+    and the runner's hard kill must not fire while the card is pending.
+    """
+
+    def test_confirm_wait_time_does_not_trip_the_time_guard(self):
+        conversation = self.conversation()
+        config = ChatConfig(runaway_tokens=10_000, runaway_seconds=60.0)
+        engine, vibe = self.engine([finished("done waiting", total=10)],
+                                   config=config)
+        waits = engine.waits
+
+        def waiting_on_the_human(record):
+            # The turn blocks on the card for five minutes, then answers.
+            waits.begin(conversation["id"])
+            try:
+                self.clock.advance(300.0)
+                # The runner's own hard kill asks this every poll.
+                self.assertTrue(record["budget"]["waiting"]())
+            finally:
+                waits.end(conversation["id"])
+            return finished("done waiting", total=10)
+
+        vibe.results[0] = waiting_on_the_human
+        run = engine.run(conversation["id"], "restart the cockpit")
+        self.assertFalse(run.message["stopped"])
+        self.assertNotIn(GUARD_NOTE.split("after")[0].strip(),
+                         run.message["text"])
+        self.assertEqual(run.message["text"], "done waiting")
+        self.assertEqual(waits.paused(conversation["id"]), 300.0)
+
+    def test_the_same_silence_without_a_card_still_trips_the_guard(self):
+        conversation = self.conversation()
+        config = ChatConfig(runaway_tokens=10_000, runaway_seconds=60.0)
+
+        def just_slow(record):
+            self.clock.advance(300.0)
+            return stopped("slow", "turn_limit", total=10)
+
+        engine, _vibe = self.engine([just_slow, finished("never")], config=config)
+        run = engine.run(conversation["id"], "take forever")
+        self.assertTrue(run.message["stopped"])
+        self.assertEqual(engine.waits.paused(conversation["id"]), 0.0)
+
+    def test_the_budget_carries_the_turn_and_its_waiting_flag(self):
+        conversation = self.conversation()
+        engine, vibe = self.engine([finished("ok", total=5)])
+        engine.run(conversation["id"], "hello")
+        budget = vibe.calls[0]["budget"]
+        self.assertEqual(budget["conversation"], conversation["id"])
+        self.assertIs(budget["boss"], False)
+        self.assertTrue(callable(budget["waiting"]))
+        self.assertFalse(budget["waiting"]())
+        engine.waits.begin(conversation["id"])
+        self.assertTrue(budget["waiting"]())
+        engine.waits.end(conversation["id"])
+
+    def test_a_boss_turn_carries_its_flag_through_a_rollover(self):
+        conversation = self.store.create_conversation("proj", "session-boss",
+                                                      pinned=True)
+        self.store.add_usage(conversation["id"], 150)
+        config = ChatConfig(rollover_tokens=140)
+        engine, vibe = self.engine([finished("fresh", total=5)], config=config)
+        engine.run(conversation["id"], "next part")
+        self.assertEqual(vibe.calls[0]["kind"], "create")
+        self.assertIs(vibe.calls[0]["budget"]["boss"], True)
+        self.assertEqual(vibe.calls[0]["budget"]["conversation"],
+                         conversation["id"])
+
+
 if __name__ == "__main__":
     unittest.main()

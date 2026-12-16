@@ -7606,12 +7606,13 @@ class TestFleetTuiConfirmCard(unittest.TestCase):
         ])
         return conv
 
-    @staticmethod
-    def _mount(app, conv):
+    def _mount(self, app, conv):
+        vibe_home = tempfile.mkdtemp(prefix="confirm-card-")
+        self.addCleanup(shutil.rmtree, vibe_home, ignore_errors=True)
         screen = fleet_tui.ChatScreen(conversation=conv,
                                       usage={"total_tokens": 1000},
                                       context_window=100000,
-                                      vibe_home=tempfile.mkdtemp())
+                                      vibe_home=vibe_home)
         app.push_screen(screen)
         return screen
 
@@ -7752,6 +7753,157 @@ class TestFleetTuiConfirmCard(unittest.TestCase):
                 self.assertTrue(await _until(
                     pilot, lambda: bool(self._resolves(cockpit))))
                 self.assertEqual(self._resolves(cockpit)[0][1][2], "approve")
+
+        asyncio.run(_run())
+
+    def test_a_bare_y_answers_even_when_the_input_is_not_focused(self):
+        """The card answers from anywhere: no need to find the input first."""
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            card = cockpit.add_confirm(conv["id"], self.SUMMARY)
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                self._mount(app, conv)
+                self.assertTrue(await _until(pilot, lambda: self._card(app)))
+                app.set_focus(None)
+                await pilot.pause(0.05)
+                await pilot.press("y")
+                self.assertTrue(await _until(
+                    pilot, lambda: bool(self._resolves(cockpit))))
+                self.assertEqual(self._resolves(cockpit)[0][1],
+                                 (conv["id"], card["id"], "approve"))
+                self.assertTrue(await _until(pilot, lambda: self._card(app) is None))
+
+        asyncio.run(_run())
+
+    def test_a_double_press_answers_once_and_never_shows_a_409(self):
+        class SlowResolve(_FakeCockpit):
+            """A cockpit whose answer takes a while, as the server's can."""
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.entered = threading.Event()
+                self.release = threading.Event()
+
+            def resolve_confirm(self, conversation_id, confirm_id, decision):
+                self.entered.set()
+                self.release.wait(5.0)
+                return super().resolve_confirm(conversation_id, confirm_id,
+                                               decision)
+
+        async def _run():
+            cockpit = SlowResolve(now=2000.0)
+            conv = self._conversation(cockpit)
+            card = cockpit.add_confirm(conv["id"], self.SUMMARY)
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._mount(app, conv)
+                self.assertTrue(await _until(pilot, lambda: self._card(app)))
+                app.set_focus(None)
+                first = asyncio.create_task(
+                    screen._resolve_confirm("approve"))
+                self.assertTrue(await _until_sleep(cockpit.entered.is_set))
+                # a second press while the first is still in flight: dropped
+                self.assertTrue(screen._confirm_inflight)
+                await screen._resolve_confirm("approve")
+                cockpit.release.set()
+                await asyncio.wait_for(first, timeout=5.0)
+                self.assertTrue(await _until(pilot, lambda: self._card(app) is None))
+                self.assertFalse(screen._confirm_inflight)
+                status = _widget_plain(screen.query_one("#chat-status"))
+                self.assertIn("approved", status)
+                self.assertNotIn("already resolved", status)
+                self.assertEqual(len(self._resolves(cockpit)), 1)
+                self.assertEqual(self._resolves(cockpit)[0][1],
+                                 (conv["id"], card["id"], "approve"))
+
+        asyncio.run(_run())
+
+    def test_a_replaced_card_never_raises_duplicate_ids(self):
+        """The old card must be gone before its replacement mounts.
+
+        ``remove()`` resolves on the message pump, so a card removed without
+        awaiting it is still in the log when the next poll mounts its
+        replacement under the same id: Textual raises ``DuplicateIds`` and the
+        boss gets a crash instead of a card.
+        """
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            first = cockpit.add_confirm(conv["id"], self.SUMMARY)
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._mount(app, conv)
+                self.assertTrue(await _until(
+                    pilot, lambda: screen._confirm_id == first["id"]))
+                # taken down means gone: nothing left holding the id
+                await screen._clear_confirm_card()
+                self.assertEqual(len(app.screen.query("#confirm-card")), 0)
+                self.assertIsNone(screen._confirm_id)
+                # the server hands out a fresh id per read; applying them back
+                # to back keeps exactly one card and never a DuplicateIds crash
+                last = None
+                for summary in ("Push agent-orchestrator to main",
+                                "Restart the fleet queue",
+                                "Pause runner-2 on oracle"):
+                    last = cockpit.add_confirm(conv["id"], summary)
+                    await screen._apply_confirm(cockpit.confirm_view(conv["id"]))
+                    cards = app.screen.query("#confirm-card")
+                    self.assertEqual(len(cards), 1, summary)
+                    self.assertEqual(screen._confirm_id, last["id"])
+                # once the pump settles, the one card left is the newest one
+                await pilot.pause()
+                cards = app.screen.query("#confirm-card")
+                self.assertEqual(len(cards), 1)
+                self.assertIn("Pause runner-2 on oracle", _widget_plain(
+                    cards.first().query_one(".chat-confirm-summary")))
+                # the card left behind is the newest one, and it still answers
+                app.set_focus(None)
+                await pilot.press("y")
+                self.assertTrue(await _until(
+                    pilot, lambda: bool(self._resolves(cockpit))))
+                self.assertEqual(self._resolves(cockpit)[0][1],
+                                 (conv["id"], last["id"], "approve"))
+                self.assertTrue(await _until(
+                    pilot, lambda: self._card(app) is None))
+
+        asyncio.run(_run())
+
+    def test_the_thinking_line_keeps_counting_through_a_confirm(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            cockpit.turn_gate = threading.Event()
+            cockpit.send_message(conv["id"], "restart the cockpit", async_=True)
+            cockpit.add_confirm(conv["id"], self.SUMMARY)
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._mount(app, conv)
+                self.assertTrue(await _until(
+                    pilot, lambda: self._card(app) is not None
+                    and "thinking... (step" in _screen_plain(app)))
+                await pilot.press("y")
+                self.assertTrue(await _until(
+                    pilot, lambda: bool(self._resolves(cockpit))))
+                self.assertTrue(await _until(pilot, lambda: self._card(app) is None))
+                # the live line is still there, and still counting steps
+                self.assertTrue(screen._sending)
+                self.assertIn("thinking...", _screen_plain(app))
+                self.assertTrue(await _until(
+                    pilot, lambda: screen._thinking_text(screen._turn)
+                    != "thinking..." and "step" in
+                    screen._thinking_text(screen._turn)))
+                self.assertIn("thinking... (step", _screen_plain(app))
+                # when the turn lands, the reply replaces the live line
+                cockpit.turn_gate.set()
+                self.assertTrue(await _until_sleep(lambda: not screen._polling))
+                self.assertTrue(await _until(
+                    pilot, lambda: "shall I?" in _screen_plain(app)))
 
         asyncio.run(_run())
 

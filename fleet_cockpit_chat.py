@@ -32,7 +32,7 @@ import time
 from uuid import uuid4
 
 from fleet_cockpit_store import atomic_write_bytes, counter, user_turn_count
-from fleet_cockpit_vibe import CHUNK_STOP_REASONS
+from fleet_cockpit_vibe import CHUNK_STOP_REASONS, ConfirmWaits
 
 # The one hidden per-message guard. Both are far above any useful message and
 # low enough that a stuck loop cannot spend the machine's whole budget.
@@ -372,7 +372,7 @@ class ChatEngine:
     registry the HTTP side reads."""
 
     def __init__(self, store, vibe, turns_dir, preamble=None, config=None,
-                 board=None, clock=time.time):
+                 board=None, clock=time.time, waits=None):
         self.store = store
         self.vibe = vibe
         self.turns_dir = str(turns_dir)
@@ -381,6 +381,10 @@ class ChatEngine:
         self.config = config if config is not None else ChatConfig()
         self.board = board if board is not None else TurnBoard()
         self._clock = clock
+        # The shared confirm-wait clock: time a message spends waiting on the
+        # human's y/n is the human thinking, so the hidden guard does not count
+        # it (and neither does the runner's hard kill -- see confirm_budget).
+        self.waits = waits if waits is not None else ConfirmWaits(clock=clock)
 
     # -- the public entry point -------------------------------------------
 
@@ -463,7 +467,8 @@ class ChatEngine:
                     pieces, usage, tokens, session_ids, stopped=True,
                     iterations=iterations, rollovers=rollovers,
                     session_spend=session_spend,
-                    note=self._guard_note(tokens, started))
+                    note=self._guard_note(tokens, started,
+                                          conversation_id))
             # A session at or past the rollover threshold is replaced before
             # the next subprocess run: the user never restarts anything.
             if (rollovers < cfg.max_rollovers
@@ -489,7 +494,12 @@ class ChatEngine:
 
             # Only the budget the message has left reaches the subprocess, so
             # a multi-chunk message cannot outspend the guard.
-            budget = self._budget(tokens, started)
+            budget = self._budget(tokens, started, conversation_id)
+            # The turn's own identity travels with the run: the admin wiring
+            # must follow the conversation through a rollover, before the store
+            # has been told about the fresh session.
+            budget["conversation"] = conversation_id
+            budget["boss"] = bool(is_boss)
             if create:
                 result = self.vibe.create(
                     session_id if pending_session is None else pending_session,
@@ -547,7 +557,7 @@ class ChatEngine:
                     session_spend=session_spend,
                     note=STOPPED_NOTE % {"reason": "the conversation outgrew the "
                                                    "model's context window"})
-            trip = self._trip(tokens, started)
+            trip = self._trip(tokens, started, conversation_id)
             if trip is not None:
                 return self._result(pieces, usage, tokens, session_ids,
                                     stopped=True, iterations=iterations,
@@ -609,12 +619,25 @@ class ChatEngine:
             parts.append(raw_text)
         return "\n\n".join(parts)
 
-    def _budget(self, tokens, started):
+    def _elapsed(self, started, conversation_id=None):
+        """Seconds this message has really been running.
+
+        A message waiting on the boss's plain-words y/n card is the human
+        thinking, not the agent working: that time is taken back out of the
+        clock the guard measures, so a 600 s confirmation can never eat the
+        message's budget or make it look like a runaway.
+        """
+        paused = 0.0
+        if conversation_id is not None:
+            paused = self.waits.paused(conversation_id)
+        return max(0.0, self._clock() - started - paused)
+
+    def _budget(self, tokens, started, conversation_id=None):
         """The budget the next subprocess may still use: what is left of the
         hidden runaway guard in tokens and seconds, and a hard per-run timeout
         that cannot outlive it."""
         cfg = self.config
-        elapsed = max(0.0, self._clock() - started)
+        elapsed = self._elapsed(started, conversation_id)
         remaining_tokens = max(1, int(cfg.runaway_tokens) - int(tokens))
         remaining_seconds = max(1, int(round(cfg.runaway_seconds - elapsed)))
         timeout = float(remaining_seconds)
@@ -622,21 +645,26 @@ class ChatEngine:
         if (isinstance(runner_timeout, (int, float))
                 and not isinstance(runner_timeout, bool) and runner_timeout > 0):
             timeout = min(timeout, float(runner_timeout))
-        return {"max_tokens": remaining_tokens, "time_limit": remaining_seconds,
-                "turn_timeout": max(1.0, timeout)}
+        budget = {"max_tokens": remaining_tokens, "time_limit": remaining_seconds,
+                  "turn_timeout": max(1.0, timeout)}
+        if conversation_id is not None:
+            # The runner asks this every poll: while a card is pending, the
+            # human is thinking and the hard kill must not fire.
+            budget["waiting"] = (lambda key=conversation_id:
+                                 self.waits.waiting(key))
+        return budget
 
-
-    def _trip(self, tokens, started):
+    def _trip(self, tokens, started, conversation_id=None):
         """The plain-English note when the single hidden guard has tripped, or
         None while the message may still continue."""
         if tokens >= self.config.runaway_tokens:
-            return self._guard_note(tokens, started)
-        if max(0.0, self._clock() - started) >= self.config.runaway_seconds:
-            return self._guard_note(tokens, started)
+            return self._guard_note(tokens, started, conversation_id)
+        if self._elapsed(started, conversation_id) >= self.config.runaway_seconds:
+            return self._guard_note(tokens, started, conversation_id)
         return None
 
-    def _guard_note(self, tokens, started):
-        elapsed = max(0.0, self._clock() - started)
+    def _guard_note(self, tokens, started, conversation_id=None):
+        elapsed = self._elapsed(started, conversation_id)
         minutes = max(1, int(round(elapsed / 60.0)))
         return GUARD_NOTE % {"tokens": "{:,}".format(int(tokens)),
                              "minutes": minutes}

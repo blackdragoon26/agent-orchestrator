@@ -3092,6 +3092,7 @@ class ChatScreen(Screen):
         self._confirm_id = None
         self._confirm_card = None
         self._confirm_signature = None
+        self._confirm_inflight = False
         self._messages = []
         self._plan_left = None
         self._plan_fetched = False
@@ -3478,7 +3479,7 @@ class ChatScreen(Screen):
                 self._append_row("tasks: %s" % ", ".join(labels), "dim")
         # The boss's pending plain-words card comes from the server too, so it
         # survives leaving this screen and coming back.
-        self._apply_confirm(data.get("confirm"))
+        await self._apply_confirm(data.get("confirm"))
         turn = data.get("turn")
         if isinstance(turn, dict) and turn.get("thinking", True):
             # Leaving the screen and coming back must not hide the turn: the
@@ -3492,6 +3493,25 @@ class ChatScreen(Screen):
     # ------------------------------------------------------------------
     # The boss's plain-words confirm card
     # ------------------------------------------------------------------
+
+    async def on_key(self, event):
+        """A bare ``y``/``n`` answers a pending card wherever the focus is.
+
+        The card is the point of the boss conversation: a human should not have
+        to find the input first. The input keeps its own handling (so a message
+        that starts with y or n still types) and the buttons keep theirs.
+        """
+        if self._confirm_id is None or self._confirm_card is None:
+            return
+        key = getattr(event, "key", "")
+        if key not in ("y", "n"):
+            return
+        focused = getattr(self.app, "focused", None)
+        if getattr(focused, "id", "") == "chat-input":
+            return
+        event.stop()
+        event.prevent_default()
+        await self._resolve_confirm("approve" if key == "y" else "cancel")
 
     def handle_confirm_key(self, key, current_text):
         """Consume a bare ``y``/``n`` for a pending card; True when consumed.
@@ -3512,18 +3532,18 @@ class ChatScreen(Screen):
             return True
         return False
 
-    def _apply_confirm(self, confirm):
+    async def _apply_confirm(self, confirm):
         """Paint (or clear) the pending card from the server's own answer."""
         if not isinstance(confirm, dict) or not confirm.get("id"):
-            self._clear_confirm_card()
+            await self._clear_confirm_card()
             return
         if str(confirm.get("status") or "pending") != "pending":
-            self._clear_confirm_card()
+            await self._clear_confirm_card()
             return
         signature = (str(confirm.get("id")), str(confirm.get("summary") or ""))
         if self._confirm_card is not None and self._confirm_signature == signature:
             return
-        self._clear_confirm_card()
+        await self._clear_confirm_card()
         try:
             log = self.query_one("#chat-log")
         except Exception:
@@ -3536,7 +3556,13 @@ class ChatScreen(Screen):
         self._set_chat_status("confirm: y to go ahead, n to cancel")
         self._scroll_end()
 
-    def _clear_confirm_card(self):
+    async def _clear_confirm_card(self):
+        """Take the card down, awaiting the removal it returns.
+
+        Removing without awaiting it lets the next poll mount a card with the
+        same id in the same tick (a ``DuplicateIds`` error); awaiting the
+        removal keeps the log consistent however fast the polls come.
+        """
         card = self._confirm_card
         self._confirm_card = None
         self._confirm_id = None
@@ -3544,19 +3570,24 @@ class ChatScreen(Screen):
         if card is None:
             return
         try:
-            card.remove()
+            await _remove_widget(card)
         except Exception:
             pass
 
     async def _resolve_confirm(self, decision):
-        """Answer the pending card: ``approve`` (y) or ``cancel`` (n)."""
+        """Answer the pending card: ``approve`` (y) or ``cancel`` (n).
+
+        One press is one request: a second press while the first is in flight
+        is dropped here, not sent, so it can never come back as a 409 banner.
+        """
         confirm_id = self._confirm_id
-        if not confirm_id:
+        if not confirm_id or self._confirm_inflight:
             return
         client = self.app.cockpit()
         if client is None:
             self._set_chat_status(COCKPIT_NOT_CONFIGURED, error=True)
             return
+        self._confirm_inflight = True
         try:
             await asyncio.to_thread(client.resolve_confirm, self.conversation_id,
                                     confirm_id, decision)
@@ -3568,14 +3599,16 @@ class ChatScreen(Screen):
                 status = 0
             if status == 409:
                 # Already answered (or expired): the card is stale, drop it.
-                self._clear_confirm_card()
+                await self._clear_confirm_card()
             self._set_chat_status("confirm: %s" % _cockpit_error_message(exc),
                                   error=True)
             return
         except Exception as exc:
             self._set_chat_status("confirm: %s" % _clean(str(exc)), error=True)
             return
-        self._clear_confirm_card()
+        finally:
+            self._confirm_inflight = False
+        await self._clear_confirm_card()
         self._set_chat_status("confirm: %s"
                               % ("approved" if decision == "approve" else "cancelled"))
         # The turn is still running the action: keep the live step line going.
@@ -3808,7 +3841,7 @@ class ChatScreen(Screen):
         data = data or {}
         # A risky admin action parks the turn on the human's answer: the card
         # appears and clears here, while thinking... keeps counting.
-        self._apply_confirm(data.get("confirm"))
+        await self._apply_confirm(data.get("confirm"))
         turn = data.get("turn")
         if isinstance(turn, dict) and turn.get("thinking", True):
             self._turn = dict(turn)

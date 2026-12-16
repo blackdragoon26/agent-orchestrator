@@ -1,17 +1,41 @@
 """The boss conversation's guarded admin actions (``fleet_cockpit_admin``).
 
 Everything here runs without a server and without touching a real host: the
-executor's command runner and the queue-facing ops are injected fakes, so the
-tests assert the argv that would run, the order it would run in, and -- above
-all -- that a hard safety rule is refused in code before anything is prepared.
+executor's command runner, its detached spawn and the queue-facing ops are
+injected fakes, so the tests assert the argv that would run, the order it would
+run in, and -- above all -- that a hard safety rule is refused in code before
+anything is prepared.
+
+Two things are executed for real: the apply path, against a temp git repository
+built in the test, and the installed ``fleet-admin`` helper, against a loopback
+stub of the cockpit's own two admin routes.
 """
 
+import hashlib
+import json
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import cockpit_server
 import fleet_cockpit_admin as admin
+from fleet_cockpit_vibe import ConfirmWaits
 
 SHA = "c7dfa73315f2b3871ef9e39362a4c333a451e2ec"
+TREE = "4e6f742d612d7265616c2d747265652d6964"
+
+#: Fixtures shaped like secrets, assembled from pieces so this file itself
+#: never carries a pattern a secret scan would flag: only the assertions need
+#: the finished shape.
+FAKE_OPENAI_KEY = "sk" + "-" + "abcdefghijklmnopqrstuvwx"
+FAKE_AWS_KEY_ID = "AKIA" + "ABCDEFGHIJKLMNOP"
+FAKE_GITHUB_TOKEN = "ghp" + "_" + "abcdefghijklmnopqrstu"
+FLEET_HOME = os.path.join(os.sep, "home", "fleet")
 
 
 class FakeRunner:
@@ -32,10 +56,43 @@ class FakeRunner:
         return [" ".join(call) for call in self.calls]
 
 
-class FakeOps(admin.AdminOps):
-    """A queue stand-in: known runners, recorded pause/resume/preflight."""
+class GitRunner(FakeRunner):
+    """A fake runner that also leaves the patches ``git format-patch`` writes.
 
-    def __init__(self, runners=None):
+    The push refuses a range with no patch in it, so the fake has to produce
+    the file the real command would.
+    """
+
+    def __call__(self, argv, timeout=None):
+        result = super().__call__(argv, timeout)
+        if "format-patch" in argv:
+            directory = argv[argv.index("-o") + 1]
+            with open(os.path.join(directory, "0001-reviewed.patch"), "w",
+                      encoding="utf-8") as handle:
+                handle.write("--- a/x\n+++ b/x\n")
+        return result
+
+
+class FakeSpawn:
+    """Records the detached helper instead of starting one."""
+
+    def __init__(self):
+        self.scripts = []
+        self.names = []
+
+    def __call__(self, script, name):
+        self.scripts.append(script)
+        self.names.append(name)
+        return admin.CommandResult(0, "detached %s" % name)
+
+    def text(self):
+        return "\n".join(self.scripts)
+
+
+class FakeOps(admin.AdminOps):
+    """A queue stand-in: known runners, tasks, pause/resume/preflight."""
+
+    def __init__(self, runners=None, tasks=None, exports=None):
         self.calls = []
         self._runners = runners if runners is not None else [
             {"runner": "vivobook", "online": True, "paused": False,
@@ -45,6 +102,8 @@ class FakeOps(admin.AdminOps):
              "health": {"ok": True}, "roles": ["work"], "providers": ["claude"],
              "arch": "arm64", "task_id": None},
         ]
+        self._tasks = dict(tasks or {})
+        self._exports = dict(exports or {})
 
     def status(self):
         self.calls.append(("status",))
@@ -63,6 +122,18 @@ class FakeOps(admin.AdminOps):
         self.calls.append(("logs", task_id))
         return "log for %s" % task_id
 
+    def task(self, task_id):
+        self.calls.append(("task", task_id))
+        if task_id not in self._tasks:
+            raise admin.AdminError(404, "unknown task")
+        return dict(self._tasks[task_id])
+
+    def export(self, task_id):
+        self.calls.append(("export", task_id))
+        if task_id not in self._exports:
+            raise admin.AdminError(409, "task %s is not ready" % task_id)
+        return dict(self._exports[task_id])
+
     def pause(self, runner):
         self.calls.append(("pause", runner))
 
@@ -74,10 +145,63 @@ class FakeOps(admin.AdminOps):
         return True
 
 
-def executor(ops=None, run=None, **kwargs):
+def executor(ops=None, run=None, spawn=None, **kwargs):
     return admin.AdminExecutor(ops=ops if ops is not None else FakeOps(),
                                run=run if run is not None else FakeRunner(),
+                               spawn=spawn if spawn is not None else FakeSpawn(),
                                repo_root="/repos", **kwargs)
+
+
+def git(argv, cwd):
+    """Run one git argv in a temp repo; the tests own that directory."""
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["HOME"] = cwd
+    proc = subprocess.run(["git"] + list(argv), cwd=cwd, capture_output=True,
+                          text=True, env=env, timeout=120)
+    if proc.returncode != 0:
+        raise AssertionError("git %s failed: %s" % (" ".join(argv), proc.stderr))
+    return proc.stdout
+
+
+class ReadyTask:
+    """A ready task with a real patch, built in a real temp git repository."""
+
+    def __init__(self, test, content="one\n", change="one\ntwo\n"):
+        self.root = tempfile.mkdtemp(prefix="admin-apply-")
+        test.addCleanup(shutil.rmtree, self.root, True)
+        self.repo = os.path.join(self.root, admin.PUSH_REPO)
+        os.makedirs(self.repo)
+        git(["init", "-q", "-b", "main"], self.repo)
+        self.path = os.path.join(self.repo, "notes.txt")
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        git(["add", "notes.txt"], self.repo)
+        git(["-c", "user.name=" + admin.COMMIT_NAME,
+             "-c", "user.email=" + admin.COMMIT_EMAIL,
+             "commit", "-q", "-s", "-m", "chore: seed"], self.repo)
+        self.base = git(["rev-parse", "HEAD"], self.repo).strip()
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write(change)
+        self.patch = git(["diff"], self.repo).encode("utf-8")
+        git(["checkout", "--", "notes.txt"], self.repo)
+
+    def ops(self, status="ready", patch=None, digest=None):
+        patch = self.patch if patch is None else patch
+        task = {"id": "t-ready", "status": status, "base_sha": self.base}
+        exported = {"patch": patch,
+                    "digest": (hashlib.sha256(patch).hexdigest()
+                               if digest is None else digest),
+                    "base_sha": self.base}
+        return FakeOps(tasks={"t-ready": task}, exports={"t-ready": exported})
+
+    def head(self):
+        return git(["rev-parse", "HEAD"], self.repo).strip()
+
+    def log(self, fmt):
+        return git(["log", "-1", "--format=" + fmt], self.repo).strip()
 
 
 class TestHardRules(unittest.TestCase):
@@ -88,6 +212,15 @@ class TestHardRules(unittest.TestCase):
             admin.check_action(action, detail)
         self.assertEqual(caught.exception.status, 403)
         return caught.exception.message
+
+    def remote(self, command, **extra):
+        detail = {"host": "oracle-worker-1", "command": command}
+        detail.update(extra)
+        return admin.check_action("remote", detail)
+
+    def refused_remote(self, command, **extra):
+        with self.assertRaises(admin.AdminDenied):
+            self.remote(command, **extra)
 
     def test_myprod_is_refused_everywhere(self):
         self.assertIn("Myprod", self.refuse("remote", {
@@ -102,10 +235,6 @@ class TestHardRules(unittest.TestCase):
                 admin.check_action("push", {"repo": name})
         self.assertEqual(admin.check_action("push", {"repo": "agent-orchestrator"}),
                          ("risky", {"repo": "agent-orchestrator"}))
-        # A remote command that pushes another repo is refused too.
-        self.assertIn("hami", self.refuse("remote", {
-            "host": "oracle-worker-1",
-            "command": "git push git@github.com:me/hami main"}))
 
     def test_force_push_and_history_rewrites_are_refused(self):
         for command in ("git push --force origin main",
@@ -114,39 +243,101 @@ class TestHardRules(unittest.TestCase):
                         "git reset --hard origin/main",
                         "git filter-branch --all"):
             with self.assertRaises(admin.AdminDenied):
-                admin.check_action("remote", {"host": "oracle-worker-1",
-                                              "command": command})
+                self.remote(command)
 
-    def test_oracle_main_is_only_ever_reached_as_fleet(self):
-        for command in ("ssh ubuntu@oracle-main-fleet ls",
-                        "ssh root@oracle-main-fleet ls"):
+    def test_a_git_flag_before_the_verb_does_not_hide_a_force_push(self):
+        for command in ("git -C ~/bpfilter push -f origin main",
+                        "git -C /home/x/agent-orchestrator reset --hard",
+                        "git --git-dir=/home/x/r/.git push --force origin main",
+                        "git -c core.pager=cat push -uf origin main",
+                        "git push origin +HEAD:main",
+                        "git push origin +main",
+                        "git push git@github.com:me/hami main",
+                        "git push --mirror origin"):
             with self.assertRaises(admin.AdminDenied):
-                admin.check_action("remote", {"host": "oracle-worker-1",
-                                              "command": command})
+                self.remote(command)
+        # A plain push is refused too: the guarded push action runs the scan.
+        message = self.refuse("remote", {"host": "oracle-worker-1",
+                                         "command": "git push origin main"})
+        self.assertIn("privacy scan", message)
+
+    def test_oracle_main_and_worker_one_each_have_one_login(self):
+        for command in ("ssh ubuntu@oracle-main-fleet ls",
+                        "ssh root@oracle-main-fleet ls",
+                        "ssh root@oracle-worker-1 ls",
+                        "ssh -l ubuntu oracle-main-fleet ls",
+                        "ssh -l root oracle-worker-1 ls",
+                        "ssh fleet@oracle-worker-1 ls"):
+            self.refused_remote(command)
         with self.assertRaises(admin.AdminDenied):
             admin.check_action("remote", {"host": "oracle-main-fleet",
-                                          "user": "ubuntu", "command": "ls"})
+                                         "user": "ubuntu", "command": "ls"})
+        # root is refused as the *detail* user on any host, worker-1 included.
+        with self.assertRaises(admin.AdminDenied):
+            admin.check_action("remote", {"host": "oracle-worker-1",
+                                         "user": "root", "command": "ls"})
+        self.assertEqual(self.remote("ls"), ("risky",
+                                             {"host": "oracle-worker-1",
+                                              "command": "ls"}))
         self.assertEqual(admin.check_action("remote", {
             "host": "oracle-main-fleet", "command": "ls"}),
             ("risky", {"host": "oracle-main-fleet", "command": "ls"}))
+        self.remote("ssh ubuntu@oracle-worker-1 uptime")
 
-    def test_sudo_destructive_deletes_and_secrets_are_refused(self):
+    def test_sudo_in_any_spelling_is_refused(self):
         for command in ("sudo systemctl restart fleet-queue",
-                        "rm -rf /",
+                        "/usr/bin/sudo -n true",
+                        "env sudo -E true",
+                        "su root -c id",
+                        "/bin/su - root",
+                        "doas pkg upgrade"):
+            self.refused_remote(command)
+
+    def test_a_recursive_delete_is_checked_on_every_target(self):
+        for command in ("rm -rf /",
                         "rm -fr ~/fleet-run",
-                        "cat ~/.ssh/id_ed25519",
-                        "sed -i x /etc/hosts",
-                        "cp x /boot/vmlinuz",
-                        "rm -rf /mnt/backup"):
-            with self.assertRaises(admin.AdminDenied):
-                admin.check_action("remote", {"host": "oracle-worker-1",
-                                              "command": command})
+                        "rm -rf /tmp/x /",
+                        "rm -rf /tmp/x/../../home",
+                        "rm -rf /tmp/x/../../etc",
+                        "rm -rf /tmp/x ~/Documents",
+                        "rm -rf /mnt/backup",
+                        "rm -rf -- /home",
+                        "rm -rf /tmp/x && rm -rf /home"):
+            self.refused_remote(command)
+
+    def test_a_plain_delete_is_not_a_recursive_one(self):
+        # ``rm -f <file>`` is not a recursive delete: the path rules still
+        # apply, but the temp-or-worktree rule does not.
+        self.remote("rm -f /tmp/fleet-log.txt")
+        self.remote("rm -f ~/fleet-run/nohup.out")
 
     def test_worktree_and_temp_cleanup_is_allowed(self):
         for command in ("rm -rf /tmp/gate-1234",
+                        "rm -rf /tmp/x/build",
                         "rm -rf ~/neon-boss/scratch/gate-r2-part1/build"):
-            admin.check_action("remote", {"host": "oracle-worker-1",
-                                          "command": command})
+            self.remote(command)
+
+    def test_the_secrets_and_the_system_are_never_named(self):
+        for command in ("cat ~/.ssh/id_ed25519",
+                        "cat .ssh/id_ed25519",
+                        "cat %s/.ssh/config" % FLEET_HOME,
+                        "sed -i x /etc/hosts",
+                        "cp x /boot/vmlinuz",
+                        "ls /mnt/backup"):
+            self.refused_remote(command)
+
+    def test_dot_config_is_refused_except_the_fleet_tools_own_folders(self):
+        for command in ("cat ~/.config/gh/hosts.yml",
+                        "cat %s/.config/gh/hosts.yml" % FLEET_HOME,
+                        "cat ~/.config/fleet/../gh/hosts.yml",
+                        "cat ~/.config/vibe/../gh/hosts.yml",
+                        "cat ~/.config/vibe/../../../.ssh/id_ed25519",
+                        "ls %s/.config" % FLEET_HOME):
+            self.refused_remote(command)
+        for command in ("ls ~/.config/fleet-client",
+                        "ls ~/.config/fleet",
+                        "cat ~/.config/vibe/config.toml"):
+            self.remote(command)
 
     def test_ai_attribution_is_refused(self):
         for message in ("feat: x\n\nGenerated with Claude Code",
@@ -154,14 +345,6 @@ class TestHardRules(unittest.TestCase):
                         "docs: z (copilot)"):
             with self.assertRaises(admin.AdminDenied):
                 admin.check_action("apply", {"task": "t-1", "message": message})
-
-    def test_the_fleet_config_corner_of_dot_config_is_allowed(self):
-        # ~/.config itself is refused, the fleet tool's own folder is not.
-        with self.assertRaises(admin.AdminDenied):
-            admin.check_action("remote", {"host": "oracle-worker-1",
-                                          "command": "cat ~/.config/gh/hosts.yml"})
-        admin.check_action("remote", {"host": "oracle-worker-1",
-                                      "command": "ls ~/.config/fleet-client"})
 
     def test_unknown_actions_and_detail_keys_are_refused(self):
         with self.assertRaises(admin.AdminError) as caught:
@@ -182,9 +365,12 @@ class TestHardRules(unittest.TestCase):
         self.assertEqual(admin.check_action("restart", {"service": "fleet-cockpit"}),
                          ("risky", {"service": "fleet-cockpit"}))
 
-    def test_apply_needs_a_task_or_a_sha(self):
-        with self.assertRaises(admin.AdminError):
+    def test_apply_needs_a_ready_task_id(self):
+        with self.assertRaises(admin.AdminError) as caught:
             admin.check_action("apply", {})
+        self.assertEqual(caught.exception.status, 400)
+        with self.assertRaises(admin.AdminError):
+            admin.check_action("apply", {"sha": SHA})  # a bare sha is unreviewed
         with self.assertRaises(admin.AdminError):
             admin.check_action("apply", {"task": "bad id/with/slashes"})
         self.assertEqual(admin.check_action("apply", {"task": "t-1"}),
@@ -195,6 +381,42 @@ class TestHardRules(unittest.TestCase):
             admin.check_action("activate", {})
         self.assertEqual(admin.check_action("activate", {"sha": SHA}),
                          ("risky", {"sha": SHA}))
+
+    def test_a_safe_logs_may_name_only_the_three_services(self):
+        self.assertEqual(admin.check_action("logs", {"service": "fleet-queue"}),
+                         ("safe", {"service": "fleet-queue"}))
+        with self.assertRaises(admin.AdminError):
+            admin.check_action("logs", {"service": "sshd"})
+
+
+class TestRepoRoot(unittest.TestCase):
+    """``--admin-repo-root`` resolves to one checkout, never a doubled path."""
+
+    def test_the_default_cli_value_is_one_checkout(self):
+        default = cockpit_server.DEFAULT_ADMIN_REPO_ROOT
+        worker = admin.AdminExecutor(repo_root=default)
+        home = os.path.expanduser("~")
+        self.assertEqual(worker.repo_path(""),
+                         os.path.join(home, "agent-orchestrator"))
+        # asking for the repo by name gives the very same path
+        self.assertEqual(worker.repo_path("agent-orchestrator"),
+                         os.path.join(home, "agent-orchestrator"))
+        self.assertNotIn("agent-orchestrator/agent-orchestrator",
+                         worker.repo_path(""))
+
+    def test_a_holding_directory_and_a_bare_home_both_resolve(self):
+        cases = (("/repos", "/repos/agent-orchestrator"),
+                 ("~", "/home/op/agent-orchestrator"),
+                 ("~/fleet-run", "/home/op/fleet-run/agent-orchestrator"),
+                 ("~/agent-orchestrator", "/home/op/agent-orchestrator"))
+        for root, expected in cases:
+            worker = admin.AdminExecutor(repo_root=root, home="/home/op")
+            self.assertEqual(worker.repo_path(""), expected, root)
+
+    def test_a_relative_root_is_refused(self):
+        worker = admin.AdminExecutor(repo_root="repos")
+        with self.assertRaises(admin.AdminError):
+            worker.repo_path("")
 
 
 class TestPlainWords(unittest.TestCase):
@@ -215,6 +437,10 @@ class TestPlainWords(unittest.TestCase):
                                            "command": "systemctl --user status fleet-runner"}),
             "Run a command on oracle-main as fleet: "
             "systemctl --user status fleet-runner")
+        self.assertEqual(
+            admin.plain_summary("remote", {"host": "oracle-worker-1",
+                                           "command": "uptime"}),
+            "Run a command on oracle-worker-1 as ubuntu: uptime")
 
     def test_a_safe_action_has_no_card(self):
         with self.assertRaises(admin.AdminError):
@@ -226,7 +452,9 @@ class TestConfirmBoard(unittest.TestCase):
 
     def setUp(self):
         self.now = 1000.0
-        self.board = admin.ConfirmBoard(ttl=600.0, clock=lambda: self.now)
+        self.waits = ConfirmWaits(clock=lambda: self.now)
+        self.board = admin.ConfirmBoard(ttl=600.0, clock=lambda: self.now,
+                                        waits=self.waits)
 
     def prepare(self, conversation="c1"):
         return self.board.prepare(conversation, "restart",
@@ -242,6 +470,21 @@ class TestConfirmBoard(unittest.TestCase):
         self.assertNotIn("token", " ".join(view))
         self.assertEqual(self.board.pending("c1")["id"], view["id"])
         self.assertIsNone(self.board.pending("c2"))
+
+    def test_a_pending_card_is_the_conversation_waiting(self):
+        view = self.prepare()
+        self.assertTrue(self.waits.waiting("c1"))
+        self.now += 300.0
+        self.assertEqual(self.waits.paused("c1"), 300.0)
+        self.board.resolve("c1", view["id"], "approve")
+        self.assertFalse(self.waits.waiting("c1"))
+        self.assertEqual(self.waits.paused("c1"), 300.0)
+
+    def test_an_expired_card_stops_the_wait_too(self):
+        self.prepare()
+        self.now += 601
+        self.assertIsNone(self.board.pending("c1"))
+        self.assertFalse(self.waits.waiting("c1"))
 
     def test_only_one_card_per_conversation(self):
         self.prepare()
@@ -280,7 +523,6 @@ class TestConfirmBoard(unittest.TestCase):
         with self.assertRaises(admin.AdminError) as caught:
             self.board.resolve("c1", view["id"], "approve")
         self.assertEqual(caught.exception.status, 409)
-        self.assertEqual(self.board.status("c1", view["id"])["status"], "expired")
 
     def test_claim_runs_an_approved_card_exactly_once(self):
         view = self.prepare()
@@ -301,6 +543,27 @@ class TestConfirmBoard(unittest.TestCase):
         self.assertFalse(mine)
         self.assertEqual(entry["status"], "cancelled")
 
+    def test_settled_cards_are_pruned_but_a_fresh_answer_survives(self):
+        # An answered card stays readable for the helper's own poll, then goes.
+        view = self.prepare()
+        self.board.resolve("c1", view["id"], "approve")
+        self.board.finish("c1", view["id"], "done", "ok")
+        self.now += 30.0
+        self.assertEqual(self.board.status("c1", view["id"])["status"], "done")
+        self.now += 601.0
+        with self.assertRaises(admin.AdminError) as caught:
+            self.board.status("c1", view["id"])
+        self.assertEqual(caught.exception.status, 404)
+        self.assertEqual(self.board._entries, {})
+        self.assertEqual(self.board._conversations, {})
+
+    def test_the_board_does_not_grow_over_many_settled_cards(self):
+        for index in range(50):
+            view = self.prepare("c%d" % index)
+            self.board.resolve("c%d" % index, view["id"], "cancel")
+            self.now += 20.0
+        self.assertLess(len(self.board._entries), 40)
+
 
 class TestAdminTokens(unittest.TestCase):
     def test_a_token_is_stable_per_conversation_and_digest_lookup(self):
@@ -312,7 +575,6 @@ class TestAdminTokens(unittest.TestCase):
         self.assertEqual(tokens.conversation_for(tokens.digest(first)), "c1")
         self.assertEqual(tokens.conversation_for(tokens.digest(second)), "c2")
         self.assertIsNone(tokens.conversation_for(tokens.digest("nope")))
-        # 32 random bytes of hex, never a guessable value.
         self.assertEqual(len(first), 64)
         self.assertNotIn(first, (second,))
 
@@ -330,6 +592,16 @@ class TestSafeActions(unittest.TestCase):
         self.assertEqual(worker.run_safe("logs", {"task": "t-1"}), "log for t-1")
         self.assertEqual(run.calls, [])  # a safe action runs no command
 
+    def test_logs_may_read_one_fleet_service_journal(self):
+        run = FakeRunner([admin.CommandResult(0, "-- No entries --")])
+        out = executor(run=run).run_safe("logs", {"service": "fleet-runner"})
+        self.assertEqual(run.calls[0][:5],
+                         ["journalctl", "--user", "-u", "fleet-runner.service", "-n"])
+        self.assertIn("No entries", out)
+        # nothing is started, stopped or written
+        self.assertTrue(all("restart" not in arg and "start" not in arg
+                            for arg in run.calls[0]))
+
     def test_a_risky_action_is_not_a_safe_one(self):
         worker = executor()
         with self.assertRaises(admin.AdminError):
@@ -337,79 +609,278 @@ class TestSafeActions(unittest.TestCase):
         with self.assertRaises(admin.AdminError):
             worker.run_risky("status", {})
 
-    def test_logs_needs_a_task(self):
+    def test_logs_needs_a_task_or_a_service(self):
         with self.assertRaises(admin.AdminError):
             executor().run_safe("logs", {})
 
 
-class TestRiskyExecution(unittest.TestCase):
-    """The exact argv an approved action runs, and what it refuses."""
+class TestRemoteExecution(unittest.TestCase):
+    """A remote command's exit code is never ignored and never printed raw."""
 
-    def test_apply_commits_as_the_human_with_sign_off(self):
-        run = FakeRunner([
-            admin.CommandResult(0, ""),
-            admin.CommandResult(0, "[main abc1234] chore: apply t-1"),
-            admin.CommandResult(0, "blackdragoon26 <sankalp.jha9643@gmail.com>\n"
-                                   "chore: apply t-1\n\n"
-                                   "Signed-off-by: blackdragoon26 <sankalp.jha9643@gmail.com>"),
-        ])
-        out = executor(run=run).run_risky("apply", {"task": "t-1"})
-        commit = [call for call in run.calls if "commit" in call][0]
-        self.assertEqual(commit[:2], ["git", "-C"])
-        self.assertIn("-s", commit)
-        self.assertIn("user.name=blackdragoon26", commit)
-        self.assertIn("user.email=sankalp.jha9643@gmail.com", commit)
-        self.assertIn("Signed-off-by", out)
+    def test_a_successful_command_answers_its_own_output(self):
+        run = FakeRunner([admin.CommandResult(0, "up 3 days")])
+        out = executor(run=run).run_risky("remote", {"host": "oracle-worker-1",
+                                                    "command": "uptime"})
+        self.assertEqual(out, "up 3 days")
+        self.assertNotIn("CommandResult", out)
+        self.assertEqual(run.calls[0][:2], ["ssh", "oracle-worker-1"])
 
-    def test_apply_refuses_a_commit_by_anybody_else(self):
-        run = FakeRunner([
-            admin.CommandResult(0, ""),
-            admin.CommandResult(0, "ok"),
-            admin.CommandResult(0, "someone <someone@example.com>\nchore: x\n"
-                                   "Signed-off-by: someone <someone@example.com>"),
-        ])
+    def test_a_failing_remote_command_fails_clearly(self):
+        run = FakeRunner([admin.CommandResult(1, "", "systemctl: not found")])
         with self.assertRaises(admin.AdminError) as caught:
-            executor(run=run).run_risky("apply", {"task": "t-1"})
+            executor(run=run).run_risky("remote", {"host": "oracle-worker-1",
+                                                   "command": "systemctl status"})
         self.assertEqual(caught.exception.status, 502)
-        self.assertIn("blackdragoon26", caught.exception.message)
+        self.assertIn("exit 1", caught.exception.message)
+        self.assertIn("not found", caught.exception.message)
+        self.assertNotIn("CommandResult", caught.exception.message)
 
-    def test_apply_refuses_a_commit_without_sign_off(self):
-        run = FakeRunner([
-            admin.CommandResult(0, ""),
-            admin.CommandResult(0, "ok"),
-            admin.CommandResult(0, "blackdragoon26 <sankalp.jha9643@gmail.com>\n"
-                                   "chore: x"),
-        ])
+    def test_the_fleet_user_on_oracle_main_and_the_alias_on_worker_one(self):
+        run = FakeRunner([admin.CommandResult(0, "ok"), admin.CommandResult(0, "ok")])
+        worker = executor(run=run)
+        worker.run_risky("remote", {"host": "oracle-main-fleet",
+                                    "command": "systemctl --user is-active fleet-runner"})
+        worker.run_risky("remote", {"host": "oracle-worker-1", "command": "uptime"})
+        self.assertEqual(run.calls[0][:2], ["ssh", "fleet@oracle-main-fleet"])
+        self.assertEqual(run.calls[0][2], "systemctl --user is-active fleet-runner")
+        self.assertEqual(run.calls[1][:2], ["ssh", "oracle-worker-1"])
+
+
+class TestApplyExecution(unittest.TestCase):
+    """An apply really applies the reviewed patch, then commits it signed off."""
+
+    def test_the_ready_patch_lands_and_is_committed_signed_off(self):
+        fixture = ReadyTask(self)
+        ops = fixture.ops()
+        before = fixture.head()
+        worker = admin.AdminExecutor(ops=ops, repo_root=fixture.root,
+                                     home="/home/op")
+        out = worker.run_risky("apply", {"task": "t-ready"})
+        self.assertNotEqual(fixture.head(), before)
+        self.assertEqual(fixture.log("%an <%ae>"),
+                         "%s <%s>" % (admin.COMMIT_NAME, admin.COMMIT_EMAIL))
+        self.assertEqual(fixture.log("%cn <%ce>"),
+                         "%s <%s>" % (admin.COMMIT_NAME, admin.COMMIT_EMAIL))
+        body = fixture.log("%B")
+        self.assertIn(admin.SIGN_OFF, [line.strip() for line in body.splitlines()])
+        self.assertIn("t-ready", out)
+        with open(fixture.path, "r", encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "one\ntwo\n")
+        # the task was checked for readiness before anything was written
+        self.assertEqual(ops.calls[:2], [("task", "t-ready"), ("export", "t-ready")])
+
+    def test_a_task_that_is_not_ready_is_refused_before_the_repository(self):
+        fixture = ReadyTask(self)
+        for status in ("running", "escalated", "rejected", "queued"):
+            worker = admin.AdminExecutor(ops=fixture.ops(status=status),
+                                        repo_root=fixture.root)
+            with self.assertRaises(admin.AdminError) as caught:
+                worker.run_risky("apply", {"task": "t-ready"})
+            self.assertEqual(caught.exception.status, 409)
+            self.assertIn(status, caught.exception.message)
+        self.assertEqual(fixture.head(), fixture.base)
+
+    def test_a_patch_that_does_not_match_its_digest_is_refused(self):
+        fixture = ReadyTask(self)
+        worker = admin.AdminExecutor(ops=fixture.ops(digest="0" * 64),
+                                     repo_root=fixture.root)
+        with self.assertRaises(admin.AdminDenied) as caught:
+            worker.run_risky("apply", {"task": "t-ready"})
+        self.assertIn("digest", caught.exception.message)
+        self.assertEqual(fixture.head(), fixture.base)
+
+    def test_a_patch_carrying_a_secret_or_attribution_is_refused(self):
+        fixture = ReadyTask(self)
+        secret = FAKE_OPENAI_KEY + "\n"
+        for patch, expected in (
+                (("--- a/x\n+++ b/x\n+token = %s" % secret).encode("utf-8"),
+                 "secret-shaped"),
+                ("--- a/x\n+++ b/x\n+Co-Authored-By: Claude <noreply@anthropic.com>\n"
+                 .encode("utf-8"), "attribution")):
+            ops = fixture.ops(patch=patch)
+            worker = admin.AdminExecutor(ops=ops, repo_root=fixture.root)
+            with self.assertRaises(admin.AdminDenied) as caught:
+                worker.run_risky("apply", {"task": "t-ready"})
+            self.assertIn(expected, caught.exception.message)
+            # the matched line itself never leaves the scan
+            self.assertNotIn(FAKE_OPENAI_KEY, caught.exception.message)
+        self.assertEqual(fixture.head(), fixture.base)
+
+    def test_an_attributed_commit_message_is_refused(self):
+        fixture = ReadyTask(self)
+        worker = admin.AdminExecutor(ops=fixture.ops(), repo_root=fixture.root)
+        with self.assertRaises(admin.AdminDenied):
+            worker.run_risky("apply", {"task": "t-ready",
+                                       "message": "feat: x\n\nGenerated with Claude Code"})
+        self.assertEqual(fixture.head(), fixture.base)
+
+    def test_a_patch_that_does_not_apply_stops_before_any_commit(self):
+        fixture = ReadyTask(self)
+        broken = (b"--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-nope\n+never\n")
+        worker = admin.AdminExecutor(ops=fixture.ops(patch=broken),
+                                     repo_root=fixture.root)
         with self.assertRaises(admin.AdminError) as caught:
-            executor(run=run).run_risky("apply", {"task": "t-1"})
-        self.assertIn("Signed-off-by", caught.exception.message)
+            worker.run_risky("apply", {"task": "t-ready"})
+        self.assertEqual(caught.exception.status, 502)
+        self.assertEqual(fixture.head(), fixture.base)
 
-    def test_push_runs_the_privacy_scan_first_and_never_forces(self):
-        run = FakeRunner([
-            admin.CommandResult(0, "privacy scan: 0 new hits"),
-            admin.CommandResult(0, "blackdragoon26 <sankalp.jha9643@gmail.com>\n"
-                                   "Signed-off-by: blackdragoon26 <sankalp.jha9643@gmail.com>\n"
-                                   "feat: x"),
-            admin.CommandResult(0, "pushed"),
+
+class TestPushExecution(unittest.TestCase):
+    """The push scans, checks, syncs to worker-1, verifies the tree, then pushes."""
+
+    def git_runner(self, head=None, tree=None, am_head=None, am_tree=None):
+        head = head or SHA
+        tree = tree or TREE
+        commit = ("%s\x00%s\x00%s\x00%s\x00chore: one\n\n%s"
+                  % (admin.COMMIT_NAME, admin.COMMIT_EMAIL,
+                     admin.COMMIT_NAME, admin.COMMIT_EMAIL, admin.SIGN_OFF))
+        return GitRunner([
+            admin.CommandResult(0, head + "\n"),            # rev-parse HEAD
+            admin.CommandResult(0, "0 hits\n"),             # scan HEAD
+            admin.CommandResult(0, "0 hits\n"),             # scan base
+            admin.CommandResult(0, head + "\n"),            # rev-list
+            admin.CommandResult(0, commit),                 # show -s
+            admin.CommandResult(0, "--- a/x\n+++ b/x\n+y = 1\n"),
+            admin.CommandResult(0, tree + "\n"),            # rev-parse HEAD^{tree}
+            admin.CommandResult(0, ""),                     # format-patch
+            admin.CommandResult(0, ""),                     # scp
+            admin.CommandResult(0, "%s\n%s\n" % (am_head or head,
+                                                 am_tree or tree)),   # sync
+            admin.CommandResult(0, "pushed\n"),             # push
+            admin.CommandResult(0, ""),                     # cleanup
         ])
+
+    def test_the_scan_the_check_the_sync_and_the_push_in_order(self):
+        run = self.git_runner()
         out = executor(run=run, privacy_scan="/scan.sh",
                        base_sha="c7dfa73").run_risky("push", {})
-        self.assertEqual(run.calls[0], ["bash", "/scan.sh", "/repos/agent-orchestrator",
-                                        "c7dfa73"])
-        remote = run.calls[-1]
-        self.assertEqual(remote[0], "ssh")
-        self.assertEqual(remote[1], "fleet@oracle-worker-1")
-        self.assertIn("git push origin HEAD:main", remote[2])
-        self.assertNotIn("--force", remote[2])
-        self.assertNotIn("-f", remote[2].split())
+        self.assertEqual(run.calls[1], ["bash", "/scan.sh",
+                                        "/repos/agent-orchestrator", "HEAD"])
+        self.assertEqual(run.calls[2], ["bash", "/scan.sh",
+                                        "/repos/agent-orchestrator", "c7dfa73"])
         self.assertIn("privacy scan: clean", out)
+        self.assertIn("push: c7dfa73 -> main on oracle-worker-1", out)
+        self.assertIn(TREE[:6], out)
+        self.assertNotIn("CommandResult", out)
+        # the sync lands patches in ~/ao-push, then the plain push main
+        sync = run.calls[9]
+        self.assertEqual(sync[:2], ["ssh", "oracle-worker-1"])
+        self.assertIn("git -C ~/ao-push am --3way /tmp/fleet-push-", sync[2])
+        push = run.calls[10]
+        self.assertIn("git -C ~/ao-push push origin HEAD:main", push[2])
+        self.assertNotIn("--force", push[2])
+        # nothing was merged without a patch, and the staging dir is cleaned up
+        self.assertIn("format-patch", " ".join(run.calls[7]))
+        self.assertIn("rm -rf /tmp/fleet-push-", run.calls[11][2])
 
-    def test_a_failing_privacy_scan_blocks_the_push(self):
-        run = FakeRunner([admin.CommandResult(1, "1 new hit: secrets-audit")])
+    def test_a_failing_sync_stops_before_the_push(self):
+        run = self.git_runner()
+        run.results[9] = admin.CommandResult(128, "", "fatal: bad revision")
+        with self.assertRaises(admin.AdminError) as caught:
+            executor(run=run, privacy_scan="/scan.sh",
+                     base_sha="c7dfa73").run_risky("push", {})
+        self.assertEqual(caught.exception.status, 502)
+        self.assertIn("exit 128", caught.exception.message)
+        self.assertFalse([call for call in run.calls
+                          if "push origin HEAD:main" in " ".join(call)])
+
+    def test_a_synced_tree_that_differs_is_refused(self):
+        run = self.git_runner(am_tree="f" * 40)
+        with self.assertRaises(admin.AdminError) as caught:
+            executor(run=run, privacy_scan="/scan.sh",
+                     base_sha="c7dfa73").run_risky("push", {})
+        self.assertEqual(caught.exception.status, 502)
+        self.assertIn("not the scanned one", caught.exception.message)
+        self.assertFalse([call for call in run.calls
+                          if "push origin HEAD:main" in " ".join(call)])
+
+    def test_a_failing_push_fails_clearly(self):
+        run = self.git_runner()
+        run.results[10] = admin.CommandResult(1, "", "! [rejected] main -> main")
+        with self.assertRaises(admin.AdminError) as caught:
+            executor(run=run, privacy_scan="/scan.sh",
+                     base_sha="c7dfa73").run_risky("push", {})
+        self.assertEqual(caught.exception.status, 502)
+        self.assertIn("rejected", caught.exception.message)
+
+    def test_new_privacy_hits_block_the_push_and_never_echo_a_line(self):
+        run = self.git_runner()
+        run.results[1] = admin.CommandResult(
+            0, "2 hit(s):\nHEAD:docs/a.md:4:%s\n"
+               "HEAD:docs/a.md:9:%s\n" % (FAKE_AWS_KEY_ID, FAKE_AWS_KEY_ID))
+        run.results[2] = admin.CommandResult(
+            0, "1 hit(s):\nBASE:docs/a.md:4:%s\n" % FAKE_AWS_KEY_ID)
+        with self.assertRaises(admin.AdminDenied) as caught:
+            executor(run=run, privacy_scan="/scan.sh",
+                     base_sha="c7dfa73").run_risky("push", {})
+        self.assertIn("1 new hit", caught.exception.message)
+        self.assertIn("docs/a.md", caught.exception.message)
+        self.assertNotIn(FAKE_AWS_KEY_ID, caught.exception.message)
+        self.assertEqual(len(run.calls), 3)  # nothing was synced or pushed
+
+    def test_hits_already_at_the_base_are_not_new(self):
+        run = self.git_runner()
+        run.results[1] = admin.CommandResult(0, "2 hit(s):\nHEAD:a.py:1:x\nHEAD:b.py:1:y\n")
+        run.results[2] = admin.CommandResult(0, "2 hit(s):\nBASE:a.py:1:x\nBASE:b.py:1:y\n")
+        out = executor(run=run, privacy_scan="/scan.sh",
+                       base_sha="c7dfa73").run_risky("push", {})
+        self.assertIn("0 new", out)
+
+    def test_a_commit_by_anybody_else_is_refused(self):
+        run = GitRunner([
+            admin.CommandResult(0, SHA + "\n"),
+            admin.CommandResult(0, "0 hits\n"),
+            admin.CommandResult(0, "0 hits\n"),
+            admin.CommandResult(0, SHA + "\n"),
+            admin.CommandResult(0, "someone <someone@example.com>\x00"
+                                   "someone@example.com\x00"
+                                   "someone\x00someone@example.com\x00feat: x"),
+        ])
         with self.assertRaises(admin.AdminDenied) as caught:
             executor(run=run, privacy_scan="/scan.sh").run_risky("push", {})
-        self.assertIn("privacy scan", caught.exception.message)
-        self.assertEqual(len(run.calls), 1)  # nothing was pushed
+        self.assertIn("blackdragoon26", caught.exception.message)
+
+    def test_a_commit_without_the_exact_trailer_is_refused(self):
+        for body in ("feat: x",
+                     "feat: x\n\nSigned-off-by: Someone <someone@example.com>",
+                     "feat: x\n\nsigned-off-by: blackdragoon26"):
+            run = GitRunner([
+                admin.CommandResult(0, SHA + "\n"),
+                admin.CommandResult(0, "0 hits\n"),
+                admin.CommandResult(0, "0 hits\n"),
+                admin.CommandResult(0, SHA + "\n"),
+                admin.CommandResult(0, "%s\x00%s\x00%s\x00%s\x00%s"
+                                       % (admin.COMMIT_NAME, admin.COMMIT_EMAIL,
+                                          admin.COMMIT_NAME, admin.COMMIT_EMAIL,
+                                          body)),
+            ])
+            with self.assertRaises(admin.AdminDenied) as caught:
+                executor(run=run, privacy_scan="/scan.sh").run_risky("push", {})
+            self.assertIn("Signed-off-by", caught.exception.message)
+
+    def test_a_commit_message_with_attribution_is_refused(self):
+        run = GitRunner([
+            admin.CommandResult(0, SHA + "\n"),
+            admin.CommandResult(0, "0 hits\n"),
+            admin.CommandResult(0, "0 hits\n"),
+            admin.CommandResult(0, SHA + "\n"),
+            admin.CommandResult(0, "%s\x00%s\x00%s\x00%s\x00feat: x\n\n"
+                                   "Generated with Claude Code"
+                                   % (admin.COMMIT_NAME, admin.COMMIT_EMAIL,
+                                      admin.COMMIT_NAME, admin.COMMIT_EMAIL)),
+        ])
+        with self.assertRaises(admin.AdminDenied) as caught:
+            executor(run=run, privacy_scan="/scan.sh").run_risky("push", {})
+        self.assertIn("AI attribution", caught.exception.message)
+
+    def test_a_secret_in_the_diff_is_refused_by_count_and_file_only(self):
+        run = self.git_runner()
+        run.results[5] = admin.CommandResult(
+            0, "--- a/x\n+++ b/notes.md\n+key = %s\n" % FAKE_GITHUB_TOKEN)
+        with self.assertRaises(admin.AdminDenied) as caught:
+            executor(run=run, privacy_scan="/scan.sh").run_risky("push", {})
+        self.assertIn("notes.md", caught.exception.message)
+        self.assertNotIn(FAKE_GITHUB_TOKEN, caught.exception.message)
 
     def test_push_without_a_configured_scan_is_refused(self):
         run = FakeRunner()
@@ -417,38 +888,53 @@ class TestRiskyExecution(unittest.TestCase):
             executor(run=run).run_risky("push", {})
         self.assertEqual(run.calls, [])
 
-    def test_push_refuses_a_commit_without_sign_off(self):
-        run = FakeRunner([
-            admin.CommandResult(0, "clean"),
-            admin.CommandResult(0, "blackdragoon26 <sankalp.jha9643@gmail.com>\n"
-                                   "feat: x"),
-        ])
-        with self.assertRaises(admin.AdminDenied) as caught:
+    def test_a_failing_privacy_scan_binary_is_not_a_clean_one(self):
+        run = GitRunner([admin.CommandResult(0, SHA + "\n"),
+                         admin.CommandResult(2, "", "no such file")])
+        with self.assertRaises(admin.AdminError) as caught:
             executor(run=run, privacy_scan="/scan.sh").run_risky("push", {})
-        self.assertIn("Signed-off-by", caught.exception.message)
+        self.assertEqual(caught.exception.status, 502)
+        self.assertIn("privacy scan", caught.exception.message)
 
-    def test_restart_goes_through_systemctl_user(self):
+
+class TestRestartExecution(unittest.TestCase):
+    """``fleet-cockpit``'s restart is handed to a helper that outlives us."""
+
+    def test_restarting_the_queue_runs_synchronously(self):
         run = FakeRunner([admin.CommandResult(0, ""),
-                          admin.CommandResult(0, "active")])
-        out = executor(run=run).run_risky("restart", {"service": "fleet-cockpit"})
+                          admin.CommandResult(0, "active\n")])
+        spawn = FakeSpawn()
+        out = executor(run=run, spawn=spawn).run_risky(
+            "restart", {"service": "fleet-queue"})
         self.assertEqual(run.calls[0], ["systemctl", "--user", "restart",
-                                        "fleet-cockpit.service"])
-        self.assertIn("fleet-cockpit: active", out)
+                                        "fleet-queue.service"])
+        self.assertEqual(run.calls[1], ["systemctl", "--user", "is-active",
+                                        "fleet-queue.service"])
+        self.assertIn("fleet-queue: active", out)
+        self.assertEqual(spawn.scripts, [])
 
-    def test_remote_uses_an_ssh_argv_and_the_fleet_user(self):
-        run = FakeRunner([admin.CommandResult(0, "ok")])
-        executor(run=run).run_risky("remote", {"host": "oracle-main-fleet",
-                                               "command": "systemctl --user is-active fleet-runner"})
-        self.assertEqual(run.calls[0][:2],
-                         ["ssh", "fleet@oracle-main-fleet"])
-        self.assertEqual(run.calls[0][2], "systemctl --user is-active fleet-runner")
+    def test_restarting_the_cockpit_is_detached_and_never_inline(self):
+        run = FakeRunner()
+        spawn = FakeSpawn()
+        out = executor(run=run, spawn=spawn).run_risky(
+            "restart", {"service": "fleet-cockpit"})
+        # nothing restarted the service this handler runs in, inline
+        self.assertEqual(run.calls, [])
+        self.assertEqual(len(spawn.scripts), 1)
+        script = spawn.scripts[0]
+        compile(script, "deferred", "exec")
+        self.assertIn('"do": "restart"', script)
+        self.assertIn("fleet-cockpit", script)
+        self.assertIn('"do": "wait_active"', script)
+        self.assertIn("handed to a detached helper", out)
+        self.assertNotIn("CommandResult", out)
 
 
 class TestActivation(unittest.TestCase):
     """The careful order: pause, backups, queue first, runners, cockpit, resume."""
 
     def test_the_plan_pauses_before_swapping_and_resumes_last(self):
-        steps = admin.activation_steps(SHA)
+        steps = admin.activation_steps(SHA, "/home/op")
         phases = [step.phase for step in steps]
         self.assertEqual(phases, sorted(phases))
         self.assertEqual(phases[0], 0)
@@ -461,51 +947,89 @@ class TestActivation(unittest.TestCase):
                          ["vivobook", "worker1", "oracle-main"])
         self.assertEqual([step.host for step in steps if step.phase == 2].count(
             "oracle-worker-1"), 2)  # tree backup + the sqlite queue.db backup
+        # only the pre-flight, the pauses, the backups, the swaps and the
+        # runner restarts run inline; everything from the cockpit on is deferred
+        self.assertEqual([step.deferred["do"] for step in steps if step.deferred],
+                         ["restart", "wait_active", "machines", "resume",
+                          "resume", "resume", "runners"])
+
+    def test_local_paths_carry_no_tilde(self):
+        for step in admin.activation_steps(SHA, "/home/op"):
+            if step.host not in (None, "vivobook"):
+                continue
+            for arg in step.argv:
+                self.assertFalse(arg.startswith("~"), (step.what, arg))
+        trees = " ".join(" ".join(step.argv) for step in
+                         admin.activation_steps(SHA, "/home/op"))
+        self.assertIn("/home/op/fleet-run", trees)
 
     def test_the_restarts_are_in_the_required_order(self):
         run = FakeRunner()
         ops = FakeOps()
-        executor(ops=ops, run=run).run_risky("activate", {"sha": SHA})
+        spawn = FakeSpawn()
+        executor(ops=ops, run=run, spawn=spawn).run_risky("activate",
+                                                         {"sha": SHA})
         argv = run.argv()
         queue = next(index for index, line in enumerate(argv)
                      if "restart fleet-queue.service" in line)
         runners = next(index for index, line in enumerate(argv)
                        if "restart fleet-runner.service" in line)
-        cockpit = next(index for index, line in enumerate(argv)
-                       if "restart fleet-cockpit.service" in line)
         self.assertLess(queue, runners)
-        self.assertLess(runners, cockpit)
-        # every pause happened before the first swap, every resume after.
-        first_swap = next(index for index, line in enumerate(argv)
-                          if "checkout" in line)
-        paused = [index for index, call in enumerate(ops.calls) if call[0] == "pause"]
-        self.assertEqual(len(paused), 3)
+        self.assertFalse([line for line in argv if "restart fleet-cockpit" in line])
         self.assertEqual(ops.calls[0], ("preflight",))
-        # every pause is before anything was swapped
+        # every pause is before anything was swapped, and no resume runs here:
+        # the resumes are the helper's, so a restart can never strand a runner
         self.assertEqual([call for call in ops.calls
                           if call[0] in ("preflight", "pause", "resume")],
                          [("preflight",), ("pause", "vivobook"),
-                          ("pause", "worker1"), ("pause", "oracle-main"),
-                          ("resume", "vivobook"), ("resume", "worker1"),
-                          ("resume", "oracle-main"), ("preflight",)])
-        self.assertEqual(ops.calls[-5:], [("resume", "vivobook"),
-                                          ("resume", "worker1"),
-                                          ("resume", "oracle-main"),
-                                          ("preflight",), ("runners",)])
-        self.assertGreater(first_swap, 0)
+                          ("pause", "worker1"), ("pause", "oracle-main")])
+        self.assertEqual(len(spawn.scripts), 1)
+        script = spawn.scripts[0]
+        compile(script, "deferred", "exec")
+        for name in ("restart", "wait_active", "machines", "resume", "runners"):
+            self.assertIn('"do": "%s"' % name, script)
+        for runner in ("vivobook", "worker1", "oracle-main"):
+            self.assertIn('"runner": "%s"' % runner, script)
+        # the queue token is named by file, never copied into the script
+        self.assertIn('"token_file"', script)
+        self.assertNotIn("Authorization", script.split("def get(")[0])
 
     def test_a_failed_step_stops_the_activation_without_resuming(self):
-        # The queue restart fails: no runner, cockpit or resume step runs.
+        # The queue restart fails: no runner restart, no helper, no resume.
         results = [admin.CommandResult(0, "ok")] * 8
         results.append(admin.CommandResult(1, "Job for fleet-queue.service failed"))
         run = FakeRunner(results)
         ops = FakeOps()
+        spawn = FakeSpawn()
         with self.assertRaises(admin.AdminError) as caught:
-            executor(ops=ops, run=run).run_risky("activate", {"sha": SHA})
+            executor(ops=ops, run=run, spawn=spawn).run_risky("activate",
+                                                             {"sha": SHA})
         self.assertEqual(caught.exception.status, 502)
         self.assertIn("fleet-queue", caught.exception.message)
         self.assertFalse([call for call in ops.calls if call[0] == "resume"])
-        self.assertFalse([line for line in run.argv() if "fleet-cockpit" in line])
+        self.assertFalse([line for line in run.argv() if "fleet-runner" in line])
+        self.assertEqual(spawn.scripts, [])
+
+    def test_the_machines_api_is_verified_before_the_cockpit_moves(self):
+        calls = []
+
+        def probe():
+            calls.append(True)
+            return 401, 200
+
+        out = executor(run=FakeRunner(), spawn=FakeSpawn(),
+                       probe_machines=probe).run_risky("activate", {"sha": SHA})
+        self.assertEqual(calls, [True])
+        self.assertIn("machines: 401 bare, 200 with a token", out)
+
+    def test_a_machines_api_answering_wrongly_stops_the_activation(self):
+        for pair in ((200, 200), (401, 403), (0, 0)):
+            with self.assertRaises(admin.AdminError) as caught:
+                executor(run=FakeRunner(), spawn=FakeSpawn(),
+                         probe_machines=lambda pair=pair: pair).run_risky(
+                             "activate", {"sha": SHA})
+            self.assertEqual(caught.exception.status, 502)
+            self.assertIn("expected 401 and 200", caught.exception.message)
 
     def test_preflight_refuses_a_busy_fleet(self):
         ops = FakeOps(runners=[{"runner": "vivobook", "online": True,
@@ -529,20 +1053,72 @@ class TestActivation(unittest.TestCase):
                 raise AssertionError("nothing may pause after a failed preflight")
 
         with self.assertRaises(admin.AdminError) as caught:
-            executor(ops=Busy(ops), run=FakeRunner()).run_risky(
-                "activate", {"sha": SHA})
+            executor(ops=Busy(ops), run=FakeRunner(),
+                     spawn=FakeSpawn()).run_risky("activate", {"sha": SHA})
         self.assertEqual(caught.exception.status, 409)
         self.assertIn("t-busy", caught.exception.message)
 
     def test_no_activation_command_touches_a_forbidden_place(self):
         run = FakeRunner()
-        executor(run=run).run_risky("activate", {"sha": SHA})
-        for line in run.argv():
+        spawn = FakeSpawn()
+        executor(run=run, spawn=spawn).run_risky("activate", {"sha": SHA})
+        for line in run.argv() + [spawn.text()]:
             lowered = line.casefold()
             self.assertNotIn("myprod", lowered)
             self.assertNotIn("--force", lowered)
             self.assertNotIn("sudo", lowered)
             self.assertNotIn("rm -rf", lowered)
+            self.assertNotIn("fleet@oracle-worker-1", lowered)
+
+
+class TestQueueBackupScript(unittest.TestCase):
+    """The remote backup is atomic and 0600, for the db and the token file."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="queue-backup-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.queue = os.path.join(self.home, ".fleet-queue")
+        os.makedirs(self.queue, mode=0o700)
+        import sqlite3
+        con = sqlite3.connect(os.path.join(self.queue, "queue.db"))
+        with con:
+            con.execute("CREATE TABLE t (x INTEGER)")
+            con.execute("INSERT INTO t VALUES (1)")
+        con.close()
+        with open(os.path.join(self.queue, "tokens.json"), "w",
+                  encoding="utf-8") as handle:
+            handle.write('{"chat": []}\n')
+        os.chmod(os.path.join(self.queue, "tokens.json"), 0o600)
+
+    def test_the_backup_is_written_atomically_and_only_its_owner_reads_it(self):
+        env = dict(os.environ, HOME=self.home)
+        proc = subprocess.run([sys.executable, "-c", admin._QUEUE_BACKUP_SCRIPT,
+                               "c7dfa73"], capture_output=True, text=True,
+                              env=env, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("integrity_check = ok", proc.stdout)
+        db_copy = os.path.join(self.queue, "queue.db.pre-c7dfa73")
+        tokens_copy = os.path.join(self.queue, "tokens.json.pre-c7dfa73")
+        for path in (db_copy, tokens_copy):
+            self.assertTrue(os.path.exists(path))
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        # no temp file was left behind
+        leftovers = [name for name in os.listdir(self.queue)
+                     if name.startswith(".")]
+        self.assertEqual(leftovers, [])
+
+    def test_an_existing_backup_is_kept(self):
+        path = os.path.join(self.queue, "queue.db.pre-c7dfa73")
+        shutil.copyfile(os.path.join(self.queue, "queue.db"), path)
+        os.chmod(path, 0o600)
+        before = os.stat(path).st_mtime_ns
+        env = dict(os.environ, HOME=self.home)
+        proc = subprocess.run([sys.executable, "-c", admin._QUEUE_BACKUP_SCRIPT,
+                               "c7dfa73"], capture_output=True, text=True,
+                              env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("already present, kept", proc.stdout)
+        self.assertEqual(os.stat(path).st_mtime_ns, before)
 
 
 class TestDryRun(unittest.TestCase):
@@ -562,7 +1138,70 @@ class TestDryRun(unittest.TestCase):
         out = worker.run_risky("activate", {"sha": SHA})
         self.assertIn("== 4: restart fleet-queue first (worker1)", out)
         self.assertIn("fleet-queue.service", out)
-        self.assertIn("== 8: verify: every runner back and healthy", out)
+        self.assertIn("handed to a detached helper", out)
+
+
+class _StubCockpit:
+    """A loopback stand-in for the cockpit's own two admin routes."""
+
+    def __init__(self, decision="approve"):
+        self.decision = decision
+        self.calls = []
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _answer(self, status, doc):
+                body = json.dumps(doc).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                stub.calls.append((self.path, self.headers.get("Authorization"),
+                                   body))
+                if self.path == "/v1/admin/run":
+                    if body.get("action") == "status":
+                        self._answer(200, {"ok": True, "status": "done",
+                                           "output": "2 machines, 3 tasks"})
+                        return
+                    self._answer(202, {"ok": False, "status": "pending",
+                                       "confirm": {"id": "c0ffee",
+                                                   "summary": "Restart the thing"}})
+                    return
+                self._answer(404, {"error": "not found"})
+
+            def do_GET(self):
+                stub.calls.append((self.path, self.headers.get("Authorization"),
+                                   None))
+                if self.path == "/v1/admin/pending/c0ffee":
+                    if stub.decision == "approve":
+                        self._answer(200, {"confirm": "c0ffee", "status": "done",
+                                           "output": "ran it"})
+                    else:
+                        self._answer(200, {"confirm": "c0ffee",
+                                           "status": "cancelled"})
+                    return
+                self._answer(404, {"error": "unknown"})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d" % self.server.server_address[1]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
 
 
 class TestInstalledHelper(unittest.TestCase):
@@ -576,12 +1215,73 @@ class TestInstalledHelper(unittest.TestCase):
         self.assertIn("/v1/admin/run", script)
         self.assertIn("/v1/admin/pending/", script)
         self.assertIn("Cancelled by user", script)
-        # It never prints the token, and it exits non-zero on a cancel.
         self.assertNotIn("print(token", script)
         self.assertNotIn("sys.stdout.write(token", script)
 
     def test_the_helper_is_a_valid_python_script(self):
         compile(admin.FLEET_ADMIN_SCRIPT, "fleet-admin", "exec")
+
+    def test_a_safe_action_answers_first_and_a_risky_one_waits(self):
+        stub = _StubCockpit()
+        self.addCleanup(stub.close)
+        path = os.path.join(tempfile.mkdtemp(prefix="fleet-admin-"), "fleet-admin")
+        self.addCleanup(shutil.rmtree, os.path.dirname(path), True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(admin.FLEET_ADMIN_SCRIPT)
+        os.chmod(path, 0o700)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+               "FLEET_ADMIN_URL": stub.url,
+               "FLEET_ADMIN_TOKEN": "t0ken-" + "a" * 20,
+               "FLEET_ADMIN_CONVERSATION": "c-boss"}
+
+        safe = subprocess.run([sys.executable, path, "status"], env=env,
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(safe.returncode, 0, safe.stderr)
+        self.assertIn("2 machines, 3 tasks", safe.stdout)
+        # the helper never prints its token
+        self.assertNotIn(env["FLEET_ADMIN_TOKEN"], safe.stdout + safe.stderr)
+
+        risky = subprocess.run([sys.executable, path, "restart",
+                                "--service", "fleet-cockpit"], env=env,
+                               capture_output=True, text=True, timeout=120)
+        self.assertEqual(risky.returncode, 0, risky.stderr)
+        self.assertIn("waiting for your y/n", risky.stdout)
+        self.assertIn("ran it", risky.stdout)
+        self.assertNotIn(env["FLEET_ADMIN_TOKEN"], risky.stdout + risky.stderr)
+        # it presented the token as a bearer header, never in a url
+        self.assertTrue(all("/v1/admin/pending/c0ffee" in call[0]
+                            for call in stub.calls[-1:]))
+        self.assertEqual(stub.calls[-1][1], "Bearer " + env["FLEET_ADMIN_TOKEN"])
+
+    def test_a_cancelled_card_exits_non_zero_and_runs_nothing(self):
+        stub = _StubCockpit(decision="cancel")
+        self.addCleanup(stub.close)
+        directory = tempfile.mkdtemp(prefix="fleet-admin-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, "fleet-admin")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(admin.FLEET_ADMIN_SCRIPT)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+               "FLEET_ADMIN_URL": stub.url,
+               "FLEET_ADMIN_TOKEN": "t0ken-" + "b" * 20,
+               "FLEET_ADMIN_CONVERSATION": "c-boss"}
+        proc = subprocess.run([sys.executable, path, "activate",
+                               "--sha", SHA], env=env, capture_output=True,
+                              text=True, timeout=120)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Cancelled by user", proc.stdout)
+
+    def test_without_its_wiring_the_helper_refuses(self):
+        directory = tempfile.mkdtemp(prefix="fleet-admin-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, "fleet-admin")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(admin.FLEET_ADMIN_SCRIPT)
+        proc = subprocess.run([sys.executable, path, "status"],
+                              env={"PATH": os.environ.get("PATH", "")},
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not running inside the boss conversation", proc.stderr)
 
 
 if __name__ == "__main__":

@@ -53,6 +53,64 @@ class VibeFailure(Exception):
         self.raw = raw
 
 
+class ConfirmWaits:
+    """How long each conversation has been waiting on a human ``y``/``n``.
+
+    The boss's admin actions block the turn's tool call while a plain-words
+    card is pending (up to the card's TTL, 600 s by default). That time is the
+    human thinking, not the agent working, so it must not count against the
+    message's runaway guard and must not trip the per-run hard kill. The board,
+    the chat engine and the runner all share one of these, so a wait that
+    starts in one place is seen everywhere.
+
+    ``clock`` is the caller's own clock: the engine measures its guard in
+    ``time.time``, so the waits do too, and tests drive both with one fake.
+    """
+
+    def __init__(self, clock=time.time):
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._open = {}
+        self._closed = {}
+
+    def begin(self, key):
+        """A card just appeared: the conversation starts waiting."""
+        key = str(key)
+        with self._lock:
+            self._open.setdefault(key, self._clock())
+
+    def end(self, key):
+        """The card was answered or expired: bank the time it stayed pending."""
+        key = str(key)
+        with self._lock:
+            started = self._open.pop(key, None)
+            if started is not None:
+                self._closed[key] = self._closed.get(key, 0.0) + max(
+                    0.0, self._clock() - started)
+
+    def waiting(self, key):
+        """True while a card of this conversation is still pending."""
+        with self._lock:
+            return str(key) in self._open
+
+    def paused(self, key):
+        """Seconds this conversation has spent waiting on a human so far."""
+        key = str(key)
+        with self._lock:
+            total = self._closed.get(key, 0.0)
+            started = self._open.get(key)
+            if started is not None:
+                total += max(0.0, self._clock() - started)
+            return max(0.0, total)
+
+    def forget(self, key):
+        """Drop a conversation's waits: the turn that owned them is over."""
+        key = str(key)
+        with self._lock:
+            self._open.pop(key, None)
+            self._closed.pop(key, None)
+
+
 class TurnResult:
     """One finished vibe subprocess run.
 
@@ -470,7 +528,8 @@ class VibeRunner:
                                       max_tokens=budget.get("max_tokens"),
                                       time_limit=budget.get("time_limit"))
         return self._run(argv, workdir, output_dir, on_step,
-                         turn_timeout=budget.get("turn_timeout"))
+                         turn_timeout=budget.get("turn_timeout"),
+                         waiting=budget.get("waiting"))
 
     def resume(self, session_id, workdir, prompt, output_dir, on_step=None,
                budget=None):
@@ -481,9 +540,35 @@ class VibeRunner:
                                       max_tokens=budget.get("max_tokens"),
                                       time_limit=budget.get("time_limit"))
         return self._run(argv, workdir, output_dir, on_step,
-                         turn_timeout=budget.get("turn_timeout"))
+                         turn_timeout=budget.get("turn_timeout"),
+                         waiting=budget.get("waiting"))
 
-    def _run(self, argv, workdir, output_dir, on_step=None, turn_timeout=None):
+    def _wait(self, proc, timeout, waiting=None):
+        """Wait for ``proc`` for at most ``timeout`` of the agent's own time.
+
+        A run blocked on a pending confirmation keeps running while the human
+        thinks: every poll that finds ``waiting()`` true pushes the deadline out
+        by the time that poll just spent, so the hard kill only ever counts the
+        seconds the agent actually had. Returns True when it timed out.
+        """
+        step = min(0.2, max(0.01, timeout))
+        deadline = time.monotonic() + timeout
+        while True:
+            left = max(0.01, deadline - time.monotonic())
+            started = time.monotonic()
+            try:
+                proc.wait(timeout=min(step, left))
+                return False
+            except subprocess.TimeoutExpired:
+                spent = max(0.0, time.monotonic() - started)
+                if waiting is not None and waiting():
+                    deadline += spent
+                    continue
+                if time.monotonic() >= deadline:
+                    return True
+
+    def _run(self, argv, workdir, output_dir, on_step=None, turn_timeout=None,
+             waiting=None):
         os.makedirs(os.path.dirname(str(output_dir)), mode=0o700, exist_ok=True)
         os.chmod(os.path.dirname(str(output_dir)), 0o700)
         os.makedirs(output_dir, mode=0o700, exist_ok=True)
@@ -504,11 +589,10 @@ class VibeRunner:
         err_reader = _StreamReader(proc.stderr, None, parse=False)
         out_reader.start()
         err_reader.start()
-        timed_out = False
-        try:
-            proc.wait(timeout=self._timeout(turn_timeout, self.turn_timeout))
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        timed_out = self._wait(proc, self._timeout(turn_timeout,
+                                                   self.turn_timeout),
+                               waiting=waiting)
+        if timed_out:
             _kill_process_group(proc)
             try:
                 proc.wait(timeout=KILL_GRACE)
