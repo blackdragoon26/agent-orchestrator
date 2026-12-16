@@ -1495,12 +1495,46 @@ class RunawayGuardUnitTest(unittest.TestCase):
         self.assertEqual(runner._review_time_limit(1800), 1800)
         self.assertEqual(runner._review_time_limit(600), 1800)    # not clamped down
         self.assertEqual(runner._review_time_limit(4000), 3940)   # a bigger lease keeps it
-        os.environ["ORCH_RUNAWAY_SECONDS"] = "900"
-        self.assertEqual(runner._review_time_limit(1800), 1740)
         os.environ["ORCH_RUNAWAY_SECONDS"] = "0"
         self.assertEqual(runner._review_time_limit(1800), 1800)   # invalid -> default
         os.environ["ORCH_RUNAWAY_SECONDS"] = "2400"
         self.assertEqual(runner._review_time_limit(600), 2400)
+
+    def test_a_lowered_runaway_seconds_is_honoured_not_raised_back(self):
+        # ORCH_RUNAWAY_SECONDS is an explicit operator (or test) choice: a
+        # bigger lease must never export a larger ORCH_REVIEW_TIMELIMIT that
+        # overrides it inside the adapter's time_limit()
+        os.environ["ORCH_RUNAWAY_SECONDS"] = "900"
+        self.assertEqual(runner._review_time_limit(1800), 900)
+        self.assertEqual(runner._review_time_limit(4000), 900)
+        self.assertEqual(runner._review_time_limit(600), 900)
+        os.environ["ORCH_RUNAWAY_SECONDS"] = "45"
+        self.assertEqual(runner._review_time_limit(1800), 45)
+        self.assertEqual(runner._runaway_seconds_set(), True)
+        os.environ["ORCH_RUNAWAY_SECONDS"] = "lots"
+        self.assertEqual(runner._runaway_seconds_set(), False)
+        self.assertEqual(runner._review_time_limit(1800), 1800)
+        del os.environ["ORCH_RUNAWAY_SECONDS"]
+        self.assertEqual(runner._runaway_seconds_set(), False)
+        self.assertEqual(runner._review_time_limit(1800), 1800)
+
+    def test_the_runner_review_watchdog_leaves_a_clean_margin(self):
+        # the runner's own kill must land after the adapter's --time-limit plus
+        # _vibe_loop.py's 60 s grace, so the plain-words guard line is printed
+        # and a 1800 s review is never killed at 600 s
+        self.assertGreaterEqual(runner.REVIEW_WATCHDOG_MARGIN, 120)
+        self.assertGreater(runner.REVIEW_WATCHDOG_MARGIN, 60)
+        for work_limit in (600, 1800, 2400, 4000):
+            with self.subTest(work_limit=work_limit):
+                limit = runner._review_time_limit(work_limit)
+                watchdog = runner._review_watchdog_limit(work_limit)
+                self.assertEqual(watchdog, limit + runner.REVIEW_WATCHDOG_MARGIN)
+                self.assertGreaterEqual(watchdog, limit + 61)
+        # the default lease: 1800 s of review plus the margin, never 600 s
+        self.assertEqual(runner._review_time_limit(1800), 1800)
+        self.assertEqual(runner._review_watchdog_limit(1800), 1920)
+        # a small lease does not shorten the review either
+        self.assertEqual(runner._review_watchdog_limit(600), 1920)
 
     def test_runaway_guard_reason_names_the_adapter_line(self):
         line = "stopped at runaway safety guard (2000000 tokens / 1800s)"

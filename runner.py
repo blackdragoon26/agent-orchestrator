@@ -69,6 +69,12 @@ _RUNAWAY_GUARD_RE = re.compile(
 # The hidden runaway guard's wall clock (workers/_vibe_loop.py owns the token
 # half): one high ceiling for a whole run, never a small per-review cap.
 RUNAWAY_SECONDS = 1800
+# The runner's own review watchdog sits this far above the review adapter's own
+# limit. _vibe_loop.py hard-kills a chunk at its --time-limit plus a 60 s grace
+# and then prints the plain-words guard line, so the margin must be well above
+# those 60 s: the adapter always gets to say why it stopped before the runner
+# kills the group (a 1800 s review is never killed at 600 s).
+REVIEW_WATCHDOG_MARGIN = 120
 
 HTTP_TIMEOUT = 30
 # After the adapter's process group is killed (timeout, cancel or a 409
@@ -266,12 +272,35 @@ def _runaway_seconds():
     return value if value > 0 else RUNAWAY_SECONDS
 
 
+def _runaway_seconds_set():
+    """True when ORCH_RUNAWAY_SECONDS is an explicit positive integer, so a
+    lowered guard (an operator's choice, or a test's) is honoured instead of
+    being raised back to the lease margin."""
+    try:
+        return int(os.environ.get("ORCH_RUNAWAY_SECONDS", "")) > 0
+    except ValueError:
+        return False
+
+
 def _review_time_limit(work_limit):
-    """The wall clock a review adapter is given: the runaway guard, never a
-    small cap, and never below the lease's own margin (a task with a larger
-    work_limit keeps it). An explicit ORCH_REVIEW_TIMELIMIT or
-    ORCH_VIBE_TIMELIMIT still wins -- the adapter's own fallback chain."""
-    return max(_runaway_seconds(), _adapter_work_limit(work_limit))
+    """The wall clock a review adapter is given: the hidden runaway guard,
+    never a small cap, and never below the lease's own margin (a task with a
+    larger work_limit keeps it). An explicitly set ORCH_RUNAWAY_SECONDS wins as
+    is -- a huge work_limit must not override a lowered guard. An explicit
+    ORCH_REVIEW_TIMELIMIT or ORCH_VIBE_TIMELIMIT still wins -- the adapter's own
+    fallback chain."""
+    guard = _runaway_seconds()
+    if _runaway_seconds_set():
+        return guard
+    return max(guard, _adapter_work_limit(work_limit))
+
+
+def _review_watchdog_limit(work_limit):
+    """The runner's own wall clock for the review subprocess: the review
+    timelimit plus a clean margin, so the adapter's own hard kill (its
+    --time-limit plus _vibe_loop.py's grace) and its plain-words guard line
+    always land before the runner kills the group."""
+    return _review_time_limit(work_limit) + REVIEW_WATCHDOG_MARGIN
 
 
 def _runaway_guard_reason(out_s, err_s):
@@ -1902,7 +1931,8 @@ class Runner:
                 args=(proc, attempt_id, state), daemon=True)
             heartbeat.start()
             try:
-                out, err, code = self._run_adapter(proc, lease["work_limit"], state)
+                out, err, code = self._run_adapter(
+                    proc, _review_watchdog_limit(lease["work_limit"]), state)
             finally:
                 state.stop.set()
                 heartbeat.join(timeout=5)
