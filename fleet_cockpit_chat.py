@@ -31,8 +31,10 @@ import threading
 import time
 from uuid import uuid4
 
+from fleet_ai_config import fallback_note
 from fleet_cockpit_store import atomic_write_bytes, counter, user_turn_count
-from fleet_cockpit_vibe import CHUNK_STOP_REASONS, ConfirmWaits
+from fleet_cockpit_vibe import (CHUNK_STOP_REASONS, ConfirmWaits,
+                                ProviderUnavailableError)
 
 # The one hidden per-message guard. Both are far above any useful message and
 # low enough that a stuck loop cannot spend the machine's whole budget.
@@ -58,6 +60,8 @@ CONTINUE_PROMPT = "continue"
 ACTIVE_TURNS_NAME = "active_turns.json"
 ROLLOVER_MARKER = ("started a fresh session - the earlier conversation was "
                    "summarized and carried over")
+SWITCH_MARKER = ("started a fresh session on the newly selected provider - the "
+                 "earlier conversation was summarized and carried over")
 GUARD_NOTE = ("I stopped this message at the safety guard after about %(tokens)s "
               "tokens and %(minutes)d minutes so one message cannot run away "
               "with the plan's budget. Nothing is lost: say \"continue\" and I "
@@ -369,10 +373,22 @@ class ChatEngine:
     message of every rolled-over session; ``is_boss`` is True only for the one
     pinned conversation, which alone gets the admin instructions (and alone
     has the ``fleet-admin`` helper on its PATH). ``board`` is the live step
-    registry the HTTP side reads."""
+    registry the HTTP side reads.
+
+    Swappable AI: ``resolve(project_name)`` answers the ``boss`` role's
+    ``{"provider", "model", "effort"}`` for this message and
+    ``runner_factory(role)`` builds the runner that serves it, so a settings
+    change takes effect on the very next message with no restart.
+    ``fallback`` is the role to answer with when the resolved provider cannot
+    serve the turn at all (missing CLI, signed out, 429, out of quota): the
+    message is re-run on it from a carried-over summary and a plain-words note
+    in the transcript says so. With neither argument the engine keeps its
+    single-runner behaviour exactly.
+    """
 
     def __init__(self, store, vibe, turns_dir, preamble=None, config=None,
-                 board=None, clock=time.time, waits=None):
+                 board=None, clock=time.time, waits=None, resolve=None,
+                 runner_factory=None, fallback=None):
         self.store = store
         self.vibe = vibe
         self.turns_dir = str(turns_dir)
@@ -381,10 +397,37 @@ class ChatEngine:
         self.config = config if config is not None else ChatConfig()
         self.board = board if board is not None else TurnBoard()
         self._clock = clock
+        self.resolve = resolve
+        self.runner_factory = runner_factory
+        self.fallback = dict(fallback) if fallback else None
         # The shared confirm-wait clock: time a message spends waiting on the
         # human's y/n is the human thinking, so the hidden guard does not count
         # it (and neither does the runner's hard kill -- see confirm_budget).
         self.waits = waits if waits is not None else ConfirmWaits(clock=clock)
+
+    # -- which provider answers this message -------------------------------
+
+    def role_for(self, project_name):
+        """The boss role for this project, or None when the server handed the
+        engine no resolver (the single-runner behaviour)."""
+        if self.resolve is None:
+            return None
+        try:
+            role = self.resolve(project_name)
+        except Exception:
+            # Settings that no longer validate must not break the chat: the
+            # engine keeps the runner it was built with.
+            return None
+        if not isinstance(role, dict) or not role.get("provider"):
+            return None
+        return role
+
+    def runner_for(self, role):
+        """The runner that serves one role (the built-in one when there is no
+        factory, or when no role was resolved)."""
+        if role is None or self.runner_factory is None:
+            return self.vibe
+        return self.runner_factory(role)
 
     # -- the public entry point -------------------------------------------
 
@@ -406,18 +449,25 @@ class ChatEngine:
                   if first else "")
         prompt = (header + "\n\n" + text) if header else text
         output_dir = os.path.join(self.turns_dir, conversation_id, str(user_turns + 1))
+        role = self.role_for(project["name"])
+        runner = self.runner_for(role)
         self.board.start(conversation_id)
         try:
             # ``text`` travels separately from ``prompt``: a rollover rebuilds
             # one clean prompt from the raw message, so the preamble and the
             # summary are never wrapped around an already-wrapped prompt.
             run = self._drive(conversation, project, repo, prompt, text,
-                              output_dir, started, create=first, is_boss=is_boss)
+                              output_dir, started, create=first, is_boss=is_boss,
+                              role=role, runner=runner)
         finally:
             self.board.finish(conversation_id)
         # The transcript is written only now: a failure before the first
         # answer stores nothing, and a multi-chunk message is one user row.
         self.store.append_message(conversation_id, "user", text)
+        if run.note:
+            # A fallback or a provider switch is the user's business: one plain
+            # system row, before the answer it explains, never inside it.
+            self.store.append_message(conversation_id, "system", run.note)
         message, _entry = self.store.append_message(
             conversation_id, "assistant", run.reply, stopped=run.stopped,
             usage=run.usage)
@@ -427,21 +477,35 @@ class ChatEngine:
             # must never charge the fresh session with the old one's spend.
             self.store.add_usage(conversation_id, run.tokens,
                                  session_tokens=run.session_spend)
+        if run.role:
+            # Which provider and model the conversation's session really runs
+            # on now: the header and GET /v1/conversations/{id} read this, so a
+            # fallback is visible instead of guessed at.
+            self.store.set_session_provider(conversation_id,
+                                            run.role["provider"],
+                                            model=run.role.get("model"))
         return TurnRun(message, run.session_ids, run.sessions_used,
                        run.iterations, run.rollovers)
 
     # -- the loop ---------------------------------------------------------
 
     def _drive(self, conversation, project, repo, prompt, raw_text, output_dir,
-               started, create, is_boss=False):
+               started, create, is_boss=False, role=None, runner=None):
         """Run one user message over as many subprocess runs as it needs.
 
         ``prompt`` is what the next run receives; ``raw_text`` is the user's
         message exactly as typed, kept apart so a rollover can always rebuild
         one clean prompt (preamble + summary + message) instead of stacking a
         second preamble on top of an already-wrapped one.
+
+        ``role``/``runner`` are the provider that should answer this message.
+        A role whose provider differs from the one the stored session belongs to
+        starts a fresh session on the new provider (the old session is carried
+        over as a summary -- the same machinery as a rollover), and a provider
+        that cannot serve the turn at all is replaced by ``self.fallback``.
         """
         cfg = self.config
+        runner = self.vibe if runner is None else runner
         conversation_id = conversation["id"]
         session_id = conversation["session_id"]
         # session_tokens is the current session's spend from earlier messages;
@@ -461,9 +525,34 @@ class ChatEngine:
         # run answers: only then does the store point at it, so a rollover
         # that fails leaves no permanent session swap and no marker row.
         pending_session = None
+        # Why that fresh session exists ("rollover", "switch", "fallback"):
+        # each one leaves a different plain-words row in the transcript.
+        pending_reason = None
+        active_role = dict(role) if role else None
+        transcript_note = None
+        fallback_used = False
+        if role and not create:
+            # The session on file belongs to another provider (the role was
+            # changed since, or the previous answer came from the fallback): a
+            # new session on the resolved provider carries the conversation on
+            # from a summary instead of resuming someone else's session.
+            session_provider = str(conversation.get("provider") or "")
+            if session_provider and session_provider != role["provider"]:
+                create = True
+                pending_session = str(uuid4())
+                pending_reason = "switch"
+                prompt = self._rollover_prompt(conversation_id, project, repo,
+                                               raw_text, pieces,
+                                               is_boss=is_boss)
+        def finish(*args, **kwargs):
+            """_result tagged with this message's provider and note."""
+            kwargs.setdefault("role", active_role)
+            kwargs.setdefault("transcript_note", transcript_note)
+            return self._result(*args, **kwargs)
+
         while True:
             if iterations >= cfg.max_iterations:
-                return self._result(
+                return finish(
                     pieces, usage, tokens, session_ids, stopped=True,
                     iterations=iterations, rollovers=rollovers,
                     session_spend=session_spend,
@@ -478,6 +567,7 @@ class ChatEngine:
                 rollovers += 1
                 create = True
                 pending_session = str(uuid4())
+                pending_reason = "rollover"
                 prompt = self._rollover_prompt(conversation_id, project, repo,
                                                raw_text, pieces, is_boss=is_boss)
             iterations += 1
@@ -500,23 +590,49 @@ class ChatEngine:
             # has been told about the fresh session.
             budget["conversation"] = conversation_id
             budget["boss"] = bool(is_boss)
-            if create:
-                result = self.vibe.create(
-                    session_id if pending_session is None else pending_session,
-                    repo, prompt, run_dir, on_step=on_step, budget=budget)
-                if pending_session is not None:
-                    # The fresh session really answered: now, and only now,
-                    # the conversation points at it and the transcript carries
-                    # the marker row.
-                    self.store.rollover_session(conversation_id, pending_session)
-                    self.store.append_message(conversation_id, "system",
-                                              ROLLOVER_MARKER)
-                    session_id = pending_session
-                    session_ids.append(pending_session)
-                    pending_session = None
-            else:
-                result = self.vibe.resume(session_id, repo, prompt, run_dir,
-                                          on_step=on_step, budget=budget)
+            try:
+                if create:
+                    result = runner.create(
+                        session_id if pending_session is None else pending_session,
+                        repo, prompt, run_dir, on_step=on_step, budget=budget)
+                    if pending_session is not None:
+                        # The fresh session really answered: now, and only now,
+                        # the conversation points at it and the transcript
+                        # carries the marker row (a fallback's own plain-words
+                        # row is written when the message is stored).
+                        self.store.rollover_session(conversation_id, pending_session)
+                        if pending_reason == "rollover":
+                            self.store.append_message(conversation_id, "system",
+                                                      ROLLOVER_MARKER)
+                        elif pending_reason == "switch":
+                            self.store.append_message(conversation_id, "system",
+                                                      SWITCH_MARKER)
+                        session_id = pending_session
+                        session_ids.append(pending_session)
+                        pending_session = None
+                        pending_reason = None
+                else:
+                    result = runner.resume(session_id, repo, prompt, run_dir,
+                                           on_step=on_step, budget=budget)
+            except ProviderUnavailableError as error:
+                # The resolved provider cannot serve this turn at all: keep the
+                # same message going on the fallback, from a carried-over
+                # summary, and say so in plain words once.
+                if fallback_used or self.fallback is None:
+                    raise
+                fallback_used = True
+                active_role = dict(self.fallback)
+                runner = self.runner_for(active_role)
+                transcript_note = fallback_note("boss", error.provider,
+                                                active_role["model"])
+                session_tokens = 0
+                session_spend = 0
+                create = True
+                pending_session = str(uuid4())
+                pending_reason = "fallback"
+                prompt = self._rollover_prompt(conversation_id, project, repo,
+                                               raw_text, pieces, is_boss=is_boss)
+                continue
             create = False
             # A run that streamed nothing may still have made steps (a
             # non-streaming tool-only chunk): the export counts those.
@@ -535,7 +651,7 @@ class ChatEngine:
             steps_done += max(iteration_steps, 1)
             self.board.advance(conversation_id, steps_done)
             if not result.stopped:
-                return self._result(pieces, usage, tokens, session_ids,
+                return finish(pieces, usage, tokens, session_ids,
                                     iterations=iterations, rollovers=rollovers,
                                     session_spend=session_spend)
             if result.context_too_long:
@@ -547,11 +663,12 @@ class ChatEngine:
                     rollovers += 1
                     create = True
                     pending_session = str(uuid4())
+                    pending_reason = "rollover"
                     prompt = self._rollover_prompt(conversation_id, project,
                                                    repo, raw_text, pieces,
                                                    is_boss=is_boss)
                     continue
-                return self._result(
+                return finish(
                     pieces, usage, tokens, session_ids, stopped=True,
                     iterations=iterations, rollovers=rollovers,
                     session_spend=session_spend,
@@ -559,7 +676,7 @@ class ChatEngine:
                                                    "model's context window"})
             trip = self._trip(tokens, started, conversation_id)
             if trip is not None:
-                return self._result(pieces, usage, tokens, session_ids,
+                return finish(pieces, usage, tokens, session_ids,
                                     stopped=True, iterations=iterations,
                                     rollovers=rollovers,
                                     session_spend=session_spend, note=trip)
@@ -567,7 +684,7 @@ class ChatEngine:
                 if not progressed:
                     empty_runs += 1
                     if empty_runs >= cfg.empty_continue_cap:
-                        return self._result(
+                        return finish(
                             pieces, usage, tokens, session_ids, stopped=True,
                             iterations=iterations, rollovers=rollovers,
                             session_spend=session_spend,
@@ -584,12 +701,12 @@ class ChatEngine:
                 if progressed:
                     prompt = CONTINUE_PROMPT
                     continue
-                return self._result(pieces, usage, tokens, session_ids,
+                return finish(pieces, usage, tokens, session_ids,
                                     stopped=True, iterations=iterations,
                                     rollovers=rollovers,
                                     session_spend=session_spend,
                                     note=STEP_TIMEOUT_NOTE)
-            return self._result(
+            return finish(
                 pieces, usage, tokens, session_ids, stopped=True,
                 iterations=iterations, rollovers=rollovers,
                 session_spend=session_spend,
@@ -670,7 +787,8 @@ class ChatEngine:
                              "minutes": minutes}
 
     def _result(self, pieces, usage, tokens, session_ids, stopped=False,
-                iterations=1, rollovers=0, note=None, session_spend=0):
+                iterations=1, rollovers=0, note=None, session_spend=0,
+                role=None, transcript_note=None):
         reply = "\n\n".join(piece for piece in pieces if piece)
         if note:
             reply = (reply + "\n\n" + note) if reply else note
@@ -678,14 +796,20 @@ class ChatEngine:
                          usage=(dict(usage) if tokens else None), tokens=tokens,
                          session_ids=session_ids, iterations=iterations,
                          rollovers=rollovers, sessions_used=len(session_ids),
-                         session_spend=session_spend)
+                         session_spend=session_spend, role=role,
+                         note=transcript_note)
 
 
 class _Progress:
-    """The engine's internal result of one message (see TurnRun)."""
+    """The engine's internal result of one message (see TurnRun).
+
+    ``note`` is the one plain-words row the transcript gets before the answer
+    (a fallback, never a limit), and ``role`` the provider/model that actually
+    answered -- the fallback's when the resolved one could not.
+    """
 
     def __init__(self, reply, stopped, usage, tokens, session_ids, iterations,
-                 rollovers, sessions_used, session_spend=0):
+                 rollovers, sessions_used, session_spend=0, role=None, note=None):
         self.reply = reply
         self.stopped = stopped
         self.usage = usage
@@ -697,3 +821,5 @@ class _Progress:
         # The part of ``tokens`` the session current at the end of the message
         # spent: what its session_tokens counter may take.
         self.session_spend = int(session_spend)
+        self.role = role
+        self.note = note

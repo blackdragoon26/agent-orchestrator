@@ -53,6 +53,49 @@ class VibeFailure(Exception):
         self.raw = raw
 
 
+class ProviderUnavailableError(Exception):
+    """The provider cannot serve this turn at all: its CLI is not installed,
+    it is signed out, it answered 429 / RESOURCE_EXHAUSTED, or the plan's quota
+    is gone. Every session runner in the cockpit raises this one error (the
+    Vibe-backed runner inherits it too), so the chat engine can answer it the
+    same way wherever it comes from: fall back to Mistral for this turn and say
+    so in plain words.
+
+    `provider` names the one that is unavailable and `message` is one safe
+    line (never a token, never a URL).
+    """
+
+    def __init__(self, provider, message, raw=None):
+        super().__init__(message)
+        self.provider = str(provider)
+        self.message = " ".join(str(message).split())
+        self.raw = raw
+
+
+# Phrases that mean "this provider will not serve another call right now" when
+# they turn up in a CLI's status line or on stderr. The chat and the worker
+# paths both treat them as a fallback trigger rather than a failed turn.
+QUOTA_PHRASES = ("429", "resource_exhausted", "resource exhausted",
+                 "quota", "rate limit", "rate_limit", "rate-limited",
+                 "too many requests", "usage limit", "usage_limit",
+                 "insufficient credits", "out of credits", "exceeded your")
+AUTH_PHRASES = ("unauthorized", "unauthenticated", "not signed in",
+                "signed out", "login required", "please log in",
+                "auth failed", "authentication failed", "invalid api key",
+                "missing credentials", "permission denied", "forbidden")
+
+
+def looks_provider_unavailable(text):
+    """True when ``text`` says the provider is out of quota or signed out."""
+    haystack = (text or "").lower()
+    if not haystack:
+        return False
+    for phrase in QUOTA_PHRASES + AUTH_PHRASES:
+        if phrase in haystack:
+            return True
+    return False
+
+
 class ConfirmWaits:
     """How long each conversation has been waiting on a human ``y``/``n``.
 
@@ -453,12 +496,16 @@ class VibeRunner:
     outspend or outlast the guard."""
 
     def __init__(self, cmd, vibe_home, model, max_turns, max_tokens, time_limit,
-                 turn_timeout, environ=None):
+                 turn_timeout, environ=None, effort=None):
         self.cmd = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
         if not self.cmd:
             raise ValueError("empty vibe command")
         self.vibe_home = os.path.abspath(os.path.expanduser(str(vibe_home)))
         self.model = str(model)
+        # The resolved role's effort, when one was asked for: vibe takes it as
+        # --thinking and only on a new session. None keeps every existing argv
+        # exactly as it was.
+        self.effort = None if not effort else str(effort)
         self.max_turns = int(max_turns)
         self.max_tokens = int(max_tokens)
         self.time_limit = int(time_limit)
@@ -469,11 +516,15 @@ class VibeRunner:
 
     def build_create_argv(self, session_id, workdir, prompt, output_dir,
                           max_tokens=None, time_limit=None):
-        return self.cmd + [
+        argv = self.cmd + [
             "-p", prompt,
             "--session-id", str(session_id),
             "--workdir", os.path.abspath(str(workdir)),
             "--model", self.model,
+        ]
+        if self.effort:
+            argv += ["--thinking", self.effort]
+        return argv + [
             "--output", "streaming",
             "--output-dir", str(output_dir),
             "--max-turns", str(self.max_turns),
@@ -656,3 +707,87 @@ class VibeRunner:
                               raw=tail(out_reader.preview()) + "\n" + tail(stderr))
         detail = tail(stderr) or ("vibe exited with status %d" % returncode)
         raise VibeFailure(detail, raw=tail(stderr))
+
+
+class SessionEnvMixin:
+    """Tags every turn's environment with the fleet-submit wiring, for any
+    session runner: the session id (so a spool entry can be tied to the
+    conversation), the queue url / submit token file / project list / spool
+    paths, and <vibe-home>/bin on PATH so the agent can call fleet-submit by
+    name. The session id is thread-local because conversations run in
+    parallel; the token itself never enters the environment.
+
+    ``admin_env`` is the boss-only extra: a callable
+    ``(session_id, conversation_id, boss) -> {} | {"FLEET_ADMIN_URL",
+    "FLEET_ADMIN_TOKEN", "FLEET_ADMIN_CONVERSATION"}``. It answers empty for
+    every coding-only conversation, so those sessions get neither the variables
+    nor ``<vibe-home>/admin-bin`` on PATH.
+
+    Mixed in ahead of a runner class (``class X(SessionEnvMixin, VibeRunner)``)
+    so whichever CLI runs the turn -- vibe or agy -- the Neon boss gets exactly
+    the same submit and admin powers.
+    """
+
+    def __init__(self, *args, submit_env=None, admin_env=None, admin_bin=None,
+                 **kwargs):
+        super().__init__(*args, **kwargs)
+        self._submit_env = dict(submit_env or {})
+        self._admin_env = admin_env
+        self._admin_bin = admin_bin
+        self._local = threading.local()
+
+    def _tag(self, session_id, budget):
+        """Remember which turn this thread is running, for ``_env``."""
+        budget = budget or {}
+        self._local.session = str(session_id)
+        self._local.conversation = str(budget.get("conversation") or "")
+        self._local.boss = budget.get("boss")
+
+    def _untag(self):
+        self._local.session = None
+        self._local.conversation = None
+        self._local.boss = None
+
+    def create(self, session_id, workdir, prompt, output_dir, on_step=None,
+               budget=None):
+        self._tag(session_id, budget)
+        try:
+            return super().create(session_id, workdir, prompt, output_dir,
+                                  on_step=on_step, budget=budget)
+        finally:
+            self._untag()
+
+    def resume(self, session_id, workdir, prompt, output_dir, on_step=None,
+               budget=None):
+        self._tag(session_id, budget)
+        try:
+            return super().resume(session_id, workdir, prompt, output_dir,
+                                  on_step=on_step, budget=budget)
+        finally:
+            self._untag()
+
+    def _env(self):
+        env = super()._env()
+        env.update(self._submit_env)
+        session = getattr(self._local, "session", None)
+        if session:
+            env["FLEET_COCKPIT_SESSION"] = session
+            # The admin wiring exists only for the pinned boss session: a
+            # coding-only turn gets no token, no url and no helper on PATH.
+            # The turn's own conversation travels with it, so a session
+            # rollover cannot lose the wiring to a store that has not caught up.
+            extra = {}
+            if self._admin_env is not None:
+                try:
+                    extra = dict(self._admin_env(
+                        session,
+                        getattr(self._local, "conversation", "") or None,
+                        getattr(self._local, "boss", None)) or {})
+                except Exception:
+                    extra = {}
+            if extra:
+                env.update(extra)
+                if self._admin_bin:
+                    env["PATH"] = (str(self._admin_bin) + os.pathsep
+                                   + env.get("PATH", ""))
+        return env

@@ -1,0 +1,481 @@
+"""Which provider/model/effort each AI role runs on, and where that is stored.
+
+Three roles do the work: ``boss`` (the cockpit chat), ``worker`` (writes the
+code) and ``critic`` (reviews it). Each role resolves to one
+``{"provider", "model", "effort"}`` triple -- globally, with an optional
+per-project override -- and the whole thing is a plain JSON file under the
+cockpit home (``ai_settings.json``, 0600, atomic replace), so a change applies
+to the very next message or task without restarting anything.
+
+The catalog is declarative: adding a provider or one of its models is ONE entry
+in ``DEFAULT_CATALOG`` (or ONE entry in the optional ``<home>/ai_catalog.json``
+overlay, which merges over the built-in one). Nothing else knows the names.
+Mistral through the Vibe CLI (``mistral-large-4-0``) can serve every role and is
+the fallback when a provider is down, out of quota or missing.
+
+Stdlib only.
+"""
+
+import copy
+import json
+import os
+import tempfile
+
+ROLES = ("boss", "worker", "critic")
+SETTINGS_NAME = "ai_settings.json"
+CATALOG_NAME = "ai_catalog.json"
+# The provider/model every role falls back to when its own is unavailable. It
+# runs through the operator's existing Vibe plan, so no extra key is needed.
+FALLBACK = {"provider": "vibe", "model": "mistral-large-4-0", "effort": "high"}
+
+# One entry per provider; one entry per model inside it. ``efforts`` lists what
+# the model may be asked for (a single value means it is fixed, as the Gemini
+# names are), ``supports_effort_flag`` says whether the CLI takes an --effort,
+# and ``roles`` says which of the three roles the model may serve.
+DEFAULT_CATALOG = {
+    "agy": {
+        "label": "Antigravity (agy)",
+        "models": {
+            "Gemini 4 Neon (High)": {
+                "context_window": 1048576,
+                "roles": ["boss", "worker", "critic"],
+                "efforts": ["high"],
+                "supports_effort_flag": False,
+            },
+            "Gemini 4 Neon (XHigh)": {
+                "context_window": 1048576,
+                "roles": ["boss", "worker", "critic"],
+                "efforts": ["xhigh"],
+                "supports_effort_flag": False,
+            },
+            "Gemini 4 Carbon (High)": {
+                "context_window": 1048576,
+                "roles": ["boss", "worker", "critic"],
+                "efforts": ["high"],
+                "supports_effort_flag": False,
+            },
+            "Gemini 4 Hydrogen (High)": {
+                "context_window": 1048576,
+                "roles": ["boss", "worker", "critic"],
+                "efforts": ["high"],
+                "supports_effort_flag": False,
+            },
+            "Orchestrator (Neon)": {
+                "context_window": 1048576,
+                "roles": ["boss", "critic"],
+                "efforts": ["high"],
+                "supports_effort_flag": False,
+            },
+        },
+    },
+    "vibe": {
+        "label": "Mistral (vibe)",
+        "models": {
+            "deepseek-v4-1-flash-1017": {
+                "context_window": 1048576,
+                "roles": ["boss", "worker", "critic"],
+                "efforts": ["low", "medium", "high", "xhigh", "max"],
+                "supports_effort_flag": True,
+            },
+            "mistral-large-4-0": {
+                "context_window": 1048576,
+                "roles": ["boss", "worker", "critic"],
+                "efforts": ["low", "medium", "high", "xhigh", "max"],
+                "supports_effort_flag": True,
+            },
+            "mistral-medium-latest": {
+                "context_window": 262144,
+                "roles": ["boss", "worker", "critic"],
+                "efforts": ["low", "medium", "high", "xhigh", "max"],
+                "supports_effort_flag": True,
+            },
+            "zai-glm-5-3": {
+                "context_window": 1048576,
+                "roles": ["boss", "worker", "critic"],
+                "efforts": ["low", "medium", "high", "xhigh", "max"],
+                "supports_effort_flag": True,
+            },
+            "zai-glm-5-3-flash": {
+                "context_window": 1048576,
+                "roles": ["boss", "worker", "critic"],
+                "efforts": ["low", "medium", "high", "xhigh", "max"],
+                "supports_effort_flag": True,
+            },
+        },
+    },
+    "claude": {
+        "label": "Claude Code (claude)",
+        "models": {
+            "sonnet": {
+                "context_window": 200000,
+                "roles": ["critic"],
+                "efforts": ["low", "medium", "high", "max"],
+                "supports_effort_flag": True,
+            },
+            "haiku": {
+                "context_window": 200000,
+                "roles": ["critic"],
+                "efforts": ["low", "medium", "high", "max"],
+                "supports_effort_flag": True,
+            },
+            "opus": {
+                "context_window": 200000,
+                "roles": ["critic"],
+                "efforts": ["low", "medium", "high", "max"],
+                "supports_effort_flag": True,
+            },
+        },
+    },
+}
+
+# What a fresh install starts on: proven on vivobook (see the round 2 scout).
+# The worker runs DeepSeek through the same Mistral/Vibe plan as everything
+# else, so there is no separate DeepSeek key to hold. Claude is the critic only
+# and stays light.
+DEFAULT_SETTINGS = {
+    "boss": {"provider": "agy", "model": "Gemini 4 Neon (High)", "effort": "high"},
+    "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017", "effort": "high"},
+    "critic": {"provider": "claude", "model": "sonnet", "effort": "medium"},
+}
+
+_MODEL_KEYS = {"context_window", "roles", "efforts", "supports_effort_flag"}
+
+
+class SettingsError(ValueError):
+    """The settings or the catalog do not make sense: an unknown provider,
+    model, role or effort (the HTTP layer answers 400 with this text)."""
+
+
+def default_settings():
+    """The starting settings: {'defaults': {role: triple}, 'projects': {}}."""
+    return {"defaults": copy.deepcopy(DEFAULT_SETTINGS), "projects": {}}
+
+
+def settings_path(home):
+    """<home>/ai_settings.json, the one file a settings change rewrites."""
+    return os.path.join(str(home), SETTINGS_NAME)
+
+
+def catalog_path(home):
+    """<home>/ai_catalog.json: the optional overlay over the built-in catalog."""
+    return os.path.join(str(home), CATALOG_NAME)
+
+
+def _merge_model(base, extra):
+    model = dict(base)
+    for key, value in extra.items():
+        if key in ("roles", "efforts"):
+            model[key] = list(value)
+        else:
+            model[key] = value
+    return model
+
+
+def merge_catalog(base, overlay):
+    """``base`` with ``overlay`` merged over it, one entry at a time.
+
+    A provider the overlay names but the base does not is added whole; a model
+    it names replaces that model's entry; anything it does not name is kept.
+    ``extra`` must already be a validated catalog dict (see clean_catalog).
+    """
+    merged = copy.deepcopy(base)
+    for provider, entry in (overlay or {}).items():
+        if provider not in merged:
+            merged[provider] = copy.deepcopy(entry)
+            continue
+        target = merged[provider]
+        if isinstance(entry.get("label"), str) and entry["label"].strip():
+            target["label"] = entry["label"].strip()
+        for model, model_entry in (entry.get("models") or {}).items():
+            if model in target["models"]:
+                target["models"][model] = _merge_model(target["models"][model],
+                                                      model_entry)
+            else:
+                target["models"][model] = copy.deepcopy(model_entry)
+    return merged
+
+
+def clean_catalog(doc):
+    """Validate one catalog document and return it in canonical form.
+
+    Every provider is an object with optional ``label`` and a ``models`` object;
+    every model an object with optional ``context_window`` (positive int),
+    optional ``roles`` (subset of ROLES, default all), ``efforts`` (list of
+    non-empty strings, default ["high"]) and ``supports_effort_flag`` (bool,
+    default True). Raises SettingsError on anything else.
+    """
+    if not isinstance(doc, dict) or not doc:
+        raise SettingsError("a catalog must be a non-empty object")
+    clean = {}
+    for provider, entry in doc.items():
+        if not isinstance(provider, str) or not provider.strip():
+            raise SettingsError("a catalog provider must be a non-empty string")
+        if not isinstance(entry, dict):
+            raise SettingsError("provider %s must be an object" % provider)
+        unknown = set(entry) - {"label", "models"}
+        if unknown:
+            raise SettingsError("unknown keys for provider %s: %s"
+                                % (provider, ", ".join(sorted(unknown))))
+        models = entry.get("models")
+        if not isinstance(models, dict) or not models:
+            raise SettingsError("provider %s has no models" % provider)
+        clean_models = {}
+        for model, model_entry in models.items():
+            clean_models[model] = _clean_model(provider, model, model_entry)
+        clean[provider] = {
+            "label": (entry["label"].strip() if isinstance(entry.get("label"), str)
+                      and entry["label"].strip() else provider),
+            "models": clean_models,
+        }
+    return clean
+
+
+def _clean_model(provider, model, entry):
+    if not isinstance(model, str) or not model.strip():
+        raise SettingsError("a model name of %s must be a non-empty string" % provider)
+    if not isinstance(entry, dict):
+        raise SettingsError("model %s of %s must be an object" % (model, provider))
+    unknown = set(entry) - _MODEL_KEYS
+    if unknown:
+        raise SettingsError("unknown keys for model %s of %s: %s"
+                            % (model, provider, ", ".join(sorted(unknown))))
+    window = entry.get("context_window", 0)
+    if isinstance(window, bool) or not isinstance(window, int) or window < 0:
+        raise SettingsError("context_window of %s must be a non-negative integer"
+                            % model)
+    roles = entry.get("roles", list(ROLES))
+    if not isinstance(roles, list) or not roles:
+        raise SettingsError("roles of %s must be a non-empty list" % model)
+    for role in roles:
+        if role not in ROLES:
+            raise SettingsError("model %s declares unknown role %s" % (model, role))
+    efforts = entry.get("efforts", ["high"])
+    if not isinstance(efforts, list) or not efforts:
+        raise SettingsError("efforts of %s must be a non-empty list" % model)
+    for effort in efforts:
+        if not isinstance(effort, str) or not effort.strip():
+            raise SettingsError("efforts of %s must be non-empty strings" % model)
+    flag = entry.get("supports_effort_flag", True)
+    if not isinstance(flag, bool):
+        raise SettingsError("supports_effort_flag of %s must be true or false" % model)
+    return {"context_window": int(window), "roles": [str(r) for r in roles],
+            "efforts": [str(e).strip() for e in efforts],
+            "supports_effort_flag": flag}
+
+
+def _read_json(path):
+    try:
+        with open(str(path), "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError, ValueError):
+        # An unreadable overlay/settings file must never wedge the cockpit: the
+        # built-in catalog and the starting defaults still work.
+        return None
+
+
+def load_catalog(home=None):
+    """The built-in catalog, merged under an optional ``<home>/ai_catalog.json``.
+
+    A missing overlay is normal. An overlay that does not validate is ignored
+    rather than fatal, so one bad hand edit cannot take the settings screen (or
+    the chat) down.
+    """
+    catalog = clean_catalog(DEFAULT_CATALOG)
+    if not home:
+        return catalog
+    overlay = _read_json(catalog_path(home))
+    if not isinstance(overlay, dict) or not overlay:
+        return catalog
+    try:
+        return merge_catalog(catalog, clean_catalog(overlay))
+    except SettingsError:
+        return catalog
+
+
+def model_entry(catalog, provider, model):
+    """One model's catalog entry, or None when the provider/model is unknown."""
+    entry = (catalog or {}).get(provider)
+    if not isinstance(entry, dict):
+        return None
+    found = entry.get("models", {}).get(model)
+    return found if isinstance(found, dict) else None
+
+
+def models_for(catalog, provider, role):
+    """Every model of ``provider`` that may serve ``role``, in catalog order."""
+    entry = (catalog or {}).get(provider) or {}
+    return [name for name, model in (entry.get("models") or {}).items()
+            if role in (model.get("roles") or ())]
+
+
+def providers_for(catalog, role=None):
+    """The providers of the catalog (that serve ``role`` when one is given)."""
+    names = []
+    for provider in (catalog or {}):
+        if role is None or models_for(catalog, provider, role):
+            names.append(provider)
+    return names
+
+
+def efforts_for(catalog, provider, model):
+    """The efforts ``model`` may be asked for ([] when unknown)."""
+    entry = model_entry(catalog, provider, model)
+    return list(entry.get("efforts") or ()) if entry else []
+
+
+def supports_effort_flag(catalog, provider, model):
+    """True when the provider's CLI takes an --effort/--thinking for ``model``."""
+    entry = model_entry(catalog, provider, model)
+    return bool(entry.get("supports_effort_flag")) if entry else False
+
+
+def context_window(catalog, provider, model):
+    """The model's context window in tokens (0 when it is not recorded)."""
+    entry = model_entry(catalog, provider, model)
+    return int(entry.get("context_window") or 0) if entry else 0
+
+
+def validate_role(entry, role, catalog):
+    """One role's triple, checked against the catalog; raises SettingsError."""
+    if role not in ROLES:
+        raise SettingsError("unknown role %r" % (role,))
+    if not isinstance(entry, dict):
+        raise SettingsError("role %s must be an object" % role)
+    unknown = set(entry) - {"provider", "model", "effort"}
+    if unknown:
+        raise SettingsError("unknown keys for role %s: %s"
+                            % (role, ", ".join(sorted(unknown))))
+    provider = entry.get("provider")
+    model = entry.get("model")
+    if not isinstance(provider, str) or provider not in (catalog or {}):
+        raise SettingsError("unknown provider %r for role %s" % (provider, role))
+    if not isinstance(model, str) or model not in (
+            (catalog[provider].get("models") or {})):
+        raise SettingsError("unknown model %r for provider %s" % (model, provider))
+    allowed_roles = (catalog[provider]["models"][model].get("roles") or ())
+    if role not in allowed_roles:
+        raise SettingsError("model %s of %s cannot serve role %s"
+                            % (model, provider, role))
+    efforts = list(catalog[provider]["models"][model].get("efforts") or ())
+    effort = entry.get("effort")
+    if effort is None:
+        effort = efforts[0] if efforts else "high"
+    if not isinstance(effort, str) or not effort.strip():
+        raise SettingsError("effort for role %s must be a non-empty string" % role)
+    effort = effort.strip()
+    if efforts and effort not in efforts:
+        raise SettingsError("%s of %s does not take effort %r (one of %s)"
+                            % (model, provider, effort, ", ".join(efforts)))
+    return {"provider": provider, "model": model, "effort": effort}
+
+
+def validate_settings(settings, catalog):
+    """A whole settings document in canonical form; raises SettingsError."""
+    if not isinstance(settings, dict):
+        raise SettingsError("settings must be an object")
+    unknown = set(settings) - {"defaults", "projects"}
+    if unknown:
+        raise SettingsError("unknown keys in settings: %s"
+                            % ", ".join(sorted(unknown)))
+    defaults = settings.get("defaults", {})
+    if not isinstance(defaults, dict):
+        raise SettingsError("defaults must be an object")
+    clean_defaults = {}
+    for role in ROLES:
+        if role not in defaults:
+            raise SettingsError("defaults is missing role %s" % role)
+        clean_defaults[role] = validate_role(defaults[role], role, catalog)
+    unknown = set(defaults) - set(ROLES)
+    if unknown:
+        raise SettingsError("unknown roles in defaults: %s"
+                            % ", ".join(sorted(unknown)))
+    projects = settings.get("projects", {})
+    if not isinstance(projects, dict):
+        raise SettingsError("projects must be an object")
+    clean_projects = {}
+    for name, overrides in projects.items():
+        if not isinstance(name, str) or not name:
+            raise SettingsError("a project name must be a non-empty string")
+        if not isinstance(overrides, dict):
+            raise SettingsError("project %s overrides must be an object" % name)
+        unknown = set(overrides) - set(ROLES)
+        if unknown:
+            raise SettingsError("unknown roles for project %s: %s"
+                                % (name, ", ".join(sorted(unknown))))
+        clean_projects[name] = {role: validate_role(overrides[role], role, catalog)
+                                for role in ROLES if role in overrides}
+    return {"defaults": clean_defaults, "projects": clean_projects}
+
+
+def load_settings(home=None, catalog=None):
+    """The stored settings, or the starting defaults when there is no file.
+
+    A corrupt or half-written file falls back to the defaults rather than
+    stopping the cockpit: the next save rewrites it.
+    """
+    catalog = load_catalog(home) if catalog is None else catalog
+    doc = _read_json(settings_path(home)) if home else None
+    if not isinstance(doc, dict):
+        return default_settings()
+    try:
+        return validate_settings(doc, catalog)
+    except SettingsError:
+        return default_settings()
+
+
+def atomic_write_text(path, text, mode=0o600):
+    """Write ``text`` to ``path`` atomically, 0600, in a 0700 parent."""
+    folder = os.path.dirname(os.path.abspath(str(path)))
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=folder, prefix=".ai_settings-")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp, mode)
+        os.replace(temp, str(path))
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+    os.chmod(folder, 0o700)
+
+
+def save_settings(home, settings, catalog=None):
+    """Validate and store ``settings`` atomically (0600); returns the clean doc."""
+    catalog = load_catalog(home) if catalog is None else catalog
+    clean = validate_settings(settings, catalog)
+    atomic_write_text(settings_path(home),
+                      json.dumps(clean, indent=2, sort_keys=True) + "\n")
+    return clean
+
+
+def resolve_role(settings, role, project=None, catalog=None):
+    """The triple ``role`` runs with: the project override, else the default."""
+    catalog = load_catalog() if catalog is None else catalog
+    settings = settings or default_settings()
+    overrides = ((settings.get("projects") or {}).get(project) or {}
+                 if project else {})
+    entry = overrides.get(role) or (settings.get("defaults") or {}).get(role)
+    if entry is None:
+        raise SettingsError("no setting for role %s" % role)
+    return validate_role(entry, role, catalog)
+
+
+def effective(settings, catalog, project=None):
+    """Every role resolved for one scope (``project`` None means global)."""
+    return {role: resolve_role(settings, role, project=project, catalog=catalog)
+            for role in ROLES}
+
+
+def fallback_note(role, failed_provider, fallback_model):
+    """One plain-words line saying what a role fell back to, and from what."""
+    return ("%s provider %s is unavailable or out of quota - switched to "
+            "Mistral (%s) for this %s."
+            % (str(role).capitalize(), failed_provider, fallback_model,
+               "reply" if role == "boss" else role))

@@ -256,7 +256,7 @@ class CockpitStore:
     # -- conversations ------------------------------------------------------
 
     def create_conversation(self, project, session_id, pinned=False, title=None,
-                            model=None):
+                            model=None, provider=None):
         """Create a conversation with a fresh random id and the given uuid4
         session id. Title starts as "new conversation" (or ``title``) and is
         set from the first user message by append_message. ``pinned`` marks
@@ -283,6 +283,11 @@ class CockpitStore:
                      "created": now, "last_activity": now, "message_count": 0,
                      "pinned": bool(pinned), "tasks": [],
                      "model": str(model or ""),
+                     # Which provider owns the session above ("" when nobody
+                     # said): a role change starts a fresh session on the new
+                     # one instead of resuming another provider's session, and
+                     # older entries simply read as empty.
+                     "provider": str(provider or ""),
                      # Turn and session accounting: user_turns numbers the
                      # turn output dirs (system marker rows must not shift it),
                      # session_tokens is the current vibe session's spend,
@@ -348,7 +353,7 @@ class CockpitStore:
                     return dict(entry)
         return None
 
-    def ensure_boss_conversation(self, model=None):
+    def ensure_boss_conversation(self, model=None, provider=None):
         """Ensure one pinned ``boss`` conversation exists; returns it when it
         was created and None when there was nothing to do.
 
@@ -366,7 +371,8 @@ class CockpitStore:
             if not projects:
                 return None
             return self.create_conversation(projects[0]["name"], str(uuid4()),
-                                            pinned=True, title="boss", model=model)
+                                            pinned=True, title="boss", model=model,
+                                            provider=provider)
 
     def pin_conversation(self, conversation_id):
         """Pin one conversation and unpin every other: at most one
@@ -497,11 +503,12 @@ class CockpitStore:
             self._save(self.conversations_path, doc)
             return dict(entry)
 
-    def rollover_session(self, conversation_id, session_id):
-        """Point the conversation at a brand new vibe session: the session id
-        is replaced, ``session_generation`` is incremented and the new
-        session's token counter restarts at zero (``total_tokens`` keeps the
-        conversation's whole spend). Returns the updated entry."""
+    def rollover_session(self, conversation_id, session_id, provider=None):
+        """Point the conversation at a brand new session: the session id is
+        replaced, ``session_generation`` is incremented and the new session's
+        token counter restarts at zero (``total_tokens`` keeps the
+        conversation's whole spend). ``provider`` records which provider the
+        fresh session belongs to when the caller knows. Returns the entry."""
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("session id must be a non-empty string")
         with self._lock:
@@ -516,6 +523,34 @@ class CockpitStore:
             entry["session_id"] = session_id
             entry["session_generation"] = counter(entry, "session_generation") + 1
             entry["session_tokens"] = 0
+            if provider:
+                entry["provider"] = str(provider)
+            self._save(self.conversations_path, doc)
+            return dict(entry)
+
+    def set_session_provider(self, conversation_id, provider, model=None):
+        """Record which provider (and, when given, which model) answers this
+        conversation now.
+
+        The chat engine calls this after every turn, including a turn its
+        provider fell back on, so the header and the API show what really
+        answered -- and so the next message knows whether the stored session
+        still belongs to the resolved provider. Returns the updated entry.
+        """
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("provider must be a non-empty string")
+        with self._lock:
+            doc = self._load(self.conversations_path, "conversations")
+            entry = None
+            for candidate in doc["conversations"]:
+                if candidate.get("id") == conversation_id:
+                    entry = candidate
+                    break
+            if entry is None:
+                raise UnknownConversation(conversation_id)
+            entry["provider"] = provider.strip()
+            if model:
+                entry["model"] = str(model)
             self._save(self.conversations_path, doc)
             return dict(entry)
 
