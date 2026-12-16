@@ -27,6 +27,7 @@ Stdlib only.
 
 import json
 import os
+import socket
 import threading
 import time
 from uuid import uuid4
@@ -35,6 +36,7 @@ from fleet_ai_config import fallback_note
 from fleet_cockpit_store import atomic_write_bytes, counter, user_turn_count
 from fleet_cockpit_vibe import (CHUNK_STOP_REASONS, ConfirmWaits,
                                 ProviderUnavailableError)
+from redact import sanitize_line, sanitize_lines
 
 # The one hidden per-message guard. Both are far above any useful message and
 # low enough that a stuck loop cannot spend the machine's whole budget.
@@ -53,6 +55,25 @@ DEFAULT_MAX_ROLLOVERS = 3
 # A turn entry older than this on server load is an orphan (the process that
 # owned it is gone), so it is dropped instead of shown as live forever.
 DEFAULT_STALE_TURN_SECONDS = 7200.0
+# Live agents: how many sanitized log lines one turn keeps (and one subagent
+# keeps of its own), how long a finished turn stays readable so a screen can
+# fade it out instead of blinking it away, and how many finished turns are
+# held at all.
+AGENT_LOG_LINES = 200
+AGENT_LOG_CHARS = 400
+RECENT_AGENT_SECONDS = 30.0
+RECENT_AGENTS_MAX = 20
+# How many subagents one turn lists: a runaway loop that spawns hundreds must
+# not grow the board without bound.
+SUBAGENTS_MAX = 8
+# The id prefix of the agent that is the conversation's own chat/boss turn.
+TURN_AGENT_PREFIX = "turn:"
+# A subagent is recognized by the tool it was invoked through: these markers in
+# a streamed effect/callback's tool name mean "another agent is working".
+SUBAGENT_MARKERS = ("subagent", "sub-agent", "sub agent", "delegate", "task",
+                    "spawn")
+# Tool names that mean "a shell command is running", rendered as ``bash: ...``.
+SHELL_TOOLS = ("bash", "sh", "shell", "terminal", "exec", "run", "command")
 SUMMARY_MESSAGES = 8
 SUMMARY_CHARS = 2000
 SUMMARY_MESSAGE_CHARS = 600
@@ -155,6 +176,181 @@ def phase_of(entry):
     return "model"
 
 
+def local_machine():
+    """The name this process runs under, as the agents panel shows it.
+
+    The runner's own name when the server was started as one (the same name
+    the queue leases work to), else the host name. Never a token, never a url.
+    """
+    for key in ("FLEET_RUNNER", "FLEET_RUNNER_NAME", "HOSTNAME"):
+        value = os.environ.get(key)
+        if value and value.strip():
+            return value.strip()
+    try:
+        return socket.gethostname() or "local"
+    except OSError:
+        return "local"
+
+
+def turn_agent_id(conversation_id):
+    """The agent id of a conversation's own chat/boss turn."""
+    return TURN_AGENT_PREFIX + str(conversation_id)
+
+
+def subagent_agent_id(conversation_id, number):
+    """The agent id of the ``number``-th subagent of one turn."""
+    return "%s:s%d" % (turn_agent_id(conversation_id), int(number))
+
+
+def _entry_text(entry, keys):
+    """The first non-empty string of ``entry`` among ``keys``, cleaned."""
+    for key in keys:
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())
+    return ""
+
+
+def _tool_parts(entry):
+    """(tool, detail) of one effect/callback entry: the tool that ran and what
+    it ran on (a shell command, a path, a subagent's own prompt)."""
+    tool = _entry_text(entry, ("tool", "tool_name"))
+    detail = _entry_text(entry, ("command", "cmd", "name", "callback"))
+    return tool, detail
+
+
+def activity_of(entry):
+    """What one streamed entry says the agent is doing, in a few words.
+
+    A reasoning entry is ``thinking``; a tool effect or a callback says the
+    tool and what it ran on (``bash: fleet-submit``, ``tool: cockpit_server.py``)
+    so the panel reports something real instead of a spinner. An entry with no
+    tool at all is just ``tool``.
+    """
+    if not isinstance(entry, dict):
+        return "thinking"
+    if str(entry.get("type") or "") not in ("effect", "callback"):
+        return "thinking"
+    tool, detail = _tool_parts(entry)
+    name = detail or tool
+    if not name:
+        return "tool"
+    head = (tool or name).split(" ", 1)[0].strip(":").lower()
+    prefix = "bash" if head in SHELL_TOOLS else "tool"
+    if name == tool and not detail:
+        return prefix
+    if len(name) > 60:
+        name = name[:57] + "..."
+    return "%s: %s" % (prefix, name)
+
+
+def subagent_label(entry):
+    """The label of the subagent one streamed entry invokes, or None.
+
+    A tool name or detail that mentions a subagent (``subagent``, ``delegate``,
+    ``spawn``, ``task``) means another agent is working on the turn's behalf;
+    the label is what that agent was asked to do, so two different subagents
+    stay apart instead of sharing one line.
+    """
+    if not isinstance(entry, dict):
+        return None
+    if str(entry.get("type") or "") not in ("effect", "callback"):
+        return None
+    tool, detail = _tool_parts(entry)
+    haystack = " ".join(part for part in (tool, detail) if part).lower()
+    if not haystack or not any(marker in haystack for marker in SUBAGENT_MARKERS):
+        return None
+    label = detail or tool
+    return label if len(label) <= 40 else label[:37] + "..."
+
+
+def agent_view(entry):
+    """The HTTP shape of one agent (no log lines), or None.
+
+    Every agent -- the conversation's own turn, one of its subagents, a queued
+    task, a worker or a critic attempt -- answers these fields, so a client
+    never has to know which kind it is looking at.
+    """
+    if not isinstance(entry, dict):
+        return None
+    view = {
+        "id": str(entry.get("id") or ""),
+        "role": str(entry.get("role") or "chat"),
+        "provider": str(entry.get("provider") or ""),
+        "model": str(entry.get("model") or ""),
+        "effort": str(entry.get("effort") or ""),
+        "machine": str(entry.get("machine") or ""),
+        "status": str(entry.get("status") or "running"),
+        "activity": str(entry.get("activity") or ""),
+        "steps": _agent_steps(entry.get("steps")),
+        "started_at": _agent_time(entry.get("started_at")),
+        "finished_at": _agent_time(entry.get("finished_at")),
+        "task_id": entry.get("task_id") or None,
+    }
+    return view
+
+
+def _agent_steps(value):
+    """A step count as a non-negative int, or None when it is not one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return max(0, int(value))
+
+
+def _agent_time(value):
+    """A timestamp as a float, or None when it is not one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _identity_text(entry):
+    """``provider/model/effort @ machine`` for one turn entry, blanks dropped."""
+    triple = "/".join(part for part in (str(entry.get("provider") or ""),
+                                        str(entry.get("model") or ""),
+                                        str(entry.get("effort") or "")) if part)
+    machine = str(entry.get("machine") or "")
+    if triple and machine:
+        return "%s @ %s" % (triple, machine)
+    return triple or machine or "an unknown provider"
+
+
+def _identity_field(role, runner, key):
+    """One identity field of the turn: the resolved role, else the runner's."""
+    if isinstance(role, dict) and role.get(key):
+        return str(role[key])
+    value = getattr(runner, key, None)
+    return "" if value is None else str(value)
+
+
+def _turn_agent(entry):
+    """The agent entry of a conversation's own turn (the board's own fields)."""
+    return {
+        "id": entry.get("id"),
+        "role": entry.get("role"),
+        "provider": entry.get("provider"),
+        "model": entry.get("model"),
+        "effort": entry.get("effort"),
+        "machine": entry.get("machine"),
+        "status": entry.get("status"),
+        "activity": entry.get("activity"),
+        "steps": entry.get("step"),
+        "started_at": entry.get("started_at"),
+        "finished_at": entry.get("finished_at"),
+        "task_id": None,
+    }
+
+
+def _mirror_entry(entry):
+    """One turn entry as the on-disk mirror keeps it: without the log rings."""
+    copied = {key: value for key, value in entry.items() if key != "log"}
+    copied["subagents"] = [
+        {key: value for key, value in sub.items() if key != "log"}
+        for sub in entry.get("subagents") or [] if isinstance(sub, dict)
+    ]
+    return copied
+
+
 def pid_alive(pid):
     """True when ``pid`` names a process that still exists (ours or another
     user's: a permission error means it is alive)."""
@@ -188,7 +384,10 @@ def turn_view(entry):
 class TurnBoard:
     """Live turns, one entry per conversation id:
     ``{"thinking": True, "step": N, "started_at": ts, "updated": ts,
-    "phase": "model"|"tool", "pid": owner}``.
+    "phase": "model"|"tool", "pid": owner}`` plus the agent fields the live
+    agents panel reads: ``role``, ``provider``, ``model``, ``effort``,
+    ``machine``, ``status``, ``activity``, ``finished_at``, the ``subagents``
+    the turn spawned and a bounded, sanitized ``log`` ring.
 
     Every change mirrors the whole board to ``active_turns.json`` (0600,
     atomic replace) so a TUI that leaves the screen and comes back still reads
@@ -199,14 +398,21 @@ class TurnBoard:
       all) is dropped — a crashed server left those, they can never finish;
     * every read drops an entry older than ``stale_after`` too, so a wedged
       turn cannot make the screen say ``thinking...`` for two hours.
+
+    A finished turn moves to a small recent ring instead of vanishing, so a
+    screen can fade it out over ``recent_seconds`` and still read its log for
+    that long. The ring is memory only: a restart starts from a clean board.
     """
 
     def __init__(self, path=None, clock=time.time,
-                 stale_after=DEFAULT_STALE_TURN_SECONDS):
+                 stale_after=DEFAULT_STALE_TURN_SECONDS,
+                 recent_seconds=RECENT_AGENT_SECONDS):
         self._lock = threading.Lock()
         self._turns = {}
+        self._recent = {}
         self._clock = clock
         self._stale_after = float(stale_after)
+        self._recent_seconds = float(recent_seconds)
         self._pid = os.getpid()
         self.path = None if path is None else str(path)
         if self.path:
@@ -245,18 +451,94 @@ class TurnBoard:
         """The HTTP shape of one turn, or None when the conversation is idle."""
         return turn_view(self.get(conversation_id))
 
-    # -- writing ----------------------------------------------------------
+    def agents(self, conversation_id):
+        """Every agent of one conversation: its own turn agent, then the
+        subagents it spawned, each in the HTTP shape of :func:`agent_view`.
 
-    def start(self, conversation_id, phase="model"):
-        """Mark a turn live at step 0."""
+        A turn that finished within ``recent_seconds`` is still listed, with
+        its ``finished_at`` set, so the panel can fade it out instead of
+        blinking it away; past that window it is gone.
+        """
+        key = str(conversation_id)
         now = self._clock()
         with self._lock:
-            self._turns[str(conversation_id)] = {
+            self._expire_locked(now)
+            self._prune_recent_locked(now)
+            entry = self._turns.get(key)
+            if entry is None:
+                retained = self._recent.get(key)
+                entry = retained.get("entry") if retained else None
+            if not isinstance(entry, dict):
+                return []
+            return [view for view in (
+                agent_view(_turn_agent(entry)),
+                *[agent_view(sub) for sub in entry.get("subagents") or []],
+            ) if view is not None]
+
+    def agent(self, conversation_id, agent_id):
+        """One agent of one conversation, or None when it is not theirs."""
+        wanted = str(agent_id)
+        for view in self.agents(conversation_id):
+            if view["id"] == wanted:
+                return view
+        return None
+
+    def agent_log(self, conversation_id, agent_id):
+        """The bounded, sanitized log lines of one agent ([] when unknown).
+
+        The turn's own log is the stream it produced; a subagent has its own
+        lines, so two agents of the same turn never read alike.
+        """
+        key = str(conversation_id)
+        wanted = str(agent_id)
+        now = self._clock()
+        with self._lock:
+            self._expire_locked(now)
+            self._prune_recent_locked(now)
+            entry = self._turns.get(key)
+            if entry is None:
+                retained = self._recent.get(key)
+                entry = retained.get("entry") if retained else None
+            if not isinstance(entry, dict):
+                return []
+            if wanted == turn_agent_id(key):
+                return list(entry.get("log") or [])
+            for sub in entry.get("subagents") or []:
+                if isinstance(sub, dict) and str(sub.get("id")) == wanted:
+                    return list(sub.get("log") or [])
+            return []
+
+    # -- writing ----------------------------------------------------------
+
+    def start(self, conversation_id, phase="model", role=None, provider=None,
+              model=None, effort=None, machine=None):
+        """Mark a turn live at step 0, with the identity that runs it."""
+        now = self._clock()
+        key = str(conversation_id)
+        with self._lock:
+            # A conversation that starts again is live again: a stale finished
+            # entry for the same id must not shadow it.
+            self._recent.pop(key, None)
+            entry = {
                 "thinking": True, "step": 0, "started_at": now, "updated": now,
-                "phase": phase or "model", "pid": self._pid}
+                "phase": phase or "model", "pid": self._pid,
+                "id": turn_agent_id(key),
+                "role": str(role or "chat"),
+                "provider": str(provider or ""),
+                "model": str(model or ""),
+                "effort": str(effort or ""),
+                "machine": str(machine or ""),
+                "status": "running",
+                "activity": "thinking",
+                "finished_at": None,
+                "subagents": [],
+                "log": [],
+            }
+            self._turns[key] = entry
+            self._log_locked(entry, "started (%s)" % _identity_text(entry))
             self._mirror_locked()
 
-    def advance(self, conversation_id, step, phase=None):
+    def advance(self, conversation_id, step, phase=None, activity=None):
         """Move the live step counter forward (never backwards)."""
         key = str(conversation_id)
         now = self._clock()
@@ -269,13 +551,174 @@ class TurnBoard:
             entry["updated"] = now
             if phase:
                 entry["phase"] = str(phase)
+            if activity:
+                entry["activity"] = str(activity)
             self._mirror_locked()
 
-    def finish(self, conversation_id):
-        """Clear the turn (a conversation is idle again)."""
+    def note_entry(self, conversation_id, entry):
+        """Learn one streamed entry of the running turn.
+
+        The agent's activity becomes what the entry says it is doing, any
+        subagent the entry invokes gets (or continues) its own agent line, and
+        one bounded, sanitized log line records it. An entry that arrives after
+        the turn finished is ignored: it cannot belong to it.
+        """
+        key = str(conversation_id)
+        now = self._clock()
+        if isinstance(entry, dict):
+            activity = activity_of(entry)
+            label = subagent_label(entry)
+        else:
+            activity, label = "thinking", None
         with self._lock:
-            if self._turns.pop(str(conversation_id), None) is not None:
-                self._mirror_locked()
+            turn = self._turns.get(key)
+            if turn is None:
+                return
+            turn["activity"] = activity
+            turn["updated"] = now
+            if label:
+                self._bump_subagent_locked(key, turn, label, activity, now)
+            self._log_locked(turn, "[step %d] %s"
+                             % (int(turn.get("step") or 0), activity))
+            self._mirror_locked()
+
+    def set_activity(self, conversation_id, activity):
+        """Say what the turn is doing right now (``waiting for confirm``)."""
+        key = str(conversation_id)
+        text = str(activity or "").strip()
+        if not text:
+            return
+        now = self._clock()
+        with self._lock:
+            entry = self._turns.get(key)
+            if entry is None:
+                return
+            entry["activity"] = text
+            entry["updated"] = now
+            self._mirror_locked()
+
+    def update_identity(self, conversation_id, provider=None, model=None,
+                        effort=None):
+        """Correct who is answering: a fallback switched provider mid-turn."""
+        key = str(conversation_id)
+        now = self._clock()
+        with self._lock:
+            entry = self._turns.get(key)
+            if entry is None:
+                return
+            changed = False
+            for name, value in (("provider", provider), ("model", model),
+                                ("effort", effort)):
+                if value is None:
+                    continue
+                entry[name] = str(value)
+                changed = True
+            if not changed:
+                return
+            entry["updated"] = now
+            self._log_locked(entry, "now running on %s" % _identity_text(entry))
+            self._mirror_locked()
+
+    def add_log(self, conversation_id, line, agent_id=None):
+        """Append one line to the turn's (or one subagent's) bounded log."""
+        key = str(conversation_id)
+        now = self._clock()
+        with self._lock:
+            entry = self._turns.get(key)
+            if entry is None:
+                return
+            target = entry
+            if agent_id is not None:
+                for sub in entry.get("subagents") or []:
+                    if isinstance(sub, dict) and str(sub.get("id")) == str(agent_id):
+                        target = sub
+                        break
+                else:
+                    return
+            self._log_locked(target, line)
+            entry["updated"] = now
+            self._mirror_locked()
+
+    def finish(self, conversation_id, status="done"):
+        """End the turn: it becomes idle, and its agent entry (with its
+        subagents and their logs) moves to the recent ring for the fade."""
+        now = self._clock()
+        key = str(conversation_id)
+        with self._lock:
+            entry = self._turns.pop(key, None)
+            if entry is None:
+                return
+            outcome = "failed" if str(status) == "failed" else "done"
+            entry["thinking"] = False
+            entry["status"] = outcome
+            entry["activity"] = outcome
+            entry["updated"] = now
+            entry["finished_at"] = now
+            for sub in entry.get("subagents") or []:
+                if not isinstance(sub, dict):
+                    continue
+                sub["status"] = outcome
+                sub["finished_at"] = now
+            self._log_locked(entry, outcome)
+            self._recent[key] = {"entry": entry,
+                                 "expires_at": now + self._recent_seconds}
+            self._prune_recent_locked(now)
+            self._mirror_locked()
+
+    # -- the recent ring ---------------------------------------------------
+
+    def _prune_recent_locked(self, now):
+        """Drop finished turns past their life and the oldest beyond the cap."""
+        for key in [key for key, held in self._recent.items()
+                    if now >= held.get("expires_at", 0.0)]:
+            self._recent.pop(key, None)
+        while len(self._recent) > RECENT_AGENTS_MAX:
+            oldest = min(self._recent,
+                         key=lambda key: _agent_time(
+                             (self._recent[key].get("entry") or {}).get("finished_at")) or 0.0)
+            self._recent.pop(oldest, None)
+
+    def _bump_subagent_locked(self, key, turn, label, activity, now):
+        """Give a subagent its own agent entry, or move the one it already has."""
+        subs = turn.setdefault("subagents", [])
+        marker = "subagent: %s" % label
+        for sub in subs:
+            if isinstance(sub, dict) and sub.get("activity") == marker:
+                sub["steps"] = int(sub.get("steps") or 0) + 1
+                sub["updated"] = now
+                self._log_locked(sub, "[step %d] %s"
+                                 % (int(turn.get("step") or 0), activity))
+                return
+        if len(subs) >= SUBAGENTS_MAX:
+            return
+        sub = {
+            "id": subagent_agent_id(key, len(subs) + 1),
+            "role": "subagent",
+            "provider": str(turn.get("provider") or ""),
+            "model": str(turn.get("model") or ""),
+            "effort": str(turn.get("effort") or ""),
+            "machine": str(turn.get("machine") or ""),
+            "status": "running",
+            "activity": marker,
+            "steps": 1,
+            "started_at": now,
+            "updated": now,
+            "finished_at": None,
+            "log": [],
+        }
+        subs.append(sub)
+        self._log_locked(sub, "started (%s)" % label)
+
+    @staticmethod
+    def _log_locked(entry, line):
+        """Append one sanitized line to an entry's ring (bounded, no secrets)."""
+        clean = sanitize_line(line, AGENT_LOG_CHARS)
+        if not clean:
+            return
+        ring = entry.setdefault("log", [])
+        ring.append(clean)
+        if len(ring) > AGENT_LOG_LINES:
+            del ring[:len(ring) - AGENT_LOG_LINES]
 
     # -- persistence ------------------------------------------------------
 
@@ -331,10 +774,26 @@ class TurnBoard:
             if isinstance(step, bool) or not isinstance(step, (int, float)):
                 step = 0
             phase = entry.get("phase")
-            kept[key] = {"thinking": True, "step": int(step),
-                         "started_at": float(started), "updated": float(updated),
-                         "phase": str(phase) if phase else "model",
-                         "pid": int(owner)}
+            kept[key] = {
+                "thinking": True, "step": int(step),
+                "started_at": float(started), "updated": float(updated),
+                "phase": str(phase) if phase else "model",
+                "pid": int(owner),
+                # The agent fields survive a restart so the panel shows the
+                # same identity it showed before; the log ring and the
+                # subagents are live state only and start empty again.
+                "id": turn_agent_id(key),
+                "role": str(entry.get("role") or "chat"),
+                "provider": str(entry.get("provider") or ""),
+                "model": str(entry.get("model") or ""),
+                "effort": str(entry.get("effort") or ""),
+                "machine": str(entry.get("machine") or ""),
+                "status": "running",
+                "activity": str(entry.get("activity") or "thinking"),
+                "finished_at": None,
+                "subagents": [],
+                "log": [],
+            }
         with self._lock:
             self._turns.update(kept)
             # Rewrite without the dropped entries: a stale line must not
@@ -345,7 +804,10 @@ class TurnBoard:
     def _mirror_locked(self):
         if not self.path:
             return
-        payload = {"turns": {key: dict(value) for key, value in self._turns.items()}}
+        # The mirror is the live board, never the logs: a line ring is a screen
+        # convenience, and a growing file on every step would be a poor trade.
+        payload = {"turns": {key: _mirror_entry(value)
+                             for key, value in self._turns.items()}}
         try:
             atomic_write_bytes(self.path, json.dumps(payload).encode("utf-8"))
         except OSError:
@@ -452,7 +914,18 @@ class ChatEngine:
         output_dir = os.path.join(self.turns_dir, conversation_id, str(user_turns + 1))
         role = self.role_for(project["name"])
         runner = self.runner_for(role)
-        self.board.start(conversation_id)
+        # The live agents panel reads this identity: who is working on this
+        # conversation, on what, and where. The runner answers for a server
+        # whose settings name no role.
+        self.board.start(
+            conversation_id,
+            role="boss" if is_boss else "chat",
+            provider=_identity_field(role, runner, "provider"),
+            model=_identity_field(role, runner, "model"),
+            effort=_identity_field(role, runner, "effort"),
+            machine=local_machine(),
+        )
+        failed = True
         try:
             # ``text`` travels separately from ``prompt``: a rollover rebuilds
             # one clean prompt from the raw message, so the preamble and the
@@ -460,8 +933,12 @@ class ChatEngine:
             run = self._drive(conversation, project, repo, prompt, text,
                               output_dir, started, create=first, is_boss=is_boss,
                               role=role, runner=runner)
+            failed = False
         finally:
-            self.board.finish(conversation_id)
+            # A turn that raised ends failed, one that answered ends done: the
+            # panel says which, and both stay readable for the fade window.
+            self.board.finish(conversation_id,
+                              status="failed" if failed else "done")
         # The transcript is written only now: a failure before the first
         # answer stores nothing, and a multi-chunk message is one user row.
         self.store.append_message(conversation_id, "user", text)
@@ -595,6 +1072,9 @@ class ChatEngine:
                 _state["steps"] = max(_state["steps"], int(step))
                 self.board.advance(conversation_id, _base + int(step),
                                    phase=phase_of(entry))
+                # What the entry says the agent is doing (and which subagent it
+                # invoked) reaches the panel live, not only at the end.
+                self.board.note_entry(conversation_id, entry)
 
             # Only the budget the message has left reaches the subprocess, so
             # a multi-chunk message cannot outspend the guard.
@@ -639,6 +1119,13 @@ class ChatEngine:
                 runner = self.runner_for(active_role)
                 transcript_note = fallback_note("boss", error.provider,
                                                 active_role["model"])
+                # The panel must not keep naming the provider that refused the
+                # turn: from here on the fallback one is answering.
+                self.board.update_identity(
+                    conversation_id,
+                    provider=active_role.get("provider"),
+                    model=active_role.get("model"),
+                    effort=active_role.get("effort"))
                 session_tokens = 0
                 session_spend = 0
                 create = True

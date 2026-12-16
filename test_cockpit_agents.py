@@ -1,0 +1,463 @@
+"""Behavioral tests for the cockpit's live agents.
+
+The ``TurnBoard`` (``fleet_cockpit_chat``) keeps the activity, step count,
+subagents and bounded sanitized log ring of the turn that is running, and a
+finished turn stays readable for a fade window so a screen can dim it out
+instead of blinking it away.
+
+The engine runs on a scripted in-process runner (no network, no real vibe).
+Run from the repo root: python3 -m unittest -q test_cockpit_agents
+"""
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from fleet_cockpit_chat import (AGENT_LOG_LINES, RECENT_AGENT_SECONDS,
+                               SUBAGENTS_MAX, ChatEngine, TurnBoard,
+                               activity_of, agent_view, local_machine,
+                               subagent_label, turn_agent_id)
+from fleet_cockpit_store import CockpitStore
+from fleet_cockpit_vibe import (ConfirmWaits, ProviderUnavailableError,
+                                TurnResult)
+
+# Synthetic secrets, built from pieces so the tree never carries a token-shaped
+# string of its own.
+FAKE_OPENAI = "".join(["sk", "-", "Q7" * 12])
+
+
+class FakeClock:
+    def __init__(self, now=1000.0):
+        self.now = float(now)
+        self.calls = []
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += float(seconds)
+        return self.now
+
+
+class StreamRunner:
+    """A scripted runner: one TurnResult per run, its entries replayed live.
+
+    ``script`` entries are ``(steps, entries)`` pairs per run: every step hands
+    ``on_step(step, entry)`` the entry that produced it, exactly as the
+    streaming readers do, so the board learns what the agent is doing.
+    """
+
+    provider = "vibe"
+
+    def __init__(self, script, model="deepseek-v4-1-flash-1017", effort="high"):
+        self.script = list(script)
+        self.model = model
+        self.effort = effort
+        self.calls = []
+
+    def _next(self, kind, session_id, prompt, output_dir, on_step, budget=None):
+        self.calls.append({"kind": kind, "session": session_id, "prompt": prompt,
+                           "output_dir": output_dir, "budget": dict(budget or {})})
+        script = self.script.pop(0) if self.script else ([], TurnResult("done", False, None))
+        if isinstance(script, tuple):
+            entries, result = script
+        else:
+            entries, result = [], script
+        for step, entry in enumerate(entries, start=1):
+            if on_step is not None:
+                on_step(step, entry)
+        return result
+
+    def create(self, session_id, workdir, prompt, output_dir, on_step=None,
+               budget=None):
+        return self._next("create", session_id, prompt, output_dir, on_step, budget)
+
+    def resume(self, session_id, workdir, prompt, output_dir, on_step=None,
+               budget=None):
+        return self._next("resume", session_id, prompt, output_dir, on_step, budget)
+
+
+def reasoning(text="thinking it over"):
+    return {"type": "reasoning", "text": text}
+
+
+def effect(tool, name):
+    return {"type": "effect", "tool": tool, "name": name}
+
+
+def finished(reply="ok", steps=1):
+    return TurnResult(reply, False, {"input_tokens": 5, "output_tokens": 5,
+                                     "total_tokens": 10}, steps=steps)
+
+
+class BoardFixture(unittest.TestCase):
+    def setUp(self):
+        self.clock = FakeClock()
+        self.board = TurnBoard(clock=self.clock)
+
+
+class BoardActivityTest(BoardFixture):
+    def test_a_streamed_entry_says_what_the_agent_is_doing(self):
+        self.board.start("c1", role="chat", provider="vibe",
+                         model="deepseek-v4-1-flash-1017", effort="high",
+                         machine="vivobook")
+        self.board.advance("c1", 1)
+        self.board.note_entry("c1", effect("bash", "fleet-submit"))
+        agent = self.board.agent("c1", turn_agent_id("c1"))
+        self.assertEqual(agent["activity"], "bash: fleet-submit")
+        self.assertEqual(agent["steps"], 1)
+        self.assertEqual(agent["status"], "running")
+        # a non-shell tool says what it ran on
+        self.board.note_entry("c1", effect("read", "cockpit_server.py"))
+        self.assertEqual(self.board.agent("c1", turn_agent_id("c1"))["activity"],
+                         "tool: cockpit_server.py")
+        # a tool with nothing to name is just the tool
+        self.board.note_entry("c1", effect("bash", ""))
+        self.assertEqual(self.board.agent("c1", turn_agent_id("c1"))["activity"],
+                         "bash")
+        # reasoning is thinking, and an entry with no tool at all is a tool step
+        self.assertEqual(activity_of(reasoning()), "thinking")
+        self.assertEqual(activity_of({"type": "effect"}), "tool")
+        self.assertEqual(activity_of(None), "thinking")
+
+    def test_the_identity_of_the_turn_is_kept_and_exposed(self):
+        self.board.start("c1", role="boss", provider="antigravity",
+                         model="Gemini 4 Neon (High)", effort="high",
+                         machine="vivobook")
+        agent = self.board.agents("c1")[0]
+        self.assertEqual(agent["id"], "turn:c1")
+        self.assertEqual(agent["role"], "boss")
+        self.assertEqual(agent["provider"], "antigravity")
+        self.assertEqual(agent["model"], "Gemini 4 Neon (High)")
+        self.assertEqual(agent["effort"], "high")
+        self.assertEqual(agent["machine"], "vivobook")
+        self.assertEqual(agent["status"], "running")
+        self.assertIsNone(agent["finished_at"])
+        self.assertIsNone(agent["task_id"])
+        self.assertIsInstance(agent["started_at"], float)
+
+    def test_a_fallback_switch_corrects_the_identity(self):
+        self.board.start("c1", role="chat", provider="antigravity", model="Neon")
+        self.board.update_identity("c1", provider="vibe", model="deepseek")
+        agent = self.board.agents("c1")[0]
+        self.assertEqual((agent["provider"], agent["model"]), ("vibe", "deepseek"))
+        self.assertIn("now running on vibe/deepseek",
+                      "\n".join(self.board.agent_log("c1", "turn:c1")))
+
+    def test_the_activity_can_be_set_from_outside(self):
+        self.board.start("c1")
+        self.board.set_activity("c1", "waiting for confirm")
+        self.assertEqual(self.board.agents("c1")[0]["activity"],
+                         "waiting for confirm")
+
+
+class SubagentTest(BoardFixture):
+    def test_a_subagent_tool_call_becomes_its_own_agent(self):
+        self.board.start("c1", role="boss", provider="antigravity",
+                         model="Neon", machine="vivobook")
+        self.board.advance("c1", 1)
+        self.board.note_entry("c1", effect("subagent", "research the queue"))
+        self.board.advance("c1", 2)
+        self.board.note_entry("c1", effect("subagent", "research the queue"))
+        agents = self.board.agents("c1")
+        self.assertEqual([agent["role"] for agent in agents],
+                         ["boss", "subagent"])
+        sub = agents[1]
+        self.assertEqual(sub["id"], "turn:c1:s1")
+        self.assertEqual(sub["activity"], "subagent: research the queue")
+        self.assertEqual(sub["steps"], 2)
+        # its own log, so the turn and the subagent never read alike
+        self.assertNotEqual(self.board.agent_log("c1", "turn:c1"),
+                            self.board.agent_log("c1", sub["id"]))
+        self.assertTrue(any("research the queue" in line
+                            for line in self.board.agent_log("c1", sub["id"])))
+        # a different subagent gets its own line
+        self.board.note_entry("c1", effect("subagent", "write the patch"))
+        self.assertEqual([agent["id"] for agent in self.board.agents("c1")],
+                         ["turn:c1", "turn:c1:s1", "turn:c1:s2"])
+
+    def test_an_ordinary_tool_is_not_a_subagent(self):
+        self.board.start("c1")
+        self.board.note_entry("c1", effect("bash", "git status"))
+        self.assertIsNone(subagent_label(effect("bash", "git status")))
+        self.assertEqual(len(self.board.agents("c1")), 1)
+
+    def test_subagents_are_bounded(self):
+        self.board.start("c1")
+        for index in range(SUBAGENTS_MAX + 4):
+            self.board.note_entry("c1", effect("subagent", "worker %d" % index))
+        self.assertEqual(len(self.board.agents("c1")), 1 + SUBAGENTS_MAX)
+
+    def test_a_finished_turn_finishes_its_subagents_too(self):
+        self.board.start("c1")
+        self.board.note_entry("c1", effect("subagent", "research"))
+        self.board.finish("c1")
+        agents = self.board.agents("c1")
+        self.assertEqual([agent["status"] for agent in agents], ["done", "done"])
+        self.assertTrue(all(agent["finished_at"] is not None for agent in agents))
+
+
+class BoardLogTest(BoardFixture):
+    def test_the_log_ring_is_bounded_and_sanitized(self):
+        self.board.start("c1")
+        for index in range(AGENT_LOG_LINES + 50):
+            self.board.add_log("c1", "line %d" % index)
+        lines = self.board.agent_log("c1", "turn:c1")
+        # one "started" line plus the ring's own cap
+        self.assertLessEqual(len(lines), AGENT_LOG_LINES)
+        self.assertEqual(lines[-1], "line %d" % (AGENT_LOG_LINES + 49))
+        # a secret written into the log never survives, and neither does a
+        # terminal escape sequence
+        self.board.add_log("c1", "token %s" % FAKE_OPENAI)
+        self.board.add_log("c1", "coloured \x1b[31mred\x1b[0m")
+        lines = self.board.agent_log("c1", "turn:c1")
+        self.assertNotIn(FAKE_OPENAI, "\n".join(lines))
+        self.assertIn("REDACTED", lines[-2])
+        self.assertNotIn("\x1b", lines[-1])
+        self.assertIn("coloured", lines[-1])
+
+    def test_an_entry_that_arrives_after_the_turn_is_ignored(self):
+        self.board.start("c1")
+        self.board.finish("c1")
+        before = self.board.agent_log("c1", "turn:c1")
+        self.board.note_entry("c1", effect("bash", "late"))
+        self.board.advance("c1", 9)
+        self.assertEqual(self.board.agent_log("c1", "turn:c1"), before)
+
+    def test_an_unknown_agent_has_no_log_and_no_view(self):
+        self.board.start("c1")
+        self.assertIsNone(self.board.agent("c1", "turn:other"))
+        self.assertEqual(self.board.agent_log("c1", "turn:other"), [])
+        self.assertEqual(self.board.agent_log("other", "turn:other"), [])
+        self.assertIsNone(self.board.agent("other", "turn:other"))
+
+
+class FadeWindowTest(BoardFixture):
+    def test_a_finished_turn_stays_readable_for_the_fade_window(self):
+        self.board.start("c1", role="chat", provider="vibe", model="deepseek")
+        self.board.advance("c1", 4)
+        self.board.finish("c1")
+        agent = self.board.agents("c1")[0]
+        self.assertEqual(agent["status"], "done")
+        self.assertEqual(agent["activity"], "done")
+        self.assertEqual(agent["steps"], 4)
+        self.assertIsNotNone(agent["finished_at"])
+        # the turn itself is idle, so the screen stops painting "thinking..."
+        self.assertIsNone(self.board.view("c1"))
+        self.assertEqual(self.board.snapshot(), {})
+        self.assertIn("done", self.board.agent_log("c1", "turn:c1"))
+        # still there just inside the window
+        self.clock.advance(RECENT_AGENT_SECONDS - 0.5)
+        self.assertEqual(len(self.board.agents("c1")), 1)
+        # and gone once it has passed
+        self.clock.advance(1.0)
+        self.assertEqual(self.board.agents("c1"), [])
+        self.assertEqual(self.board.agent_log("c1", "turn:c1"), [])
+
+    def test_a_failed_turn_says_failed(self):
+        self.board.start("c1")
+        self.board.finish("c1", status="failed")
+        agent = self.board.agents("c1")[0]
+        self.assertEqual((agent["status"], agent["activity"]), ("failed", "failed"))
+
+    def test_a_second_finish_does_not_overwrite_the_first(self):
+        self.board.start("c1")
+        self.board.finish("c1", status="failed")
+        self.board.finish("c1")
+        self.assertEqual(self.board.agents("c1")[0]["status"], "failed")
+
+    def test_a_new_turn_replaces_the_faded_one(self):
+        self.board.start("c1")
+        self.board.finish("c1")
+        self.board.start("c1", role="boss", provider="antigravity")
+        agents = self.board.agents("c1")
+        self.assertEqual(len(agents), 1)
+        self.assertEqual(agents[0]["status"], "running")
+        self.assertIsNone(agents[0]["finished_at"])
+
+    def test_the_window_is_configurable(self):
+        board = TurnBoard(clock=self.clock, recent_seconds=0.0)
+        board.start("c1")
+        board.finish("c1")
+        self.assertEqual(board.agents("c1"), [])
+
+
+class MirrorTest(unittest.TestCase):
+    def test_the_mirror_keeps_the_agent_identity_but_never_the_log(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "active_turns.json"
+        board = TurnBoard(path=path)
+        board.start("c1", role="boss", provider="antigravity", model="Neon",
+                    effort="high", machine="vivobook")
+        board.add_log("c1", "a line that must not reach the disk")
+        doc = json.loads(path.read_text())
+        entry = doc["turns"]["c1"]
+        self.assertEqual(entry["role"], "boss")
+        self.assertEqual(entry["machine"], "vivobook")
+        self.assertNotIn("log", entry)
+        self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+        # a restart reads the same identity back, with an empty log
+        again = TurnBoard(path=path)
+        agent = again.agents("c1")[0]
+        self.assertEqual((agent["role"], agent["provider"], agent["model"]),
+                         ("boss", "antigravity", "Neon"))
+        self.assertEqual(again.agent_log("c1", "turn:c1"), [])
+
+
+class EngineWiringTest(unittest.TestCase):
+    """The engine feeds the board without being asked: identity at the start,
+    live activity and steps while it runs, done or failed at the end."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.store = CockpitStore(self.tmp / "home")
+        self.store.add_project("proj", str(self.repo), None, "local")
+        self.clock = FakeClock()
+        self.board = TurnBoard(clock=self.clock)
+        self.turns = self.tmp / "turns"
+
+    def engine(self, runner, resolve=None, fallback=None):
+        return ChatEngine(store=self.store, vibe=runner, turns_dir=str(self.turns),
+                          board=self.board, clock=self.clock,
+                          waits=ConfirmWaits(clock=self.clock),
+                          resolve=resolve, fallback=fallback)
+
+    def conversation(self, pinned=False):
+        conversation = self.store.create_conversation("proj", "session-1")
+        if pinned:
+            conversation = self.store.pin_conversation(conversation["id"])
+        return conversation
+
+    def test_a_turn_is_live_on_the_board_while_it_runs_and_done_after(self):
+        conversation = self.conversation()
+        runner = StreamRunner([([reasoning(), effect("bash", "fleet-submit")],
+                                finished("all done", steps=2))])
+        engine = self.engine(runner)
+        engine.run(conversation["id"], "hello")
+        agent = self.board.agents(conversation["id"])[0]
+        self.assertEqual(agent["role"], "chat")
+        self.assertEqual(agent["provider"], "vibe")
+        self.assertEqual(agent["model"], "deepseek-v4-1-flash-1017")
+        self.assertEqual(agent["effort"], "high")
+        self.assertEqual(agent["machine"], local_machine())
+        self.assertEqual(agent["status"], "done")
+        self.assertEqual(agent["steps"], 2)
+        self.assertIsNotNone(agent["finished_at"])
+        log = self.board.agent_log(conversation["id"], agent["id"])
+        self.assertTrue(any("bash: fleet-submit" in line for line in log))
+
+    def test_the_board_sees_the_activity_while_the_turn_is_still_running(self):
+        conversation = self.conversation()
+        seen = {}
+
+        def look(record):
+            agent = self.board.agents(conversation["id"])[0]
+            seen["activity"] = agent["activity"]
+            seen["steps"] = agent["steps"]
+            seen["status"] = agent["status"]
+
+        runner = StreamRunner([([reasoning(), effect("bash", "fleet-submit")],
+                                finished())],)
+        original = runner.create
+
+        def create(session_id, workdir, prompt, output_dir, on_step=None,
+                   budget=None):
+            result = original(session_id, workdir, prompt, output_dir,
+                              on_step=on_step, budget=budget)
+            look(None)
+            return result
+
+        runner.create = create
+        self.engine(runner).run(conversation["id"], "hello")
+        # the entry that ran last is what the panel would have shown mid-turn
+        self.assertEqual(seen["activity"], "bash: fleet-submit")
+        self.assertEqual(seen["steps"], 2)
+        self.assertEqual(seen["status"], "running")
+
+    def test_a_boss_turn_is_labelled_boss(self):
+        conversation = self.conversation(pinned=True)
+        runner = StreamRunner([([], finished())])
+        self.engine(runner).run(conversation["id"], "hello")
+        self.assertEqual(self.board.agents(conversation["id"])[0]["role"], "boss")
+
+    def test_a_resolved_role_names_the_provider_that_answers(self):
+        conversation = self.conversation()
+        runner = StreamRunner([([], finished())], model="Neon")
+        runner.provider = "antigravity"
+        runner.effort = "high"
+        engine = self.engine(
+            runner,
+            resolve=lambda project: {"provider": "antigravity", "model": "Neon",
+                                     "effort": "high"})
+        engine.run(conversation["id"], "hello")
+        agent = self.board.agents(conversation["id"])[0]
+        self.assertEqual((agent["provider"], agent["model"], agent["effort"]),
+                         ("antigravity", "Neon", "high"))
+
+    def test_a_turn_that_raises_ends_failed(self):
+        conversation = self.conversation()
+
+        class Boom(StreamRunner):
+            def create(self, *args, **kwargs):
+                raise RuntimeError("the runner died")
+
+        with self.assertRaises(RuntimeError):
+            self.engine(Boom([])).run(conversation["id"], "hello")
+        agent = self.board.agents(conversation["id"])[0]
+        self.assertEqual(agent["status"], "failed")
+
+    def test_a_fallback_turn_reports_the_provider_that_answered(self):
+        conversation = self.conversation()
+
+        class Refusing(StreamRunner):
+            def create(self, *args, **kwargs):
+                raise ProviderUnavailableError("antigravity", "signed out")
+
+        fallback_runner = StreamRunner([([], finished("from the fallback"))],
+                                       model="mistral-large-4-0")
+        engine = ChatEngine(
+            store=self.store, vibe=Refusing([]),
+            turns_dir=str(self.turns), board=self.board, clock=self.clock,
+            waits=ConfirmWaits(clock=self.clock),
+            resolve=lambda project: {"provider": "antigravity", "model": "Neon",
+                                     "effort": "high"},
+            runner_factory=lambda role: (Refusing([]) if role["provider"] == "antigravity"
+                                         else fallback_runner),
+            fallback={"provider": "vibe", "model": "mistral-large-4-0",
+                      "effort": "high"})
+        engine.run(conversation["id"], "hello")
+        agent = self.board.agents(conversation["id"])[0]
+        self.assertEqual(agent["provider"], "vibe")
+        self.assertEqual(agent["model"], "mistral-large-4-0")
+
+
+class AgentViewTest(unittest.TestCase):
+    def test_a_view_carries_every_field_the_panel_reads(self):
+        view = agent_view({"id": "turn:c1", "role": "chat", "provider": "vibe",
+                           "model": "deepseek", "effort": "high",
+                           "machine": "vivobook", "status": "running",
+                           "activity": "thinking", "steps": 3,
+                           "started_at": 1.0, "finished_at": None})
+        self.assertEqual(set(view), {"id", "role", "provider", "model", "effort",
+                                     "machine", "status", "activity", "steps",
+                                     "started_at", "finished_at", "task_id"})
+        self.assertEqual(view["steps"], 3)
+        self.assertIsNone(view["task_id"])
+
+    def test_a_view_never_invents_a_number(self):
+        view = agent_view({"id": "task:1", "status": "queued"})
+        self.assertIsNone(view["steps"])
+        self.assertIsNone(view["started_at"])
+        self.assertIsNone(view["finished_at"])
+        self.assertEqual(view["role"], "chat")
+        self.assertIsNone(agent_view(None))
+
+
+if __name__ == "__main__":
+    unittest.main()
