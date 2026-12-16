@@ -1125,5 +1125,165 @@ class TestReservedAllProject(unittest.TestCase):
         self.assertEqual(model.normalize_state_filter("ready"), "ready")
 
 
+class TestAgentsPanel(unittest.TestCase):
+    """The chat's live agents panel: one compact line per agent, the
+    always-present idle line, the fade window for what finished, and the width
+    clipping that keeps every line inside the terminal."""
+
+    NOW = 2000.0
+
+    @staticmethod
+    def _agent(agent_id="turn:c1", **kwargs):
+        agent = {
+            "id": agent_id,
+            "role": "chat",
+            "provider": "vibe",
+            "model": "deepseek-v4-1-flash-1017",
+            "effort": "high",
+            "machine": "vivobook",
+            "status": "running",
+            "activity": "thinking",
+            "steps": 1,
+            "started_at": TestAgentsPanel.NOW - 5.0,
+            "finished_at": None,
+            "task_id": None,
+        }
+        agent.update(kwargs)
+        return agent
+
+    def test_one_line_carries_every_field(self):
+        line = model.agent_line(self._agent(
+            role="boss", provider="antigravity", model="Gemini 4 Neon (High)",
+            activity="bash: fleet-submit", steps=4))
+        self.assertEqual(
+            line, "\u25cf boss agy/Gemini/high @vivobook bash: fleet-submit step 4")
+
+    def test_unknown_parts_are_absent_not_empty_slashes(self):
+        self.assertEqual(model.agent_line({"id": "x", "role": "worker",
+                                           "status": "queued"}), "\u25cb worker")
+        self.assertEqual(model.agent_line({"role": "chat", "provider": "agy",
+                                           "model": "Neon", "effort": "",
+                                           "machine": "", "activity": ""}),
+                         "\u25cf chat agy/Neon")
+        self.assertEqual(model.agent_triple({"provider": "agy", "model": "Neon"}),
+                         "agy/Neon")
+
+    def test_step_count_is_a_positive_int_or_absent(self):
+        for value in (None, 0, -2, True, "4", 3.5):
+            self.assertIsNone(model.agent_step_count({"steps": value}), value)
+        self.assertEqual(model.agent_step_count({"steps": 4}), 4)
+        self.assertNotIn("step", model.agent_line({"role": "chat", "steps": None}))
+
+    def test_short_names_compact_the_provider_and_the_model(self):
+        self.assertEqual(model.short_provider("antigravity"), "agy")
+        self.assertEqual(model.short_provider("Vibe"), "vibe")
+        self.assertEqual(model.short_provider("something-long"), "someth")
+        self.assertEqual(model.short_provider(None), "")
+        self.assertEqual(model.short_model("Gemini 4 Neon (High)"), "Gemini")
+        self.assertEqual(model.short_model("deepseek-v4-1-flash-1017"), "deepseek")
+        self.assertEqual(model.short_model("mistral-large-4-0"), "mistral")
+        self.assertEqual(model.short_model(None), "")
+
+    def test_status_dots_unicode_and_ascii(self):
+        cases = {"running": ("\u25cf", "*"), "queued": ("\u25cb", "o"),
+                 "done": ("\u2713", "+"), "failed": ("\u2715", "x")}
+        for status, (dot, ascii_dot) in cases.items():
+            line = model.agent_line({"role": "chat", "status": status})
+            self.assertTrue(line.startswith(dot + " chat"), line)
+            ascii_line = model.agent_line({"role": "chat", "status": status},
+                                          ascii_only=True)
+            self.assertTrue(ascii_line.startswith(ascii_dot + " chat"), ascii_line)
+            self.assertTrue(ascii_line.isascii())
+        self.assertTrue(model.agent_line({"role": "chat",
+                                          "status": "weird"}).startswith("? chat"))
+
+    def test_visible_agents_keeps_everything_still_working_or_fading(self):
+        agents = [
+            self._agent("a", status="running"),
+            self._agent("b", status="queued", steps=None),
+            self._agent("c", status="done", finished_at=self.NOW - 5.0),
+            self._agent("d", status="failed", finished_at=self.NOW - 40.0),
+            self._agent("e", status="done", finished_at=None),
+            "not-an-agent",
+        ]
+        self.assertEqual([agent["id"] for agent in
+                          model.visible_agents(agents, now=self.NOW)],
+                         ["a", "b", "c", "e"])
+
+    def test_the_fade_window_is_configurable_and_survives_bad_values(self):
+        agents = [self._agent("c", status="done", finished_at=self.NOW - 5.0)]
+        self.assertEqual(model.visible_agents(agents, now=self.NOW,
+                                              fade_seconds=1.0), [])
+        self.assertEqual(len(model.visible_agents(agents, now=self.NOW,
+                                                 fade_seconds="nope")), 1)
+        self.assertEqual(model.visible_agents(agents, now=self.NOW,
+                                              fade_seconds=-5.0), [])
+        # a finished_at in the future (clock skew) must not hide the agent
+        skewed = [self._agent("f", status="done",
+                              finished_at=self.NOW + 30.0)]
+        self.assertEqual(len(model.visible_agents(skewed, now=self.NOW)), 1)
+
+    def test_the_panel_is_the_idle_line_when_nothing_shows(self):
+        rows = model.agents_panel([], now=self.NOW)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["text"], model.AGENTS_IDLE_LINE)
+        self.assertTrue(rows[0]["dim"])
+        self.assertIsNone(rows[0]["agent"])
+        expired = [self._agent("c", status="done", finished_at=self.NOW - 99.0)]
+        self.assertEqual(model.agents_panel(expired, now=self.NOW)[0]["text"],
+                         "agents: idle")
+
+    def test_running_first_then_queued_then_what_fades(self):
+        rows = model.agents_panel(
+            [self._agent("done", status="done", finished_at=self.NOW - 2.0),
+             self._agent("queued", status="queued", steps=None),
+             self._agent("run", status="running")],
+            now=self.NOW)
+        self.assertEqual([row["id"] for row in rows], ["run", "queued", "done"])
+        self.assertEqual([row["dim"] for row in rows], [False, False, True])
+
+    def test_the_panel_never_grows_past_four_lines(self):
+        four = [self._agent("a%d" % index) for index in range(4)]
+        self.assertEqual(len(model.agents_panel(four, now=self.NOW)), 4)
+        seven = [self._agent("a%d" % index) for index in range(7)]
+        rows = model.agents_panel(seven, now=self.NOW)
+        self.assertEqual(len(rows), model.AGENT_PANEL_MAX)
+        # three spelled out, the four that did not fit collapse into one line
+        self.assertEqual([row["id"] for row in rows[:3]],
+                         ["a0", "a1", "a2"])
+        self.assertEqual(rows[-1]["text"], "agents: +4 more")
+        self.assertIsNone(rows[-1]["agent"])
+        self.assertTrue(rows[-1]["dim"])
+
+    def test_every_line_fits_eighty_columns_and_narrow_widths(self):
+        agents = [self._agent(
+            "a", role="boss", provider="antigravity",
+            model="Gemini 4 Neon (High)", machine="oracle-main",
+            activity="bash: fleet-submit --project neon-boss --role review",
+            steps=123)]
+        for width in (78, 38, 20):
+            rows = model.agents_panel(agents, now=self.NOW, width=width)
+            for row in rows:
+                self.assertLessEqual(len(row["text"]), width, (width, row["text"]))
+                self.assertNotIn("\n", row["text"])
+        wide = model.agents_panel(agents, now=self.NOW, width=140)[0]["text"]
+        self.assertNotIn("\u2026", wide)
+        self.assertIn("step 123", wide)
+        clipped = model.agents_panel(agents, now=self.NOW, width=30,
+                                     ascii_only=True)[0]["text"]
+        self.assertTrue(clipped.endswith("..."), clipped)
+        self.assertTrue(clipped.isascii())
+
+    def test_the_log_header_names_the_agent(self):
+        header = model.agent_log_header(self._agent(
+            role="worker", provider="vibe", model="deepseek-v4-1-flash-1017",
+            effort="high", machine="worker1", status="running"))
+        self.assertEqual(
+            header, "worker \u00b7 vibe/deepseek/high @worker1 \u00b7 running")
+        self.assertEqual(model.agent_log_header(
+            {"role": "chat", "status": "done"}, ascii_only=True), "chat | done")
+        self.assertEqual(model.agent_log_header({}), "agent")
+
+
 if __name__ == "__main__":
     unittest.main()

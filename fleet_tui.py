@@ -3020,6 +3020,33 @@ class ConfirmCard(Vertical):
         yield Static(Text("[y] go ahead   [n] cancel"), classes="chat-confirm-hint")
 
 
+class AgentLine(Static):
+    """One clickable line of the chat's live agents panel.
+
+    It carries the agent dict the server answered with, so a press opens
+    exactly that agent's log; a finished agent is dimmed (the row keeps its
+    place for the fade window before the server drops it).
+    """
+
+    class Pressed(Message):
+        """A click on one agent line (the agent it belongs to travels with it)."""
+
+        def __init__(self, agent):
+            self.agent = dict(agent or {})
+            super().__init__()
+
+    def __init__(self, text, agent, dim=False, **kwargs):
+        super().__init__(Text(_clean(text), style="dim" if dim else None), **kwargs)
+        self.agent = dict(agent or {})
+        self.add_class("chat-agent")
+        if dim:
+            self.add_class("chat-agent-done")
+
+    def on_click(self, event) -> None:
+        event.stop()
+        self.post_message(self.Pressed(self.agent))
+
+
 class ChatScreen(Screen):
     """One conversation: the transcript plus a multi-line input.
 
@@ -3041,6 +3068,12 @@ class ChatScreen(Screen):
     #chat-model { width: auto; height: 1; padding: 0 2; color: $text-muted; text-style: dim; }
     #chat-keys { width: auto; height: 1; text-align: right; color: $text-muted; }
     #chat-usage { height: 1; padding: 0 1; color: $text-muted; }
+    #chat-agents { height: auto; max-height: 4; padding: 0 1; }
+    #agents-idle { height: 1; color: $text-muted; text-style: dim; }
+    .agents-note { height: 1; color: $text-muted; text-style: dim; }
+    .chat-agent { width: 1fr; height: 1; padding: 0; border: none; background: $surface; text-align: left; }
+    .chat-agent:hover { background: $boost; }
+    .chat-agent-done { color: $text-muted; text-style: dim; }
     #chat-log { height: 1fr; padding: 0 1; }
     #chat-status { height: 1; padding: 0 1; color: $text-muted; }
     .chat-block { width: 1fr; height: auto; }
@@ -3063,7 +3096,8 @@ class ChatScreen(Screen):
     POLL_INTERVAL = 1.0
 
     def __init__(self, conversation=None, plan_source=None, usage=None,
-                 context_window=None, vibe_home=None, **kwargs):
+                 context_window=None, vibe_home=None, agent_clock=None,
+                 agent_fade_seconds=None, **kwargs):
         super().__init__(**kwargs)
         self.conversation = dict(conversation or {})
         self.conversation_id = str(self.conversation.get("id") or "")
@@ -3102,6 +3136,18 @@ class ChatScreen(Screen):
         self._plan_left = None
         self._plan_fetched = False
         self._plan_fetching = False
+        # The live agents panel: the agents of the last answer, the signature
+        # of what is painted (so an unchanged panel is never remounted), the
+        # fade window and the clock that measures it (both injectable for
+        # tests), and whether this turn's transcript was already painted.
+        self._agents = []
+        self._agent_signature = None
+        self._agents_rendering = False
+        self._agent_fade_seconds = (fleet_tui_model.AGENT_FADE_SECONDS
+                                    if agent_fade_seconds is None
+                                    else float(agent_fade_seconds))
+        self._agent_clock = agent_clock if agent_clock is not None else time.time
+        self._turn_painted = False
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="chat-header"):
@@ -3111,6 +3157,10 @@ class ChatScreen(Screen):
             yield Static(Text(""), id="chat-model")
             yield Static(Text(""), id="chat-keys")
         yield Static(Text(""), id="chat-usage")
+        # The live agents panel: always present, one clickable line per agent
+        # that is working (or just finished), or the single ``agents: idle``
+        # line. It never grows past four lines.
+        yield Vertical(id="chat-agents")
         yield VerticalScroll(id="chat-log")
         yield Static(Text(""), id="chat-status")
         with Horizontal(id="chat-bar"):
@@ -3121,6 +3171,9 @@ class ChatScreen(Screen):
     async def on_mount(self) -> None:
         self._render_header()
         self._render_usage()
+        # The panel is there before the first answer arrives: ``agents: idle``
+        # is a real answer, not an empty space that might mean a bug.
+        _spawn(self, self._apply_agents([]))
         try:
             self.query_one("#chat-input", ChatTextArea).focus()
         except Exception:
@@ -3133,6 +3186,10 @@ class ChatScreen(Screen):
     def on_resize(self, event) -> None:
         self._render_header()
         self._render_usage()
+        # The panel's lines are clipped to the terminal width: a resize
+        # repaints them from the agents already in hand.
+        self._agent_signature = None
+        _spawn(self, self._apply_agents(self._agents))
 
     # ------------------------------------------------------------------
     # Rendering
@@ -3424,6 +3481,82 @@ class ChatScreen(Screen):
             pass
 
     # ------------------------------------------------------------------
+    # The live agents panel
+    # ------------------------------------------------------------------
+
+    def _agents_now(self):
+        """The clock the fade window is measured against (tests inject one)."""
+        clock = self._agent_clock
+        try:
+            return float(clock())
+        except Exception:
+            return time.time()
+
+    def _agents_active(self):
+        """True while any agent is running, queued, or still fading out."""
+        return bool(fleet_tui_model.visible_agents(
+            self._agents, now=self._agents_now(),
+            fade_seconds=self._agent_fade_seconds))
+
+    def _panel_width(self):
+        """The cells one panel line may use (the terminal's, minus padding)."""
+        try:
+            return max(0, int(self.size.width) - 2)
+        except Exception:
+            return 0
+
+    async def _apply_agents(self, agents):
+        """Repaint the panel from the server's own answer, never from a guess.
+
+        The lines are rebuilt only when what they would say changed, so a
+        steady poll does not churn widgets (and a click never lands on a row
+        that is being replaced for no reason). With nothing to show the panel
+        is the one dim ``agents: idle`` line.
+        """
+        if isinstance(agents, list):
+            self._agents = [agent for agent in agents if isinstance(agent, dict)]
+        if self._agents_rendering:
+            return
+        rows = fleet_tui_model.agents_panel(
+            self._agents, now=self._agents_now(),
+            fade_seconds=self._agent_fade_seconds,
+            ascii_only=bool(getattr(self.app, "ascii_only", False)),
+            width=self._panel_width())
+        signature = tuple((row["id"], row["text"], row["dim"]) for row in rows)
+        if signature == self._agent_signature:
+            return
+        self._agents_rendering = True
+        try:
+            panel = self.query_one("#chat-agents", Vertical)
+            for child in list(panel.children):
+                await _remove_widget(child)
+            for index, row in enumerate(rows):
+                if row["agent"] is None:
+                    panel.mount(Static(Text(row["text"]), classes="agents-note",
+                                       id="agents-idle" if index == 0 else None))
+                else:
+                    panel.mount(AgentLine(row["text"], row["agent"],
+                                          dim=row["dim"], id="agent-%d" % index))
+            self._agent_signature = signature
+        except Exception:
+            pass
+        finally:
+            self._agents_rendering = False
+
+    async def on_agent_line_pressed(self, message) -> None:
+        """A click on one agent line opens that agent's own live log."""
+        await self._open_agent_log(message.agent)
+
+    async def _open_agent_log(self, agent) -> None:
+        agent = dict(agent or {})
+        if not agent.get("id"):
+            return
+        if self.app.cockpit() is None:
+            self._set_chat_status(COCKPIT_NOT_CONFIGURED, error=True)
+            return
+        self.app.push_screen(AgentLogScreen(self.conversation_id, agent))
+
+    # ------------------------------------------------------------------
     # Transcript
     # ------------------------------------------------------------------
 
@@ -3501,14 +3634,22 @@ class ChatScreen(Screen):
         # The boss's pending plain-words card comes from the server too, so it
         # survives leaving this screen and coming back.
         await self._apply_confirm(data.get("confirm"))
+        # Who is working on this conversation, as the server sees it.
+        await self._apply_agents(data.get("agents"))
         turn = data.get("turn")
         if isinstance(turn, dict) and turn.get("thinking", True):
             # Leaving the screen and coming back must not hide the turn: the
             # server is the source of truth for it.
             self._attach_turn(turn)
-        elif self._sending:
-            # The turn we were showing is gone and nothing replaced it.
-            self._finish_send()
+        else:
+            self._turn_painted = True
+            if self._sending:
+                # The turn we were showing is gone and nothing replaced it.
+                self._finish_send()
+            if self._agents_active():
+                # The conversation answered, but a subagent or a linked worker
+                # may still be working: keep the panel true.
+                self._start_polling()
         self._scroll_end()
 
     # ------------------------------------------------------------------
@@ -3682,6 +3823,7 @@ class ChatScreen(Screen):
         except Exception:
             pass
         # The user row appears immediately, then a dim "thinking..." row.
+        self._turn_painted = False
         self._append_message({"role": "you", "text": text})
         thinking = self._append_row(self._thinking_text(None), "dim italic")
         self._thinking_row = thinking
@@ -3786,6 +3928,9 @@ class ChatScreen(Screen):
     def _attach_turn(self, turn, thinking=None) -> None:
         """Show the live turn and start polling it (idempotent)."""
         self._turn = dict(turn or {})
+        # Its reply is not painted yet: the poll that sees the turn end paints
+        # the transcript, and only that one does.
+        self._turn_painted = False
         row = thinking if thinking is not None else self._thinking_row
         text = self._thinking_text(self._turn)
         if row is None:
@@ -3863,19 +4008,28 @@ class ChatScreen(Screen):
         # A risky admin action parks the turn on the human's answer: the card
         # appears and clears here, while thinking... keeps counting.
         await self._apply_confirm(data.get("confirm"))
+        # The panel follows the server's own answer every poll, so a subagent
+        # that starts (or a worker that finishes) shows up within one tick.
+        await self._apply_agents(data.get("agents"))
         turn = data.get("turn")
         if isinstance(turn, dict) and turn.get("thinking", True):
             self._turn = dict(turn)
             self._replace_row(self._thinking_row,
                               self._thinking_text(self._turn), "dim italic")
             return
-        # The turn is over: paint the transcript it produced. The repaint
+        # The turn is over: paint the transcript it produced, once. The repaint
         # runs as its own task because removing widgets awaits the message
         # pump, which a timer callback must not block on.
-        self._stop_polling()
         self._turn = None
         self._finish_send()
-        _spawn(self, self._render_data(data))
+        if not self._turn_painted:
+            _spawn(self, self._render_data(data))
+        if self._agents_active():
+            # Agents of this conversation are still working (or fading out of
+            # the panel): keep polling so the panel stays honest.
+            self._start_polling()
+        else:
+            self._stop_polling()
 
     def _finish_send(self) -> None:
         self._sending = False
@@ -3921,6 +4075,180 @@ class ChatScreen(Screen):
                 loop.create_task(reload())
             except Exception:
                 pass
+
+
+class AgentLogScreen(Screen):
+    """One agent's live log: a header, then that agent's own bounded lines.
+
+    Opened by clicking an agent line of the chat's panel. While the agent is
+    running (or queued) the screen re-reads ``agent_log`` every 1.5 s with one
+    poll in flight at a time, and stops the timer the moment the agent is over
+    or the screen closes. Closing while a poll is in flight is safe: the answer
+    lands, sees ``is_mounted`` false, and touches nothing.
+    """
+
+    CSS = """
+    AgentLogScreen { layout: vertical; }
+    #agent-log-header { height: 1; padding: 0 1; }
+    #agent-log-title { width: auto; height: 1; text-style: bold; }
+    #agent-log-keys { width: 1fr; height: 1; text-align: right; color: $text-muted; }
+    #agent-log-body { height: 1fr; padding: 0 1; }
+    #agent-log-text { width: 1fr; height: auto; }
+    #agent-log-status { height: 1; padding: 0 1; color: $text-muted; }
+    """
+
+    BINDINGS = [Binding("escape", "back", "Back", show=False),
+                Binding("q", "back", "Close", show=False)]
+
+    #: How often the screen asks the server for the log while the agent runs.
+    POLL_INTERVAL = 1.5
+
+    def __init__(self, conversation_id, agent, lines=None, **kwargs):
+        super().__init__(**kwargs)
+        self.conversation_id = str(conversation_id or "")
+        self.agent = dict(agent or {})
+        self._log_lines = [str(line) for line in (lines or []) if str(line)]
+        # Tests set this to a tiny number; the contract is 1.5 s.
+        self._poll_delay = self.POLL_INTERVAL
+        self._poll_timer = None
+        self._polling = False
+        # Set once the modal is gone: a poll that lands afterwards must never
+        # re-arm the timer it just lost.
+        self._log_closed = False
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="agent-log-header"):
+            yield Static(Text(""), id="agent-log-title")
+            yield Static(Text(""), id="agent-log-keys")
+        with VerticalScroll(id="agent-log-body"):
+            yield Static(Text(""), id="agent-log-text")
+        yield Static(Text(""), id="agent-log-status")
+
+    def on_mount(self) -> None:
+        self._render_header()
+        self._render_lines()
+        self._render_status("reading the log...")
+        # One poll straight away: a click must show something, not wait a tick.
+        _spawn(self, self._poll_once())
+        if self._agent_running():
+            self._start_timer()
+
+    def on_unmount(self) -> None:
+        self._log_closed = True
+        self._stop_timer()
+
+    def _agent_running(self) -> bool:
+        return str(self.agent.get("status") or "") in ("running", "queued")
+
+    def _start_timer(self) -> None:
+        if self._poll_timer is not None or self._log_closed:
+            return
+        try:
+            delay = max(0.01, float(self._poll_delay))
+        except (TypeError, ValueError):
+            delay = self.POLL_INTERVAL
+        self._poll_timer = self.set_interval(delay, self._poll_once)
+
+    def _stop_timer(self) -> None:
+        timer = self._poll_timer
+        self._poll_timer = None
+        if timer is None:
+            return
+        try:
+            timer.stop()
+        except Exception:
+            pass
+
+    async def _poll_once(self) -> None:
+        """One read of this agent's log; the answer repaints and re-arms."""
+        if self._polling or not self.conversation_id or not self.agent.get("id"):
+            return
+        client = self.app.cockpit()
+        if client is None:
+            self._stop_timer()
+            return
+        self._polling = True
+        try:
+            data = await asyncio.to_thread(client.agent_log, self.conversation_id,
+                                           self.agent.get("id"))
+        except CockpitError as exc:
+            self._render_status("log: %s" % _cockpit_error_message(exc), error=True)
+            if int(getattr(exc, "status", 0) or 0) == 404:
+                # The agent is gone from the server: nothing more to read.
+                self._stop_timer()
+            return
+        except Exception as exc:
+            self._render_status("log: %s" % _clean(str(exc)), error=True)
+            return
+        finally:
+            self._polling = False
+        if not self.is_mounted:
+            return
+        data = data or {}
+        for key in ("role", "provider", "model", "effort", "machine", "status"):
+            if data.get(key) is not None:
+                self.agent[key] = data[key]
+        if isinstance(data.get("lines"), list):
+            self._log_lines = [str(line) for line in data["lines"] if str(line)]
+        self._render_header()
+        self._render_lines()
+        running = data.get("running")
+        if running is None:
+            running = self._agent_running()
+        if running:
+            try:
+                pace = float(self._poll_delay)
+            except (TypeError, ValueError):
+                pace = self.POLL_INTERVAL
+            self._render_status("live: refreshing every %.1fs" % pace)
+            self._start_timer()
+        else:
+            self._stop_timer()
+            self._render_status("finished: %s" % (self.agent.get("status") or "done"))
+
+    def _render_header(self) -> None:
+        try:
+            ascii_only = bool(getattr(self.app, "ascii_only", False))
+        except Exception:
+            ascii_only = False
+        title = fleet_tui_model.agent_log_header(self.agent, ascii_only)
+        try:
+            self.query_one("#agent-log-title", Static).update(
+                Text(_clean(title), style="bold"))
+        except Exception:
+            pass
+        try:
+            width = int(self.size.width) - 2
+        except Exception:
+            width = 0
+        try:
+            self.query_one("#agent-log-keys", Static).update(
+                Text(_truncate(_clean("esc/q: close"), width, ascii_only)))
+        except Exception:
+            pass
+
+    def _render_lines(self) -> None:
+        body = "\n".join(self._log_lines) if self._log_lines else "(no log yet)"
+        try:
+            self.query_one("#agent-log-text", Static).update(Text(_clean(body)))
+        except Exception:
+            pass
+        try:
+            self.query_one("#agent-log-body").scroll_end(animate=False)
+        except Exception:
+            pass
+
+    def _render_status(self, text, error=False) -> None:
+        try:
+            self.query_one("#agent-log-status", Static).update(
+                Text(_clean(str(text or "")), style="bold red" if error else "dim"))
+        except Exception:
+            pass
+
+    def action_back(self) -> None:
+        self._log_closed = True
+        self._stop_timer()
+        self.app.pop_screen()
 
 
 class LogScreen(Screen):

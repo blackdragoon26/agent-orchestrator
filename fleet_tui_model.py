@@ -1321,3 +1321,191 @@ def read_model_context_window(model, vibe_home=None):
                 if value is not None and value > 0:
                     return int(value)
     return None
+
+
+# -- the live agents panel ----------------------------------------------------
+#: What the panel says when nothing is working: it is always visible, so the
+#: human never has to wonder whether the cockpit forgot to tell them.
+AGENTS_IDLE_LINE = "agents: idle"
+#: How long a finished agent stays on the panel, dimmed, before it drops out.
+AGENT_FADE_SECONDS = 20.0
+#: The panel never takes more than this many lines away from the transcript.
+AGENT_PANEL_MAX = 4
+AGENT_STATUS_DOTS = {"running": "\u25cf", "queued": "\u25cb",
+                     "done": "\u2713", "failed": "\u2715"}
+AGENT_STATUS_DOTS_ASCII = {"running": "*", "queued": "o",
+                           "done": "+", "failed": "x"}
+#: Statuses that mean the agent is over (and so fades out).
+AGENT_FINISHED = ("done", "failed")
+#: What the panel calls a provider: the CLI's own short name.
+_SHORT_PROVIDERS = {"antigravity": "agy", "agy": "agy", "vibe": "vibe",
+                    "claude": "claude", "mistral": "mistral"}
+
+
+def short_provider(provider):
+    """The compact provider name the panel shows: ``antigravity`` -> ``agy``."""
+    text = str(provider or "").strip()
+    key = text.lower()
+    if key in _SHORT_PROVIDERS:
+        return _SHORT_PROVIDERS[key]
+    return key[:6]
+
+
+def short_model(model):
+    """The compact model name: its own first word, without the effort suffix.
+
+    ``Gemini 4 Neon (High)`` -> ``Gemini``, ``deepseek-v4-1-flash-1017`` ->
+    ``deepseek``, ``mistral-large-4-0`` -> ``mistral``. The panel has one line
+    per agent, so the model is a hint, not the whole identifier.
+    """
+    text = str(model or "").strip()
+    head = text.split("(")[0].split("[")[0].strip()
+    for separator in ("/", "-", " "):
+        head = head.split(separator)[0]
+    return head.strip()
+
+
+def agent_triple(agent):
+    """``provider/model/effort`` as the panel shows it: ``agy/Neon/high``.
+
+    Empty parts are dropped, so an agent the server knows little about renders
+    a shorter triple instead of a row of slashes.
+    """
+    agent = agent or {}
+    parts = [short_provider(agent.get("provider")), short_model(agent.get("model")),
+             str(agent.get("effort") or "").strip()]
+    return "/".join(part for part in parts if part)
+
+
+def agent_finished(agent):
+    """True when this agent is over (done or failed)."""
+    return str((agent or {}).get("status") or "") in AGENT_FINISHED
+
+
+def agent_step_count(agent):
+    """The agent's step count as a positive int, or None when it has none."""
+    value = (agent or {}).get("steps")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def agent_line(agent, ascii_only=False):
+    """One compact panel line for one agent.
+
+    ``● chat agy/Neon/high @vivobook bash: fleet-submit step 4``: the status
+    dot, the role, provider/model/effort, the machine, what it is doing and how
+    many steps in. Every part that is unknown is simply absent.
+    """
+    agent = agent or {}
+    status = str(agent.get("status") or "running")
+    dots = AGENT_STATUS_DOTS_ASCII if ascii_only else AGENT_STATUS_DOTS
+    parts = [dots.get(status, "?"), str(agent.get("role") or "agent")]
+    triple = agent_triple(agent)
+    if triple:
+        parts.append(triple)
+    machine = str(agent.get("machine") or "").strip()
+    if machine:
+        parts.append("@" + machine)
+    activity = str(agent.get("activity") or "").strip()
+    if activity:
+        parts.append(activity)
+    steps = agent_step_count(agent)
+    if steps is not None:
+        parts.append("step %d" % steps)
+    return " ".join(parts)
+
+
+def visible_agents(agents, now=None, fade_seconds=AGENT_FADE_SECONDS):
+    """The agents the panel shows: every running or queued one, plus each
+    finished one for ``fade_seconds`` after it finished."""
+    try:
+        now = time.time() if now is None else float(now)
+    except (TypeError, ValueError):
+        now = time.time()
+    try:
+        fade = max(0.0, float(fade_seconds))
+    except (TypeError, ValueError):
+        fade = AGENT_FADE_SECONDS
+    shown = []
+    for agent in agents or []:
+        if not isinstance(agent, dict):
+            continue
+        if not agent_finished(agent):
+            shown.append(agent)
+            continue
+        finished_at = _epoch(agent.get("finished_at"))
+        if finished_at is None or now - finished_at <= fade:
+            # A finished agent without a time (an older server) stays until the
+            # server's own ring drops it; one inside the window is still shown.
+            shown.append(agent)
+    return shown
+
+
+def agents_panel(agents, now=None, fade_seconds=AGENT_FADE_SECONDS,
+                 ascii_only=False, width=None):
+    """The lines of the chat's live agents panel.
+
+    One entry per shown agent -- ``{"id", "text", "dim", "agent"}`` -- running
+    and queued first, then the ones fading out, at most ``AGENT_PANEL_MAX``
+    lines in all (the rest collapse into one ``agents: +N more`` line). With
+    nothing to show the panel is the single dim ``agents: idle`` line, so the
+    strip is always there and always honest.
+    """
+    shown = visible_agents(agents, now=now, fade_seconds=fade_seconds)
+    order = {"running": 0, "queued": 1}
+    shown.sort(key=lambda agent: order.get(str(agent.get("status") or ""), 2))
+    limit = max(1, int(AGENT_PANEL_MAX))
+    overflowing = len(shown) > limit
+    # The summary line takes the last slot, so one agent fewer is spelled out.
+    keep = limit - 1 if overflowing else limit
+    rows = []
+    for agent in shown[:keep]:
+        rows.append({
+            "id": str(agent.get("id") or ""),
+            "text": agent_line(agent, ascii_only),
+            "dim": agent_finished(agent),
+            "agent": agent,
+        })
+    if overflowing:
+        rows.append({"id": None,
+                     "text": "agents: +%d more" % (len(shown) - keep),
+                     "dim": True, "agent": None})
+    if not rows:
+        rows.append({"id": None, "text": AGENTS_IDLE_LINE, "dim": True,
+                     "agent": None})
+    if width is not None:
+        for row in rows:
+            row["text"] = _clip(row["text"], width, ascii_only)
+    return rows
+
+
+def agent_log_header(agent, ascii_only=False):
+    """The header of one agent's log modal: role, triple, machine, status."""
+    agent = agent or {}
+    separator = " | " if ascii_only else " \u00b7 "
+    parts = [str(agent.get("role") or "agent")]
+    machine = str(agent.get("machine") or "").strip()
+    # ``provider/model/effort @machine`` is one identity, not two fields.
+    identity = " ".join(part for part in
+                        (agent_triple(agent), "@" + machine if machine else "")
+                        if part)
+    if identity:
+        parts.append(identity)
+    status = str(agent.get("status") or "").strip()
+    if status:
+        parts.append(status)
+    return separator.join(parts)
+
+
+def _clip(text, width, ascii_only=False):
+    """Clip one panel line to ``width`` cells with an ellipsis."""
+    text = str(text)
+    try:
+        width = int(width)
+    except (TypeError, ValueError):
+        return text
+    if width <= 0 or len(text) <= width:
+        return text
+    ellipsis = "..." if ascii_only else "\u2026"
+    return text[: max(0, width - len(ellipsis))] + ellipsis

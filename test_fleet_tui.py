@@ -2740,6 +2740,11 @@ class _FakeCockpit:
         self.conversations = {}
         self.messages = {}
         self.tasks = {}
+        # The live agents panel: the agents each conversation answers with, and
+        # the log each agent's own id answers with.
+        self.agents = {}
+        self.agent_logs = {}
+        self.agent_log_errors = {}
         self.errors = {}
         self.send_gate = None
         self.create_gate = None
@@ -2979,8 +2984,48 @@ class _FakeCockpit:
             "conversation": dict(conv),
             "messages": [dict(m) for m in self.messages.get(cid, [])],
             "tasks": [dict(t) for t in self.tasks.get(cid, [])],
+            "agents": [dict(a) for a in self.agents.get(cid, [])],
             "turn": self.turn_view(cid),
             "confirm": self.confirm_view(cid),
+        }
+
+    # -- the live agents panel ---------------------------------------------
+
+    def add_agents(self, conversation_id, agents):
+        """The agents this conversation's answer carries (as the server does)."""
+        self.agents[str(conversation_id)] = [dict(agent) for agent in agents]
+
+    def add_agent_log(self, conversation_id, agent_id, lines, running=False):
+        self.agent_logs[(str(conversation_id), str(agent_id))] = {
+            "lines": list(lines), "running": bool(running)}
+
+    def agent_log(self, conversation_id, agent_id):
+        """``agent_log`` as the client answers it: the canned log of that agent.
+
+        A queued log may answer ``running`` and then stop being running, like a
+        real agent finishing while its log modal is open.
+        """
+        self._record("agent_log", (conversation_id, agent_id))
+        self._maybe_raise("agent_log")
+        key = (str(conversation_id), str(agent_id))
+        error = self.agent_log_errors.get(key)
+        if error is not None:
+            raise error
+        entry = self.agent_logs.get(key)
+        if entry is None:
+            raise fleet_tui.CockpitError(404, "unknown agent")
+        agent = next((a for a in self.agents.get(str(conversation_id), [])
+                      if str(a.get("id")) == str(agent_id)), {})
+        return {
+            "agent_id": str(agent_id),
+            "role": agent.get("role") or "chat",
+            "provider": agent.get("provider") or "",
+            "model": agent.get("model") or "",
+            "effort": agent.get("effort") or "",
+            "machine": agent.get("machine") or "",
+            "status": agent.get("status") or "running",
+            "running": entry["running"],
+            "lines": list(entry["lines"]),
         }
 
     def send_message(self, conversation_id, text, async_=False):
@@ -4391,6 +4436,333 @@ class TestFleetTuiChatUsage(unittest.TestCase):
                 # no model known -> the bar renders unknown, not 0%
                 self.assertIn("ctx [??????????] ?%", strip)
                 self.assertIn("plan: not available", strip)
+
+        asyncio.run(_run())
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiChatAgents(unittest.TestCase):
+    """The chat's live agents panel and the log modal it opens.
+
+    The panel is always there -- one dim ``agents: idle`` line when nothing is
+    working, one clickable line per agent otherwise -- sits between the usage
+    strip and the transcript, fits 80x24, dims what finished and drops it after
+    the fade window, and a click opens that agent's own log, which polls while
+    the agent runs and stops its timer when the modal closes.
+    """
+
+    NOW = 2000.0
+
+    @staticmethod
+    def _app(cockpit, ascii_only=False):
+        return fleet_tui.FleetTuiApp(
+            client=_FakeClient(),
+            projects_file="/tmp/projects.json",
+            refresh=60.0,
+            ascii_only=ascii_only,
+            clock=lambda: TestFleetTuiChatAgents.NOW,
+            cockpit_client=cockpit,
+        )
+
+    @staticmethod
+    def _agent(agent_id, **kwargs):
+        agent = {
+            "id": agent_id,
+            "role": "chat",
+            "provider": "vibe",
+            "model": "deepseek-v4-1-flash-1017",
+            "effort": "high",
+            "machine": "vivobook",
+            "status": "running",
+            "activity": "thinking",
+            "steps": 1,
+            "started_at": TestFleetTuiChatAgents.NOW - 5.0,
+            "finished_at": None,
+            "task_id": None,
+        }
+        agent.update(kwargs)
+        return agent
+
+    def _screen(self, conv, **kwargs):
+        kwargs.setdefault("agent_clock", lambda: self.NOW)
+        return fleet_tui.ChatScreen(conversation=conv, vibe_home="/tmp", **kwargs)
+
+    def test_the_panel_is_always_there_and_says_idle(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c1", "alpha", "chat one", 30.0)
+            cockpit.add_conversation(conv, messages=[])
+            app = self._app(cockpit)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: app.screen is screen
+                    and screen.query("#agents-idle") != []))
+                # one thin dim line, between the usage strip and the transcript
+                ids = [getattr(w, "id", None) for w in screen.children]
+                self.assertIn("chat-agents", ids)
+                self.assertLess(ids.index("chat-usage"), ids.index("chat-agents"))
+                self.assertLess(ids.index("chat-agents"), ids.index("chat-log"))
+                idle = screen.query_one("#agents-idle")
+                self.assertEqual(_widget_plain(idle).strip(), "agents: idle")
+                self.assertIn("dim", str(idle.styles.text_style))
+                self.assertEqual(int(screen.query_one("#chat-agents").styles.max_height.value), 4)
+                # nothing is running, so the panel does not keep the poll alive
+                self.assertIsNone(screen._poll_timer)
+
+        asyncio.run(_run())
+
+    def test_one_clickable_line_per_agent_with_its_identity(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c2", "alpha", "chat two", 30.0)
+            cockpit.add_conversation(conv, messages=[])
+            cockpit.add_agents("c2", [
+                self._agent("turn:c2", role="boss", provider="antigravity",
+                            model="Gemini 4 Neon (High)", activity="bash: fleet-submit",
+                            steps=4),
+                self._agent("attempt:worker_9", role="worker", provider="claude",
+                            model="sonnet", effort="medium", machine="worker1",
+                            status="queued", activity="queued", steps=None,
+                            started_at=None),
+            ])
+            app = self._app(cockpit)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot, lambda: app.screen is screen
+                    and len(screen.query(fleet_tui.AgentLine)) == 2))
+                lines = list(screen.query(fleet_tui.AgentLine))
+                boss, worker = (_widget_plain(line) for line in lines)
+                # dot, role, provider/model/effort, machine, activity, step
+                self.assertTrue(boss.startswith("\u25cf boss agy/Gemini/high @vivobook"), boss)
+                self.assertIn("bash: fleet-submit", boss)
+                self.assertIn("step 4", boss)
+                self.assertTrue(worker.startswith("\u25cb worker claude/sonnet/medium @worker1"), worker)
+                self.assertIn("queued", worker)
+                self.assertNotIn("step", worker)
+                # every line fits the 80-column terminal, no wrapping
+                for line in lines:
+                    self.assertLessEqual(len(_widget_plain(line)), 78)
+                self.assertFalse(screen.query("#agents-idle"))
+                # the panel keeps polling while an agent is still working
+                self.assertIsNotNone(screen._poll_timer)
+                self.assertTrue(screen._agents_active())
+
+        asyncio.run(_run())
+
+    def test_a_finished_agent_is_dimmed_and_fades_after_the_window(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c3", "beta", "chat three", 30.0)
+            cockpit.add_conversation(conv, messages=[])
+            cockpit.add_agents("c3", [
+                self._agent("turn:c3", status="done", activity="done", steps=3,
+                            finished_at=self.NOW - 5.0),
+            ])
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot, lambda: app.screen is screen
+                    and len(screen.query(fleet_tui.AgentLine)) == 1))
+                line = screen.query(fleet_tui.AgentLine).first()
+                self.assertIn("chat-agent-done", line.classes)
+                self.assertIn("dim", str(line.styles.text_style))
+                self.assertIn("\u2713 chat", _widget_plain(line))
+                # past the fade window the same answer draws nothing
+                screen._agent_clock = lambda: self.NOW + 60.0
+                await screen._apply_agents(cockpit.agents["c3"])
+                await pilot.pause(0.05)
+                self.assertEqual(len(screen.query(fleet_tui.AgentLine)), 0)
+                self.assertEqual(_widget_plain(screen.query_one("#agents-idle")).strip(),
+                                 "agents: idle")
+
+        asyncio.run(_run())
+
+    def test_clicking_an_agent_line_opens_its_log_and_the_modal_stops_polling(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c4", "alpha", "chat four", 30.0)
+            cockpit.add_conversation(conv, messages=[])
+            worker = self._agent("attempt:worker_5", role="worker", provider="vibe",
+                                 model="deepseek", machine="worker1",
+                                 activity="writing the patch", steps=None,
+                                 task_id="t-1")
+            cockpit.add_agents("c4", [worker])
+            cockpit.add_agent_log("c4", "attempt:worker_5",
+                                  ["worker: cloning t-1", "worker: editing a.py"],
+                                  running=True)
+            app = self._app(cockpit)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot, lambda: app.screen is screen
+                    and len(screen.query(fleet_tui.AgentLine)) == 1))
+                await pilot.click("#agent-0")
+                self.assertTrue(await _until(
+                    pilot, lambda: isinstance(app.screen, fleet_tui.AgentLogScreen)))
+                modal = app.screen
+                self.assertEqual(modal.conversation_id, "c4")
+                self.assertEqual(modal.agent["id"], "attempt:worker_5")
+                self.assertTrue(await _until(
+                    pilot, lambda: "worker: cloning t-1"
+                    in _widget_plain(modal.query_one("#agent-log-text"))))
+                self.assertIn("worker", _widget_plain(modal.query_one("#agent-log-title")))
+                self.assertIn("@worker1", _widget_plain(modal.query_one("#agent-log-title")))
+                # it is polling while the agent runs, and it stops when the
+                # agent is over
+                self.assertIsNotNone(modal._poll_timer)
+                cockpit.add_agent_log("c4", "attempt:worker_5",
+                                      ["worker: cloning t-1", "worker: done"], running=False)
+                self.assertTrue(await _until(
+                    pilot, lambda: modal._poll_timer is None))
+                self.assertIn("worker: done",
+                              _widget_plain(modal.query_one("#agent-log-text")))
+                self.assertIn("finished", _widget_plain(modal.query_one("#agent-log-status")))
+                # closing with q pops back and leaves no timer behind
+                await pilot.press("q")
+                self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+                self.assertIsNone(modal._poll_timer)
+
+        asyncio.run(_run())
+
+    def test_closing_the_log_while_a_poll_is_in_flight_is_safe(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            cockpit.add_conversation(
+                _cockpit_conversation("c5", "alpha", "chat five", 30.0), messages=[])
+            agent = self._agent("turn:c5", role="boss", activity="thinking", steps=2)
+            cockpit.add_agents("c5", [agent])
+            cockpit.add_agent_log("c5", "turn:c5", ["line one"], running=True)
+            app = self._app(cockpit)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                modal = fleet_tui.AgentLogScreen("c5", agent)
+                app.push_screen(modal)
+                self.assertTrue(await _until(
+                    pilot, lambda: isinstance(app.screen, fleet_tui.AgentLogScreen)))
+                # a poll is in flight when the human hits escape
+                gate = threading.Event()
+                original = cockpit.agent_log
+
+                def slow_log(conversation_id, agent_id):
+                    gate.wait(5.0)
+                    return original(conversation_id, agent_id)
+
+                cockpit.agent_log = slow_log
+                calls_before = len(cockpit.calls_of("agent_log"))
+                task = asyncio.get_running_loop().create_task(modal._poll_once())
+                await pilot.pause(0.05)
+                await pilot.press("escape")
+                gate.set()
+                await task
+                self.assertTrue(await _until(pilot, lambda: app.screen is not modal))
+                self.assertIsNone(modal._poll_timer)
+                self.assertGreater(len(cockpit.calls_of("agent_log")), calls_before)
+                # the wait did not wedge the chat behind it
+                self.assertTrue(app.screen is not modal)
+
+        asyncio.run(_run())
+
+    def test_a_404_log_is_reported_and_stops_the_timer(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            cockpit.add_conversation(
+                _cockpit_conversation("c6", "alpha", "chat six", 30.0), messages=[])
+            app = self._app(cockpit)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                modal = fleet_tui.AgentLogScreen("c6", self._agent("turn:c6"))
+                app.push_screen(modal)
+                self.assertTrue(await _until(
+                    pilot, lambda: "unknown agent"
+                    in _widget_plain(modal.query_one("#agent-log-status"))))
+                self.assertIsNone(modal._poll_timer)
+
+        asyncio.run(_run())
+
+    def test_the_panel_fits_80x24_and_every_other_terminal(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c8", "alpha", "chat eight", 30.0)
+            cockpit.add_conversation(conv, messages=[])
+            cockpit.add_agents("c8", [
+                self._agent("turn:c8", role="boss", provider="antigravity",
+                            model="Gemini 4 Neon (High)",
+                            activity="bash: fleet-submit --project neon-boss",
+                            steps=12),
+                self._agent("sub:1", role="subagent", provider="claude",
+                            model="sonnet", effort="medium", machine="worker1",
+                            activity="reading fleet_tui.py", steps=3),
+                self._agent("attempt:worker_2", role="worker", provider="vibe",
+                            model="deepseek", machine="worker1",
+                            status="queued", activity="queued", steps=None,
+                            started_at=None),
+                self._agent("attempt:critic_2", role="critic", provider="vibe",
+                            model="deepseek", status="done", activity="done",
+                            finished_at=self.NOW - 1.0),
+                self._agent("attempt:critic_1", role="critic", provider="vibe",
+                            model="deepseek", status="failed",
+                            activity="failed: exit 1",
+                            finished_at=self.NOW - 2.0),
+            ])
+            # 80x24 is the contract; the wide sizes and a narrow Termux width
+            # must clip, never wrap or push the transcript away.
+            for size in ((80, 24), (100, 30), (140, 44), (46, 20)):
+                app = self._app(cockpit)
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause(0.1)
+                    screen = self._screen(conv)
+                    app.push_screen(screen)
+                    self.assertTrue(await _until(
+                        pilot, lambda: app.screen is screen
+                        and len(screen.query_one("#chat-agents").children) == 4),
+                        size)
+                    panel = screen.query_one("#chat-agents")
+                    rows = list(panel.children)
+                    # three agents spelled out, the two that did not fit in
+                    # one "+N more" note: four lines at most
+                    self.assertEqual(len(screen.query(fleet_tui.AgentLine)), 3, size)
+                    self.assertEqual(_widget_plain(rows[-1]).strip(),
+                                     "agents: +2 more", size)
+                    self.assertLessEqual(panel.size.height, 4, size)
+                    for row in rows:
+                        text = _widget_plain(row)
+                        self.assertLessEqual(len(text), size[0] - 2, (size, text))
+                        self.assertEqual(row.size.height, 1, (size, text))
+                    # the transcript keeps the rest of the screen
+                    self.assertGreaterEqual(
+                        screen.query_one("#chat-log").size.height, 3, size)
+
+        asyncio.run(_run())
+
+    def test_ascii_mode_uses_ascii_dots(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c7", "alpha", "chat seven", 30.0)
+            cockpit.add_conversation(conv, messages=[])
+            cockpit.add_agents("c7", [self._agent("turn:c7", activity="thinking")])
+            app = self._app(cockpit, ascii_only=True)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot, lambda: app.screen is screen
+                    and len(screen.query(fleet_tui.AgentLine)) == 1))
+                text = _widget_plain(screen.query(fleet_tui.AgentLine).first())
+                self.assertTrue(text.startswith("* chat"), text)
+                self.assertTrue(text.isascii())
 
         asyncio.run(_run())
 
