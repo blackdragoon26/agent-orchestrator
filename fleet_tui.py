@@ -4324,6 +4324,9 @@ SETTINGS_COLUMNS = ("provider", "model", "effort")
 #: What a successful save says: no restart is involved, so the words say when
 #: the change is picked up.
 SETTINGS_SAVED = "saved - applies on next message/task"
+#: What a project save with no edited row says: nothing was written, so every
+#: row keeps following the global defaults.
+SETTINGS_UNCHANGED = "nothing edited - the project is unchanged"
 
 
 class SettingsScreen(Screen):
@@ -4339,11 +4342,13 @@ class SettingsScreen(Screen):
     Nothing is written before ``enter``: the draft (never the stored settings)
     is put through ``PUT /v1/settings/ai`` off the UI thread, so the screen
     cannot freeze on the network, and the confirmation says the change applies
-    on the next message or task -- no restart.  ``R`` drops a project's
-    overrides, back to the global defaults.  Esc closes immediately, even
-    while a save is in flight: the answer then lands on a screen that is no
-    longer mounted, so it repaints nothing (the next visit reads the truth
-    from the server anyway).
+    on the next message or task -- no restart.  A global save carries all three
+    roles; a project save carries only the roles edited while that project was
+    on screen, so a row left alone keeps following the global default instead
+    of being frozen into an override.  ``R`` drops a project's overrides, back
+    to the global defaults.  Esc closes immediately, even while a save is in
+    flight: the answer then lands on a screen that is no longer mounted, so it
+    repaints nothing (the next visit reads the truth from the server anyway).
 
     Everything is drawn into five one-line Statics sized from the caller's
     width, so the screen reads at ``80x24`` as well as at ``140x44``.
@@ -4379,6 +4384,9 @@ class SettingsScreen(Screen):
         self._scope = str(scope or "global")
         # The rows being edited, never the stored document.
         self._draft = {}
+        # The roles changed on this visit to the scope: a project save posts
+        # only these, so the untouched rows keep following the global defaults.
+        self._edited = set()
         # (role index, column index) of the cell the cursor is on.
         self._cursor = [0, 0]
         self._saving = False
@@ -4446,11 +4454,18 @@ class SettingsScreen(Screen):
         if self._scope not in self._scopes():
             self._scope = "global"
         self._draft = self._draft_for(self._scope)
+        # A fresh answer is a fresh start: nothing counts as edited yet.
+        self._edited = set()
         self._error = ""
         self._repaint()
 
     async def _save(self, roles=None, reset=False) -> None:
-        """``PUT /v1/settings/ai`` off the UI thread for the current scope."""
+        """``PUT /v1/settings/ai`` off the UI thread for the current scope.
+
+        Without an explicit ``roles`` the body is what this scope was edited
+        to: every role on ``global``, only the edited ones on a project (see
+        ``_roles_to_send``).  A project with nothing edited writes nothing.
+        """
         if self._saving:
             return
         client = self._client()
@@ -4459,7 +4474,11 @@ class SettingsScreen(Screen):
             self._repaint()
             return
         if roles is None:
-            roles = {role: dict(self._draft.get(role) or {}) for role in SETTINGS_ROLES}
+            roles = self._roles_to_send()
+            if not roles:
+                self._status = SETTINGS_UNCHANGED
+                self._repaint()
+                return
         # The wire calls the two scopes "global" and "project": the project's
         # name travels beside it, never as the scope.
         scope = "global" if self._scope == "global" else "project"
@@ -4528,6 +4547,39 @@ class SettingsScreen(Screen):
             }
         return draft
 
+    def _project_overrides(self, scope):
+        """The overrides ``scope`` stores, as the server last reported them."""
+        projects = (self._view or {}).get("projects")
+        block = projects.get(scope) if isinstance(projects, dict) else None
+        return block if isinstance(block, dict) else {}
+
+    def _roles_to_send(self):
+        """The roles a plain ``enter`` carries for the scope on screen.
+
+        ``global`` takes all three rows: the defaults are whole values, so a
+        row the user left alone is still a value to store.  A project takes
+        only the roles edited on this visit -- posting the rest would freeze
+        today's global values into the project as overrides -- and a role put
+        back on the value the global defaults name travels as ``None``, which
+        drops the override the project already carried for it.
+        """
+        if self._scope == "global":
+            return {role: dict(self._draft.get(role) or {})
+                    for role in SETTINGS_ROLES}
+        overrides = self._project_overrides(self._scope)
+        defaults = self._draft_for("global")
+        roles = {}
+        for role in SETTINGS_ROLES:
+            if role not in self._edited:
+                continue
+            triple = dict(self._draft.get(role) or {})
+            had_override = isinstance(overrides.get(role), dict)
+            if had_override and triple == defaults.get(role):
+                roles[role] = None
+            else:
+                roles[role] = triple
+        return roles
+
     def _settle(self, role, triple):
         """One row made valid for ``role``: a provider that serves it, then a
         model it has, then an effort that model takes."""
@@ -4577,6 +4629,7 @@ class SettingsScreen(Screen):
         index = values.index(current) if current in values else -1
         triple[column] = values[(index + step) % len(values)]
         self._draft[role] = self._settle(role, triple)
+        self._edited.add(role)
         self._status = ""
         self._repaint()
 
@@ -4605,6 +4658,7 @@ class SettingsScreen(Screen):
         self._scope = scopes[(index + 1) % len(scopes)]
         if self._view is not None:
             self._draft = self._draft_for(self._scope)
+        self._edited = set()
         self._status = ""
         self._repaint()
 
@@ -4656,6 +4710,8 @@ class SettingsScreen(Screen):
 
         A row is ``"> "`` + role + the three cells, each followed by one space,
         so the fixed cost is the marker (2), the role column and 3 separators.
+        ``width`` is the inner width the padded root leaves (see ``_repaint``),
+        so a painted row is exactly that wide and never wraps.
         """
         role_width = max([len(role) for role in SETTINGS_ROLES] + [4]) + 2
         provider_width = self._provider_width()
@@ -4688,14 +4744,18 @@ class SettingsScreen(Screen):
         if self._gone:
             return
         width, _height = self._cell_size()
+        # #settings-root pads one cell on each side, so a line has only the
+        # inner width: sizing to ``width`` would wrap every row at 80 cells.
+        inner = max(8, width - 2)
         ascii_only = self._ascii_only()
         sep = " | " if ascii_only else " \u00b7 "
         scope_label = ("global (default)" if self._scope == "global"
                        else "%s (project)" % _clean(self._scope))
         title = sep.join(["settings", "AI", "scope: %s" % scope_label])
-        role_width, provider_width, model_width, effort_width = self._columns(width)
+        role_width, provider_width, model_width, effort_width = self._columns(inner)
         head = "  " + "role".ljust(role_width) + "provider".ljust(provider_width) \
-            + "model".ljust(model_width) + "effort"
+            + " " + "model".ljust(model_width) + " " \
+            + "effort".ljust(effort_width) + " "
         rows = Text()
         for index, role in enumerate(SETTINGS_ROLES):
             triple = (self._draft or {}).get(role) or {}
@@ -4712,18 +4772,21 @@ class SettingsScreen(Screen):
                             and column_index == self._cursor[1])
                 rows.append(value, style="reverse" if selected else "")
                 rows.append(" ")
-        hint = "up/down: role  left/right: value  enter: save  t: scope  esc: close"
+        hint = ("up/down  left/right  tab: column  enter: save  t: scope"
+                "  esc: close")
         if self._scope != "global":
-            hint = "R: reset to global  " + hint
+            # The project extra goes last, so the keys every scope shares stay
+            # on screen at 80 cells.
+            hint += "  R: reset"
         status = self._error or self._status
-        self._paint("#settings-scope", _truncate(title, width, ascii_only),
+        self._paint("#settings-scope", _truncate(title, inner, ascii_only),
                     style="bold")
-        self._paint("#settings-head", _truncate(head, width, ascii_only),
+        self._paint("#settings-head", _truncate(head, inner, ascii_only),
                     style="dim")
         self._paint_widget("#settings-body", rows)
-        self._paint("#settings-hint", _truncate(hint, width, ascii_only),
+        self._paint("#settings-hint", _truncate(hint, inner, ascii_only),
                     style="dim")
-        self._paint("#settings-status", _truncate(status, width, ascii_only),
+        self._paint("#settings-status", _truncate(status, inner, ascii_only),
                     style="bold" if self._error else "")
         try:
             self.query_one("#settings-status", Static).set_class(

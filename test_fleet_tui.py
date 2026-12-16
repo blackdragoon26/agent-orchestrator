@@ -8068,8 +8068,9 @@ class TestSettingsScreen(unittest.TestCase):
                 body = screen.body_text()
                 for role in ("boss", "worker", "critic"):
                     self.assertIn(role, body)
-                # the shipped defaults, as the catalog names them
-                self.assertIn("agy", body)
+                # the shipped defaults, as the catalog names them (the
+                # provider is "antigravity", the name runners advertise)
+                self.assertIn("antigravity", body)
                 self.assertIn("Gemini 4 Neon (High)", body)
                 self.assertIn("deepseek-v4-1-flash-1017", body)
                 self.assertIn("sonnet", body)
@@ -8086,7 +8087,7 @@ class TestSettingsScreen(unittest.TestCase):
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
                 screen = await self._open(pilot, app)
-                # boss: agy -> vibe (the next provider that serves the boss)
+                # boss: antigravity -> vibe (the next provider serving the boss)
                 await pilot.press("right")
                 self.assertEqual(screen._draft["boss"]["provider"], "vibe")
                 self.assertEqual(screen._draft["boss"]["model"],
@@ -8185,6 +8186,140 @@ class TestSettingsScreen(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_a_project_save_posts_only_the_roles_edited_there(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                await pilot.press("t")  # global -> the first project
+                self.assertEqual(screen._scope, "alpha")
+                await pilot.press("down")
+                await pilot.press("down")  # critic row
+                await pilot.press("left")  # claude -> vibe (back one provider)
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: "saved" in screen.status_text()),
+                    screen.status_text(),
+                )
+                roles, scope, project = cockpit.calls_of("put_ai_settings")[-1][1]
+                self.assertEqual((scope, project), ("project", "alpha"))
+                # only the edited row travels: boss and worker keep following
+                # the global defaults instead of being frozen into overrides
+                self.assertEqual(sorted(roles), ["critic"])
+                self.assertEqual(cockpit.ai_projects["alpha"]["critic"]["provider"],
+                                 "vibe")
+                self.assertEqual(sorted(cockpit.ai_projects["alpha"]), ["critic"])
+                # and a project visit with no edit writes nothing at all
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: "nothing edited" in screen.status_text(),
+                    ),
+                    screen.status_text(),
+                )
+                self.assertEqual(len(cockpit.calls_of("put_ai_settings")), 1)
+
+        asyncio.run(_run())
+
+    def test_a_project_row_put_back_on_the_global_value_drops_its_override(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            # alpha already carries the critic override the globals name
+            cockpit.ai_projects["alpha"] = {
+                "critic": dict(cockpit.ai_defaults["critic"])}
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                await pilot.press("t")
+                self.assertEqual(screen._scope, "alpha")
+                await pilot.press("down")
+                await pilot.press("down")  # critic row
+                await pilot.press("left")  # claude -> vibe
+                await pilot.press("right")  # and back onto the default provider
+                await pilot.press("tab")
+                await pilot.press("tab")  # effort column
+                effort = cockpit.ai_defaults["critic"]["effort"]
+                for _ in range(5):
+                    if screen._draft["critic"]["effort"] == effort:
+                        break
+                    await pilot.press("right")
+                self.assertEqual(screen._draft["critic"],
+                                 cockpit.ai_defaults["critic"])
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: "saved" in screen.status_text()),
+                    screen.status_text(),
+                )
+                # the override is dropped rather than pinned as a copy of the
+                # value it already resolves to
+                roles = cockpit.calls_of("put_ai_settings")[-1][1][0]
+                self.assertEqual(roles, {"critic": None})
+                self.assertEqual(cockpit.ai_projects, {})
+
+        asyncio.run(_run())
+
+    def test_every_painted_line_fits_the_inner_width_and_the_head_lines_up(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                # one letter per cell, so where a value starts is where its
+                # column starts whatever the widths come out as
+                screen._draft = {role: {"provider": "Q", "model": "W",
+                                        "effort": "E"}
+                                 for role in fleet_tui.SETTINGS_ROLES}
+                screen._repaint()
+                head = self._text(screen, "#settings-head")
+                body = screen.body_text().splitlines()
+                self.assertEqual(len(body), 3)
+                # 80 cells wide, and #settings-root pads one cell each side
+                inner = 78
+                lines = [self._text(screen, "#settings-scope"), head] + body
+                lines += [self._text(screen, "#settings-hint"),
+                          self._text(screen, "#settings-status")]
+                for line in lines:
+                    self.assertLessEqual(len(line), inner, line)
+                for line in body:
+                    self.assertEqual(len(line), inner, line)
+                self.assertLessEqual(len(head), inner, head)
+                # the head carries the same marker offset and the same single
+                # space after every cell, so every label sits over its column
+                self.assertEqual(head.index("role"), 2)
+                for label, cell in (("provider", "Q"), ("model", "W"),
+                                    ("effort", "E")):
+                    start = head.index(label)
+                    for line in body:
+                        self.assertEqual(line.index(cell), start, (label, line))
+
+        asyncio.run(_run())
+
+    def test_the_hint_keeps_tab_and_esc_on_both_scopes_at_80x24(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                hint = self._text(screen, "#settings-hint")
+                self.assertIn("tab", hint)
+                self.assertIn("esc: close", hint)
+                self.assertNotIn("\u2026", hint)
+                await pilot.press("t")
+                self.assertEqual(screen._scope, "alpha")
+                hint = self._text(screen, "#settings-hint")
+                self.assertIn("tab", hint)
+                self.assertIn("esc: close", hint)
+                self.assertNotIn("\u2026", hint)
+                self.assertLessEqual(len(hint), 78, hint)
+
+        asyncio.run(_run())
+
     def test_esc_during_a_save_closes_cleanly_and_paints_nothing_after(self):
         async def _run():
             cockpit = _FakeCockpit(now=2000.0)
@@ -8215,8 +8350,8 @@ class TestSettingsScreen(unittest.TestCase):
             cockpit = _FakeCockpit(now=2000.0)
             cockpit.add_conversation(_cockpit_conversation(
                 "c-boss", "alpha", "boss", 60.0, model="mistral-large-4",
-                ai={"provider": "agy", "model": "Gemini 4 Neon (High)",
-                    "effort": "high"}))
+                ai={"provider": "antigravity",
+                    "model": "Gemini 4 Neon (High)", "effort": "high"}))
             app = self._app(cockpit)
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
