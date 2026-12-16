@@ -23,56 +23,51 @@ except OSError as error:
 ' "$@" </dev/null
 }
 
-# --- review token cap -------------------------------------------------------
-# The review token cap scales with the patch under review, so a big patch gets
-# a big budget and a small one the floor. ORCH_REVIEW_MAXTOKENS, when set,
-# wins outright (no scaling). Otherwise the budget is computed from the patch
-# size the review already has: the number of changed lines (insertions +
-# deletions) in the diff the adapter builds, 'git diff <base>' in the review
-# worktree:
-#     budget = min(HARD_MAX, max(BASE, PERLINE * lines))
-#     BASE = 120000, PERLINE = 240, HARD_MAX = 600000
-# so 500 lines -> 120000, 1000 -> 240000, 2000 -> 480000, 2500+ -> 600000.
-# Every review adapter gets the cap through these helpers, not its own copy of
-# the arithmetic.
-REVIEW_TOKEN_BASE=120000
-REVIEW_TOKEN_PERLINE=240
-REVIEW_TOKEN_HARD_MAX=600000
+# --- runaway safety guard ---------------------------------------------------
+# ONE hidden guard bounds every worker and review run: the tokens and the
+# wall-clock seconds a single attempt may spend in total, across as many Vibe
+# chunks as it takes. The small per-review token caps (120000 / 240 per line /
+# 600000) and the 600 s review time cap are gone; this is the only limit left
+# and it sits high enough that a normal task never reaches it.
+#     ORCH_RUNAWAY_TOKENS  (default 2000000 tokens)
+#     ORCH_RUNAWAY_SECONDS (default 1800 seconds)
+# Both are env vars (tests use small values). Anything that is not a positive
+# integer means the default: an adapter never runs uncapped by accident.
+# The numbers live once, in _vibe_loop.py; these helpers only ask it.
+VIBE_LOOP="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/_vibe_loop.py"
 
-review_patch_lines() {
-    # $1 = base sha; run this inside the review worktree. Prints the number of
-    # changed lines in 'git diff <base>' (the diff the adapter builds);
-    # 0 when there is no repo, no base or no diff.
-    git diff --numstat --no-renames "$1" 2>/dev/null \
-        | awk '{ s += $1 + $2 } END { print s + 0 }'
+runaway_guard() {
+    # Prints "<tokens> <seconds>": the guard of this run.
+    python3 -I "$VIBE_LOOP" guard 2>/dev/null || printf '2000000 1800\n'
 }
 
-review_token_budget() {
-    # $1 = changed lines of the patch under review. Prints the token budget:
-    # ORCH_REVIEW_MAXTOKENS when it is a positive integer, else
-    # min(HARD_MAX, max(BASE, PERLINE * lines)).
-    if [[ "${ORCH_REVIEW_MAXTOKENS:-}" =~ ^[1-9][0-9]*$ ]]; then
-        printf '%s\n' "$ORCH_REVIEW_MAXTOKENS"
-        return 0
-    fi
-    local lines="${1:-0}"
-    if [[ ! "$lines" =~ ^[0-9]+$ ]]; then
-        lines=0
-    fi
-    local budget=$(( REVIEW_TOKEN_PERLINE * lines ))
-    if (( budget < REVIEW_TOKEN_BASE )); then
-        budget=$REVIEW_TOKEN_BASE
-    fi
-    if (( budget > REVIEW_TOKEN_HARD_MAX )); then
-        budget=$REVIEW_TOKEN_HARD_MAX
-    fi
-    printf '%s\n' "$budget"
+runaway_tokens() {
+    local tokens seconds
+    read -r tokens seconds <<< "$(runaway_guard)"
+    printf '%s\n' "$tokens"
 }
 
-review_token_cap_line() {
-    # $1 = token budget, $2 = changed lines. The one-line cap-hit reason the
-    # adapters print on stderr, naming both numbers so the next operator can
-    # tell a big patch from a reviewer looping:
-    #   review: stopped at token cap 480000 (patch 2000 lines)
-    printf 'review: stopped at token cap %s (patch %s lines)\n' "$1" "$2"
+runaway_seconds() {
+    local tokens seconds
+    read -r tokens seconds <<< "$(runaway_guard)"
+    printf '%s\n' "$seconds"
+}
+
+time_limit() {
+    # The wall clock of one adapter run. Each argument is an explicit override
+    # in priority order; with none, the guard's seconds, never more than the
+    # lease's ORCH_WORK_LIMIT when the runner set one (its own kill has that
+    # margin). Prints the number of seconds.
+    local override limit
+    for override in "$@"; do
+        if [[ "$override" =~ ^[1-9][0-9]*$ ]]; then
+            printf '%s\n' "$override"
+            return 0
+        fi
+    done
+    limit="$(runaway_seconds)"
+    if [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]] && (( ORCH_WORK_LIMIT < limit )); then
+        limit="$ORCH_WORK_LIMIT"
+    fi
+    printf '%s\n' "$limit"
 }

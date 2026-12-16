@@ -57,11 +57,18 @@ _LIMIT_RE = re.compile(
     r"limit will reset|please try again in \d",
     re.I)
 
-# A review adapter that stopped at its own token cap (the adapter prints
-# "review: stopped at token cap <budget> (patch <lines> lines)" on stderr;
-# vibe itself prints a "Stopped: token_limit" stop reason). Not a provider
-# usage limit: the provider is NOT benched for it.
-_TOKEN_CAP_RE = re.compile(r"stopped at token cap|token[_ -]?limit", re.I)
+# An adapter that hit the hidden runaway guard (workers/_vibe_loop.py prints
+# "stopped at runaway safety guard (<tokens> tokens / <seconds>s)", or
+# "stopped after <n> chunks with no progress") stopped without a verdict. Not a
+# provider usage limit: the provider is NOT benched for it, and a normal
+# multi-chunk completion is not a retry either -- it ends with the last chunk's
+# verdict.
+_RUNAWAY_GUARD_RE = re.compile(
+    r"stopped at runaway safety guard|chunks? with no progress", re.I)
+
+# The hidden runaway guard's wall clock (workers/_vibe_loop.py owns the token
+# half): one high ceiling for a whole run, never a small per-review cap.
+RUNAWAY_SECONDS = 1800
 
 HTTP_TIMEOUT = 30
 # After the adapter's process group is killed (timeout, cancel or a 409
@@ -250,6 +257,31 @@ def _adapter_work_limit(work_limit):
     if work_limit > 120:
         return max(60, work_limit - 60)
     return work_limit
+
+
+def _runaway_seconds():
+    """The hidden runaway guard's wall clock in seconds (ORCH_RUNAWAY_SECONDS,
+    default 1800); anything that is not a positive integer means the default."""
+    value = _env_int("ORCH_RUNAWAY_SECONDS", RUNAWAY_SECONDS)
+    return value if value > 0 else RUNAWAY_SECONDS
+
+
+def _review_time_limit(work_limit):
+    """The wall clock a review adapter is given: the runaway guard, never a
+    small cap, and never below the lease's own margin (a task with a larger
+    work_limit keeps it). An explicit ORCH_REVIEW_TIMELIMIT or
+    ORCH_VIBE_TIMELIMIT still wins -- the adapter's own fallback chain."""
+    return max(_runaway_seconds(), _adapter_work_limit(work_limit))
+
+
+def _runaway_guard_reason(out_s, err_s):
+    """The reason line when a review adapter stopped at the hidden runaway
+    guard and produced no verdict, else None. The adapter's own one-line
+    message is kept, so the next operator sees which guard tripped."""
+    for line in (err_s + "\n" + out_s).splitlines():
+        if _RUNAWAY_GUARD_RE.search(line):
+            return ("runaway_guard: %s, no verdict was produced" % line.strip())
+    return None
 
 
 def _normalize_arch(raw):
@@ -1853,11 +1885,12 @@ class Runner:
             env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
             env["ORCH_WORK_LIMIT"] = str(_adapter_work_limit(lease["work_limit"]))
             if "ORCH_REVIEW_TIMELIMIT" not in env and "ORCH_VIBE_TIMELIMIT" not in env:
-                # Bounded review: the adapters' own time cap, never above the
-                # lease-derived work limit. An operator-set ORCH_REVIEW_TIMELIMIT
-                # or ORCH_VIBE_TIMELIMIT wins (the adapters' fallback chain).
+                # The review runs under the same hidden runaway guard as a
+                # worker: ORCH_RUNAWAY_SECONDS (default 1800), never clamped
+                # down to a 600 s cap. An operator-set ORCH_REVIEW_TIMELIMIT or
+                # ORCH_VIBE_TIMELIMIT wins (the adapters' fallback chain).
                 env["ORCH_REVIEW_TIMELIMIT"] = str(
-                    min(600, _adapter_work_limit(lease["work_limit"])))
+                    _review_time_limit(lease["work_limit"]))
             with open(os.devnull, "rb") as devnull:
                 proc = subprocess.Popen(
                     ["bash", str(adapter), worktree, spec_path],
@@ -1904,20 +1937,14 @@ class Runner:
                 verdict, reason = "retry", "review timeout"
             else:
                 verdict, reason = self._parse_review_output(out_s)
-                if (verdict == "retry" and not state.cancel
-                        and _TOKEN_CAP_RE.search(out_s + "\n" + err_s)):
-                    # The review adapter stopped at its own token cap and
-                    # produced no verdict: name it instead of an empty one,
-                    # keeping the adapter's one-line reason, which carries
-                    # both the cap and the patch size so the next operator
-                    # can tell a big patch from a looping reviewer.
-                    cap_line = ""
-                    for line in (err_s + "\n" + out_s).splitlines():
-                        if _TOKEN_CAP_RE.search(line):
-                            cap_line = line.strip()
-                            break
-                    reason = ("token_limit: %s, no verdict was produced"
-                              % (cap_line or "review stopped at its token cap"))
+                if verdict == "retry" and not state.cancel:
+                    # An adapter that stopped at the hidden runaway guard
+                    # produced no verdict: name the guard instead of an empty
+                    # reason. A normal multi-chunk completion ends with the
+                    # last chunk's verdict and is never renamed here.
+                    guard_reason = _runaway_guard_reason(out_s, err_s)
+                    if guard_reason is not None:
+                        reason = guard_reason
             ok = self.report("/v1/attempts/%s/review" % attempt_id, {
                 "verdict": verdict, "reason": redact.redact(reason),
                 "tree_id": tree_id, "digest": digest,

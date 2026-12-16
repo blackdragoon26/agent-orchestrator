@@ -47,7 +47,7 @@ pin, the mismatch is recorded instead of filtering the candidate out:
 - the task view (`GET /v1/tasks/{id}`, `fleet status`) only gains keys on the
   review attempt; existing keys are unchanged.
 
-## 2. A review is bounded in what it reads and in tokens/time
+## 2. A review is bounded in what it reads, and in one hidden guard
 
 The review adapters (`workers/vibe_review.sh`, `workers/codex_review.sh`,
 `workers/antigravity_review.sh`, `workers/stub_review.sh`) share the same
@@ -61,36 +61,41 @@ contract:
   their callers and tests, only as far as needed to decide — then stop; plus,
   when a touched file is a module, its own test file. No repo-wide
   exploration.
-- a hard token cap and a tighter time cap, both overridable by env, in this
-  order: `ORCH_REVIEW_TIMELIMIT` -> `ORCH_VIBE_TIMELIMIT` -> `ORCH_WORK_LIMIT`
-  capped at 600 -> **600 s** (for review leases the runner sets
-  `ORCH_REVIEW_TIMELIMIT` to `min(work_limit, 600)` — never above the lease's
-  work limit, at most 600 s — unless the operator already set
-  `ORCH_REVIEW_TIMELIMIT` / `ORCH_VIBE_TIMELIMIT`, which still wins; so a
-  review with no env var set at all is capped at 600 s).
-  `ORCH_REVIEW_MAXTOKENS`, when set, wins outright (no scaling). Otherwise the
-  token cap scales with the patch under review: every adapter computes it
-  through one shared helper in `workers/_scrub.sh` from the changed lines
-  (insertions + deletions) in the diff the adapter builds, `git diff <base>`
-  in the review worktree — `budget = min(600000, max(120000, 240 * lines))`,
-  so 500 lines -> 120000, 1000 -> 240000, 2000 -> 480000, 2500+ -> 600000.
-  Every adapter calls the model through the `run_worker` wrapper from
-  `workers/_scrub.sh`
-  (env scrubbing included); `timeout` may only ever wrap that wrapper, never
-  the bare CLI. `vibe` receives the caps as real flags (`--max-tokens`,
-  `--time-limit`); `agy` takes the time cap as `--print-timeout`; `codex` has
-  no cap flags of its own, so its time cap is a hard `timeout` around the
-  wrapper and its token budget is enforced by trimming the diff handed to the
-  reviewer (`git diff <base> | head -c`, about 4 chars per token).
-- if the model hits the token cap, the adapter prints one line on stderr
-  naming both numbers — `review: stopped at token cap 480000 (patch 2000 lines)`
-  — and the runner records a `token_limit` reason (a retry verdict) carrying
-  that same line instead of an empty one, so the next operator can tell a big
-  patch from a looping reviewer. The provider is *not*
-  benched for this; it is our own cap, not a usage limit.
+- one hidden runaway guard bounds every worker and review run, however many
+  model chunks it takes: `ORCH_RUNAWAY_TOKENS` (default **2000000** tokens) and
+  `ORCH_RUNAWAY_SECONDS` (default **1800 s**). There is no small per-review
+  token cap (the old `min(600000, max(120000, 240 * changed lines))` scale is
+  gone) and no 600 s review cap: for a review lease the runner sets
+  `ORCH_REVIEW_TIMELIMIT` to `max(ORCH_RUNAWAY_SECONDS, work_limit - 60)`, and
+  an explicit operator `ORCH_REVIEW_TIMELIMIT` / `ORCH_VIBE_TIMELIMIT` still
+  wins.
+- `workers/_vibe_loop.py` drives both Vibe adapters (`workers/vibe.sh`,
+  `workers/vibe_review.sh`). The first chunk starts a session
+  (`--session-id <uuid>`) in a fresh `0700 --output-dir` and runs the prompt
+  with what is left of the guard as `--max-tokens` / `--time-limit`; a chunk
+  that stops on a limit (vibe exit 3, or an `export.json` outcome of
+  `turn_limit` / `token_limit` / `length` / `deadline`) is continued silently
+  with `vibe --resume <uuid> -p "continue"` and the remaining budget. Three
+  consecutive chunks that spend nothing stop the loop. Small `--max-turns` /
+  `--max-tokens` values never reach vibe from a worker or a review.
+- when the guard trips, the adapter stops with one plain-words line on stderr
+  — `stopped at runaway safety guard (2000000 tokens / 1800s)`, or
+  `stopped after 3 chunks with no progress` — and the runner records a
+  `runaway_guard` reason (a retry verdict) carrying that line instead of an
+  empty one. The provider is *not* benched for this: it is our own guard, not
+  a usage limit, and a normal multi-chunk completion ends with the last
+  chunk's verdict, never a retry.
+- every adapter calls the model through the `run_worker` / `run_vibe` wrapper
+  from `workers/_scrub.sh` (env scrubbing included); `timeout` may only ever
+  wrap that wrapper, never the bare CLI. `vibe` receives the remaining guard
+  as real flags (`--max-tokens`, `--time-limit`); `agy` takes the guard's wall
+  clock as `--print-timeout`; `codex` has no time or token flag of its own, so
+  its wall clock is a hard `timeout` around the wrapper. No adapter trims the
+  diff handed to the reviewer to a token budget.
 
-The cap is review-only: the writer adapters (`workers/vibe.sh`,
-`workers/antigravity.sh`) still take `ORCH_WORK_LIMIT` as-is (default 1400 s),
-with their own explicit `ORCH_VIBE_TIMELIMIT` / `ORCH_AGY_TIMEOUT` winning.
+The guard is the same for writers and reviewers: `workers/vibe.sh`,
+`workers/antigravity.sh` and `workers/codex.sh` use the guard's seconds too
+(explicit `ORCH_VIBE_TIMELIMIT` / `ORCH_AGY_TIMEOUT` / `ORCH_CODEX_TIMEOUT`
+still win), never the old 1400 s worker default.
 
 Each adapter keeps its output contract: one JSON verdict line on stdout.

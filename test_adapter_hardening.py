@@ -106,7 +106,7 @@ class TestAdapterHardening(unittest.TestCase):
             argv = json.loads(dump.read_text(encoding="utf-8"))
             self.assertNotIn("--model", argv)
 
-    def test_work_limit_propagates_to_all_four_adapters_and_explicit_timeout_wins(self):
+    def test_time_limit_is_the_runaway_guard_in_all_four_adapters(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             wt = tmp_path / "wt"
@@ -126,33 +126,35 @@ class TestAdapterHardening(unittest.TestCase):
             _make_stub_cli(bin_dir, "agy", dump)
             _make_stub_cli(bin_dir, "vibe", dump)
 
-            # Writers (antigravity.sh, vibe.sh) take ORCH_WORK_LIMIT uncapped
-            # (default 1400 s) and their own explicit timeout wins. Reviewers
-            # cap it: the review time limit is min(ORCH_WORK_LIMIT, 600) unless
-            # an explicit ORCH_REVIEW_TIMELIMIT / ORCH_VIBE_TIMELIMIT wins (the
-            # runner sets ORCH_REVIEW_TIMELIMIT = min(work_limit, 600) for
-            # review leases).
+            # ONE guard for every adapter: ORCH_RUNAWAY_SECONDS (default 1800),
+            # an explicit per-adapter override wins, and the lease's
+            # ORCH_WORK_LIMIT is the ceiling when it is smaller. There is no
+            # 600 s review cap and no 1400 s worker default left.
             cases = [
-                ("antigravity.sh", [str(wt), str(prompt_file)], {}, "--print-timeout", "1400s"),
-                ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "0"}, "--print-timeout", "1400s"),
+                ("antigravity.sh", [str(wt), str(prompt_file)], {}, "--print-timeout", "1800s"),
+                ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "0"}, "--print-timeout", "1800s"),
                 ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "300"}, "--print-timeout", "300s"),
-                ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400"}, "--print-timeout", "2400s"),
+                ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400"}, "--print-timeout", "1800s"),
+                ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_RUNAWAY_SECONDS": "600"}, "--print-timeout", "600s"),
                 ("antigravity.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400", "ORCH_AGY_TIMEOUT": "900s"}, "--print-timeout", "900s"),
-                ("antigravity_review.sh", [str(wt), str(spec)], {}, "--print-timeout", "600s"),
-                ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "0"}, "--print-timeout", "600s"),
+                ("antigravity_review.sh", [str(wt), str(spec)], {}, "--print-timeout", "1800s"),
+                ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "0"}, "--print-timeout", "1800s"),
                 ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "300"}, "--print-timeout", "300s"),
-                ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900"}, "--print-timeout", "600s"),
+                ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900"}, "--print-timeout", "1800s"),
                 ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900", "ORCH_VIBE_TIMELIMIT": "800"}, "--print-timeout", "800s"),
                 ("antigravity_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900", "ORCH_REVIEW_TIMELIMIT": "450"}, "--print-timeout", "450s"),
-                ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "0"}, "--time-limit", "1400"),
+                ("vibe.sh", [str(wt), str(prompt_file)], {}, "--time-limit", "1800"),
+                ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "0"}, "--time-limit", "1800"),
                 ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "300"}, "--time-limit", "300"),
-                ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400"}, "--time-limit", "2400"),
+                ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400"}, "--time-limit", "1800"),
+                ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_RUNAWAY_SECONDS": "600"}, "--time-limit", "600"),
                 ("vibe.sh", [str(wt), str(prompt_file)], {"ORCH_WORK_LIMIT": "2400", "ORCH_VIBE_TIMELIMIT": "900"}, "--time-limit", "900"),
-                ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "0"}, "--time-limit", "600"),
+                ("vibe_review.sh", [str(wt), str(spec)], {}, "--time-limit", "1800"),
                 ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "300"}, "--time-limit", "300"),
-                ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900"}, "--time-limit", "600"),
+                ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900"}, "--time-limit", "1800"),
                 ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900", "ORCH_VIBE_TIMELIMIT": "800"}, "--time-limit", "800"),
                 ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_WORK_LIMIT": "1900", "ORCH_REVIEW_TIMELIMIT": "450"}, "--time-limit", "450"),
+                ("vibe_review.sh", [str(wt), str(spec)], {"ORCH_RUNAWAY_SECONDS": "600"}, "--time-limit", "600"),
             ]
             for adapter in ("antigravity.sh", "antigravity_review.sh", "vibe.sh", "vibe_review.sh"):
                 self.assertTrue(os.access(ROOT / "workers" / adapter, os.X_OK), msg=f"{adapter} lost +x")
@@ -165,7 +167,7 @@ class TestAdapterHardening(unittest.TestCase):
                         env=self._base_env(bin_dir, extra_env),
                         capture_output=True,
                         text=True,
-                        timeout=30,
+                        timeout=60,
                     )
                     self.assertEqual(proc.returncode, 0, msg=f"{adapter}: {proc.stderr}")
                     argv = json.loads(dump.read_text(encoding="utf-8"))
@@ -190,9 +192,11 @@ class TestAdapterHardening(unittest.TestCase):
             self.assertIn("callers and tests", src, name)
             self.assertIn("only as far as you need to decide", src, name)
             self.assertIn("Do not explore the rest of the repo", src, name)
-            # the token/time caps are still in the sources
-            self.assertIn("ORCH_REVIEW_MAXTOKENS", src, name)
+            # the one guard replaced the token/time caps: no token cap is left,
+            # the guard's wall clock and its explicit overrides are named
+            self.assertNotIn("ORCH_REVIEW_MAXTOKENS", src, name)
             self.assertIn("ORCH_REVIEW_TIMELIMIT", src, name)
+            self.assertIn("time_limit", src, name)
         stub = (ROOT / "workers" / "stub_review.sh").read_text(encoding="utf-8")
         self.assertIn('{"verdict":"pass"}', stub)
         self.assertNotIn("may only touch", stub)
@@ -207,58 +211,185 @@ class TestAdapterHardening(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
 
-    def test_shared_review_token_budget_helper_scales_with_patch_lines(self):
-        # One shared helper in _scrub.sh computes the cap for every review
-        # adapter: budget = min(600000, max(120000, 240 * lines)), so
-        # 200 -> 120000, 1000 -> 240000, 3000 -> 600000 (capped at HARD_MAX).
-        code = "; ".join('echo "%s $(review_token_budget %s)"' % (n, n)
-                        for n in (0, 200, 500, 1000, 2000, 2500, 3000))
-        out = self._helper(code).split()
-        self.assertEqual(out, ["0", "120000", "200", "120000", "500", "120000",
-                               "1000", "240000", "2000", "480000", "2500", "600000",
-                               "3000", "600000"])
+    def test_shared_guard_helper_defaults_and_env_overrides(self):
+        # one guard for every adapter: 2000000 tokens / 1800 s, env-overridable,
+        # and anything that is not a positive integer means the default
+        self.assertEqual(self._helper("runaway_guard").split(), ["2000000", "1800"])
+        self.assertEqual(
+            self._helper("runaway_guard",
+                         {"ORCH_RUNAWAY_TOKENS": "5000",
+                          "ORCH_RUNAWAY_SECONDS": "42"}).split(),
+            ["5000", "42"])
+        self.assertEqual(
+            self._helper("runaway_tokens; runaway_seconds",
+                         {"ORCH_RUNAWAY_TOKENS": "0",
+                          "ORCH_RUNAWAY_SECONDS": "lots"}).split(),
+            ["2000000", "1800"])
 
-    def test_shared_review_token_budget_env_override_wins_outright(self):
-        # ORCH_REVIEW_MAXTOKENS, when set, wins with no scaling at all
-        out = self._helper('echo "$(review_token_budget 3000)"',
-                           {"ORCH_REVIEW_MAXTOKENS": "5000"})
-        self.assertEqual(out.strip(), "5000")
-        out = self._helper('echo "$(review_token_budget 0)"',
-                           {"ORCH_REVIEW_MAXTOKENS": "5000"})
-        self.assertEqual(out.strip(), "5000")
-        # not a positive integer -> ignored, the scaling applies
-        out = self._helper('echo "$(review_token_budget 3000)"',
-                           {"ORCH_REVIEW_MAXTOKENS": "0"})
-        self.assertEqual(out.strip(), "600000")
-        out = self._helper('echo "$(review_token_budget 3000)"',
-                           {"ORCH_REVIEW_MAXTOKENS": "lots"})
-        self.assertEqual(out.strip(), "600000")
+    def test_time_limit_helper_prefers_overrides_and_caps_at_the_work_limit(self):
+        self.assertEqual(self._helper("time_limit").strip(), "1800")
+        self.assertEqual(self._helper("time_limit", {"ORCH_WORK_LIMIT": "300"}).strip(), "300")
+        self.assertEqual(self._helper("time_limit", {"ORCH_WORK_LIMIT": "2400"}).strip(), "1800")
+        self.assertEqual(self._helper("time_limit", {"ORCH_RUNAWAY_SECONDS": "900"}).strip(), "900")
+        # an explicit override wins, in priority order, over everything
+        self.assertEqual(
+            self._helper('time_limit 450 ""', {"ORCH_WORK_LIMIT": "2400",
+                                               "ORCH_RUNAWAY_SECONDS": "900"}).strip(),
+            "450")
+        self.assertEqual(
+            self._helper('time_limit "" 800', {"ORCH_WORK_LIMIT": "300"}).strip(), "800")
 
-    def test_shared_review_token_cap_line_names_both_numbers(self):
-        out = self._helper("review_token_cap_line 480000 1980")
-        self.assertEqual(out, "review: stopped at token cap 480000 (patch 1980 lines)\n")
-
-    def test_every_review_adapter_uses_the_shared_helpers(self):
-        # The arithmetic lives once, in _scrub.sh; no review adapter keeps its
-        # own copy of it or a flat default.
+    def test_no_adapter_keeps_a_token_cap(self):
+        # the caps are gone from the sources: no scaled review budget, no flat
+        # 120000/600000, no token-cap line, no diff truncation
+        scrub = (ROOT / "workers" / "_scrub.sh").read_text(encoding="utf-8")
+        for gone in ("REVIEW_TOKEN_BASE", "REVIEW_TOKEN_PERLINE", "REVIEW_TOKEN_HARD_MAX",
+                     "review_token_budget", "review_patch_lines", "review_token_cap_line"):
+            self.assertNotIn(gone, scrub, gone)
         for name in ("vibe_review.sh", "codex_review.sh", "antigravity_review.sh",
                      "stub_review.sh"):
             with self.subTest(adapter=name):
                 src = (ROOT / "workers" / name).read_text(encoding="utf-8")
                 code_lines = [l for l in src.splitlines() if not l.lstrip().startswith("#")]
                 self.assertTrue(any("_scrub.sh" in l for l in code_lines), name)
-                for helper in ("review_patch_lines", "review_token_budget",
-                               "review_token_cap_line"):
-                    self.assertTrue(any(helper in l for l in code_lines),
-                                    "%s: no call to %s" % (name, helper))
-                self.assertNotIn('MAXTOKENS="120000"', src, name)
-                self.assertIsNone(
-                    re.search(r"^\s*REVIEW_TOKEN_(BASE|PERLINE|HARD_MAX)=", src, re.M),
-                    name)
-        scrub = (ROOT / "workers" / "_scrub.sh").read_text(encoding="utf-8")
-        for const in ("REVIEW_TOKEN_BASE=120000", "REVIEW_TOKEN_PERLINE=240",
-                      "REVIEW_TOKEN_HARD_MAX=600000"):
-            self.assertIn(const, scrub)
+                for gone in ("review_token_budget", "review_patch_lines",
+                             "review_token_cap_line", "MAXTOKENS", "DIFF_CHARS"):
+                    self.assertNotIn(gone, src, "%s: %s" % (name, gone))
+
+    def test_vibe_adapters_run_under_the_shared_loop(self):
+        # both Vibe adapters hand their run to workers/_vibe_loop.py: the first
+        # chunk creates the session, later chunks resume it, and no small
+        # --max-turns ever reaches the CLI
+        for name in ("vibe.sh", "vibe_review.sh"):
+            with self.subTest(adapter=name):
+                src = (ROOT / "workers" / name).read_text(encoding="utf-8")
+                code_lines = [l for l in src.splitlines() if not l.lstrip().startswith("#")]
+                self.assertTrue(any("run_vibe python3 -I \"$VIBE_LOOP\"" in l
+                                    for l in code_lines), name)
+                self.assertFalse(any(re.search(r"--max-turns", l) for l in code_lines), name)
+                self.assertTrue(os.access(ROOT / "workers" / "_vibe_loop.py", os.R_OK))
+
+
+class AdapterRunawayLoopTest(unittest.TestCase):
+    """Both Vibe adapters, end to end through workers/_vibe_loop.py: a chunk
+    that stops on a limit is continued silently, and only the hidden guard
+    stops the run -- with one plain-words line, never a small token cap."""
+
+    CHUNK_STUB = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(sys.argv[1:]) + "\n")
+with open(os.environ["FAKE_LOG"], encoding="utf-8") as handle:
+    calls = sum(1 for _ in handle)
+output_dir = sys.argv[sys.argv.index("--output-dir") + 1]
+os.makedirs(output_dir, mode=0o700, exist_ok=True)
+final = int(os.environ.get("FAKE_STOP_AFTER", "0"))
+final = bool(final) and calls >= final
+if not final:
+    path = os.path.join(output_dir, "export.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"outcome": "token_limit",
+                   "usage": {"input_tokens": int(os.environ.get("FAKE_TOKENS", "1000")),
+                             "output_tokens": 0,
+                             "total_tokens": int(os.environ.get("FAKE_TOKENS", "1000"))}},
+                  handle)
+print("chunk %d" % calls)
+if final:
+    print('{"verdict":"pass"}')
+    sys.exit(0)
+sys.exit(int(os.environ.get("FAKE_EXIT", "3")))
+'''
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="adapter-loop-")
+        self.addCleanup(tmp.cleanup)
+        self.t = Path(tmp.name).resolve()
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        self.vibe = self.bin / "vibe"
+        self.vibe.write_text(self.CHUNK_STUB, encoding="utf-8")
+        self.vibe.chmod(0o755)
+        self.wt = self.t / "wt"
+        self.wt.mkdir()
+        self.prompt = self.t / "prompt.txt"
+        self.prompt.write_text("Edit hello.py\n", encoding="utf-8")
+        self.spec = self.t / "spec.json"
+        self.spec.write_text(json.dumps({"task": "Edit hello.py", "acceptance": "true",
+                                         "paths": "hello.py", "base": "c" * 40}))
+        self.log = self.t / "calls.jsonl"
+
+    def run_adapter(self, name, extra_env=None):
+        args = [str(self.wt), str(self.prompt if name == "vibe.sh" else self.spec)]
+        env = {"PATH": str(self.bin) + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+               "HOME": str(self.t), "FAKE_LOG": str(self.log)}
+        env.update(extra_env or {})
+        return subprocess.run(["bash", str(ROOT / "workers" / name), *args],
+                              env=env, capture_output=True, text=True, timeout=120)
+
+    def calls(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_the_worker_continues_across_exit_three_chunks(self):
+        proc = self.run_adapter("vibe.sh", {"FAKE_STOP_AFTER": "3"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = self.calls()
+        self.assertEqual(len(calls), 3, proc.stdout)
+        first, second, third = calls
+        session = first[first.index("--session-id") + 1]
+        self.assertEqual(first[first.index("--workdir") + 1], str(self.wt))
+        self.assertIn("--prompt-file", first)
+        self.assertIn("--trust", first)
+        self.assertIn("--auto-approve", first)
+        for call in (second, third):
+            self.assertEqual(call[call.index("--resume") + 1], session)
+            self.assertEqual(call[call.index("-p") + 1], "continue")
+            self.assertNotIn("--session-id", call)
+        # one guard, and no tiny token or turn cap anywhere
+        self.assertEqual([c[c.index("--max-tokens") + 1] for c in calls],
+                         ["2000000", "1999000", "1998000"])
+        for call in calls:
+            self.assertNotIn("--max-turns", call)
+        # a fresh private output dir per chunk, none inside the worktree and all
+        # cleaned up afterwards
+        dirs = [c[c.index("--output-dir") + 1] for c in calls]
+        self.assertEqual(len(set(dirs)), 3)
+        for out_dir in dirs:
+            self.assertNotIn(str(self.wt), out_dir)
+            self.assertFalse(os.path.exists(out_dir))
+        self.assertEqual(sorted(p.name for p in self.wt.iterdir()), [])
+        # the run is silent: only the model's own output, no adapter chatter
+        self.assertIn("chunk 1", proc.stdout)
+        self.assertEqual(proc.stderr, "")
+
+    def test_the_reviewer_continues_and_ends_with_the_verdict(self):
+        proc = self.run_adapter("vibe_review.sh", {"FAKE_STOP_AFTER": "2"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = self.calls()
+        self.assertEqual(len(calls), 2, proc.stdout)
+        self.assertEqual(calls[1][calls[1].index("--resume") + 1],
+                         calls[0][calls[0].index("--session-id") + 1])
+        self.assertIn("Edit hello.py", calls[0][calls[0].index("-p") + 1])
+        self.assertEqual(proc.stdout.strip().splitlines()[-1], '{"verdict":"pass"}')
+        self.assertEqual(proc.stderr, "")
+
+    def test_both_adapters_stop_at_the_guard_with_plain_words(self):
+        for name, args in (("vibe.sh", "vibe.sh"), ("vibe_review.sh", "vibe_review.sh")):
+            with self.subTest(adapter=name):
+                if self.log.exists():
+                    self.log.unlink()
+                proc = self.run_adapter(args, {"ORCH_RUNAWAY_TOKENS": "2000",
+                                               "FAKE_TOKENS": "1000"})
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(
+                    proc.stderr, "stopped at runaway safety guard (2000 tokens / 1800s)\n")
+                for gone in ("token cap", "120000", "600000", "turn limit"):
+                    self.assertNotIn(gone, proc.stderr)
+                self.assertEqual(len(self.calls()), 2)
 
 
 if __name__ == "__main__":

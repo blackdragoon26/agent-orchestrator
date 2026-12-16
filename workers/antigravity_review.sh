@@ -8,14 +8,11 @@
 # the touched paths are what the change is expected to touch (not a
 # prohibition; an outside edit must be justified by the task) and that it may
 # read the diff, those files, the files they touch and their callers and tests
-# only as far as needed to decide, and the run is capped by
-# ORCH_REVIEW_MAXTOKENS (when set; else scaled with the patch under review by
-# the shared helper in _scrub.sh: min(600000, max(120000, 240 * changed lines
-# in 'git diff <base>'))) / ORCH_REVIEW_TIMELIMIT (default
-# 600 s; then ORCH_VIBE_TIMELIMIT, then ORCH_WORK_LIMIT capped at 600). agy
-# takes the time cap as --print-timeout; it has no token flag, so the token
-# budget is enforced by trimming the diff handed to the reviewer (head -c,
-# ~4 chars per token), and a token-cap stop is reported on stderr in one line.
+# only as far as needed to decide. agy has no token flag, so the one limit is
+# the shared runaway guard's wall clock (ORCH_RUNAWAY_SECONDS, default 1800 s),
+# taken as --print-timeout; an explicit ORCH_REVIEW_TIMELIMIT or
+# ORCH_VIBE_TIMELIMIT wins, and the lease's ORCH_WORK_LIMIT is the ceiling. The
+# diff handed to the reviewer is never truncated to a token budget.
 set -u
 source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
 WT="$1"; SPEC="$2"
@@ -126,52 +123,24 @@ if isinstance(tpin, dict) and tpin.get("require_tags"):
 print("\n".join(lines))
 PY
 )"
-# Bounded review: a hard token cap and a tighter time cap, both overridable
-# by env, in this order: ORCH_REVIEW_TIMELIMIT -> ORCH_VIBE_TIMELIMIT ->
-# ORCH_WORK_LIMIT capped at 600 -> 600 s (the runner sets
-# ORCH_REVIEW_TIMELIMIT to at most 600s for review leases). agy takes the
-# time cap as --print-timeout.
-# The token cap scales with the patch under review: ORCH_REVIEW_MAXTOKENS wins
-# outright when set, else the shared helper in _scrub.sh computes the budget
-# from the changed lines in the diff this adapter builds ('git diff $BASE').
-PATCH_LINES="$(review_patch_lines "$BASE")"
-MAXTOKENS="$(review_token_budget "$PATCH_LINES")"
-# agy has no --max-tokens flag: the token cap bites through the diff budget
-# below (and the --print-timeout wall clock), not through a CLI flag.
-DIFF_CHARS=$(( MAXTOKENS * 4 ))
-if [[ "${ORCH_REVIEW_TIMELIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
-    TIMEOUT="${ORCH_REVIEW_TIMELIMIT}s"
-elif [ -n "${ORCH_VIBE_TIMELIMIT:-}" ]; then
-    TIMEOUT="${ORCH_VIBE_TIMELIMIT}s"
-elif [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
-    W="${ORCH_WORK_LIMIT}"
-    if (( W > 600 )); then
-        W="600"
-    fi
-    TIMEOUT="${W}s"
-else
-    TIMEOUT="600s"
-fi
+# The one guard bounds this review: agy takes its wall clock as
+# --print-timeout -- the guard's seconds (ORCH_RUNAWAY_SECONDS, default 1800),
+# an explicit ORCH_REVIEW_TIMELIMIT or ORCH_VIBE_TIMELIMIT wins, and the lease's
+# ORCH_WORK_LIMIT is the ceiling when the runner set one. agy has no --max-tokens
+# flag and the diff is never trimmed to a token budget, so a big patch is read
+# whole.
+TIMEOUT="$(time_limit "${ORCH_REVIEW_TIMELIMIT:-}" "${ORCH_VIBE_TIMELIMIT:-}")s"
 PROMPT="You are a strict, skeptical code reviewer. The working tree has the candidate change already applied.
 Task that was requested:
 ${TASK}
 ${ACCEPTANCE_LINES}
 ${SCOPE_LINES}
 The runner runs acceptance tests itself and gives you the result, do not try to run tests.
-See exactly what changed with: git diff ${BASE} | head -c ${DIFF_CHARS} (the diff handed to you is capped at ${DIFF_CHARS} chars, about ${MAXTOKENS} tokens at 4 chars per token)
+See exactly what changed with: git diff ${BASE}
 Pass only if the change correctly and minimally does the task with no obvious bug, scope creep, or slop. Reject otherwise, with a short concrete reason.
 Output ONLY one JSON object as the final line, nothing after it:
 {\"verdict\":\"pass\"}  or  {\"verdict\":\"reject\",\"reason\":\"<short reason>\"}"
 EXTRA=()
 [ -n "${ORCH_AGY_MODEL:-}" ] && EXTRA+=(--model "$ORCH_AGY_MODEL")
-# agy's stdout is streamed (and captured) so a token-cap stop can be named on
-# stderr in one line; the runner records a token_limit reason for it.
-CAPLOG="$(mktemp "${TMPDIR:-/tmp}/review-cap.XXXXXX")"
-trap 'rm -f "$CAPLOG"' EXIT
 run_worker agy -p "$PROMPT" --dangerously-skip-permissions \
-    --effort "${ORCH_AGY_EFFORT:-high}" --print-timeout "$TIMEOUT" "${EXTRA[@]}" | tee "$CAPLOG"
-code="${PIPESTATUS[0]}"
-if grep -qiE 'token[_ -]?limit|stopped at token|token cap' "$CAPLOG"; then
-    review_token_cap_line "$MAXTOKENS" "$PATCH_LINES" >&2
-fi
-exit "$code"
+    --effort "${ORCH_AGY_EFFORT:-high}" --print-timeout "$TIMEOUT" "${EXTRA[@]}"

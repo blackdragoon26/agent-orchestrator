@@ -9,17 +9,13 @@
 # the touched paths are what the change is expected to touch (not a
 # prohibition; an outside edit must be justified by the task) and that it may
 # read the diff, those files, the files they touch and their callers and tests
-# only as far as needed to decide, and the run is capped
-# by ORCH_REVIEW_MAXTOKENS (when set; else scaled with the patch under review
-# by the shared helper in _scrub.sh: min(600000, max(120000, 240 * changed lines
-# in 'git diff <base>'))) / ORCH_REVIEW_TIMELIMIT (default
-# 600 s; then ORCH_VIBE_TIMELIMIT, then ORCH_WORK_LIMIT capped at 600). The
-# model call goes through the run_worker wrapper from _scrub.sh like every
-# other adapter. codex has no --time-limit flag, so the wall-clock cap is a
-# coreutils timeout AROUND that wrapper; codex has no --max-tokens flag
-# either, so the token budget is enforced by trimming the diff handed to the
-# reviewer (head -c, ~4 chars per token). A token-cap stop in the output is
-# reported on stderr in one line.
+# only as far as needed to decide. The model call goes through the run_worker
+# wrapper from _scrub.sh like every other adapter. codex has no --time-limit
+# flag, so the wall clock is a coreutils timeout AROUND that wrapper: the
+# shared runaway guard's seconds (ORCH_RUNAWAY_SECONDS, default 1800), an
+# explicit ORCH_REVIEW_TIMELIMIT or ORCH_VIBE_TIMELIMIT wins, and the lease's
+# ORCH_WORK_LIMIT is the ceiling. codex has no --max-tokens flag either and the
+# diff handed to the reviewer is never trimmed to a token budget.
 set -u
 SCRUB="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/_scrub.sh"
 source "$SCRUB" || exit 3
@@ -131,37 +127,20 @@ if isinstance(tpin, dict) and tpin.get("require_tags"):
 print("\n".join(lines))
 PY
 )"
-# Bounded review: a hard token cap and a tighter time cap, both overridable by
-# env, in this order: ORCH_REVIEW_TIMELIMIT -> ORCH_VIBE_TIMELIMIT ->
-# ORCH_WORK_LIMIT capped at 600 -> 600 s (the runner sets
-# ORCH_REVIEW_TIMELIMIT to at most 600s for review leases).
-# The token cap scales with the patch under review: ORCH_REVIEW_MAXTOKENS wins
-# outright when set, else the shared helper in _scrub.sh computes the budget
-# from the changed lines in the diff this adapter builds ('git diff $BASE').
-PATCH_LINES="$(review_patch_lines "$BASE")"
-MAXTOKENS="$(review_token_budget "$PATCH_LINES")"
-# codex has no --max-tokens flag: the token cap bites through the diff budget
-# below (and the wall-clock kill), not through a CLI flag.
-DIFF_CHARS=$(( MAXTOKENS * 4 ))
-if [[ "${ORCH_REVIEW_TIMELIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
-    LIMIT="$ORCH_REVIEW_TIMELIMIT"
-elif [ -n "${ORCH_VIBE_TIMELIMIT:-}" ]; then
-    LIMIT="$ORCH_VIBE_TIMELIMIT"
-elif [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
-    LIMIT="${ORCH_WORK_LIMIT}"
-    if (( LIMIT > 600 )); then
-        LIMIT="600"
-    fi
-else
-    LIMIT="600"
-fi
+# The one guard bounds this review: codex has no time flag, so its wall clock is
+# the hard kill below -- the guard's seconds (ORCH_RUNAWAY_SECONDS, default
+# 1800), an explicit ORCH_REVIEW_TIMELIMIT or ORCH_VIBE_TIMELIMIT wins, and the
+# lease's ORCH_WORK_LIMIT is the ceiling when the runner set one. codex has no
+# --max-tokens flag and the diff is never trimmed to a token budget, so a big
+# patch is read whole.
+LIMIT="$(time_limit "${ORCH_REVIEW_TIMELIMIT:-}" "${ORCH_VIBE_TIMELIMIT:-}")"
 PROMPT="You are a strict, skeptical code reviewer. Do not edit anything.
 You are inside the project working tree with the candidate change already applied.
 Task that was requested:
 ${TASK}
 ${ACCEPTANCE_LINES}
 ${SCOPE_LINES}
-See exactly what changed with: git diff ${BASE} | head -c ${DIFF_CHARS} (the diff handed to you is capped at ${DIFF_CHARS} chars, about ${MAXTOKENS} tokens at 4 chars per token)
+See exactly what changed with: git diff ${BASE}
 Pass only if the change correctly and minimally does the task with no obvious bug, scope creep, or slop. Reject otherwise, with a short concrete reason.
 Output ONLY one JSON object as the final line, nothing after it:
 {\"verdict\":\"pass\"}  or  {\"verdict\":\"reject\",\"reason\":\"<short reason>\"}"
@@ -171,15 +150,8 @@ ARGS=(exec -c model_reasoning_effort=high -c approval_policy="never" --sandbox r
 # cap is a hard kill around the wrapper: timeout cannot exec a shell
 # function, so it runs a child bash that sources _scrub.sh and calls the same
 # run_worker with the same argv.
-CAPLOG="$(mktemp "${TMPDIR:-/tmp}/review-cap.XXXXXX")"
-trap 'rm -f "$CAPLOG"' EXIT
 if command -v timeout >/dev/null 2>&1; then
-    timeout "$LIMIT" bash -c 'source "$1"; shift; run_worker codex "$@"' _ "$SCRUB" "${ARGS[@]}" | tee "$CAPLOG"
+    timeout "$LIMIT" bash -c 'source "$1"; shift; run_worker codex "$@"' _ "$SCRUB" "${ARGS[@]}"
 else
-    run_worker codex "${ARGS[@]}" | tee "$CAPLOG"
+    run_worker codex "${ARGS[@]}"
 fi
-code="${PIPESTATUS[0]}"
-if grep -qiE 'token[_ -]?limit|stopped at token|token cap' "$CAPLOG"; then
-    review_token_cap_line "$MAXTOKENS" "$PATCH_LINES" >&2
-fi
-exit "$code"

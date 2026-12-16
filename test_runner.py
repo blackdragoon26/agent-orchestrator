@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import fleet_testenv
+import runner
 from queue_store import QueueStore
 
 ROOT = Path(os.getcwd())
@@ -653,24 +654,30 @@ class ReviewRunnerTest(WithQueue):
         self.assertEqual((t["status"], t["attempts"][-1]["status"]), ("review_pending", "limited"))
         self.assertTrue(self.store().benched("vibe"))
 
-    def test_token_cap_stop_is_recorded_as_a_token_limit_reason(self):
-        # the adapter prints the one-line reason and exits nonzero with no verdict
-        self.set_review('echo "review: stopped at token cap" >&2\nexit 1')
+    def test_runaway_guard_stop_is_recorded_as_a_guard_reason(self):
+        # the adapter prints the one plain-words guard line and exits nonzero
+        # without a verdict
+        self.set_review('echo "stopped at runaway safety guard (2000000 tokens / 1800s)" '
+                        '>&2\nexit 1')
         self.candidate()
         t = self.review_once()
         self.assertEqual(t["status"], "review_pending")
         v = t["attempts"][-1]["verdict"]
         self.assertEqual(v["verdict"], "retry")
-        self.assertIn("token_limit", v["reason"])
-        self.assertFalse(self.store().benched("vibe"))  # not a usage limit
+        self.assertEqual(
+            v["reason"],
+            "runaway_guard: stopped at runaway safety guard (2000000 tokens / 1800s), "
+            "no verdict was produced")
+        self.assertFalse(self.store().benched("vibe"))  # our guard, not a usage limit
 
-    def test_vibe_token_limit_stop_reason_is_recorded(self):
-        self.set_review('echo "Stopped: token_limit"\nexit 1')
+    def test_a_multi_chunk_completion_is_not_a_retry(self):
+        # a chunk that stopped mid-run was continued, so chunk-stop text is in
+        # the output; the verdict of the last chunk still decides
+        self.set_review('echo "Stopped: token_limit"\necho \'{"verdict":"pass"}\'')
         self.candidate()
         t = self.review_once()
-        v = t["attempts"][-1]["verdict"]
-        self.assertEqual(v["verdict"], "retry")
-        self.assertIn("token_limit", v["reason"])
+        self.assertEqual(t["status"], "ready")
+        self.assertEqual(t["attempts"][-1]["verdict"]["verdict"], "pass")
 
     def test_arch_mismatch_writes_arch_pin_into_review_input(self):
         self.submit(require_arch="amd64")
@@ -1472,6 +1479,39 @@ class MachineLoadReportTest(WithQueue):
             self.assertGreater(vm["mem_total_mb"], 0)
         if vm.get("cpu_count") is not None:
             self.assertIsInstance(vm["cpu_count"], int)
+
+
+class RunawayGuardUnitTest(unittest.TestCase):
+    """The runner's half of the hidden runaway guard: a review lease gets the
+    guard's wall clock (never a 600 s cap) and a guard stop is named."""
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("ORCH_RUNAWAY_SECONDS", None)
+
+    def test_review_time_limit_is_the_guard_never_a_small_cap(self):
+        self.assertEqual(runner._review_time_limit(1800), 1800)
+        self.assertEqual(runner._review_time_limit(600), 1800)    # not clamped down
+        self.assertEqual(runner._review_time_limit(4000), 3940)   # a bigger lease keeps it
+        os.environ["ORCH_RUNAWAY_SECONDS"] = "900"
+        self.assertEqual(runner._review_time_limit(1800), 1740)
+        os.environ["ORCH_RUNAWAY_SECONDS"] = "0"
+        self.assertEqual(runner._review_time_limit(1800), 1800)   # invalid -> default
+        os.environ["ORCH_RUNAWAY_SECONDS"] = "2400"
+        self.assertEqual(runner._review_time_limit(600), 2400)
+
+    def test_runaway_guard_reason_names_the_adapter_line(self):
+        line = "stopped at runaway safety guard (2000000 tokens / 1800s)"
+        self.assertEqual(
+            runner._runaway_guard_reason("", line + "\n"),
+            "runaway_guard: %s, no verdict was produced" % line)
+        self.assertIsNone(runner._runaway_guard_reason('{"verdict":"pass"}', ""))
+        # a no-progress stop and a provider usage limit are told apart
+        self.assertIn("no progress", runner._runaway_guard_reason(
+            "stopped after 3 chunks with no progress", ""))
+        self.assertIsNone(runner._runaway_guard_reason("", "usage limit reached"))
 
 
 if __name__ == "__main__":

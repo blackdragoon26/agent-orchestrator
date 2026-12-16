@@ -8,13 +8,13 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
 WORKDIR="$1"; PROMPTFILE="$2"
 CDPATH= cd -- "$WORKDIR" || exit 3
 EFFORT="${ORCH_AGY_EFFORT:-high}"
-if [ -n "${ORCH_AGY_TIMEOUT:-}" ]; then
-    TIMEOUT="$ORCH_AGY_TIMEOUT"
-elif [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
-    TIMEOUT="${ORCH_WORK_LIMIT}s"
-else
-    TIMEOUT="1400s"
-fi
+# agy has no token flag: its one limit is the shared runaway guard's wall clock
+# (ORCH_RUNAWAY_SECONDS, default 1800 s), an explicit ORCH_AGY_TIMEOUT wins (in
+# either the "900s" or the "900" form), and the lease's ORCH_WORK_LIMIT is the
+# ceiling when the runner set one.
+AGY_TIMEOUT="${ORCH_AGY_TIMEOUT:-}"
+AGY_TIMEOUT="${AGY_TIMEOUT%s}"
+TIMEOUT="$(time_limit "$AGY_TIMEOUT")s"
 EXTRA=()
 [ -n "${ORCH_AGY_MODEL:-}" ] && EXTRA+=(--model "$ORCH_AGY_MODEL")
 run_worker agy -p "$(cat "$PROMPTFILE")" --dangerously-skip-permissions \

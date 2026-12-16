@@ -5,18 +5,18 @@
 #   $1 = worktree dir, $2 = review_input.json {task, acceptance, paths, base,
 #         optionally acceptance_result {"code": 0, "output_tail": "..."},
 #         optionally arch_pin {"require_arch": ..., "runner_arch": ...}}
-# The review is bounded: the prompt tells the reviewer that the touched paths
-# are what the change is expected to touch (not a prohibition; an outside edit
-# must be justified by the task), that it may read the diff, those files, the
-# files they touch and their callers and tests only as far as needed to
-# decide, and vibe runs under a hard token cap (ORCH_REVIEW_MAXTOKENS when set,
-# else scaled with the patch under review by the shared helper in _scrub.sh:
-# min(600000, max(120000, 240 * changed lines in 'git diff <base>')), passed as
-# --max-tokens)
-# and a tighter time cap, in this order: ORCH_REVIEW_TIMELIMIT ->
-# ORCH_VIBE_TIMELIMIT -> ORCH_WORK_LIMIT capped at 600 -> 600 s. The runner
-# sets ORCH_REVIEW_TIMELIMIT to at most 600 s for review leases, so a
-# review defaults to 600 s unless the operator overrides it.
+# The review is bounded in what it reads, not in tokens: the prompt tells the
+# reviewer that the touched paths are what the change is expected to touch (not
+# a prohibition; an outside edit must be justified by the task) and that it may
+# read the diff, those files, the files they touch and their callers and tests
+# only as far as needed to decide. The run itself is driven by
+# workers/_vibe_loop.py under the one shared runaway guard
+# (ORCH_RUNAWAY_TOKENS / ORCH_RUNAWAY_SECONDS, 2000000 tokens / 1800 s): a
+# chunk that stops on a turn or token limit is continued silently in the same
+# session, so the reviewer is told to finish its verdict instead of dying on a
+# small cap. The wall clock is the guard's seconds (ORCH_RUNAWAY_SECONDS,
+# default 1800), an explicit ORCH_REVIEW_TIMELIMIT or ORCH_VIBE_TIMELIMIT wins,
+# and the lease's ORCH_WORK_LIMIT is the ceiling: never a 600 s cap.
 set -u
 source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
 source "$(dirname -- "${BASH_SOURCE[0]}")/_vibe_model.sh" || exit 3
@@ -138,40 +138,13 @@ The runner runs acceptance tests itself and gives you the result, do not try to 
 Pass only if the change correctly and minimally does the task with no obvious bug, scope creep, or slop. Reject otherwise with a short concrete reason.
 Output ONLY one JSON object as the final line, nothing after it:
 {\"verdict\":\"pass\"}  or  {\"verdict\":\"reject\",\"reason\":\"<short reason>\"}"
-# Bounded review: a hard token cap and a tighter time cap, both overridable by
-# env, in this order: ORCH_REVIEW_TIMELIMIT -> ORCH_VIBE_TIMELIMIT ->
-# ORCH_WORK_LIMIT capped at 600 -> 600 s. The runner sets
-# ORCH_REVIEW_TIMELIMIT to at most 600s for review leases, so a review
-# defaults to 600s unless the operator overrides it.
-# The token cap scales with the patch under review: ORCH_REVIEW_MAXTOKENS wins
-# outright when set, else the shared helper in _scrub.sh computes the budget
-# from the changed lines in the diff this adapter builds ('git diff $BASE').
-PATCH_LINES="$(review_patch_lines "$BASE")"
-MAXTOKENS="$(review_token_budget "$PATCH_LINES")"
-if [[ "${ORCH_REVIEW_TIMELIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
-    LIMIT="$ORCH_REVIEW_TIMELIMIT"
-elif [ -n "${ORCH_VIBE_TIMELIMIT:-}" ]; then
-    LIMIT="$ORCH_VIBE_TIMELIMIT"
-elif [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
-    LIMIT="${ORCH_WORK_LIMIT}"
-    if (( LIMIT > 600 )); then
-        LIMIT="600"
-    fi
-else
-    LIMIT="600"
-fi
-EXTRA=()
-[ -n "${ORCH_VIBE_MAXPRICE:-}" ] && EXTRA+=(--max-price "$ORCH_VIBE_MAXPRICE")
-[ -n "${ORCH_VIBE_MODEL:-}" ] && EXTRA+=(--model "$ORCH_VIBE_MODEL")
-# vibe's stdout is streamed (and captured) so a token-cap stop can be named on
-# stderr in one line (cap + patch lines); the runner records a token_limit
-# reason for it.
-CAPLOG="$(mktemp "${TMPDIR:-/tmp}/review-cap.XXXXXX")"
-trap 'rm -f "$CAPLOG"' EXIT
-run_vibe vibe --workdir "$PWD" --trust --auto-approve --thinking high \
-     --time-limit "$LIMIT" --max-tokens "$MAXTOKENS" --output text -p "$PROMPT" "${EXTRA[@]}" | tee "$CAPLOG"
-code="${PIPESTATUS[0]}"
-if grep -qiE 'token[_ -]?limit|stopped at token|token cap' "$CAPLOG"; then
-    review_token_cap_line "$MAXTOKENS" "$PATCH_LINES" >&2
-fi
-exit "$code"
+# The one guard bounds this review: its wall clock is the guard's seconds
+# (ORCH_RUNAWAY_SECONDS, default 1800), an explicit ORCH_REVIEW_TIMELIMIT or
+# ORCH_VIBE_TIMELIMIT wins, and the lease's ORCH_WORK_LIMIT is the ceiling when
+# the runner set one. _vibe_loop.py owns the chunking, the remaining budgets and
+# the plain-words guard line; the reviewer's stdout (its JSON verdict) is
+# forwarded verbatim.
+run_vibe python3 -I "$VIBE_LOOP" --vibe vibe --workdir "$PWD" \
+    --prompt "$PROMPT" --trust --auto-approve \
+    --model "${ORCH_VIBE_MODEL:-}" --max-price "${ORCH_VIBE_MAXPRICE:-}" \
+    --guard-seconds "$(time_limit "${ORCH_REVIEW_TIMELIMIT:-}" "${ORCH_VIBE_TIMELIMIT:-}")"

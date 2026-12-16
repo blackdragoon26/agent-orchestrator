@@ -11,4 +11,16 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
 WORKDIR="$1"; PROMPTFILE="$2"
 CDPATH= cd -- "$WORKDIR" || exit 3
 EFFORT="${ORCH_CODEX_EFFORT:-high}"
-run_worker codex exec -c "model_reasoning_effort=${EFFORT}" -c approval_policy="never" --sandbox workspace-write "$(cat "$PROMPTFILE")"
+LIMIT="$(time_limit "${ORCH_CODEX_TIMEOUT:-}")"
+# codex has no --time-limit flag, so the wall clock is a hard kill around the
+# run_worker wrapper: timeout cannot exec a shell function, so it runs a child
+# bash that sources _scrub.sh and calls the same run_worker with the same argv.
+SCRUB="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/_scrub.sh"
+if command -v timeout >/dev/null 2>&1; then
+    timeout "$LIMIT" bash -c 'source "$1"; shift; run_worker codex "$@"' _ "$SCRUB" \
+        exec -c "model_reasoning_effort=${EFFORT}" -c approval_policy="never" \
+        --sandbox workspace-write "$(cat "$PROMPTFILE")"
+else
+    run_worker codex exec -c "model_reasoning_effort=${EFFORT}" -c approval_policy="never" \
+        --sandbox workspace-write "$(cat "$PROMPTFILE")"
+fi
