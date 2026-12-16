@@ -545,6 +545,194 @@ class TestAppliedLedger(unittest.TestCase):
         self.assertFalse(by_id2["t-cancelled"]["applied"])
 
 
+class TestUsageStrip(unittest.TestCase):
+    """The chat usage strip helpers: bar width math, percentage rounding and
+    clamping, ASCII vs unicode bars, the exact ``plan: not available``
+    fallback, and the real-source readers (cockpit usage fields, vibe session
+    files, model catalog cache).  Pure: no network, no real vibe home."""
+
+    def test_plan_unavailable_is_the_exact_literal(self):
+        self.assertEqual(model.PLAN_UNAVAILABLE, "plan: not available")
+        self.assertEqual(model.plan_segment(None), "plan: not available")
+        self.assertEqual(model.plan_segment("not-a-number"), "plan: not available")
+        self.assertIn("plan: not available", model.usage_strip(1, 100, None))
+
+    def test_bar_width_is_fixed_and_filled_cells_follow_the_fraction(self):
+        self.assertEqual(model.render_bar(42, 100, width=10), "\u2588" * 4 + "\u2591" * 6)
+        self.assertEqual(model.render_bar(0, 100, width=10), "\u2591" * 10)
+        self.assertEqual(model.render_bar(100, 100, width=10), "\u2588" * 10)
+        self.assertEqual(model.render_bar(1, 3, width=10), "\u2588" * 3 + "\u2591" * 7)
+        self.assertEqual(model.render_bar(2, 3, width=10), "\u2588" * 7 + "\u2591" * 3)
+        self.assertEqual(model.render_bar(5, 100, width=1), "\u2591")
+        self.assertEqual(model.render_bar(5, 100, width=0), "")
+        for width in (1, 5, 10, 23):
+            self.assertEqual(len(model.render_bar(7, 9, width=width)), width)
+
+    def test_bar_clamps_overfull_and_negative_to_the_width(self):
+        self.assertEqual(model.render_bar(150, 100, width=10), "\u2588" * 10)
+        self.assertEqual(model.render_bar(-5, 100, width=10), "\u2591" * 10)
+        self.assertEqual(model.render_bar(10, 10, width=7), "\u2588" * 7)
+
+    def test_bar_renders_unknown_instead_of_guessing(self):
+        self.assertEqual(model.render_bar(10, None, width=10), "?" * 10)
+        self.assertEqual(model.render_bar(None, 100, width=10), "?" * 10)
+        self.assertEqual(model.render_bar(10, 0, width=10), "?" * 10)
+        self.assertEqual(model.render_bar(10, -3, width=10), "?" * 10)
+        self.assertEqual(model.render_bar(10, "nope", width=4), "?" * 4)
+
+    def test_ascii_bars_use_hash_and_dash_and_stay_ascii(self):
+        self.assertEqual(
+            model.render_bar(5, 10, width=10, ascii_only=True), "#" * 5 + "-" * 5
+        )
+        self.assertEqual(model.render_bar(10, None, width=4, ascii_only=True), "?" * 4)
+        strip = model.usage_strip(12400, 200000, 0.3, ascii_only=True)
+        self.assertTrue(strip.isascii())
+        self.assertNotIn("\u2588", strip)
+        self.assertNotIn("\u2591", strip)
+
+    def test_percent_rounds_to_a_whole_number_and_clamps_0_100(self):
+        self.assertEqual(model.percent(42, 100), 42)
+        self.assertEqual(model.percent(0, 100), 0)
+        self.assertEqual(model.percent(1, 3), 33)
+        self.assertEqual(model.percent(2, 3), 67)
+        self.assertEqual(model.percent(999, 1000), 100)
+        self.assertEqual(model.percent(-5, 100), 0)
+        self.assertEqual(model.percent(500, 100), 100)
+        self.assertIsNone(model.percent(10, None))
+        self.assertIsNone(model.percent(None, 100))
+        self.assertIsNone(model.percent(10, 0))
+        self.assertIsNone(model.percent("x", 100))
+
+    def test_format_tokens_short_human_form(self):
+        self.assertEqual(model.format_tokens(0), "0")
+        self.assertEqual(model.format_tokens(999), "999")
+        self.assertEqual(model.format_tokens(1000), "1.0k")
+        self.assertEqual(model.format_tokens(12400), "12.4k")
+        self.assertEqual(model.format_tokens(2500000), "2.5M")
+        self.assertEqual(model.format_tokens(None), "?")
+        self.assertEqual(model.format_tokens("nope"), "?")
+        self.assertEqual(model.format_tokens(-3), "?")
+
+    def test_usage_strip_composes_tokens_ctx_bar_and_plan(self):
+        strip = model.usage_strip(12400, 200000, 0.3)
+        self.assertEqual(
+            strip,
+            "tokens: 12.4k  ctx [\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591] 6%"
+            "  plan [\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591] 30% left",
+        )
+
+    def test_usage_strip_ascii_variant(self):
+        strip = model.usage_strip(12400, 200000, 0.3, ascii_only=True)
+        self.assertEqual(
+            strip, "tokens: 12.4k  ctx [#---------] 6%  plan [###-------] 30% left"
+        )
+
+    def test_usage_strip_unknown_window_keeps_tokens_and_marks_bar_unknown(self):
+        strip = model.usage_strip(12400, None, None)
+        self.assertEqual(
+            strip, "tokens: 12.4k  ctx [??????????] ?%  plan: not available"
+        )
+
+    def test_plan_segment_with_a_real_source(self):
+        self.assertEqual(model.plan_segment(0.3), "plan [\u2588\u2588\u2588" + "\u2591" * 7 + "] 30% left")
+        self.assertEqual(model.plan_segment(0.0), "plan [" + "\u2591" * 10 + "] 0% left")
+        self.assertEqual(model.plan_segment(1.0), "plan [" + "\u2588" * 10 + "] 100% left")
+        # clamped, never above 100% or below 0%
+        self.assertEqual(model.plan_segment(2.5), "plan [" + "\u2588" * 10 + "] 100% left")
+        self.assertEqual(model.plan_segment(-1), "plan [" + "\u2591" * 10 + "] 0% left")
+
+    def test_conversation_tokens_sums_the_message_usage_dicts(self):
+        messages = [
+            {"role": "you", "text": "hi", "usage": None},
+            {"role": "assistant", "text": "a",
+             "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}},
+            {"role": "assistant", "text": "b",
+             "usage": {"input_tokens": 20, "output_tokens": 7, "total_tokens": 27}},
+        ]
+        self.assertEqual(model.conversation_tokens({}, messages), 42)
+
+    def test_conversation_tokens_prefers_the_record_field_and_falls_back_to_io(self):
+        conv = {"id": "c1", "usage": {"input_tokens": 100, "output_tokens": 23}}
+        self.assertEqual(model.conversation_tokens(conv, []), 123)
+        self.assertEqual(
+            model.conversation_tokens({"tokens_used": 9}, [{"usage": {"total_tokens": 5}}]), 9
+        )
+        self.assertIsNone(model.conversation_tokens({}, []))
+        self.assertIsNone(model.conversation_tokens({}, [{"usage": None}]))
+        self.assertIsNone(model.conversation_tokens(None, None))
+        self.assertIsNone(model.conversation_tokens({"usage": "junk"}, []))
+        # the cockpit writes total_tokens 0 for "missing or unusable" too, so a
+        # zero falls through instead of masking the transcript's real figures
+        self.assertEqual(
+            model.conversation_tokens({"total_tokens": 0}, [{"usage": {"total_tokens": 5}}]), 5
+        )
+        self.assertIsNone(model.conversation_tokens({"total_tokens": 0}, []))
+
+    def test_read_model_context_window_from_the_catalog_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = {"abc": {"payload": {"models": [
+                {"id": "mistral-large-4-0", "aliases": ["mistral-large-4"],
+                 "max_context_length": 1048576},
+                {"id": "other-model", "aliases": [], "max_context_length": 262144},
+            ]}}}
+            Path(tmp, "model_catalog_cache.json").write_text(json.dumps(cache))
+            self.assertEqual(
+                model.read_model_context_window("mistral-large-4-0", vibe_home=tmp), 1048576
+            )
+            # alias match, case-insensitive
+            self.assertEqual(
+                model.read_model_context_window("Mistral-Large-4", vibe_home=tmp), 1048576
+            )
+            self.assertEqual(model.read_model_context_window("other-model", vibe_home=tmp), 262144)
+            self.assertIsNone(model.read_model_context_window("nope", vibe_home=tmp))
+            self.assertIsNone(model.read_model_context_window("", vibe_home=tmp))
+            # a home without a cache is unknown, never a guess
+            empty = os.path.join(tmp, "empty")
+            os.mkdir(empty)
+            self.assertIsNone(
+                model.read_model_context_window("mistral-large-4-0", vibe_home=empty)
+            )
+
+    def test_read_vibe_session_tokens_and_model_for_a_conversation_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp, "logs", "session", "unified", "c1")
+            session.mkdir(parents=True)
+            (session / "meta.json").write_text(json.dumps({
+                "session_id": "c1",
+                "context_tokens": 94537,
+                "config": {"active_model": "mistral-large-4-0"},
+            }))
+            self.assertEqual(model.read_vibe_session_tokens("c1", vibe_home=tmp), 94537)
+            self.assertEqual(
+                model.read_vibe_session_model("c1", vibe_home=tmp), "mistral-large-4-0"
+            )
+            self.assertIsNone(model.read_vibe_session_tokens("c-missing", vibe_home=tmp))
+            self.assertIsNone(model.read_vibe_session_model("c-missing", vibe_home=tmp))
+            self.assertIsNone(model.read_vibe_session_tokens("", vibe_home=tmp))
+            # a path escape attempt is refused
+            self.assertIsNone(model.read_vibe_session_tokens("../escape", vibe_home=tmp))
+            self.assertIsNone(model.read_vibe_session_tokens("a/b", vibe_home=tmp))
+
+    def test_session_model_resolves_the_window_through_the_catalog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp, "logs", "session", "unified", "c1")
+            session.mkdir(parents=True)
+            (session / "meta.json").write_text(json.dumps(
+                {"config": {"model_name": "mistral-large-4"}}
+            ))
+            Path(tmp, "model_catalog_cache.json").write_text(json.dumps(
+                {"h": {"payload": {"models": [
+                    {"id": "mistral-large-4-0", "aliases": ["mistral-large-4"],
+                     "max_context_length": 1048576},
+                ]}}}
+            ))
+            model_name = model.read_vibe_session_model("c1", vibe_home=tmp)
+            self.assertEqual(model_name, "mistral-large-4")
+            self.assertEqual(
+                model.read_model_context_window(model_name, vibe_home=tmp), 1048576
+            )
+
+
 class _patch_env:
     """Minimal os.environ patcher (unittest.mock is imported lazily above)."""
 

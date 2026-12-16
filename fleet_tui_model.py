@@ -1013,3 +1013,311 @@ def _arrow(task, agent_ids=None):
             "cross_model": False,
         }
     return None
+
+
+# ----------------------------------------------------------------------
+# Chat usage strip (the thin line under the chat header)
+# ----------------------------------------------------------------------
+#
+# Every figure shown here comes from a real source; nothing is estimated:
+#
+# - tokens used in the conversation: the usage dicts the cockpit stores on
+#   each assistant turn of the conversation record (``GET
+#   /v1/conversations/{id}``), else the vibe session files under ``$VIBE_HOME``
+#   (``logs/session/unified/<id>/meta.json`` -> ``context_tokens``);
+# - the context window: the conversation's model looked up in the vibe model
+#   catalog cache under ``$VIBE_HOME`` (``model_catalog_cache.json`` ->
+#   ``max_context_length``);
+# - the monthly plan usage: neither the ``vibe`` CLI (its only subcommands
+#   are ``mcp``/``config``/``update``) nor the Mistral API (no documented
+#   quota/usage endpoint; ``/v1/admin/*`` rejects the configured key)
+#   exposes this month's remaining plan quota, so with no callable source the
+#   strip renders the literal ``PLAN_UNAVAILABLE`` text.
+
+# Rendered verbatim when no real plan/quota source exists (never a guess).
+PLAN_UNAVAILABLE = "plan: not available"
+
+# Fixed width (cells) of the ctx/plan bars.
+USAGE_BAR_WIDTH = 10
+
+# Bar glyphs: unicode filled/empty, ASCII filled/empty, and the unknown
+# marker (``?`` is ASCII-safe and never confused with an empty cell).
+_BAR_FILLED = "\u2588"      # █
+_BAR_EMPTY = "\u2591"       # ░
+_BAR_FILLED_ASCII = "#"
+_BAR_EMPTY_ASCII = "-"
+_BAR_UNKNOWN = "?"
+
+
+def render_bar(used, total, width=USAGE_BAR_WIDTH, ascii_only=False):
+    """One fixed-width bar: ``filled`` cells then ``empty`` cells.
+
+    ``used``/``total`` are the fraction's numerator/denominator (for the
+    plan bar: the remaining fraction over 1.0).  The bar always has exactly
+    ``width`` cells: ``filled = round(used/total * width)`` clamped to
+    ``0..width``.  When ``total`` is unknown (``None`` or <= 0) or ``used``
+    is ``None`` the bar renders as all-unknown (``?``) cells instead of
+    guessing.  ASCII mode uses ``#``/``-``.
+    """
+    try:
+        width = int(width)
+    except (TypeError, ValueError):
+        width = USAGE_BAR_WIDTH
+    if width <= 0:
+        return ""
+    filled_ch = _BAR_FILLED_ASCII if ascii_only else _BAR_FILLED
+    empty_ch = _BAR_EMPTY_ASCII if ascii_only else _BAR_EMPTY
+    used_n = _number(used)
+    total_n = _number(total)
+    if used_n is None or total_n is None or total_n <= 0:
+        return _BAR_UNKNOWN * width
+    frac = used_n / total_n
+    if frac < 0.0:
+        frac = 0.0
+    elif frac > 1.0:
+        frac = 1.0
+    filled = int(round(frac * width))
+    filled = max(0, min(width, filled))
+    return filled_ch * filled + empty_ch * (width - filled)
+
+
+def percent(used, total):
+    """``used/total`` as a whole-number percentage clamped to 0-100.
+
+    Returns ``None`` when the percentage is unknown (``used`` or ``total``
+    missing, non-numeric, or ``total`` <= 0) -- never a guessed number.
+    """
+    used_n = _number(used)
+    total_n = _number(total)
+    if used_n is None or total_n is None or total_n <= 0:
+        return None
+    pct = int(round(100.0 * used_n / total_n))
+    return max(0, min(100, pct))
+
+
+def format_tokens(value):
+    """A token count in short human form: ``999`` -> ``"999"``, ``12400`` ->
+    ``"12.4k"``, ``2500000`` -> ``"2.5M"``.  ``None``/non-numeric/negative
+    (never a real figure) renders as ``"?"``."""
+    number = _number(value)
+    if number is None or number < 0:
+        return "?"
+    count = int(number)
+    if count < 1000:
+        return str(count)
+    if count < 1000000:
+        return "%.1fk" % (count / 1000.0)
+    return "%.1fM" % (count / 1000000.0)
+
+
+def plan_segment(plan_left, width=USAGE_BAR_WIDTH, ascii_only=False):
+    """The plan segment of the usage strip.
+
+    ``plan_left`` is the fraction of the monthly plan remaining (0..1) from a
+    real source, or ``None`` when no source exists.  With a source it renders
+    ``plan [bar] NN% left`` (bar and percentage both from ``plan_left``,
+    clamped); without one it renders exactly ``PLAN_UNAVAILABLE``.
+    """
+    left = _number(plan_left)
+    if left is None:
+        return PLAN_UNAVAILABLE
+    if left < 0.0:
+        left = 0.0
+    elif left > 1.0:
+        left = 1.0
+    bar = render_bar(left, 1.0, width, ascii_only)
+    pct = percent(left, 1.0)
+    return "plan [%s] %d%% left" % (bar, 0 if pct is None else pct)
+
+
+def usage_strip(tokens_used=None, context_window=None, plan_left=None,
+                width=USAGE_BAR_WIDTH, ascii_only=False):
+    """The whole usage strip, left to right:
+
+    ``tokens: 12.4k  ctx [██████░░░░] 42%  plan [████░░░░░░] 30% left``
+
+    - ``tokens:`` the conversation's token count (``?`` when no real source);
+    - ``ctx``: the context-window bar + whole-number percentage, ``?%`` with an
+      all-unknown bar when the model's context size is unknown;
+    - the plan segment (see ``plan_segment``).
+    """
+    parts = ["tokens: %s" % format_tokens(tokens_used)]
+    pct = percent(tokens_used, context_window)
+    if pct is None:
+        parts.append("ctx [%s] ?%%" % render_bar(None, None, width, ascii_only))
+    else:
+        parts.append("ctx [%s] %d%%" % (
+            render_bar(tokens_used, context_window, width, ascii_only), pct))
+    parts.append(plan_segment(plan_left, width, ascii_only))
+    return "  ".join(parts)
+
+
+def _tokens_in_usage(usage):
+    """One usage dict -> its total token count (``total_tokens``, else
+    input+output), or ``None`` when it carries no numeric figure."""
+    if not isinstance(usage, dict):
+        return None
+    total = _number(usage.get("total_tokens"))
+    if total is not None and total >= 0:
+        return int(total)
+    input_tokens = _number(usage.get("input_tokens"))
+    output_tokens = _number(usage.get("output_tokens"))
+    if input_tokens is not None and output_tokens is not None:
+        return int(input_tokens + output_tokens)
+    return None
+
+
+def conversation_tokens(conversation=None, messages=None):
+    """Tokens used in ONE conversation, from real usage fields only.
+
+    The conversation record served by the cockpit is checked first (its own
+    ``tokens_used``/``total_tokens``/``usage`` field), then the per-message
+    ``usage`` dicts of that conversation's transcript (the cockpit stores
+    the vibe turn's usage on every assistant message).  Returns the summed
+    ``int``, or ``None`` when no real figure exists anywhere.
+
+    A record total of ``0`` is not a figure: the cockpit's ``conversation_view``
+    writes 0 for a count that is missing or unusable as well as for a
+    conversation that has not run a turn yet, so a zero falls through to the
+    transcript instead of masking a real per-message sum.
+    """
+    conversation = conversation if isinstance(conversation, dict) else {}
+    for key in ("tokens_used", "total_tokens"):
+        value = _number(conversation.get(key))
+        if value is not None and value > 0:
+            return int(value)
+    own = _tokens_in_usage(conversation.get("usage"))
+    if own is not None:
+        return own
+    total = 0
+    found = False
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        value = _tokens_in_usage(message.get("usage"))
+        if value is None:
+            continue
+        total += value
+        found = True
+    return int(total) if found else None
+
+
+def _read_json(path):
+    """Parse a JSON file, ``None`` on any error (missing, unreadable, bad)."""
+    try:
+        with open(os.path.expanduser(str(path)), "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def vibe_homes(vibe_home=None):
+    """Candidate vibe homes, most specific first: the explicit argument, else
+    ``$VIBE_HOME`` and then ``~/.vibe`` (the vibe CLI's default home)."""
+    homes = []
+    if vibe_home:
+        homes.append(os.path.abspath(os.path.expanduser(str(vibe_home))))
+    else:
+        env = str(os.environ.get("VIBE_HOME") or "").strip()
+        if env:
+            homes.append(os.path.abspath(os.path.expanduser(env)))
+        homes.append(os.path.abspath(os.path.expanduser("~/.vibe")))
+    seen = set()
+    unique = []
+    for home in homes:
+        if home not in seen:
+            seen.add(home)
+            unique.append(home)
+    return unique
+
+
+def read_vibe_session_meta(conversation_id, vibe_home=None):
+    """The vibe session ``meta.json`` for a conversation id under ``$VIBE_HOME``.
+
+    Looks for the session directory named by the conversation id in the
+    session roots the vibe CLI writes (``logs/session/unified/<id>``,
+    ``logs/session/active/<id>``, ``logs/session/<id>``).  Returns the parsed
+    meta dict, or ``None`` when no such session file exists.
+    """
+    cid = str(conversation_id or "").strip()
+    if not cid or "/" in cid or "\\" in cid or cid in (".", ".."):
+        return None
+    for home in vibe_homes(vibe_home):
+        for root in ("logs/session/unified", "logs/session/active", "logs/session"):
+            doc = _read_json(os.path.join(home, root, cid, "meta.json"))
+            if isinstance(doc, dict):
+                return doc
+    return None
+
+
+def read_vibe_session_tokens(conversation_id, vibe_home=None):
+    """Tokens used by the vibe session of a conversation id under ``$VIBE_HOME``.
+
+    Reads ``context_tokens`` from the session's ``meta.json`` (the field the
+    vibe CLI writes for the session's current context size).  Returns an
+    ``int`` or ``None`` when no session file / field exists -- never a guess.
+    """
+    meta = read_vibe_session_meta(conversation_id, vibe_home)
+    if not isinstance(meta, dict):
+        return None
+    value = _number(meta.get("context_tokens"))
+    if value is None or value < 0:
+        return None
+    return int(value)
+
+
+def read_vibe_session_model(conversation_id, vibe_home=None):
+    """The model name a conversation's vibe session ran with (``meta.json`` ->
+    ``config.active_model``/``config.model_name``), or ``None``."""
+    meta = read_vibe_session_meta(conversation_id, vibe_home)
+    if not isinstance(meta, dict):
+        return None
+    config = meta.get("config")
+    if not isinstance(config, dict):
+        return None
+    for key in ("active_model", "model_name", "model"):
+        value = config.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def read_model_context_window(model, vibe_home=None):
+    """Context window size of a model, from the vibe model catalog cache.
+
+    Reads ``model_catalog_cache.json`` under ``$VIBE_HOME`` (each cached entry's
+    ``payload.models[]`` carries ``id``, ``aliases`` and
+    ``max_context_length``) and matches the model by id or alias.  Returns
+    the ``int`` context window, or ``None`` when the model or its context size
+    is unknown.
+    """
+    name = str(model or "").strip().lower()
+    if not name:
+        return None
+    for home in vibe_homes(vibe_home):
+        doc = _read_json(os.path.join(home, "model_catalog_cache.json"))
+        if not isinstance(doc, dict):
+            continue
+        models = []
+        if isinstance(doc.get("models"), list):
+            models.extend(doc["models"])
+        for entry in doc.values():
+            if not isinstance(entry, dict):
+                continue
+            payload = entry.get("payload")
+            if isinstance(payload, dict) and isinstance(payload.get("models"), list):
+                models.extend(payload["models"])
+        for item in models:
+            if not isinstance(item, dict):
+                continue
+            names = [str(item.get("id") or "").lower()]
+            aliases = item.get("aliases")
+            if isinstance(aliases, list):
+                names.extend(str(alias or "").lower() for alias in aliases)
+            if name not in names:
+                continue
+            for key in ("max_context_length", "context_length", "context_window"):
+                value = _number(item.get(key))
+                if value is not None and value > 0:
+                    return int(value)
+    return None
