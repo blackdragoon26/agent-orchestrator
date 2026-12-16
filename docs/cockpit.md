@@ -67,8 +67,8 @@ every lease.
 Auth: `Authorization: Bearer <token>` only. Roles `chat` and `actions` may call
 every endpoint below. Status discipline: 401 unknown/missing token, 403 known
 token without the role, 404 unknown path, 405 wrong method, 400 bad JSON/keys,
-409 conflict or busy, 413 body over 1 MiB, 500 internal (message never leaks a
-secret).
+409 conflict or busy, 413 body over 1 MiB, 500 a turn that failed, 503 a
+provider that cannot serve the turn (the message never leaks a secret).
 
 | method | path | body | reply |
 |---|---|---|---|
@@ -283,7 +283,7 @@ triple from `<home>/ai_settings.json` (0600, written atomically):
 
 | role | what it does | starting default |
 |---|---|---|
-| `boss` | the chat in this cockpit | `agy` / `Gemini 4 Neon (High)` / `high` |
+| `boss` | the chat in this cockpit | `antigravity` / `Gemini 4 Neon (High)` / `high` |
 | `worker` | writes the code (the queue's worker adapter) | `vibe` / `deepseek-v4-1-flash-1017` / `high` |
 | `critic` | reviews it (the queue's review adapter) | `claude` / `sonnet` / `medium` |
 
@@ -297,11 +297,21 @@ pointed at one.
 The catalog lives in `fleet_ai_config.py` (`DEFAULT_CATALOG`), one entry per
 provider and one per model, and an optional `<home>/ai_catalog.json` merges
 over it -- adding a provider or a model later is **one entry**, no code change
-and nothing to touch in the TUI. Each model entry says its
-`context_window`, which `roles` it may serve, the `efforts` it takes, and
-whether the CLI accepts an effort flag at all (`supports_effort_flag`: the
-Gemini model names already carry their effort, so `agy` is never handed
-`--effort`).
+and nothing to touch in the TUI. An overlay is validated field by field and
+merged onto the entry it extends before any default is filled in, so extending
+a provider never costs it its `label`, its `context_window` or its
+`supports_effort_flag`. Each model entry says its `context_window`, which
+`roles` it may serve, the `efforts` it takes, and whether the CLI accepts an
+effort flag at all (`supports_effort_flag`: the Gemini model names already
+carry their effort, so `agy` is never handed `--effort` -- see
+`workers/_agy_effort.sh`, which both agy adapters use).
+
+A provider is named the way the runners advertise it (`config/workers.json`
+calls Antigravity `antigravity`), and `agy` -- the CLI's own name -- is
+accepted everywhere a provider is written: the catalog, `ai_settings.json`, a
+project override and a submitted task's `ai` pins all canonicalize it to
+`antigravity`, so a task pinned to `agy` reaches the machine that advertises
+`antigravity` instead of falling back to Mistral.
 
 `vibe` / `mistral-large-4-0` can serve every role and is the fallback: a chat
 turn whose resolved provider is missing, signed out, out of quota (`429`,
@@ -311,10 +321,15 @@ whose worker or critic provider is benched, out of quota or advertised by no
 online runner runs on Mistral with a `fallback_note` on the attempt (see
 `docs/queue.md`).
 
-Nothing needs a restart: a change is read on the very next message or task. A
-safer bet on a provider that fails mid-session is a fresh session on the new
-provider with the old conversation carried over as a summary, which the
-transcript notes too.
+Nothing needs a restart: a change is read on the very next message or task.
+The chat header of every conversation -- the pinned boss included -- follows
+the live settings at once, and the next message starts a **fresh session with
+the old conversation carried over as a summary** whenever any part of the
+triple changed (another provider, another model of the same provider, or
+another effort: a resumed session keeps the model it was created with). The
+transcript notes that switch in one plain-words row. The one exception is a
+session that really fell back: its header keeps showing the provider and model
+that answered until a turn succeeds again on the resolved role.
 
 In the TUI, `s` opens the settings screen: one scope at a time (`global
 (default)` or a registered project), the three role rows, and provider, model
@@ -323,10 +338,18 @@ Tab the column, `enter` saves through `PUT /v1/settings/ai` off the UI thread,
 `R` drops a project's overrides, Esc closes). The chat header shows the model
 that is answering, so a fallback is visible there as well.
 
+A whole-document save (`{"defaults", "projects"}`) and a scoped save both run
+under one lock, so two settings saves at once never lose one another's roles.
+
+`fleet-submit` reads the same live settings to pin each task's `worker` and
+`critic`, and a fresh install has no `ai_settings.json` yet: the helper then
+pins the shipped defaults, so the very first task already runs on the
+configured roles instead of on whatever the queue happens to place it on.
+
 Flags: `--ai-home` (default `--home`) is the directory holding
 `ai_settings.json` and the optional `ai_catalog.json`, and `--agy-cmd` is the
 Antigravity CLI prefix (default `agy`) the boss role uses when it runs on
-`agy`.
+`antigravity`.
 
 ## The pinned boss conversation
 
@@ -548,8 +571,12 @@ Failure handling: exit 1/2 with empty stdout answers 500 with the stderr tail
 and stores nothing (a first message that fails leaves no conversation behind);
 a `Tool call denied:` stderr line is not an error; stdout with no parseable
 entry answers 500 `{"error": "vibe output unreadable"}` with the raw tail kept
-in the server log only. An asynchronous turn that fails stores a plain-English
-assistant message instead of raising into the request thread.
+in the server log only. A provider that cannot serve the turn at all -- signed
+out, out of quota, CLI missing -- is answered by the fallback provider instead;
+when even that is gone the reply is 503 `{"error", "provider"}`, which says the
+provider is down, not that the server broke. An asynchronous turn that fails
+stores a plain-English assistant message instead of raising into the request
+thread.
 
 Live state: `GET /v1/conversations/{id}` returns `turn` (or null), so a TUI can
 attach to a turn it did not start, and keep painting `thinking... (step N)`

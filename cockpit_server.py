@@ -1227,13 +1227,17 @@ def ai_roles(repo):
     """The worker and critic roles from the cockpit's AI settings, or None.
 
     The settings file and the package directory that reads it are named by the
-    cockpit (FLEET_AI_SETTINGS / FLEET_AI_MODULE) and never by the session. A
-    session without them, or a settings file that does not validate, submits
-    the task exactly as before: no pins, the queue's own placement.
+    cockpit (FLEET_AI_SETTINGS / FLEET_AI_MODULE) and never by the session. With
+    no settings file yet -- a fresh install, where nobody has opened the
+    settings screen -- the shipped defaults still pin the task, so a first task
+    already runs on the configured worker and critic instead of on whatever the
+    queue happens to place it on. A session without the wiring, or settings that
+    do not validate, submits the task exactly as before: no pins, the queue's
+    own placement.
     """
     path = os.environ.get("FLEET_AI_SETTINGS", "").strip()
     module_dir = os.environ.get("FLEET_AI_MODULE", "").strip()
-    if not path or not module_dir or not os.path.isfile(path):
+    if not path or not module_dir:
         return None
     try:
         if module_dir not in sys.path:
@@ -1686,6 +1690,9 @@ class CockpitState:
         # Serializes submit-spool drains across parallel conversations.
         self.spool_lock = threading.Lock()
         self.projects_lock = threading.Lock()
+        # Serializes the read-modify-write of ai_settings.json: two settings
+        # saves at once must never interleave a stale document over a fresh one.
+        self.ai_settings_lock = threading.Lock()
         self._locks_guard = threading.Lock()
         self._conversation_locks = {}
         # The turn engine (per-message guard, auto-continue, rollover) and the
@@ -1781,8 +1788,15 @@ class CockpitState:
         maps to a triple (or to null to drop a project override) -- or a whole
         document (``{"defaults": ..., "projects": ...}``). Everything is
         validated against the catalog first, so an unknown provider, model,
-        role or effort is a 400 and nothing is written.
+        role or effort is a 400 and nothing is written. The whole
+        read-modify-write runs under one lock, so two saves cannot lose one
+        another's roles.
         """
+        with self.ai_settings_lock:
+            return self._update_ai_settings(body)
+
+    def _update_ai_settings(self, body):
+        """``update_ai_settings`` with the settings lock already held."""
         if not isinstance(body, dict):
             raise ValueError("body must be a JSON object")
         unknown = set(body) - {"scope", "project", "roles", "defaults", "projects"}
@@ -1800,6 +1814,9 @@ class CockpitState:
         roles = body.get("roles")
         if not isinstance(roles, dict) or not roles:
             raise ValueError("roles must be a non-empty object")
+        unknown = set(roles) - set(fleet_ai_config.ROLES)
+        if unknown:
+            raise ValueError("unknown roles: %s" % ", ".join(sorted(unknown)))
         if scope == "global":
             defaults = dict(settings["defaults"])
             defaults.update(roles)
@@ -1871,30 +1888,37 @@ def conversation_view(conversation, default_model=None, ai=None):
     }
     if ai is not None:
         # The boss triple in force for this conversation, fallback included:
-        # what the chat header shows, resolved live from the settings.
+        # what the chat header shows, resolved live from the settings. The
+        # provider and model at the top of the view follow it, so a client
+        # reading either shape sees the same answer.
         view["ai"] = dict(ai)
+        view["provider"] = str(ai.get("provider") or view["provider"])
+        view["model"] = str(ai.get("model") or view["model"])
     return view
 
 
 def active_ai(state, conversation):
     """The boss triple that answers one conversation right now.
 
-    What the session really runs on wins (its stored provider and model, which
-    a fallback updates), the resolved setting fills whatever the entry does not
-    know, and the effort always comes from the settings. Never raises: a broken
+    The live settings win: saving a new boss role updates the header of every
+    conversation, the pinned ``boss`` included, exactly as it updates what the
+    next message runs on. The one exception is a session that really did fall
+    back -- the turn that fell back recorded it on the conversation -- and that
+    session keeps showing the provider and model that answered, so the header
+    never claims a provider the transcript did not get. Never raises: a broken
     settings file leaves the stored values in place.
     """
-    provider = str(conversation.get("provider") or "")
-    model = str(conversation.get("model") or "")
-    effort = ""
+    stored_provider = str(conversation.get("provider") or "")
+    stored_model = str(conversation.get("model") or "")
     try:
         role = state.role_for("boss", conversation.get("project"))
-        provider = provider or role["provider"]
-        model = model or role["model"]
-        effort = role.get("effort") or ""
     except Exception:
-        pass
-    return {"provider": provider, "model": model, "effort": effort}
+        return {"provider": stored_provider, "model": stored_model, "effort": ""}
+    effort = role.get("effort") or ""
+    if conversation.get("fallback"):
+        return {"provider": stored_provider or role["provider"],
+                "model": stored_model or role["model"], "effort": effort}
+    return {"provider": role["provider"], "model": role["model"], "effort": effort}
 
 
 def default_model(state):
@@ -2066,7 +2090,7 @@ def _async_turn(state, conversation_id, text, lock):
     try:
         conversation = state.store.get_conversation(conversation_id)
         run_turn(state, conversation, text)
-    except (VibeFailure, ChatError, HttpError) as error:
+    except (ProviderUnavailableError, VibeFailure, ChatError, HttpError) as error:
         _store_turn_failure(state, conversation_id, error.message)
     except StoreError:
         _store_turn_failure(state, conversation_id, "internal error")
@@ -2291,7 +2315,7 @@ def create_conversation(handler, body, role, groups):
         # chat screen opens onto the live "thinking... (step N)" line.
         try:
             conversation, turn = start_async_turn(state, conversation["id"], message)
-        except (VibeFailure, HttpError):
+        except (ProviderUnavailableError, VibeFailure, HttpError):
             state.store.delete_conversation(conversation["id"])
             raise
         handler._reply(202, {"pending": True, "reply": None, "turn": turn,
@@ -2305,7 +2329,7 @@ def create_conversation(handler, body, role, groups):
         if message:
             try:
                 reply = run_turn(state, conversation, message)
-            except (VibeFailure, HttpError):
+            except (ProviderUnavailableError, VibeFailure, HttpError):
                 state.store.delete_conversation(conversation["id"])
                 raise
         updated = state.store.get_conversation(conversation["id"])
@@ -2926,11 +2950,24 @@ class Handler(BaseHTTPRequestHandler):
         except ChatError as error:
             self._safe_reply(error.status, {"error": error.message})
         except VibeFailure as error:
-            # The raw tail goes to the server log only, never to the client.
+            # A vibe turn that failed: 500, as it always was. (VibeFailure is a
+            # ProviderUnavailableError -- that is what makes the engine fall
+            # back -- so this clause must come first.) The raw tail goes to the
+            # server log only, never to the client.
             if error.raw:
                 sys.stderr.write("cockpit_server: vibe turn failed: %s\n" % error.raw)
                 sys.stderr.flush()
             self._safe_reply(500, {"error": error.message})
+        except ProviderUnavailableError as error:
+            # A provider that cannot serve the turn at all, with the engine's
+            # fallback already spent (an agy outage, say): 503 says the
+            # provider is down, not that the server broke. The raw tail stays
+            # in the server log.
+            if error.raw:
+                sys.stderr.write("cockpit_server: %s unavailable\n" % error.provider)
+                sys.stderr.flush()
+            self._safe_reply(503, {"error": error.message,
+                                   "provider": error.provider})
         except UnknownConversation:
             self._safe_reply(404, {"error": "unknown conversation"})
         except UnknownProject:
@@ -3290,8 +3327,16 @@ def main(argv=None):
     # on; a settings change is read per turn, so the very next message already
     # uses it. Both factories hand the runner the same submit wiring and the
     # same boss-only admin environment, so the agent keeps its powers whichever
-    # CLI answers.
-    catalog = fleet_ai_config.load_catalog(ai_home)
+    # CLI answers. The catalog is read through the state (which merges the
+    # on-disk overlay) rather than closed over the startup snapshot, so a
+    # hand-edited ai_catalog.json applies to the next turn too.
+    catalog = startup_catalog
+    live_state = {}
+
+    def current_catalog():
+        """The catalog in force now: the state's, or the startup one."""
+        state = live_state.get("state")
+        return state.ai_catalog() if state is not None else startup_catalog
     # fleet-submit reads the same live settings to pin each task's worker and
     # critic: the file to read, and the directory the reader lives in (the
     # session's PATH never carries this checkout).
@@ -3311,6 +3356,7 @@ def main(argv=None):
         return provider(session_id, conversation_id, is_boss)
 
     def vibe_runner(provider, model, effort):
+        catalog = current_catalog()
         return _SessionEnvVibe(
             args.vibe_cmd, vibe_home, model or args.model,
             VIBE_CHUNK_MAX_TURNS, chat_config.runaway_tokens,
@@ -3321,6 +3367,7 @@ def main(argv=None):
                 catalog, provider, model) else None))
 
     def agy_runner(provider, model, effort):
+        catalog = current_catalog()
         return _SessionEnvAgy(
             args.agy_cmd, model, effort=effort or "high",
             turn_timeout=args.turn_timeout,
@@ -3330,7 +3377,10 @@ def main(argv=None):
             submit_env=submit_env, admin_env=admin_env_now,
             admin_bin=admin_bin)
 
-    runners = {"vibe": vibe_runner, "agy": agy_runner}
+    # Keyed by the catalog's provider name: "antigravity" is what the catalog
+    # and every runner say, "agy" is only the CLI's own name.
+    runners = {fleet_ai_config.canonical_provider("vibe"): vibe_runner,
+               fleet_ai_config.canonical_provider("agy"): agy_runner}
     vibe = vibe_runner("vibe", args.model, "")
     active_turns = TurnBoard(
         os.path.join(home, ACTIVE_TURNS_NAME),
@@ -3355,6 +3405,7 @@ def main(argv=None):
                          admins=admin_tokens, admin_executor=admin_executor,
                          ai_home=ai_home, runners=runners,
                          fallback_role=fleet_ai_config.FALLBACK)
+    live_state["state"] = state
     # Built from the state, so a turn resolves the boss role and picks its
     # runner per message (and falls back to Mistral when it must).
     state.chat = ChatEngine(store=store, vibe=vibe, turns_dir=turns_dir,

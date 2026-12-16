@@ -12,8 +12,10 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fleet_cockpit_agy import (
     AgyRunner,
@@ -42,6 +44,10 @@ if mode == "missing":
 if mode == "quota":
     sys.stderr.write("agy: 429 RESOURCE_EXHAUSTED: quota exhausted\n")
     sys.exit(1)
+if mode == "silent":
+    # Exit 0, no stream at all, a warning on stderr: the run served nothing.
+    sys.stderr.write("agy: the model returned no answer\n")
+    sys.exit(0)
 conversation = os.environ.get("FAKE_AGY_CONVERSATION") or "conv-0001"
 if "--conversation" in argv:
     conversation = argv[argv.index("--conversation") + 1]
@@ -145,6 +151,16 @@ class ArgvTest(AgyFixture):
         self.assertEqual(argv[argv.index("--model") + 1], "Gemini 4 Neon (High)")
         self.assertIn("--print=more", argv)
 
+    def test_a_sub_second_time_limit_is_never_zero_seconds(self):
+        for argv in (self.runner().build_create_argv("hi", time_limit=0.4),
+                     self.runner().build_resume_argv("hi", "conv-1", time_limit=0.9)):
+            self.assertEqual(argv[argv.index("--print-timeout") + 1], "1s")
+
+    def test_no_deadline_is_asked_for_without_a_positive_limit(self):
+        for limit in (None, 0, -30, "nope"):
+            self.assertNotIn("--print-timeout",
+                             self.runner().build_create_argv("hi", time_limit=limit))
+
 
 class StreamTest(AgyFixture):
     def test_one_run_answers_and_counts_steps(self):
@@ -193,7 +209,7 @@ class StreamTest(AgyFixture):
     def test_resuming_a_session_the_provider_never_saw_is_unavailable(self):
         with self.assertRaises(ProviderUnavailableError) as caught:
             self.runner().resume("unknown", str(self.workdir), "hi", str(self.output))
-        self.assertEqual(caught.exception.provider, "agy")
+        self.assertEqual(caught.exception.provider, "antigravity")
 
     def test_a_chunk_stop_is_stoppable_and_continueable(self):
         result = self.runner(env={"FAKE_AGY_MODE": "limit"}).create(
@@ -226,6 +242,23 @@ class StreamTest(AgyFixture):
             self.runner(env={"FAKE_AGY_MODE": "empty"}).create(
                 "sess-1", str(self.workdir), "go", str(self.output))
 
+    def test_an_empty_answer_is_unavailable_even_with_stderr_noise(self):
+        # Exit 0, no reply, a warning on stderr: the turn was not served, so it
+        # is the provider being unavailable -- not an empty assistant message.
+        with self.assertRaises(ProviderUnavailableError) as caught:
+            self.runner(env={"FAKE_AGY_MODE": "silent"}).create(
+                "sess-1", str(self.workdir), "go", str(self.output))
+        self.assertIn("no answer", caught.exception.message)
+        # the stderr tail is for the log only, never in the message
+        self.assertNotIn("returned no answer", caught.exception.message)
+        self.assertIn("returned no answer", caught.exception.raw or "")
+
+    def test_a_sub_second_budget_asks_agy_for_one_second(self):
+        self.runner().create("sess-1", str(self.workdir), "go", str(self.output),
+                             budget={"time_limit": 0.2})
+        argv = self.calls()[-1]
+        self.assertEqual(argv[argv.index("--print-timeout") + 1], "1s")
+
     def test_the_hard_kill_bounds_a_run(self):
         runner = self.runner(turn_timeout=0.4, env={"FAKE_AGY_MODE": "slow",
                                                     "FAKE_AGY_SLEEP": "5"})
@@ -240,6 +273,22 @@ class StreamTest(AgyFixture):
                                                     "FAKE_AGY_SLEEP": "1.5"})
         result = runner.create("sess-1", str(self.workdir), "go", str(self.output),
                                budget={"waiting": lambda: True})
+        self.assertFalse(result.stopped)
+        self.assertEqual(result.reply, "ok\n")
+
+    def test_a_pending_card_pushes_the_kill_deadline_out(self):
+        # The card is up for its first 1.2 s only: the deadline moves out by
+        # exactly that wait, so a 0.3 s kill does not fire while the human is
+        # still deciding, and the run finishes once the answer is in.
+        started = time.monotonic()
+
+        def waiting():
+            return time.monotonic() - started < 1.2
+
+        runner = self.runner(turn_timeout=0.3, env={"FAKE_AGY_MODE": "slow",
+                                                    "FAKE_AGY_SLEEP": "1"})
+        result = runner.create("sess-1", str(self.workdir), "go", str(self.output),
+                               budget={"waiting": waiting})
         self.assertFalse(result.stopped)
         self.assertEqual(result.reply, "ok\n")
 
@@ -280,6 +329,53 @@ class HelperTest(unittest.TestCase):
         self.assertIsNone(sessions.get("s0"))
         sessions.forget("s4")
         self.assertIsNone(sessions.get("s4"))
+
+
+class SessionsFileTest(unittest.TestCase):
+    """The sessions map is one private, atomically replaced file: no umask
+    window on the temp file, no stray temp file either way."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="agyhome-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        # An existing parent with loose permissions must be tightened, not
+        # trusted: the file beside it is a private one.
+        self.home.chmod(0o755)
+        self.path = self.home / "sessions.json"
+
+    def contents(self):
+        return self.path.read_text(encoding="utf-8")
+
+    def test_the_file_is_private_in_a_private_directory(self):
+        AgySessions(str(self.path)).set("s1", "conv-1")
+        self.assertEqual(stat.S_IMODE(os.stat(self.path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(self.home).st_mode), 0o700)
+        # the format is the same map the loader reads, and nothing else is here
+        self.assertEqual(self.contents(), '{"sessions": {"s1": "conv-1"}}')
+        self.assertEqual(sorted(os.listdir(self.home)), ["sessions.json"])
+
+    def test_the_temp_file_is_private_from_the_start(self):
+        seen = []
+        real_replace = os.replace
+
+        def replace(src, dst):
+            seen.append(stat.S_IMODE(os.stat(src).st_mode))
+            return real_replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=replace):
+            AgySessions(str(self.path)).set("s1", "conv-1")
+        self.assertEqual(seen, [0o600])
+
+    def test_a_failed_write_leaves_no_temp_file_behind(self):
+        sessions = AgySessions(str(self.path))
+        sessions.set("s1", "conv-1")
+        with mock.patch.object(os, "replace", side_effect=OSError("disk is full")):
+            with self.assertRaises(OSError):
+                sessions.set("s2", "conv-2")
+        self.assertEqual(sorted(os.listdir(self.home)), ["sessions.json"])
+        self.assertEqual(self.contents(), '{"sessions": {"s1": "conv-1"}}')
 
 
 class FakeRunner:

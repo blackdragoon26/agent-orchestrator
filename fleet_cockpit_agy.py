@@ -36,6 +36,7 @@ import subprocess
 import threading
 import time
 
+from fleet_ai_config import atomic_write_text
 from fleet_cockpit_vibe import (
     KILL_GRACE,
     ProviderUnavailableError,
@@ -45,7 +46,9 @@ from fleet_cockpit_vibe import (
     tail,
 )
 
-PROVIDER = "agy"
+# The provider's name in the settings catalog and in every runner's payload:
+# "agy" is only the CLI's own name (fleet_ai_config canonicalizes it to this).
+PROVIDER = "antigravity"
 DEFAULT_EFFORT = "high"
 SESSIONS_NAME = "agy_sessions.json"
 MAX_SESSIONS = 200
@@ -166,15 +169,12 @@ class AgySessions:
     def _write_locked(self):
         if not self.path:
             return
-        folder = os.path.dirname(os.path.abspath(self.path))
-        os.makedirs(folder, mode=0o700, exist_ok=True)
-        temp = "%s.%d.tmp" % (self.path, os.getpid())
-        with open(temp, "w", encoding="utf-8") as handle:
-            json.dump({"sessions": self._sessions}, handle, sort_keys=True)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temp, 0o600)
-        os.replace(temp, self.path)
+        # The temp file is 0600 from the moment it exists and is replaced into
+        # place inside a 0700 parent: no umask race, and a write that fails
+        # part way leaves no temp file behind.
+        atomic_write_text(self.path,
+                          json.dumps({"sessions": self._sessions},
+                                     sort_keys=True))
 
 
 class _AgyStreamReader(threading.Thread):
@@ -334,7 +334,8 @@ class AgyRunner:
     a model whose catalog entry says the CLI takes one (the Gemini names already
     carry their effort), and a model without one is never handed the flag.
     ``budget`` is what the caller's hidden guard has left: ``time_limit``
-    becomes agy's own ``--print-timeout`` and ``turn_timeout`` our hard kill.
+    becomes agy's own ``--print-timeout`` and ``turn_timeout`` our hard kill,
+    which ``waiting`` pauses for as long as a confirmation card is pending.
     """
 
     provider = PROVIDER
@@ -355,6 +356,22 @@ class AgyRunner:
 
     # -- argv ---------------------------------------------------------------
 
+    @staticmethod
+    def _print_timeout(value):
+        """agy's own ``--print-timeout`` in whole seconds: the CLI takes whole
+        seconds, so a sub-second budget still means one second -- never ``0s``,
+        never a negative deadline.
+
+        The flag runs on agy's wall clock and cannot be paused after the child
+        starts, so it only ever carries the guard's remaining agent time (the
+        caller already keeps confirm waits out of that). A run that sits on a
+        plain-words y/n is bounded by the pause-aware hard kill in ``_wait``,
+        not by this deadline.
+        """
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            return None
+        return max(1, int(value))
+
     def build_create_argv(self, prompt, time_limit=None):
         """The argv of a new conversation: no --conversation, no --effort on a
         model that does not take one."""
@@ -365,8 +382,9 @@ class AgyRunner:
         ]
         if self.supports_effort:
             argv += ["--effort", self.effort]
-        if time_limit:
-            argv += ["--print-timeout", "%ds" % int(time_limit)]
+        seconds = self._print_timeout(time_limit)
+        if seconds is not None:
+            argv += ["--print-timeout", "%ds" % seconds]
         return argv + ["--print=" + str(prompt)]
 
     def build_resume_argv(self, prompt, conversation_id, time_limit=None):
@@ -379,8 +397,9 @@ class AgyRunner:
         ]
         if self.supports_effort:
             argv += ["--effort", self.effort]
-        if time_limit:
-            argv += ["--print-timeout", "%ds" % int(time_limit)]
+        seconds = self._print_timeout(time_limit)
+        if seconds is not None:
+            argv += ["--print-timeout", "%ds" % seconds]
         return argv + ["--print=" + str(prompt)]
 
     # -- the turn -----------------------------------------------------------
@@ -517,10 +536,12 @@ class AgyRunner:
                 PROVIDER, "agy is unavailable or out of quota",
                 raw=tail(status_text)) from None
         status_reason = stop_reason_for(status_text)
-        if status_reason is None and not out_reader.reply() and not stderr.strip():
+        if status_reason is None and not out_reader.reply():
+            # Whatever the run said on stderr, an exit-0 run that answered
+            # nothing did not serve this turn: the tail is for the log only.
             raise ProviderUnavailableError(
                 PROVIDER, "agy produced no answer",
-                raw=tail(out_reader.preview())) from None
+                raw=tail(stderr) or tail(out_reader.preview())) from None
         return self._result(out_reader, stop_reason=status_reason)
 
     @staticmethod

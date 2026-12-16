@@ -697,7 +697,7 @@ class CockpitClientSettingsTest(unittest.TestCase):
 
     def test_get_and_put_round_trip(self):
         doc = self.client.get_ai_settings()
-        self.assertEqual(doc["defaults"]["boss"]["provider"], "agy")
+        self.assertEqual(doc["defaults"]["boss"]["provider"], "antigravity")
         updated = self.client.put_ai_settings(
             {"boss": {"provider": "vibe", "model": "mistral-large-4-0",
                       "effort": "high"}})

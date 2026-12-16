@@ -24,9 +24,11 @@ class CatalogTest(unittest.TestCase):
 
     def test_the_starting_defaults_are_the_ones_proven_on_vivobook(self):
         settings = ai.default_settings()
+        # the boss runs on Antigravity, under the name runners advertise
+        # ("antigravity"); "agy" is the CLI's own name and an accepted alias
         self.assertEqual(settings["defaults"]["boss"],
-                         {"provider": "agy", "model": "Gemini 4 Neon (High)",
-                          "effort": "high"})
+                         {"provider": "antigravity",
+                          "model": "Gemini 4 Neon (High)", "effort": "high"})
         self.assertEqual(settings["defaults"]["worker"],
                          {"provider": "vibe",
                           "model": "deepseek-v4-1-flash-1017", "effort": "high"})
@@ -213,7 +215,7 @@ class SettingsTest(unittest.TestCase):
         settings["projects"] = {"p": {"boss": {
             "provider": "vibe", "model": "mistral-large-4-0", "effort": "low"}}}
         self.assertEqual(
-            ai.effective(settings, self.catalog)["boss"]["provider"], "agy")
+            ai.effective(settings, self.catalog)["boss"]["provider"], "antigravity")
         scoped = ai.effective(settings, self.catalog, project="p")
         self.assertEqual(scoped["boss"],
                          {"provider": "vibe", "model": "mistral-large-4-0",

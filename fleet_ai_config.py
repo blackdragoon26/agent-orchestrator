@@ -27,13 +27,18 @@ CATALOG_NAME = "ai_catalog.json"
 # The provider/model every role falls back to when its own is unavailable. It
 # runs through the operator's existing Vibe plan, so no extra key is needed.
 FALLBACK = {"provider": "vibe", "model": "mistral-large-4-0", "effort": "high"}
+# Runners advertise the registry name of the Antigravity provider
+# (config/workers.json: "antigravity"), while the CLI and everyone who types a
+# provider by hand call it "agy". One canonical form here, so a task pinned to
+# "agy" matches the runner that advertises "antigravity" and the reverse.
+PROVIDER_ALIASES = {"agy": "antigravity"}
 
 # One entry per provider; one entry per model inside it. ``efforts`` lists what
 # the model may be asked for (a single value means it is fixed, as the Gemini
 # names are), ``supports_effort_flag`` says whether the CLI takes an --effort,
 # and ``roles`` says which of the three roles the model may serve.
 DEFAULT_CATALOG = {
-    "agy": {
+    "antigravity": {
         "label": "Antigravity (agy)",
         "models": {
             "Gemini 4 Neon (High)": {
@@ -133,7 +138,8 @@ DEFAULT_CATALOG = {
 # else, so there is no separate DeepSeek key to hold. Claude is the critic only
 # and stays light.
 DEFAULT_SETTINGS = {
-    "boss": {"provider": "agy", "model": "Gemini 4 Neon (High)", "effort": "high"},
+    "boss": {"provider": "antigravity", "model": "Gemini 4 Neon (High)",
+             "effort": "high"},
     "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017", "effort": "high"},
     "critic": {"provider": "claude", "model": "sonnet", "effort": "medium"},
 }
@@ -144,6 +150,11 @@ _MODEL_KEYS = {"context_window", "roles", "efforts", "supports_effort_flag"}
 class SettingsError(ValueError):
     """The settings or the catalog do not make sense: an unknown provider,
     model, role or effort (the HTTP layer answers 400 with this text)."""
+
+
+def canonical_provider(name):
+    """The name runners advertise for one provider (``agy`` -> ``antigravity``)."""
+    return PROVIDER_ALIASES.get(name, name)
 
 
 def default_settings():
@@ -195,7 +206,7 @@ def merge_catalog(base, overlay):
     return merged
 
 
-def clean_catalog(doc):
+def clean_catalog(doc, partial=False):
     """Validate one catalog document and return it in canonical form.
 
     Every provider is an object with optional ``label`` and a ``models`` object;
@@ -203,6 +214,12 @@ def clean_catalog(doc):
     optional ``roles`` (subset of ROLES, default all), ``efforts`` (list of
     non-empty strings, default ["high"]) and ``supports_effort_flag`` (bool,
     default True). Raises SettingsError on anything else.
+
+    ``partial`` keeps only the fields the document actually states, which is
+    what an ``ai_catalog.json`` overlay is: its gaps are filled from the
+    built-in entry it merges over, never with this module's defaults (those
+    would overwrite the label and the effort flag of a provider the overlay
+    only meant to extend).
     """
     if not isinstance(doc, dict) or not doc:
         raise SettingsError("a catalog must be a non-empty object")
@@ -221,16 +238,28 @@ def clean_catalog(doc):
             raise SettingsError("provider %s has no models" % provider)
         clean_models = {}
         for model, model_entry in models.items():
-            clean_models[model] = _clean_model(provider, model, model_entry)
-        clean[provider] = {
-            "label": (entry["label"].strip() if isinstance(entry.get("label"), str)
-                      and entry["label"].strip() else provider),
-            "models": clean_models,
-        }
+            clean_models[model] = _clean_model(provider, model, model_entry,
+                                              partial=partial)
+        item = {"models": clean_models}
+        label = entry.get("label")
+        if isinstance(label, str) and label.strip():
+            item["label"] = label.strip()
+        elif not partial:
+            item["label"] = provider
+        # "agy" and "antigravity" are one provider: an overlay that names
+        # either (or both) extends the same entry.
+        name = canonical_provider(provider)
+        if name in clean:
+            merged = clean[name]
+            merged["models"].update(clean_models)
+            merged.update({key: value for key, value in item.items()
+                           if key != "models"})
+        else:
+            clean[name] = item
     return clean
 
 
-def _clean_model(provider, model, entry):
+def _clean_model(provider, model, entry, partial=False):
     if not isinstance(model, str) or not model.strip():
         raise SettingsError("a model name of %s must be a non-empty string" % provider)
     if not isinstance(entry, dict):
@@ -258,9 +287,13 @@ def _clean_model(provider, model, entry):
     flag = entry.get("supports_effort_flag", True)
     if not isinstance(flag, bool):
         raise SettingsError("supports_effort_flag of %s must be true or false" % model)
-    return {"context_window": int(window), "roles": [str(r) for r in roles],
-            "efforts": [str(e).strip() for e in efforts],
-            "supports_effort_flag": flag}
+    clean = {"context_window": int(window), "roles": [str(r) for r in roles],
+             "efforts": [str(e).strip() for e in efforts],
+             "supports_effort_flag": flag}
+    if partial:
+        # Only what the overlay stated: anything else it inherits.
+        return {key: value for key, value in clean.items() if key in entry}
+    return clean
 
 
 def _read_json(path):
@@ -278,9 +311,12 @@ def _read_json(path):
 def load_catalog(home=None):
     """The built-in catalog, merged under an optional ``<home>/ai_catalog.json``.
 
-    A missing overlay is normal. An overlay that does not validate is ignored
-    rather than fatal, so one bad hand edit cannot take the settings screen (or
-    the chat) down.
+    A missing overlay is normal. An overlay is validated field by field and
+    merged onto the built-in entry it extends *before* the defaults are filled
+    in, so extending a provider never costs it its label, its context window
+    or its ``supports_effort_flag``. An overlay that does not validate is
+    ignored rather than fatal, so one bad hand edit cannot take the settings
+    screen (or the chat) down.
     """
     catalog = clean_catalog(DEFAULT_CATALOG)
     if not home:
@@ -289,14 +325,15 @@ def load_catalog(home=None):
     if not isinstance(overlay, dict) or not overlay:
         return catalog
     try:
-        return merge_catalog(catalog, clean_catalog(overlay))
+        return clean_catalog(merge_catalog(DEFAULT_CATALOG,
+                                          clean_catalog(overlay, partial=True)))
     except SettingsError:
         return catalog
 
 
 def model_entry(catalog, provider, model):
     """One model's catalog entry, or None when the provider/model is unknown."""
-    entry = (catalog or {}).get(provider)
+    entry = (catalog or {}).get(canonical_provider(provider))
     if not isinstance(entry, dict):
         return None
     found = entry.get("models", {}).get(model)
@@ -305,7 +342,7 @@ def model_entry(catalog, provider, model):
 
 def models_for(catalog, provider, role):
     """Every model of ``provider`` that may serve ``role``, in catalog order."""
-    entry = (catalog or {}).get(provider) or {}
+    entry = (catalog or {}).get(canonical_provider(provider)) or {}
     return [name for name, model in (entry.get("models") or {}).items()
             if role in (model.get("roles") or ())]
 
@@ -349,6 +386,10 @@ def validate_role(entry, role, catalog):
                             % (role, ", ".join(sorted(unknown))))
     provider = entry.get("provider")
     model = entry.get("model")
+    if isinstance(provider, str):
+        # "agy" is how the CLI and the operator name Antigravity; the catalog
+        # and every runner speak the registry name ("antigravity").
+        provider = canonical_provider(provider)
     if not isinstance(provider, str) or provider not in (catalog or {}):
         raise SettingsError("unknown provider %r for role %s" % (provider, role))
     if not isinstance(model, str) or model not in (
