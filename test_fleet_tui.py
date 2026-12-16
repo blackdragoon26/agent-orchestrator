@@ -2757,6 +2757,9 @@ class _FakeCockpit:
         ]
         self.machine_pendings = {}
         self._next_machine_pending = 0
+        # The boss conversation's pending plain-words cards, by conversation.
+        self.confirms = {}
+        self._next_confirm = 0
 
     def _record(self, name, args):
         self.calls.append((name, tuple(args), threading.get_ident()))
@@ -2868,6 +2871,43 @@ class _FakeCockpit:
         reply = dict(messages[-1]) if messages else None
         return {"conversation": dict(conv), "reply": reply}
 
+    # -- the boss's plain-words confirm card -------------------------------
+
+    def add_confirm(self, conversation_id, summary, kind="restart", details=None):
+        """A pending card, as the server publishes it on the conversation."""
+        self._next_confirm += 1
+        card = {
+            "id": "%032x" % self._next_confirm,
+            "kind": kind,
+            "summary": summary,
+            "details": dict(details or {}),
+            "status": "pending",
+            "created": self.now,
+            "expires_in": 600,
+        }
+        self.confirms[str(conversation_id)] = card
+        return dict(card)
+
+    def confirm_view(self, conversation_id):
+        card = self.confirms.get(str(conversation_id))
+        if card is None or card.get("status") != "pending":
+            return None
+        return dict(card)
+
+    def resolve_confirm(self, conversation_id, confirm_id, decision):
+        self._record("resolve_confirm", (conversation_id, confirm_id, decision))
+        self._maybe_raise("resolve_confirm")
+        cid = str(conversation_id)
+        card = self.confirms.get(cid)
+        if card is None or card.get("id") != str(confirm_id):
+            raise fleet_tui.CockpitError(404, "unknown or expired confirmation")
+        if card.get("status") != "pending":
+            raise fleet_tui.CockpitError(409, "this confirmation is already resolved")
+        if decision not in ("approve", "cancel"):
+            raise fleet_tui.CockpitError(400, "decision must be approve or cancel")
+        card["status"] = "approved" if decision == "approve" else "cancelled"
+        return {"ok": True, "status": card["status"], "confirm": None}
+
     def get_conversation(self, conversation_id):
         self._record("get_conversation", (conversation_id,))
         self._maybe_raise("get_conversation")
@@ -2888,6 +2928,7 @@ class _FakeCockpit:
             "messages": [dict(m) for m in self.messages.get(cid, [])],
             "tasks": [dict(t) for t in self.tasks.get(cid, [])],
             "turn": self.turn_view(cid),
+            "confirm": self.confirm_view(cid),
         }
 
     def send_message(self, conversation_id, text, async_=False):
@@ -7528,6 +7569,250 @@ class TestSplashDefault(unittest.TestCase):
 
     def test_piped_output_never_gets_the_splash(self):
         self.assertFalse(self._default({}, self._Pipe()))
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiConfirmCard(unittest.TestCase):
+    """The boss conversation's plain-words confirm card in the chat view.
+
+    The card is the server's (``GET /v1/conversations/{id}`` publishes a
+    pending ``confirm``), so it must survive leaving the screen and coming
+    back, answer to a bare ``y``/``n`` while the input is empty, keep typing
+    intact when the input is not, and fit an 80x24 terminal as well as a wide
+    one.
+    """
+
+    SUMMARY = "Restart fleet-cockpit on vivobook"
+
+    @staticmethod
+    def _app(cockpit, ascii_only=False):
+        return fleet_tui.FleetTuiApp(
+            client=_FakeClient(),
+            projects_file="/tmp/projects.json",
+            refresh=60.0,
+            ascii_only=ascii_only,
+            clock=lambda: 2000.0,
+            cockpit_client=cockpit,
+        )
+
+    def _conversation(self, cockpit, cid="c1", pinned=True):
+        conv = _cockpit_conversation(cid, "alpha", "boss", 30.0)
+        conv["pinned"] = pinned
+        cockpit.add_conversation(conv, messages=[
+            {"role": "you", "text": "restart the cockpit", "ts": 1999.0,
+             "stopped": None, "usage": None},
+            {"role": "assistant", "text": "shall I?", "ts": 1999.5,
+             "stopped": None, "usage": None},
+        ])
+        return conv
+
+    @staticmethod
+    def _mount(app, conv):
+        screen = fleet_tui.ChatScreen(conversation=conv,
+                                      usage={"total_tokens": 1000},
+                                      context_window=100000,
+                                      vibe_home=tempfile.mkdtemp())
+        app.push_screen(screen)
+        return screen
+
+    @staticmethod
+    def _card(app):
+        try:
+            return app.screen.query_one("#confirm-card")
+        except Exception:
+            return None
+
+    def _card_text(self, app):
+        card = self._card(app)
+        if card is None:
+            return ""
+        return _screen_plain(app)
+
+    def _resolves(self, cockpit):
+        return cockpit.calls_of("resolve_confirm")
+
+    def test_the_card_shows_plain_words_and_both_buttons_at_every_size(self):
+        for size in ((80, 24), (100, 30), (140, 44)):
+            with self.subTest(size=size):
+                async def _run():
+                    cockpit = _FakeCockpit(now=2000.0)
+                    conv = self._conversation(cockpit)
+                    card_doc = cockpit.add_confirm(conv["id"], self.SUMMARY)
+                    app = self._app(cockpit)
+                    async with app.run_test(size=size) as pilot:
+                        await pilot.pause(0.1)
+                        screen = self._mount(app, conv)
+                        self.assertTrue(await _until(
+                            pilot, lambda: app.screen is screen
+                            and self._card(app) is not None))
+                        await pilot.pause(0.1)
+                        card = self._card(app)
+                        # it lives in the chat view, under the transcript
+                        self.assertEqual(card.parent.id, "chat-log")
+                        text = self._card_text(app)
+                        self.assertIn("Restart fleet-cockpit", text)
+                        summary = _widget_plain(
+                            card.query_one(".chat-confirm-summary"))
+                        self.assertIn(self.SUMMARY, summary)
+                        labels = [str(card.query_one("#confirm-approve").label),
+                                  str(card.query_one("#confirm-cancel").label)]
+                        self.assertIn("[y] Go ahead", labels[0])
+                        self.assertIn("[n] Cancel", labels[1])
+                        # the hint line names the keys too
+                        self.assertIn("[y]", _widget_plain(
+                            card.query_one(".chat-confirm-hint")))
+                        self.assertEqual(screen._confirm_id, card_doc["id"])
+
+                asyncio.run(_run())
+
+    def test_y_approves_and_n_cancels(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            first = cockpit.add_confirm(conv["id"], self.SUMMARY)
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._mount(app, conv)
+                self.assertTrue(await _until(pilot, lambda: self._card(app)))
+                await pilot.press("y")
+                self.assertTrue(await _until(
+                    pilot, lambda: bool(self._resolves(cockpit))))
+                self.assertEqual(self._resolves(cockpit)[0][1],
+                                 (conv["id"], first["id"], "approve"))
+                self.assertTrue(await _until(pilot, lambda: self._card(app) is None))
+                self.assertIn("approved",
+                              _widget_plain(screen.query_one("#chat-status")))
+                # a second card: n cancels
+                second = cockpit.add_confirm(conv["id"], "Push agent-orchestrator "
+                                                         "commits to main")
+                await screen._load_transcript()
+                self.assertTrue(await _until(pilot, lambda: self._card(app)))
+                await pilot.press("n")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(self._resolves(cockpit)) == 2))
+                self.assertEqual(self._resolves(cockpit)[1][1],
+                                 (conv["id"], second["id"], "cancel"))
+                self.assertTrue(await _until(pilot, lambda: self._card(app) is None))
+
+        asyncio.run(_run())
+
+    def test_clicking_the_buttons_resolves_too(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            card = cockpit.add_confirm(conv["id"], self.SUMMARY)
+            app = self._app(cockpit)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause(0.1)
+                self._mount(app, conv)
+                self.assertTrue(await _until(pilot, lambda: self._card(app)))
+                await pilot.click("#confirm-approve")
+                self.assertTrue(await _until(
+                    pilot, lambda: bool(self._resolves(cockpit))))
+                self.assertEqual(self._resolves(cockpit)[0][1],
+                                 (conv["id"], card["id"], "approve"))
+                # and the cancel button on a fresh card
+                card2 = cockpit.add_confirm(conv["id"], self.SUMMARY)
+                await app.screen._load_transcript()
+                self.assertTrue(await _until(pilot, lambda: self._card(app)))
+                await pilot.click("#confirm-cancel")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(self._resolves(cockpit)) == 2))
+                self.assertEqual(self._resolves(cockpit)[1][1],
+                                 (conv["id"], card2["id"], "cancel"))
+
+        asyncio.run(_run())
+
+    def test_typing_is_never_broken_by_the_card(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            cockpit.add_confirm(conv["id"], self.SUMMARY)
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._mount(app, conv)
+                self.assertTrue(await _until(pilot, lambda: self._card(app)))
+                field = screen.query_one("#chat-input", fleet_tui.ChatTextArea)
+                # typing a message that contains y and n must just type: once
+                # the input has anything in it, the keys are plain characters
+                await pilot.press("m")
+                self.assertTrue(await _until(pilot, lambda: field.text == "m"))
+                await pilot.press("y", "e", "s")
+                self.assertTrue(await _until(
+                    pilot, lambda: field.text == "myes"))
+                self.assertEqual(self._resolves(cockpit), [])
+                await pilot.press("n")
+                self.assertTrue(await _until(pilot, lambda: field.text == "myesn"))
+                self.assertEqual(self._resolves(cockpit), [])
+                # cleared, the keys answer again
+                field.text = ""
+                await pilot.press("y")
+                self.assertTrue(await _until(
+                    pilot, lambda: bool(self._resolves(cockpit))))
+                self.assertEqual(self._resolves(cockpit)[0][1][2], "approve")
+
+        asyncio.run(_run())
+
+    def test_leaving_and_re_entering_still_shows_the_card(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            cockpit.add_confirm(conv["id"], self.SUMMARY)
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                first = self._mount(app, conv)
+                self.assertTrue(await _until(pilot, lambda: self._card(app)))
+                # leave the chat
+                app.pop_screen()
+                self.assertTrue(await _until(pilot, lambda: app.screen is not first))
+                # come back
+                second = self._mount(app, conv)
+                self.assertTrue(await _until(
+                    pilot, lambda: app.screen is second
+                    and self._card(app) is not None))
+                self.assertIn("Restart fleet-cockpit", self._card_text(app))
+
+        asyncio.run(_run())
+
+    def test_a_card_answered_elsewhere_clears_on_the_next_poll(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            card = cockpit.add_confirm(conv["id"], self.SUMMARY)
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._mount(app, conv)
+                self.assertTrue(await _until(pilot, lambda: self._card(app)))
+                # another client (or the fleet-admin helper) answers it
+                cockpit.resolve_confirm(conv["id"], card["id"], "approve")
+                outside = len(self._resolves(cockpit))
+                await screen._poll_once()
+                self.assertTrue(await _until(pilot, lambda: self._card(app) is None))
+                # the screen only read the server's answer, it never sent one
+                self.assertEqual(len(self._resolves(cockpit)), outside)
+
+        asyncio.run(_run())
+
+    def test_a_coding_only_conversation_shows_no_card(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit, pinned=False)
+            # the server would refuse to create one; make sure a stray card
+            # for another conversation never leaks into this screen
+            cockpit.add_confirm("someone-else", self.SUMMARY)
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                self._mount(app, conv)
+                await pilot.pause(0.3)
+                self.assertIsNone(self._card(app))
+                self.assertNotIn("Restart fleet-cockpit", _screen_plain(app))
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

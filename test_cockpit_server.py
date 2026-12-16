@@ -49,6 +49,13 @@ except OSError:
 
 argv = sys.argv[1:]
 record = {"argv": argv, "cwd": os.getcwd(), "vibe_home": os.environ.get("VIBE_HOME")}
+if mode == "admin":
+    # The boss-only admin wiring this turn's environment carried, plus PATH so
+    # a test can see whether the admin helper directory is on it. The value is
+    # a sandbox token minted for this test conversation, never a real one.
+    record["admin"] = {key: value for key, value in os.environ.items()
+                       if key.startswith("FLEET_ADMIN_")}
+    record["path"] = os.environ.get("PATH", "")
 with open(os.path.join(home, "calls.jsonl"), "a", encoding="utf-8") as fh:
     fh.write(json.dumps(record) + "\n")
 
@@ -1866,9 +1873,12 @@ class StartupTest(unittest.TestCase):
     def test_route_table_is_the_vetted_set(self):
         """Every route that exists is vetting-visible: the step-2 task
         prepare/confirm/abort trio plus the log (covered by
-        TestConfirmHandshake) and the step-3 machine quartet (GET
-        /v1/machines + action/confirm/abort, covered by TestMachineHandshake).
-        An accidental new mutating route fails this test."""
+        TestConfirmHandshake), the step-3 machine quartet (GET /v1/machines +
+        action/confirm/abort, covered by TestMachineHandshake) and the boss
+        conversation's three admin routes (the TUI's confirm answer plus the
+        fleet-admin helper's run and pending polls, covered by
+        TestAdminBoundary and TestAdminConfirmFlow). An accidental new mutating
+        route fails this test."""
         patterns = {(method, pattern) for method, pattern, _, _, _ in cockpit_server.ROUTES}
         self.assertEqual(patterns, {
             ("GET", "/v1/health"),
@@ -1878,6 +1888,9 @@ class StartupTest(unittest.TestCase):
             ("POST", "/v1/conversations"),
             ("POST", "/v1/conversations/{id}/messages"),
             ("GET", "/v1/conversations/{id}"),
+            ("POST", "/v1/conversations/{id}/confirm"),
+            ("POST", "/v1/admin/run"),
+            ("GET", "/v1/admin/pending/{id}"),
             ("POST", "/v1/tasks/{id}/action"),
             ("POST", "/v1/tasks/{id}/confirm"),
             ("POST", "/v1/tasks/{id}/abort"),
@@ -2915,6 +2928,240 @@ class FleetSubmitScriptTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, err)
         self.assertEqual(out, "t_new\n")
         self.assertEqual(self.spooled(), [{"session": "s1", "task_id": "t_new"}])
+
+
+class TestAdminBoss(unittest.TestCase):
+    """The pinned boss conversation's admin side over real HTTP.
+
+    A coding-only conversation must reach none of it; the boss gets the
+    plain-words card, and only an approved card executes -- once, through the
+    dry-run executor (so nothing on this machine is ever restarted).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.queue = FakeQueue(tmp / "qhome")
+        cls.srv = Cockpit(tmp / "boss", queue_url=cls.queue.url,
+                          extra_args=("--admin-dry-run",))
+        cls.srv.wait_listening()
+        cls.project = "bossproj"
+        status, _ = cls.srv.call("POST", "/v1/projects", token=cls.srv.chat,
+                                 body={"name": cls.project, "url": None})
+        assert status == 201, status
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.queue.stop()
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        self.srv.set_stub_mode("admin")
+
+    # -- helpers -----------------------------------------------------------
+
+    def boss(self):
+        status, doc = self.srv.call("GET", "/v1/conversations", token=self.srv.chat)
+        self.assertEqual(status, 200)
+        return next(conv for conv in doc["conversations"] if conv.get("pinned"))
+
+    def turn(self, conversation_id, text="hello"):
+        status, doc = self.srv.call(
+            "POST", "/v1/conversations/%s/messages" % conversation_id,
+            token=self.srv.chat, body={"text": text})
+        self.assertEqual(status, 200, doc)
+        return self.srv.stub_calls()[-1]
+
+    def boss_env(self):
+        """A fresh pinned boss conversation whose first turn just ran.
+
+        Pinning it unpins the one an earlier test used, so every test starts
+        from a boss with no history -- which is also the only state in which
+        the first message carries the admin preamble.
+        """
+        status, doc = self.srv.call("POST", "/v1/conversations", token=self.srv.chat,
+                                    body={"project": self.project,
+                                          "message": "hello boss", "pinned": True})
+        self.assertEqual(status, 201, doc)
+        conversation = doc["conversation"]
+        self.assertTrue(conversation["pinned"])
+        self.assertEqual(conversation["project"], self.project)
+        return conversation, self.srv.stub_calls()[-1]
+
+    def coding_conversation(self, project=None):
+        status, doc = self.srv.call("POST", "/v1/conversations", token=self.srv.chat,
+                                    body={"project": project or self.project,
+                                          "message": None})
+        self.assertEqual(status, 201, doc)
+        return doc["conversation"]
+
+    def admin_call(self, token, action, detail=None):
+        body = {"action": action}
+        if detail is not None:
+            body["detail"] = detail
+        return self.srv.call("POST", "/v1/admin/run", token=token, body=body)
+
+    # -- the boundary ------------------------------------------------------
+
+    def test_a_coding_conversation_gets_no_admin_helper_or_preamble(self):
+        conv = self.coding_conversation()
+        record = self.turn(conv["id"], "write me a test")
+        self.assertEqual(record.get("admin"), {})
+        self.assertNotIn("admin-bin", record.get("path", ""))
+        prompt = record["argv"][record["argv"].index("-p") + 1]
+        self.assertIn("fleet-submit", prompt)
+        self.assertNotIn("fleet-admin", prompt)
+        self.assertNotIn("y/n", prompt)
+
+    def test_the_boss_gets_the_admin_helper_and_the_admin_preamble(self):
+        boss, record = self.boss_env()
+        env = record.get("admin") or {}
+        self.assertEqual(env.get("FLEET_ADMIN_CONVERSATION"), boss["id"])
+        self.assertTrue(env.get("FLEET_ADMIN_URL", "").startswith("http://127.0.0.1:"))
+        self.assertEqual(len(env.get("FLEET_ADMIN_TOKEN", "")), 64)
+        self.assertIn("admin-bin", record.get("path", ""))
+        prompt = record["argv"][record["argv"].index("-p") + 1]
+        self.assertIn("fleet-admin", prompt)
+        self.assertIn("y/n", prompt)
+        self.assertIn("Myprod", prompt)
+        # the helper is deployed 0700 inside its own 0700 directory
+        helper = self.srv.vibe_home / "admin-bin" / "fleet-admin"
+        self.assertTrue(helper.is_file())
+        self.assertEqual(stat.S_IMODE(helper.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(helper.parent.stat().st_mode), 0o700)
+        # and the helper is never next to fleet-submit
+        self.assertFalse((self.srv.vibe_home / "bin" / "fleet-admin").exists())
+
+    def test_a_coding_conversation_cannot_answer_a_card(self):
+        conv = self.coding_conversation()
+        status, doc = self.srv.call(
+            "POST", "/v1/conversations/%s/confirm" % conv["id"],
+            token=self.srv.chat,
+            body={"confirm_id": "0" * 32, "decision": "approve"})
+        self.assertEqual(status, 403)
+        self.assertEqual(doc["error"],
+                         "admin is only available in the boss conversation")
+
+    def test_admin_routes_need_the_admin_token(self):
+        self.coding_conversation()
+        status, doc = self.admin_call(self.srv.chat, "restart",
+                                      {"service": "fleet-cockpit"})
+        self.assertEqual(status, 403)  # a chat token never reaches admin
+        status, _ = self.admin_call("not-a-token", "restart",
+                                    {"service": "fleet-cockpit"})
+        self.assertEqual(status, 401)
+        status, _ = self.srv.call("GET", "/v1/admin/pending/" + "0" * 32,
+                                  token=self.srv.chat)
+        self.assertEqual(status, 403)
+
+    # -- the confirm flow --------------------------------------------------
+
+    def test_a_risky_action_shows_a_card_and_approval_executes_it_once(self):
+        boss, record = self.boss_env()
+        token = record["admin"]["FLEET_ADMIN_TOKEN"]
+        status, doc = self.admin_call(token, "restart", {"service": "fleet-cockpit"})
+        self.assertEqual(status, 202, doc)
+        card = doc["confirm"]
+        self.assertEqual(card["status"], "pending")
+        self.assertEqual(card["summary"], "Restart fleet-cockpit on vivobook")
+        self.assertNotIn("FLEET_ADMIN_TOKEN", json.dumps(doc))
+        # the TUI reads the same card off the conversation
+        status, doc = self.srv.call("GET", "/v1/conversations/" + boss["id"],
+                                    token=self.srv.chat)
+        self.assertEqual(status, 200)
+        self.assertEqual(doc["confirm"]["id"], card["id"])
+        self.assertEqual(doc["confirm"]["summary"],
+                         "Restart fleet-cockpit on vivobook")
+        # before the answer nothing has run
+        status, doc = self.srv.call("GET", "/v1/admin/pending/" + card["id"], token=token)
+        self.assertEqual((status, doc["status"]), (200, "pending"))
+        self.assertIsNone(doc["output"])
+        # y
+        status, doc = self.srv.call(
+            "POST", "/v1/conversations/%s/confirm" % boss["id"], token=self.srv.chat,
+            body={"confirm_id": card["id"], "decision": "approve"})
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc["status"], "approved")
+        self.assertIsNone(doc["confirm"])
+        status, doc = self.srv.call("GET", "/v1/admin/pending/" + card["id"], token=token)
+        self.assertEqual((status, doc["status"]), (200, "done"))
+        self.assertIn("fleet-cockpit: would run: systemctl --user is-active "
+                      "fleet-cockpit.service", doc["output"])
+        # the card is gone from the conversation, and a second answer is a 409
+        status, doc = self.srv.call("GET", "/v1/conversations/" + boss["id"],
+                                    token=self.srv.chat)
+        self.assertIsNone(doc["confirm"])
+        status, _ = self.srv.call(
+            "POST", "/v1/conversations/%s/confirm" % boss["id"], token=self.srv.chat,
+            body={"confirm_id": card["id"], "decision": "approve"})
+        self.assertEqual(status, 409)
+        # ... and the action is never executed a second time
+        status, doc = self.srv.call("GET", "/v1/admin/pending/" + card["id"], token=token)
+        self.assertEqual(doc["status"], "done")
+
+    def test_cancelling_never_executes(self):
+        boss, record = self.boss_env()
+        token = record["admin"]["FLEET_ADMIN_TOKEN"]
+        status, doc = self.admin_call(token, "activate",
+                                      {"sha": "c7dfa73315f2b3871ef9e39362a4c333a451e2ec"})
+        self.assertEqual(status, 202, doc)
+        card = doc["confirm"]
+        self.assertIn("Activate c7dfa73 across vivobook, worker1, oracle-main",
+                      card["summary"])
+        status, doc = self.srv.call(
+            "POST", "/v1/conversations/%s/confirm" % boss["id"], token=self.srv.chat,
+            body={"confirm_id": card["id"], "decision": "cancel"})
+        self.assertEqual((status, doc["status"]), (200, "cancelled"))
+        status, doc = self.srv.call("GET", "/v1/admin/pending/" + card["id"], token=token)
+        self.assertEqual(doc["status"], "cancelled")
+        self.assertIsNone(doc["output"])  # nothing ran
+
+    def test_a_read_only_action_needs_no_card(self):
+        boss, record = self.boss_env()
+        token = record["admin"]["FLEET_ADMIN_TOKEN"]
+        status, doc = self.admin_call(token, "runners")
+        self.assertEqual(status, 200, doc)
+        self.assertIn("vivobook online", doc["output"])
+        self.assertIn("worker1 online", doc["output"])
+        self.assertNotIn("confirm", doc)
+        status, doc = self.srv.call("GET", "/v1/conversations/" + boss["id"],
+                                    token=self.srv.chat)
+        self.assertIsNone(doc["confirm"])
+
+    def test_one_card_at_a_time(self):
+        _, record = self.boss_env()
+        token = record["admin"]["FLEET_ADMIN_TOKEN"]
+        first = self.admin_call(token, "restart", {"service": "fleet-queue"})
+        self.assertEqual(first[0], 202)
+        second = self.admin_call(token, "restart", {"service": "fleet-runner"})
+        self.assertEqual(second[0], 409)
+        self.assertEqual(second[1]["error"], "a confirmation is already pending")
+        # clear it so the next test starts clean
+        boss = self.boss()
+        self.srv.call("POST", "/v1/conversations/%s/confirm" % boss["id"],
+                      token=self.srv.chat,
+                      body={"confirm_id": first[1]["confirm"]["id"],
+                            "decision": "cancel"})
+
+    def test_a_hard_rule_is_refused_before_any_card(self):
+        boss, record = self.boss_env()
+        token = record["admin"]["FLEET_ADMIN_TOKEN"]
+        status, doc = self.admin_call(token, "remote",
+                                      {"host": "oracle-worker-1", "command": "sudo ls"})
+        self.assertEqual(status, 403)
+        self.assertIn("sudo", doc["error"])
+        status, doc = self.admin_call(token, "push", {"repo": "bpfilter"})
+        self.assertEqual(status, 403)
+        self.assertIn("bpfilter", doc["error"])
+        status, doc = self.admin_call(token, "remote",
+                                      {"host": "oracle-worker-1",
+                                       "command": "ls ~/Myprod"})
+        self.assertEqual(status, 403)
+        status, doc = self.srv.call("GET", "/v1/conversations/" + boss["id"],
+                                    token=self.srv.chat)
+        self.assertIsNone(doc["confirm"])
 
 
 if __name__ == "__main__":

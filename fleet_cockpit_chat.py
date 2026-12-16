@@ -364,17 +364,20 @@ class TurnRun:
 class ChatEngine:
     """Runs one user message end to end on top of a VibeRunner.
 
-    ``preamble(project_name, repo)`` builds the context header injected into
-    the first message of a conversation and into the first message of every
-    rolled-over session. ``board`` is the live step registry the HTTP side
-    reads."""
+    ``preamble(project_name, repo, is_boss=False)`` builds the context header
+    injected into the first message of a conversation and into the first
+    message of every rolled-over session; ``is_boss`` is True only for the one
+    pinned conversation, which alone gets the admin instructions (and alone
+    has the ``fleet-admin`` helper on its PATH). ``board`` is the live step
+    registry the HTTP side reads."""
 
     def __init__(self, store, vibe, turns_dir, preamble=None, config=None,
                  board=None, clock=time.time):
         self.store = store
         self.vibe = vibe
         self.turns_dir = str(turns_dir)
-        self.preamble = preamble if preamble is not None else (lambda name, repo: "")
+        self.preamble = (preamble if preamble is not None
+                         else (lambda name, repo, is_boss=False: ""))
         self.config = config if config is not None else ChatConfig()
         self.board = board if board is not None else TurnBoard()
         self._clock = clock
@@ -394,7 +397,9 @@ class ChatEngine:
         started = self._clock()
         user_turns = user_turn_count(conversation)
         first = user_turns == 0
-        header = self.preamble(project["name"], repo) if first else ""
+        is_boss = bool(conversation.get("pinned"))
+        header = (self.preamble(project["name"], repo, is_boss=is_boss)
+                  if first else "")
         prompt = (header + "\n\n" + text) if header else text
         output_dir = os.path.join(self.turns_dir, conversation_id, str(user_turns + 1))
         self.board.start(conversation_id)
@@ -403,7 +408,7 @@ class ChatEngine:
             # one clean prompt from the raw message, so the preamble and the
             # summary are never wrapped around an already-wrapped prompt.
             run = self._drive(conversation, project, repo, prompt, text,
-                              output_dir, started, create=first)
+                              output_dir, started, create=first, is_boss=is_boss)
         finally:
             self.board.finish(conversation_id)
         # The transcript is written only now: a failure before the first
@@ -424,7 +429,7 @@ class ChatEngine:
     # -- the loop ---------------------------------------------------------
 
     def _drive(self, conversation, project, repo, prompt, raw_text, output_dir,
-               started, create):
+               started, create, is_boss=False):
         """Run one user message over as many subprocess runs as it needs.
 
         ``prompt`` is what the next run receives; ``raw_text`` is the user's
@@ -469,7 +474,7 @@ class ChatEngine:
                 create = True
                 pending_session = str(uuid4())
                 prompt = self._rollover_prompt(conversation_id, project, repo,
-                                               raw_text, pieces)
+                                               raw_text, pieces, is_boss=is_boss)
             iterations += 1
             # Every subprocess run gets its own directory: a run that times out
             # (or dies before writing) can never leave an export.json behind
@@ -533,7 +538,8 @@ class ChatEngine:
                     create = True
                     pending_session = str(uuid4())
                     prompt = self._rollover_prompt(conversation_id, project,
-                                                   repo, raw_text, pieces)
+                                                   repo, raw_text, pieces,
+                                                   is_boss=is_boss)
                     continue
                 return self._result(
                     pieces, usage, tokens, session_ids, stopped=True,
@@ -581,7 +587,8 @@ class ChatEngine:
 
     # -- pieces of the loop -----------------------------------------------
 
-    def _rollover_prompt(self, conversation_id, project, repo, raw_text, pieces):
+    def _rollover_prompt(self, conversation_id, project, repo, raw_text, pieces,
+                         is_boss=False):
         """The one prompt a fresh session receives: preamble + the carried-over
         summary (including the partial pieces of this turn so far) + the raw
         user message. Never a bare ``continue``, never a wrapped prompt."""
@@ -591,7 +598,7 @@ class ChatEngine:
         if partial:
             history.append({"role": "assistant", "text": partial})
         summary = build_summary(history, cfg.summary_messages, cfg.summary_chars)
-        header = self.preamble(project["name"], repo)
+        header = self.preamble(project["name"], repo, is_boss=is_boss)
         parts = []
         if header:
             parts.append(header)

@@ -13,6 +13,7 @@ module next to `fleet.py`, which it does not import or change.
 | `fleet_cockpit_pending.py` | the prepare/confirm pending store: one `threading.Lock`, injectable clock, lazy TTL, cap 64 (stdlib only, unit-tested without a server) |
 | `fleet_cockpit_vibe.py` | the vibe subprocess wrapper: create/resume one session per conversation, argv builder, streaming JSONL parsing, live step callbacks, stop classification, timeouts |
 | `fleet_cockpit_chat.py` | the turn engine: one user message over many vibe runs, the single hidden runaway guard, transparent session rollover, the live turn board |
+| `fleet_cockpit_admin.py` | the boss conversation's guarded admin: the hard safety rules (in code), the plain-words confirm board, the one executor, and the `fleet-admin` helper script (stdlib only, no server needed to unit-test it) |
 | `fleet_cockpit_client.py` | `CockpitClient`, the client the TUI imports (urllib, same conventions as `queue_client.py`) |
 | `test_cockpit_*.py` | unittest suites, no network, temp dirs only |
 
@@ -297,6 +298,71 @@ project is kept locally with `"registered": false`). With `"url": null` it runs
 never a push, never `gh`. `ready` means the repo path exists, is a git work
 tree and has at least one commit.
 
+## The boss conversation's admin side
+
+Only the **pinned** conversation has admin powers; every other conversation is
+strictly coding-only. A coding-only turn gets no `fleet-admin` file in its own
+helper directory, no `FLEET_ADMIN_*` variables, no `<vibe-home>/admin-bin` on
+`PATH`, and a coding-only preamble (no admin instructions at all). Its
+`POST /v1/conversations/{id}/confirm` is a `403`, and the admin routes answer
+`401` without a valid per-conversation token (a chat token is a `403`).
+
+The boss conversation's first message carries the admin preamble: normal coding
+work still goes through `fleet-submit` and never needs a confirmation, and risky
+admin work goes through `fleet-admin`. The server deploys that helper 0700 at
+`<vibe-home>/admin-bin/fleet-admin` (its own directory, never next to
+`fleet-submit`) and puts it on `PATH` **only** for the boss session, together
+with `FLEET_ADMIN_URL` (this machine's loopback listener),
+`FLEET_ADMIN_CONVERSATION` and a random `FLEET_ADMIN_TOKEN` minted per
+conversation. The token is compared by digest, kept in memory only, and never
+logged, echoed or written to a file.
+
+Read-only verbs answer at once and never show a card: `status`, `runners`,
+`machines`, `logs --task ID`. Risky verbs make a **plain-words** card and wait
+for the human:
+
+| verb | the card says |
+|---|---|
+| `apply --task ID` | "Apply the finished patch for `<id>` to agent-orchestrator (local commit as blackdragoon26, signed off)" |
+| `push` | "Push agent-orchestrator commits to main via worker-1 after the privacy scan" |
+| `restart --service fleet-cockpit` | "Restart fleet-cockpit on vivobook" |
+| `activate --sha SHA` | "Activate `<sha7>` across vivobook, worker1, oracle-main (pause, backups, queue first, runners, cockpit, resume)" |
+| `remote --host H --command C` | "Run a command on H as fleet: C" |
+
+`POST /v1/admin/run {"action", "detail"}` (role `admin`) answers `200` with the
+output for a read-only verb, and `202 {"confirm": {...}}` for a risky one. The
+helper then polls `GET /v1/admin/pending/{confirm_id}` (role `admin`): `pending`
+until the human answers, then `done` with the real output (the first poll after
+an approval executes it, exactly once), `cancelled`, `expired` or `failed`. A
+`cancel`, an expiry (`--confirm-ttl`, 600 s) or the helper's own 600 s wait runs
+nothing and prints `Cancelled by user`.
+
+The TUI answers with `POST /v1/conversations/{id}/confirm
+{"confirm_id", "decision": "approve"|"cancel"}` (chat token): `200` once,
+`409` on any second answer, `403` for a non-pinned conversation. `GET
+/v1/conversations/{id}` carries the pending card as `"confirm"` (or `null`), so
+leaving the chat screen and coming back shows the same card. In the chat view a
+bare `y`/`n` answers it while the input is empty (so typing "yes, but move it"
+still types), and the card's `[y] Go ahead` / `[n] Cancel` buttons do the same
+with a click.
+
+The hard rules are Python, not prompt text, and are checked **before** any card
+is prepared -- a confirmed request that trips one is still refused: never
+Myprod; never push `bpfilter`, `hami` or anything but `agent-orchestrator`;
+never `--force`, `--force-with-lease`, `reset --hard` or `filter-branch`; never
+push without a clean `privacy_scan.sh`; every commit `blackdragoon26
+<sankalp.jha9643@gmail.com>` with `-s` and no AI attribution; `oracle-main` only
+ever as user `fleet`; never `sudo`, never destructive recursive deletes outside
+temp/worktree cleanup, never `~/.ssh`, `~/.config` (except the fleet tool's own
+folder), `/etc`, `/boot`, `/mnt/backup`.
+
+`--privacy-scan PATH` is what the push action runs (`privacy_scan.sh <repo>
+<base>`); unset means every push is refused. `--admin-repo-root` is the local
+agent-orchestrator checkout, `--admin-base-sha` the base the scan and the author
+checks compare against, `--admin-timeout` the per-command limit and
+`--admin-dry-run` reports what would run without running anything (diagnostics
+and the offline tests).
+
 ## Running it
 
 ```sh
@@ -437,16 +503,17 @@ conversation (`tasks`).
 ## Tests
 
 ```sh
-python3 -m unittest test_cockpit_store test_cockpit_vibe test_cockpit_chat test_cockpit_server test_cockpit_client test_cockpit_pending -v
+python3 -m unittest test_cockpit_store test_cockpit_vibe test_cockpit_chat test_cockpit_server test_cockpit_client test_cockpit_pending test_cockpit_admin -v
 python3 -m unittest discover -q
 ```
 
 plus the TUI half: `test_fleet_tui` (machine `P`/`U` two-press, Esc/selection
 aborts, the paused box word, the chat `tasks:` line, the pinned row first with
 `*`, the multi-line `#chat-input`/`#newconv-input` — every pasted line kept,
-`Enter` sends, `Ctrl+J` newlines — and the live `thinking... (step N)` line
-surviving leaving and re-entering), `test_fleet_tui_model`, `test_fleet_tui_cache`,
-`test_fleet_tui_cli`.
+`Enter` sends, `Ctrl+J` newlines — the live `thinking... (step N)` line
+surviving leaving and re-entering, and the boss's plain-words confirm card with
+its `y`/`n` keys and its `[y] Go ahead`/`[n] Cancel` buttons at 80x24, 100x30
+and 140x44), `test_fleet_tui_model`, `test_fleet_tui_cache`, `test_fleet_tui_cli`.
 
 The suites need no network and no textual: the queue is a fake HTTP server
 in-process (or an injected fake), `--vibe-cmd` points at a stub script the

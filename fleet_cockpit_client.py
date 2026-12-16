@@ -231,6 +231,21 @@ class CockpitClient:
         return self._request("POST", path, body,
                              timeout=self._turn_timeout)
 
+    def resolve_confirm(self, conversation_id, confirm_id, decision):
+        """POST /v1/conversations/{id}/confirm {"confirm_id", "decision"} ->
+        {"ok": true, "status": "approved"|"cancelled", "confirm": None}.
+
+        ``decision`` is ``"approve"`` (``y``) or ``"cancel"`` (``n``). Only the
+        pinned boss conversation has confirmations: anything else is a 403, and
+        a confirmation that was already answered or has expired is a 409 (the
+        id is never echoed back).
+        """
+        path = ("/v1/conversations/"
+                + urllib.parse.quote(str(conversation_id), safe="") + "/confirm")
+        return self._request("POST", path,
+                             {"confirm_id": str(confirm_id),
+                              "decision": str(decision)})
+
     # -- task actions (prepare / confirm / abort / log) -----------------------
 
     def _task_path(self, task_id, suffix=""):

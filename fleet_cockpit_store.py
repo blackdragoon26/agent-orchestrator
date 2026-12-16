@@ -323,6 +323,22 @@ class CockpitStore:
             convs.sort(key=lambda c: bool(c.get("pinned")), reverse=True)
             return convs
 
+    def conversation_for_session(self, session_id):
+        """The conversation whose current session is ``session_id``, or None.
+
+        A turn's environment carries the vibe session id, not the conversation
+        id; this is the one lookup that ties the two together (a rolled-over
+        conversation carries its fresh session id, so the answer follows the
+        rollover automatically).
+        """
+        if not session_id:
+            return None
+        with self._lock:
+            for entry in self._load(self.conversations_path, "conversations")["conversations"]:
+                if entry.get("session_id") == session_id:
+                    return dict(entry)
+        return None
+
     def pinned_conversation(self):
         """The one pinned conversation, or None. Old entries without the
         key read as not pinned."""

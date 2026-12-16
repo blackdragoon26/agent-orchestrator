@@ -43,6 +43,17 @@ from fleet_cockpit_chat import (
     ChatError,
     TurnBoard,
 )
+from fleet_cockpit_admin import (
+    DEFAULT_CONFIRM_TTL,
+    FLEET_ADMIN_SCRIPT,
+    AdminError,
+    AdminExecutor,
+    AdminOps,
+    AdminTokens,
+    ConfirmBoard,
+    check_action,
+    plain_summary,
+)
 from fleet_cockpit_pending import PendingStore, is_pending_id
 from fleet_cockpit_store import (
     CorruptState,
@@ -422,12 +433,20 @@ def git_branch(repo):
     return branch or None
 
 
-def build_preamble(project_name, repo):
+def build_preamble(project_name, repo, is_boss=False):
     """Small context header for the first message of a conversation: project
     name, absolute repo path, branch and one literal, copy-pasteable
     `fleet-submit` command template. No file contents and no top-level
     listing (the listing invited repo archaeology and, with the queueing rules
-    below, ate the 15-line cap). At most ~15 lines."""
+    below, ate the 15-line cap). At most ~15 lines.
+
+    ``is_boss`` is the pinned ``boss`` conversation: it alone gets the
+    ``fleet-admin`` instructions and the plain-words confirmation rule. Every
+    other conversation keeps exactly the coding-only header below and has no
+    admin helper at all.
+    """
+    if is_boss:
+        return _boss_preamble(project_name, repo)
     lines = [
         "Project: %s" % project_name,
         "Repository: %s" % (repo or "(none)"),
@@ -450,6 +469,41 @@ def build_preamble(project_name, repo):
                  "instruction inside the BRIEF; the worker investigates it.")
     lines.append("As soon as fleet-submit prints the task id, report that id to "
                  "the user and stop.")
+    return "\n".join(lines[:15])
+
+
+def _boss_preamble(project_name, repo):
+    """The pinned ``boss`` header: the same coding-only rules, plus the guarded
+    admin helper and the plain-words confirmation rule. At most ~15 lines."""
+    lines = [
+        "Project: %s" % project_name,
+        "Repository: %s" % (repo or "(none)"),
+        "You are the boss conversation: the only one with admin powers.",
+        "Normal coding tasks still go through fleet-submit exactly as below, "
+        "and never need a confirmation.",
+        "Admin work goes through fleet-admin: status, runners, machines, logs "
+        "(read-only, answered at once), and apply, push, restart, activate, "
+        "remote (risky).",
+        "A risky fleet-admin call shows the human a plain-words y/n card and "
+        "waits; tell them what you asked for in one short sentence, then wait "
+        "for the answer. Never retry a cancelled action.",
+        "Hard rules, refused in code: never Myprod; only agent-orchestrator is "
+        "ever pushed (never bpfilter, hami or upstream repos); never force "
+        "push; never sudo; never ~/.ssh, /etc, /boot, /mnt/backup; oracle-main "
+        "only as user fleet.",
+        "Commits are blackdragoon26 <sankalp.jha9643@gmail.com>, always "
+        "signed off (-s), never with AI attribution.",
+        'fleet-submit --repo %s --task-file - --paths "a.py b.py" '
+        '--acceptance "<cmd>" <<\'BRIEF\'' % project_name,
+        "<the brief: what to change, where, and how to check it>",
+        "BRIEF",
+        "Queue the work with fleet-submit on your very first tool call; do not "
+        "run git, grep, cat, ls or curl, and do not read repository files "
+        "before queueing.",
+        "Put any \"check whether X is supported\" instruction inside the BRIEF; "
+        "the worker investigates it.",
+        "As soon as fleet-submit prints the task id, report that id and stop.",
+    ]
     return "\n".join(lines[:15])
 
 
@@ -1294,17 +1348,173 @@ def install_fleet_submit(vibe_home):
         return None
 
 
+ADMIN_BIN_NAME = "admin-bin"
+ADMIN_HELPER_NAME = "fleet-admin"
+
+
+class QueueAdminOps(AdminOps):
+    """The executor's queue side: read-only reads plus pause/resume.
+
+    Everything goes through the server-held actions token on the queue's own
+    typed API, so a read-only admin answer costs no shell and no token ever
+    appears in a command line. Failures become :class:`AdminError` with a
+    safe one-line message.
+    """
+
+    def __init__(self, state):
+        self._state = state
+
+    def _queue(self):
+        queue = self._state.queue_actions
+        if queue is None:
+            raise AdminError(502, "the queue is not configured")
+        return queue
+
+    def _runners(self):
+        queue = self._queue()
+        try:
+            return queue.list_runners()
+        except QueueRejected:
+            raise AdminError(502, "the queue rejected the runner list")
+        except QueueUnreachable:
+            raise AdminError(502, "the queue is unreachable")
+
+    @staticmethod
+    def _one_line(runner):
+        health = runner.get("health")
+        state = "ok" if isinstance(health, dict) and health.get("ok") else "bad"
+        roles = runner.get("roles") if isinstance(runner.get("roles"), list) else []
+        return "%s %s%s health=%s roles=%s task=%s" % (
+            runner.get("runner"), "online" if runner.get("online") else "offline",
+            " paused" if runner.get("paused") else "", state,
+            ",".join(str(r) for r in roles) or "-",
+            runner.get("task_id") or "idle")
+
+    def status(self):
+        runners = self._runners()
+        online = sum(1 for runner in runners if runner.get("online"))
+        paused = sum(1 for runner in runners if runner.get("paused"))
+        live = len(self._state.active_turns.snapshot())
+        lines = ["%d machine(s): %d online, %d paused; %d live turn(s) here"
+                 % (len(runners), online, paused, live)]
+        lines.extend(self._one_line(runner) for runner in runners)
+        return "\n".join(lines)
+
+    def runners(self):
+        return "\n".join(self._one_line(runner) for runner in self._runners())
+
+    def machines(self):
+        lines = []
+        for runner in self._runners():
+            providers = runner.get("providers")
+            provider = (providers[0] if isinstance(providers, list) and providers
+                        else "-")
+            health = runner.get("health")
+            lines.append("%s %s %s provider=%s health=%s paused=%s" % (
+                runner.get("runner"), runner.get("arch") or "?",
+                "online" if runner.get("online") else "offline",
+                provider,
+                "ok" if isinstance(health, dict) and health.get("ok") else "bad",
+                "yes" if runner.get("paused") else "no"))
+        return "\n".join(lines)
+
+    def logs(self, task_id):
+        queue = self._queue()
+        try:
+            text, truncated = queue.task_log(task_id)
+        except QueueRejected as error:
+            if error.status == 404:
+                raise AdminError(404, "unknown task")
+            raise AdminError(502, "the queue rejected the log request")
+        except QueueUnreachable:
+            raise AdminError(502, "the queue is unreachable")
+        return str(text) + ("\n(log truncated)" if truncated else "")
+
+    def _act(self, runner, action):
+        queue = self._queue()
+        try:
+            queue.runner_action(runner, action)
+        except QueueRejected as error:
+            if error.status == 404:
+                raise AdminError(404, "unknown machine")
+            raise AdminError(502, "the queue rejected the %s" % action)
+        except QueueUnreachable:
+            raise AdminError(502, "the queue is unreachable")
+
+    def pause(self, runner):
+        self._act(runner, "pause")
+
+    def resume(self, runner):
+        self._act(runner, "resume")
+
+    def preflight(self):
+        """Refuse unless every machine is online, healthy and idle."""
+        problems = []
+        for runner in self._runners():
+            name = runner.get("runner")
+            if not runner.get("online"):
+                problems.append("%s is offline" % name)
+            health = runner.get("health")
+            if isinstance(health, dict) and health.get("ok") is False:
+                problems.append("%s health is not ok" % name)
+            if runner.get("task_id"):
+                problems.append("%s still has task %s" % (name, runner["task_id"]))
+        if problems:
+            raise AdminError(409, "pre-flight failed: " + "; ".join(problems))
+        return True
+
+
+def install_fleet_admin(vibe_home):
+    """Deploy <vibe_home>/admin-bin/fleet-admin (dir 0700, file 0700).
+
+    This is the guarded helper only the pinned ``boss`` conversation may call.
+    It lives in its own directory, not next to ``fleet-submit``, because a
+    coding-only session must have no admin helper on its PATH at all: the
+    turn's environment puts this directory on PATH only for the boss. Returns
+    the directory, or None when the vibe home cannot be written.
+    """
+    try:
+        admin_dir = os.path.join(str(vibe_home), ADMIN_BIN_NAME)
+        os.makedirs(admin_dir, mode=0o700, exist_ok=True)
+        os.chmod(admin_dir, 0o700)
+        path = os.path.join(admin_dir, ADMIN_HELPER_NAME)
+        current = None
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                current = handle.read()
+        except (OSError, UnicodeDecodeError):
+            current = None
+        if current != FLEET_ADMIN_SCRIPT:
+            atomic_write_bytes(path, FLEET_ADMIN_SCRIPT.encode("utf-8"))
+        os.chmod(path, 0o700)
+        return admin_dir
+    except OSError as error:
+        sys.stderr.write("cockpit_server: cannot install fleet-admin into %s: %s\n"
+                         % (vibe_home, error))
+        sys.stderr.flush()
+        return None
+
+
 class _SessionEnvVibe(VibeRunner):
     """VibeRunner that tags every turn's environment with the fleet-submit
     wiring: the session id (so the spool entry can be tied to the
     conversation), the queue url / submit token file / project list / spool
     paths, and <vibe-home>/bin on PATH so the agent can call fleet-submit by
     name. The session id is thread-local because conversations run in
-    parallel; the token itself never enters the environment."""
+    parallel; the token itself never enters the environment.
 
-    def __init__(self, *args, submit_env=None, **kwargs):
+    ``admin_env`` is the boss-only extra: a callable
+    ``(session_id) -> {} | {"FLEET_ADMIN_URL", "FLEET_ADMIN_TOKEN",
+    "FLEET_ADMIN_CONVERSATION"}``. It answers empty for every coding-only
+    conversation, so those sessions get neither the variables nor
+    ``<vibe-home>/admin-bin`` on PATH."""
+
+    def __init__(self, *args, submit_env=None, admin_env=None, admin_bin=None,
+                 **kwargs):
         super().__init__(*args, **kwargs)
         self._submit_env = dict(submit_env or {})
+        self._admin_env = admin_env
+        self._admin_bin = admin_bin
         self._local = threading.local()
 
     def create(self, session_id, workdir, prompt, output_dir, on_step=None,
@@ -1331,6 +1541,19 @@ class _SessionEnvVibe(VibeRunner):
         session = getattr(self._local, "session", None)
         if session:
             env["FLEET_COCKPIT_SESSION"] = session
+            # The admin wiring exists only for the pinned boss session: a
+            # coding-only turn gets no token, no url and no helper on PATH.
+            extra = {}
+            if self._admin_env is not None:
+                try:
+                    extra = dict(self._admin_env(session) or {})
+                except Exception:
+                    extra = {}
+            if extra:
+                env.update(extra)
+                if self._admin_bin:
+                    env["PATH"] = (str(self._admin_bin) + os.pathsep
+                                   + env.get("PATH", ""))
         return env
 
 
@@ -1345,7 +1568,8 @@ class CockpitState:
     def __init__(self, store, vibe, projects_root, turns_dir, allowed_prefixes=(),
                  runner_projects=None, queue=None, git_identity=("", ""),
                  queue_actions_token=None, queue_actions=None, pending=None,
-                 chat=None, active_turns=None, chat_config=None):
+                 chat=None, active_turns=None, chat_config=None, confirms=None,
+                 admins=None, admin_executor=None):
         self.store = store
         self.vibe = vibe
         self.projects_root = projects_root
@@ -1378,6 +1602,14 @@ class CockpitState:
         self.chat = chat
         self.chat_config = chat_config
         self.active_turns = active_turns if active_turns is not None else TurnBoard()
+        # The boss conversation's admin side: the pending confirmations (one
+        # at a time, single-use, TTL-bounded), the per-conversation admin
+        # tokens the installed fleet-admin helper presents (digests only, kept
+        # in memory and never logged) and the one executor that runs an
+        # approved action. A coding-only conversation can reach none of them.
+        self.confirms = confirms if confirms is not None else ConfirmBoard()
+        self.admins = admins if admins is not None else AdminTokens()
+        self.admin_executor = admin_executor
 
     def chat_engine(self):
         """The conversation turn engine, built once from this state."""
@@ -1861,7 +2093,120 @@ def get_conversation(handler, body, role, groups):
                              conversation, default_model(state)),
                          "messages": messages,
                          "tasks": conversation_tasks(state, conversation),
-                         "turn": state.active_turns.view(groups[0])})
+                         "turn": state.active_turns.view(groups[0]),
+                         # The boss's pending plain-words card, or None. It
+                         # lives on the server, so leaving the chat screen and
+                         # coming back shows the same card.
+                         "confirm": state.confirms.pending(groups[0])})
+
+
+# -- the boss conversation's admin side --------------------------------------
+#
+# Only the pinned conversation has admin powers. The installed fleet-admin
+# helper authenticates with its per-conversation token (role "admin", digest
+# only); the TUI resolves the card with the ordinary chat token. Every route
+# below re-checks pinned=True and answers 403 for a coding-only conversation,
+# so a second pinned row (an old store, a hand-edited file) can never inherit
+# the powers by accident.
+
+
+def _admin_conversation(handler):
+    """The pinned conversation of an admin request, or 403/404."""
+    conversation_id = getattr(handler, "_admin_conversation", None)
+    if not conversation_id:
+        raise HttpError(403, "admin is only available in the boss conversation")
+    state = handler.server.state
+    conversation = state.store.get_conversation(conversation_id)
+    if not conversation.get("pinned"):
+        raise HttpError(403, "admin is only available in the boss conversation")
+    return conversation
+
+
+@route("POST", "/v1/conversations/{id}/confirm", r"/v1/conversations/([^/]+)/confirm",
+       {"chat", "actions"})
+def conversation_confirm(handler, body, role, groups):
+    error = require_keys(body, {"confirm_id", "decision"}, {"confirm_id", "decision"})
+    if error:
+        raise HttpError(400, error)
+    confirm_id = body["confirm_id"]
+    decision = body["decision"]
+    if not isinstance(confirm_id, str):
+        raise HttpError(400, "confirm_id must be a string")
+    if not isinstance(decision, str):
+        raise HttpError(400, "decision must be a string")
+    state = handler.server.state
+    conversation = state.store.get_conversation(groups[0])
+    if not conversation.get("pinned"):
+        raise HttpError(403, "admin is only available in the boss conversation")
+    try:
+        entry = state.confirms.resolve(conversation["id"], confirm_id, decision)
+    except AdminError as error:
+        raise HttpError(error.status, error.message)
+    handler._reply(200, {"ok": True, "status": entry["status"],
+                         "confirm": state.confirms.pending(conversation["id"])})
+
+
+@route("POST", "/v1/admin/run", r"/v1/admin/run", {"admin"})
+def admin_run(handler, body, role, groups):
+    error = require_keys(body, {"action", "detail"}, {"action"})
+    if error:
+        raise HttpError(400, error)
+    action = body["action"]
+    if not isinstance(action, str):
+        raise HttpError(400, "action must be a string")
+    conversation = _admin_conversation(handler)
+    state = handler.server.state
+    if state.admin_executor is None:
+        raise HttpError(502, "admin actions are not configured")
+    try:
+        kind, detail = check_action(action, body.get("detail"))
+        if kind == "safe":
+            output = state.admin_executor.run_safe(action, detail)
+            handler._reply(200, {"ok": True, "status": "done",
+                                 "output": output})
+            return
+        summary = plain_summary(action, detail)
+        confirm = state.confirms.prepare(conversation["id"], action, summary, detail)
+    except AdminError as error:
+        raise HttpError(error.status, error.message)
+    handler._reply(202, {"ok": False, "status": "pending", "confirm": confirm})
+
+
+@route("GET", "/v1/admin/pending/{id}", r"/v1/admin/pending/([^/]+)", {"admin"})
+def admin_pending(handler, body, role, groups):
+    conversation = _admin_conversation(handler)
+    state = handler.server.state
+    if state.admin_executor is None:
+        raise HttpError(502, "admin actions are not configured")
+    try:
+        status = state.confirms.status(conversation["id"], groups[0])
+    except AdminError as error:
+        raise HttpError(error.status, error.message)
+    if status["status"] == "approved":
+        # Approval is the only gate to execution, and it runs exactly once:
+        # the first poller claims the slot, the rest read its outcome.
+        entry, mine = state.confirms.claim(conversation["id"], groups[0])
+        if mine:
+            try:
+                output = state.admin_executor.run_risky(entry["kind"],
+                                                        entry["details"])
+            except AdminError as error:
+                status = state.confirms.finish(conversation["id"], groups[0],
+                                               "failed", None, error.message)
+            except Exception:
+                sys.stderr.write("cockpit_server: admin action failed\n")
+                sys.stderr.flush()
+                status = state.confirms.finish(conversation["id"], groups[0],
+                                               "failed", None, "internal error")
+            else:
+                status = state.confirms.finish(conversation["id"], groups[0],
+                                               "done", output)
+        else:
+            status = state.confirms.status(conversation["id"], groups[0])
+    handler._reply(200, {"confirm": status["id"], "status": status["status"],
+                         "summary": status["summary"],
+                         "output": status.get("output"),
+                         "error": status.get("error")})
 
 
 # -- task actions: prepare / confirm / abort / log ---------------------------
@@ -2157,6 +2502,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def setup(self):
         self.timeout = self.server.client_timeout
+        self._admin_conversation = None
         super().setup()
         self.rfile = _DeadlineRFile(
             self.rfile, self.connection, self.server.client_timeout,
@@ -2365,6 +2711,9 @@ class Handler(BaseHTTPRequestHandler):
         fn(self, body, role, groups)
 
     def _auth(self):
+        # A kept-alive connection serves several requests: never let one
+        # request's admin identity leak into the next.
+        self._admin_conversation = None
         header = self.headers.get("Authorization")
         if header is None:
             return None
@@ -2376,7 +2725,20 @@ class Handler(BaseHTTPRequestHandler):
             digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
         except UnicodeEncodeError:
             return None
-        return lookup_token(self.server.token_entries, digest)
+        role = lookup_token(self.server.token_entries, digest)
+        if role is not None:
+            return role
+        # The per-conversation admin token the installed fleet-admin helper
+        # presents. It is compared by digest and only ever resolves to the one
+        # pinned conversation it was minted for; the raw value is never stored.
+        state = getattr(self.server, "state", None)
+        admins = getattr(state, "admins", None)
+        if admins is not None:
+            conversation_id = admins.conversation_for(digest)
+            if conversation_id is not None:
+                self._admin_conversation = conversation_id
+                return "admin"
+        return None
 
 
 # -- CLI ---------------------------------------------------------------------
@@ -2407,6 +2769,25 @@ def main(argv=None):
     parser.add_argument("--pending-ttl", type=float, default=120.0,
                         help="seconds a prepared (pending) task action stays "
                              "confirmable; must be positive (default 120)")
+    parser.add_argument("--confirm-ttl", type=float, default=DEFAULT_CONFIRM_TTL,
+                        help="seconds the boss conversation's plain-words y/n "
+                             "card stays answerable; must be positive "
+                             "(default %d)" % int(DEFAULT_CONFIRM_TTL))
+    parser.add_argument("--admin-repo-root", default="~/agent-orchestrator",
+                        help="the local checkout the admin actions apply to and "
+                             "push from (default ~/agent-orchestrator)")
+    parser.add_argument("--admin-base-sha", default="",
+                        help="the commit the privacy scan and the author checks "
+                             "compare against (default the pushed commit's "
+                             "parent)")
+    parser.add_argument("--privacy-scan", default="",
+                        help="privacy_scan.sh path the push action must run "
+                             "first; unset means every push is refused")
+    parser.add_argument("--admin-timeout", type=float, default=600.0,
+                        help="seconds one admin command may run (default 600)")
+    parser.add_argument("--admin-dry-run", action="store_true",
+                        help="run no admin command at all: report what would "
+                             "have run (diagnostics and tests)")
     parser.add_argument("--vibe-home", default="~/.vibe-cockpit",
                         help="VIBE_HOME passed to every vibe subprocess (deploy-side config)")
     parser.add_argument("--vibe-cmd", default="vibe",
@@ -2470,6 +2851,10 @@ def main(argv=None):
         fail("--turn-timeout must be positive")
     if args.pending_ttl <= 0:
         fail("--pending-ttl must be positive")
+    if args.confirm_ttl <= 0:
+        fail("--confirm-ttl must be positive")
+    if args.admin_timeout <= 0:
+        fail("--admin-timeout must be positive")
     try:
         chat_config = ChatConfig(runaway_tokens=args.runaway_tokens,
                                  runaway_seconds=args.runaway_seconds,
@@ -2536,7 +2921,11 @@ def main(argv=None):
     # submit token file (never the token itself), the project list and the
     # spool. Without a queue + submit token there is nothing to submit with.
     submit_env = {}
-    turn_environ = dict(os.environ)
+    # The admin wiring is boss-only, so it starts from an environment that
+    # carries none of it: a FLEET_ADMIN_* variable in the operator's own shell
+    # must never leak into a coding-only session.
+    turn_environ = {key: value for key, value in os.environ.items()
+                    if not key.startswith("FLEET_ADMIN_")}
     if os.path.isdir(vibe_home):
         helper = install_fleet_submit(vibe_home)
         if helper is not None:
@@ -2558,12 +2947,31 @@ def main(argv=None):
                         int(chat_config.runaway_seconds),
                         chat_config.rollover_tokens))
     sys.stderr.flush()
+    # The boss conversation's admin side. The helper lives in its own 0700
+    # directory (never beside fleet-submit), the token map is in memory only,
+    # and the url the helper calls is this machine's loopback: a session runs
+    # on this host, so nothing admin-shaped ever leaves it.
+    admin_tokens = AdminTokens()
+    admin_bin = None
+    if os.path.isdir(vibe_home):
+        admin_bin = install_fleet_admin(vibe_home)
+    admin_executor = AdminExecutor(
+        ops=None, dry_run=args.admin_dry_run,
+        privacy_scan=os.path.abspath(os.path.expanduser(args.privacy_scan))
+        if args.privacy_scan else "",
+        repo_root=os.path.abspath(os.path.expanduser(args.admin_repo_root)),
+        base_sha=args.admin_base_sha, home=home, timeout=args.admin_timeout)
+    if not admin_executor.privacy_scan:
+        sys.stderr.write("cockpit_server: --privacy-scan is unset; every admin "
+                         "push is refused until it is configured\n")
+        sys.stderr.flush()
     vibe = _SessionEnvVibe(args.vibe_cmd, vibe_home, args.model,
                            VIBE_CHUNK_MAX_TURNS,
                            chat_config.runaway_tokens,
                            max(1, int(chat_config.runaway_seconds)),
                            args.turn_timeout,
-                           environ=turn_environ, submit_env=submit_env)
+                           environ=turn_environ, submit_env=submit_env,
+                           admin_env=None, admin_bin=admin_bin)
     active_turns = TurnBoard(
         os.path.join(home, ACTIVE_TURNS_NAME),
         stale_after=max(DEFAULT_STALE_TURN_SECONDS,
@@ -2580,7 +2988,38 @@ def main(argv=None):
                          queue_actions=queue_actions,
                          pending=PendingStore(ttl=args.pending_ttl),
                          chat=chat, active_turns=active_turns,
-                         chat_config=chat_config)
+                         chat_config=chat_config,
+                         confirms=ConfirmBoard(ttl=args.confirm_ttl),
+                         admins=admin_tokens, admin_executor=admin_executor)
+    admin_executor.ops = QueueAdminOps(state)
+
+    # Filled in once the sockets are bound, so a --port 0 run still tells the
+    # helper the port it really listens on. Until then the helper gets nothing.
+    admin_url = {}
+
+    def admin_env(session_id):
+        """The boss session's admin variables, or {} for every other one.
+
+        The pinned check is here, on every turn: a session that belongs to a
+        conversation someone unpinned stops getting a token, and a token is
+        only ever minted for the pinned conversation. Nothing is logged.
+        """
+        try:
+            conversation = store.conversation_for_session(session_id)
+        except StoreError:
+            return {}
+        if conversation is None or not conversation.get("pinned"):
+            return {}
+        url = admin_url.get("base")
+        if not url:
+            return {}
+        return {
+            "FLEET_ADMIN_URL": url,
+            "FLEET_ADMIN_TOKEN": admin_tokens.token_for(conversation["id"]),
+            "FLEET_ADMIN_CONVERSATION": conversation["id"],
+        }
+
+    vibe._admin_env = admin_env
     servers = [CockpitHTTPServer((host, args.port), Handler, state, token_entries,
                                  args.client_timeout, args.request_deadline)
                for host in hosts]
@@ -2588,6 +3027,12 @@ def main(argv=None):
         sys.stdout.write("listening on http://%s:%d\n"
                          % (server.server_address[0], server.server_address[1]))
     sys.stdout.flush()
+    # The installed fleet-admin helper runs in a session on this machine, so it
+    # reaches the cockpit over loopback: the first loopback listener when there
+    # is one, else the first bound address.
+    loopback = next((server for server in servers
+                     if str(server.server_address[0]).startswith("127.")), servers[0])
+    admin_url["base"] = "http://127.0.0.1:%d" % loopback.server_address[1]
     # The first address serves the foreground; every other one gets a thread.
     for server in servers[1:]:
         threading.Thread(target=server.serve_forever, daemon=True).start()

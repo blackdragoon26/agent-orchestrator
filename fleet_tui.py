@@ -137,6 +137,7 @@ __all__ = [
     "MapScreen",
     "NoteScreen",
     "ChatTextArea",
+    "ConfirmCard",
     "CockpitError",
     "COCKPIT_NOT_CONFIGURED",
     "sanitize_id",
@@ -2617,6 +2618,19 @@ class ChatTextArea(TextArea):
             event.prevent_default()
             self.insert("\n")
             return
+        # A pending confirm card takes a bare y/n, but only while this input is
+        # empty: someone typing "yes, but move it to src/" must keep typing.
+        screen = self.screen
+        handle = getattr(screen, "handle_confirm_key", None)
+        if callable(handle):
+            try:
+                consumed = bool(handle(event.key, self.text))
+            except Exception:
+                consumed = False
+            if consumed:
+                event.stop()
+                event.prevent_default()
+                return
         await super()._on_key(event)
 
 
@@ -2964,6 +2978,43 @@ class ChatMessage(Horizontal):
         yield CopyButton(self.copy_text)
 
 
+class ConfirmCard(Vertical):
+    """The plain-words card of one risky admin action (the boss conversation).
+
+    It sits in the chat log, above the live ``thinking...`` line: one
+    plain-words sentence, then ``[y] Go ahead`` and ``[n] Cancel`` as real
+    buttons. The bare keys ``y``/``n`` work too, but only while the chat input
+    is empty -- see ``ChatScreen.handle_confirm_key`` -- so typing a message
+    that happens to start with "y" still types. Since the pending card lives on
+    the server, leaving the chat and coming back shows the same card again.
+    """
+
+    def __init__(self, confirm, **kwargs):
+        super().__init__(**kwargs)
+        self.confirm = dict(confirm or {})
+        self.add_class("chat-confirm")
+
+    def summary(self):
+        """The one plain-words line the human reads before deciding."""
+        return _clean(str(self.confirm.get("summary") or "confirm?"))
+
+    def compose(self) -> ComposeResult:
+        yield Static(Text("confirm: %s" % self.summary(), style="bold"),
+                     classes="chat-confirm-summary")
+        with Horizontal(classes="chat-confirm-buttons"):
+            # The brackets are escaped for Content's markup parser, so the
+            # button really reads "[y] Go ahead" and not "Go ahead".
+            go = Button("\\[y] Go ahead", id="confirm-approve")
+            cancel = Button("\\[n] Cancel", id="confirm-cancel")
+            # Never take focus: the chat input keeps the keyboard, so y/n and
+            # typing keep working while the card is up.
+            go.can_focus = False
+            cancel.can_focus = False
+            yield go
+            yield cancel
+        yield Static(Text("[y] go ahead   [n] cancel"), classes="chat-confirm-hint")
+
+
 class ChatScreen(Screen):
     """One conversation: the transcript plus a multi-line input.
 
@@ -2994,6 +3045,10 @@ class ChatScreen(Screen):
     #chat-bar { height: auto; max-height: 7; padding: 0 1; }
     #chat-input { width: 1fr; height: 3; }
     #chat-send { width: auto; min-width: 8; height: 3; }
+    #confirm-card { width: 1fr; height: auto; border: round $warning; padding: 0 1; margin: 0 0 1 0; }
+    .chat-confirm-summary { width: 1fr; height: auto; }
+    .chat-confirm-buttons { height: 3; }
+    .chat-confirm-hint { width: 1fr; height: 1; color: $text-muted; }
     """
 
     BINDINGS = [Binding("escape", "back", "Back", show=False)]
@@ -3031,6 +3086,12 @@ class ChatScreen(Screen):
         self._usage_override = usage
         self._context_window_override = context_window
         self._vibe_home = vibe_home
+        # The boss conversation's pending plain-words card: the id the server
+        # knows, the widget it is painted in, and the (id, summary) signature
+        # that keeps a re-render from stacking a second copy.
+        self._confirm_id = None
+        self._confirm_card = None
+        self._confirm_signature = None
         self._messages = []
         self._plan_left = None
         self._plan_fetched = False
@@ -3415,6 +3476,9 @@ class ChatScreen(Screen):
             labels = labels[-5:]
             if labels:
                 self._append_row("tasks: %s" % ", ".join(labels), "dim")
+        # The boss's pending plain-words card comes from the server too, so it
+        # survives leaving this screen and coming back.
+        self._apply_confirm(data.get("confirm"))
         turn = data.get("turn")
         if isinstance(turn, dict) and turn.get("thinking", True):
             # Leaving the screen and coming back must not hide the turn: the
@@ -3424,6 +3488,98 @@ class ChatScreen(Screen):
             # The turn we were showing is gone and nothing replaced it.
             self._finish_send()
         self._scroll_end()
+
+    # ------------------------------------------------------------------
+    # The boss's plain-words confirm card
+    # ------------------------------------------------------------------
+
+    def handle_confirm_key(self, key, current_text):
+        """Consume a bare ``y``/``n`` for a pending card; True when consumed.
+
+        Called by ``ChatTextArea`` before the key reaches the text: only a
+        single ``y``/``n`` with an otherwise empty input answers the card, so
+        typing "yesterday we agreed..." still types.
+        """
+        if self._confirm_id is None or self._confirm_card is None:
+            return False
+        if str(current_text or "").strip():
+            return False
+        if key == "y":
+            _spawn(self, self._resolve_confirm("approve"))
+            return True
+        if key == "n":
+            _spawn(self, self._resolve_confirm("cancel"))
+            return True
+        return False
+
+    def _apply_confirm(self, confirm):
+        """Paint (or clear) the pending card from the server's own answer."""
+        if not isinstance(confirm, dict) or not confirm.get("id"):
+            self._clear_confirm_card()
+            return
+        if str(confirm.get("status") or "pending") != "pending":
+            self._clear_confirm_card()
+            return
+        signature = (str(confirm.get("id")), str(confirm.get("summary") or ""))
+        if self._confirm_card is not None and self._confirm_signature == signature:
+            return
+        self._clear_confirm_card()
+        try:
+            log = self.query_one("#chat-log")
+        except Exception:
+            return
+        card = ConfirmCard(confirm, id="confirm-card")
+        log.mount(card)
+        self._confirm_card = card
+        self._confirm_id = signature[0]
+        self._confirm_signature = signature
+        self._set_chat_status("confirm: y to go ahead, n to cancel")
+        self._scroll_end()
+
+    def _clear_confirm_card(self):
+        card = self._confirm_card
+        self._confirm_card = None
+        self._confirm_id = None
+        self._confirm_signature = None
+        if card is None:
+            return
+        try:
+            card.remove()
+        except Exception:
+            pass
+
+    async def _resolve_confirm(self, decision):
+        """Answer the pending card: ``approve`` (y) or ``cancel`` (n)."""
+        confirm_id = self._confirm_id
+        if not confirm_id:
+            return
+        client = self.app.cockpit()
+        if client is None:
+            self._set_chat_status(COCKPIT_NOT_CONFIGURED, error=True)
+            return
+        try:
+            await asyncio.to_thread(client.resolve_confirm, self.conversation_id,
+                                    confirm_id, decision)
+        except CockpitError as exc:
+            status = 0
+            try:
+                status = int(getattr(exc, "status", 0) or 0)
+            except (TypeError, ValueError):
+                status = 0
+            if status == 409:
+                # Already answered (or expired): the card is stale, drop it.
+                self._clear_confirm_card()
+            self._set_chat_status("confirm: %s" % _cockpit_error_message(exc),
+                                  error=True)
+            return
+        except Exception as exc:
+            self._set_chat_status("confirm: %s" % _clean(str(exc)), error=True)
+            return
+        self._clear_confirm_card()
+        self._set_chat_status("confirm: %s"
+                              % ("approved" if decision == "approve" else "cancelled"))
+        # The turn is still running the action: keep the live step line going.
+        self._start_polling()
 
     # ------------------------------------------------------------------
     # Sending
@@ -3442,6 +3598,12 @@ class ChatScreen(Screen):
             except Exception:
                 value = ""
             await self._send(value)
+            return
+        if widget_id == "confirm-approve":
+            await self._resolve_confirm("approve")
+            return
+        if widget_id == "confirm-cancel":
+            await self._resolve_confirm("cancel")
             return
         if isinstance(button, CopyButton):
             self._copy_message(button.copy_text, button)
@@ -3644,6 +3806,9 @@ class ChatScreen(Screen):
         if not self.is_mounted:
             return
         data = data or {}
+        # A risky admin action parks the turn on the human's answer: the card
+        # appears and clears here, while thinking... keeps counting.
+        self._apply_confirm(data.get("confirm"))
         turn = data.get("turn")
         if isinstance(turn, dict) and turn.get("thinking", True):
             self._turn = dict(turn)

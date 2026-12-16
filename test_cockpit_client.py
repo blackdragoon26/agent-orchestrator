@@ -560,5 +560,110 @@ class CockpitClientMachinesTest(unittest.TestCase):
         self.assertFalse(plain["conversation"]["pinned"])
 
 
+class CockpitClientConfirmTest(unittest.TestCase):
+    """``resolve_confirm`` against a real server: the boss's y/n card.
+
+    The card is created the way the installed ``fleet-admin`` helper creates
+    it -- with the per-conversation admin token in the request -- and is then
+    answered through the client with the ordinary chat token, exactly as the
+    TUI does.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.fake_queue = FakeQueue(tmp / "qhome")
+        cls.srv = Cockpit(tmp / "srv", queue_url=cls.fake_queue.url, remotes=(),
+                          extra_args=("--admin-dry-run",))
+        cls.srv.wait_listening()
+        cls.project = "confirmproj"
+        status, doc = cls.srv.call("POST", "/v1/projects", token=cls.srv.chat,
+                                   body={"name": cls.project, "url": None})
+        assert status == 201, doc
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.fake_queue.stop()
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        self.token_file = self.srv.tmp / "client.token"
+        self.token_file.write_text(self.srv.chat + "\n")
+        os.chmod(self.token_file, 0o600)
+        self.client = CockpitClient(self.srv.base, str(self.token_file))
+
+    def boss_with_token(self):
+        """A fresh pinned boss whose first turn ran, plus its admin token."""
+        self.srv.set_stub_mode("admin")
+        status, doc = self.srv.call("POST", "/v1/conversations", token=self.srv.chat,
+                                    body={"project": self.project,
+                                          "message": "hello boss", "pinned": True})
+        self.assertEqual(status, 201, doc)
+        conversation = doc["conversation"]
+        token = (self.srv.stub_calls()[-1].get("admin") or {}).get("FLEET_ADMIN_TOKEN")
+        self.assertIsInstance(token, str)
+        return conversation, token
+
+    def ask(self, token, action, detail):
+        """The helper's own POST /v1/admin/run, outside the chat client."""
+        status, doc = self.srv.call("POST", "/v1/admin/run", token=token,
+                                    body={"action": action, "detail": detail})
+        self.assertEqual(status, 202, doc)
+        return doc["confirm"]
+
+    def test_approve_then_a_second_answer_is_a_409(self):
+        conversation, token = self.boss_with_token()
+        card = self.ask(token, "restart", {"service": "fleet-cockpit"})
+        self.assertEqual(card["summary"], "Restart fleet-cockpit on vivobook")
+        # the card the TUI reads
+        view = self.client.get_conversation(conversation["id"])
+        self.assertEqual(view["confirm"]["id"], card["id"])
+        self.assertEqual(view["confirm"]["status"], "pending")
+        resolved = self.client.resolve_confirm(conversation["id"], card["id"], "approve")
+        self.assertEqual(resolved["ok"], True)
+        self.assertEqual(resolved["status"], "approved")
+        self.assertIsNone(resolved["confirm"])
+        self.assertIsNone(self.client.get_conversation(conversation["id"])["confirm"])
+        with self.assertRaises(CockpitError) as caught:
+            self.client.resolve_confirm(conversation["id"], card["id"], "approve")
+        self.assertEqual(caught.exception.status, 409)
+        self.assertNotIn(card["id"], str(caught.exception))
+
+    def test_cancel_sends_the_plain_word_and_clears_the_card(self):
+        conversation, token = self.boss_with_token()
+        card = self.ask(token, "push", {})
+        self.assertEqual(card["summary"],
+                         "Push agent-orchestrator commits to main via worker-1 "
+                         "after the privacy scan")
+        resolved = self.client.resolve_confirm(conversation["id"], card["id"], "cancel")
+        self.assertEqual(resolved["status"], "cancelled")
+        self.assertIsNone(self.client.get_conversation(conversation["id"])["confirm"])
+        with self.assertRaises(CockpitError) as caught:
+            self.client.resolve_confirm(conversation["id"], card["id"], "cancel")
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_an_unknown_card_is_a_404_and_a_bad_decision_a_400(self):
+        conversation, _ = self.boss_with_token()
+        with self.assertRaises(CockpitError) as caught:
+            self.client.resolve_confirm(conversation["id"], "0" * 32, "approve")
+        self.assertEqual(caught.exception.status, 404)
+        conversation2, token = self.boss_with_token()
+        card = self.ask(token, "restart", {"service": "fleet-runner"})
+        with self.assertRaises(CockpitError) as caught:
+            self.client.resolve_confirm(conversation2["id"], card["id"], "maybe")
+        self.assertEqual(caught.exception.status, 400)
+        self.client.resolve_confirm(conversation2["id"], card["id"], "cancel")
+
+    def test_a_coding_only_conversation_is_a_403(self):
+        plain = self.client.create_conversation(self.project, None)
+        with self.assertRaises(CockpitError) as caught:
+            self.client.resolve_confirm(plain["conversation"]["id"], "0" * 32,
+                                        "approve")
+        self.assertEqual(caught.exception.status, 403)
+        self.assertIn("boss conversation", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

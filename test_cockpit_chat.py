@@ -116,7 +116,8 @@ class EngineFixture(unittest.TestCase):
         vibe = FakeVibe(results, on_call=on_call)
         engine = ChatEngine(
             store=self.store, vibe=vibe, turns_dir=str(self.turns),
-            preamble=(lambda name, repo: "PREAMBLE %s" % name) if preamble else None,
+            preamble=(lambda name, repo, is_boss=False: "PREAMBLE %s" % name)
+            if preamble else None,
             config=config or ChatConfig(), board=self.board, clock=self.clock)
         return engine, vibe
 
