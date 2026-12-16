@@ -1,9 +1,14 @@
 """Behavioral tests for the cockpit's live agents.
 
-The ``TurnBoard`` (``fleet_cockpit_chat``) keeps the activity, step count,
-subagents and bounded sanitized log ring of the turn that is running, and a
-finished turn stays readable for a fade window so a screen can dim it out
-instead of blinking it away.
+Two halves:
+
+* the ``TurnBoard`` (``fleet_cockpit_chat``): the activity, step count,
+  subagents and bounded sanitized log ring it keeps for the turn that is
+  running, and the fade window a finished turn stays readable for;
+* the composition of one conversation's agents (``cockpit_server``): its own
+  turn plus any subagent, then the queued tasks and the worker/critic attempts
+  of every task it submitted, each in the one field shape the panel reads --
+  and the log of any one of them.
 
 The engine runs on a scripted in-process runner (no network, no real vibe).
 Run from the repo root: python3 -m unittest -q test_cockpit_agents
@@ -15,10 +20,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import cockpit_server
+import fleet_cockpit_chat
+import redact
 from fleet_cockpit_chat import (AGENT_LOG_LINES, RECENT_AGENT_SECONDS,
-                               SUBAGENTS_MAX, ChatEngine, TurnBoard,
-                               activity_of, agent_view, local_machine,
-                               subagent_label, turn_agent_id)
+                               SUBAGENTS_MAX, ChatConfig, ChatEngine,
+                               TurnBoard, activity_of, agent_view,
+                               local_machine, subagent_label, turn_agent_id)
 from fleet_cockpit_store import CockpitStore
 from fleet_cockpit_vibe import (ConfirmWaits, ProviderUnavailableError,
                                 TurnResult)
@@ -457,6 +465,138 @@ class AgentViewTest(unittest.TestCase):
         self.assertIsNone(view["finished_at"])
         self.assertEqual(view["role"], "chat")
         self.assertIsNone(agent_view(None))
+
+
+class QueueAgentsTest(unittest.TestCase):
+    """The agents a conversation's submitted tasks contribute."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        root = self.tmp
+        self.store = CockpitStore(root / "home")
+        self.store.add_project("p", str(root / "r"), None, "local")
+        self.board = TurnBoard(clock=FakeClock())
+        self.queue = StubQueue()
+        self.state = cockpit_server.CockpitState(
+            store=self.store, vibe=None, projects_root=str(root / "projects"),
+            turns_dir=str(root / "turns"), queue_actions=self.queue)
+        self.state.active_turns = self.board
+        self.conversation = self.store.create_conversation("p", "sid")
+
+    def agents(self):
+        return cockpit_server.conversation_agents(
+            self.state, self.store.get_conversation(self.conversation["id"]))
+
+    def test_a_worker_and_a_critic_attempt_of_a_submitted_task(self):
+        self.store.record_task(self.conversation["id"], "t1")
+        self.queue.docs["t1"] = {
+            "id": "t1", "status": "review_pending",
+            "attempts": [
+                {"id": "worker_abc", "kind": "worker", "runner": "worker1",
+                 "provider": "vibe", "status": "done", "started": 10.0,
+                 "ended": 20.0, "exit_code": 0, "verdict": None},
+                {"id": "review_def", "kind": "review", "runner": "vivobook",
+                 "provider": "claude", "status": "launching", "started": 21.0,
+                 "ended": None, "verdict": None},
+            ],
+        }
+        agents = self.agents()
+        self.assertEqual([agent["id"] for agent in agents],
+                         ["attempt:worker_abc", "attempt:review_def"])
+        worker, critic = agents
+        self.assertEqual((worker["role"], worker["status"]), ("worker", "done"))
+        self.assertEqual(worker["activity"], "patch ready")
+        self.assertEqual(worker["machine"], "worker1")
+        self.assertEqual(worker["provider"], "vibe")
+        self.assertEqual(worker["task_id"], "t1")
+        self.assertEqual((worker["started_at"], worker["finished_at"]),
+                         (10.0, 20.0))
+        self.assertEqual((critic["role"], critic["status"]),
+                         ("critic", "running"))
+        self.assertEqual(critic["activity"], "reviewing the patch")
+        for agent in agents:
+            self.assertEqual(set(agent), {"id", "role", "provider", "model",
+                                          "effort", "machine", "status",
+                                          "activity", "steps", "started_at",
+                                          "finished_at", "task_id"})
+
+    def test_a_queued_task_is_an_agent_without_an_attempt(self):
+        self.store.record_task(self.conversation["id"], "t2")
+        self.queue.docs["t2"] = {"id": "t2", "status": "queued", "attempts": []}
+        agent = self.agents()[0]
+        self.assertEqual((agent["id"], agent["role"], agent["status"]),
+                         ("task:t2", "worker", "queued"))
+        self.assertEqual(agent["activity"], "queued")
+        self.assertEqual(agent["machine"], "")
+
+    def test_a_stopped_attempt_says_so_and_a_review_names_its_verdict(self):
+        self.store.record_task(self.conversation["id"], "t3")
+        self.queue.docs["t3"] = {
+            "id": "t3", "status": "escalated",
+            "attempts": [
+                {"id": "worker_x", "kind": "worker", "runner": "worker1",
+                 "provider": "vibe", "status": "ambiguous", "started": 1.0,
+                 "ended": 2.0},
+                {"id": "review_y", "kind": "review", "runner": "vivobook",
+                 "provider": "claude", "status": "done", "started": 3.0,
+                 "ended": 4.0, "verdict": {"verdict": "reject"}},
+            ],
+        }
+        worker, critic = self.agents()
+        self.assertEqual(worker["status"], "failed")
+        self.assertEqual(worker["activity"], "stopped (ambiguous)")
+        self.assertEqual((critic["status"], critic["activity"]),
+                         ("done", "verdict reject"))
+
+    def test_the_live_turn_comes_first_and_a_pending_card_is_named(self):
+        self.store.record_task(self.conversation["id"], "t1")
+        self.queue.docs["t1"] = {"id": "t1", "status": "queued", "attempts": []}
+        self.board.start(self.conversation["id"], role="chat", provider="vibe")
+        self.conversation = self.store.pin_conversation(self.conversation["id"])
+        agents = self.agents()
+        self.assertEqual([agent["id"] for agent in agents],
+                         ["turn:%s" % self.conversation["id"], "task:t1"])
+        self.state.confirms.prepare(self.conversation["id"], "restart_cockpit",
+                                    "restart the cockpit", {})
+        self.assertEqual(self.agents()[0]["activity"], "waiting for confirm")
+
+    def test_a_dead_queue_degrades_to_the_live_turn_only(self):
+        self.store.record_task(self.conversation["id"], "t1")
+        self.board.start(self.conversation["id"])
+        self.queue.reject = cockpit_server.QueueUnreachable("down")
+        agents = self.agents()
+        self.assertEqual(len(agents), 1)
+        self.assertEqual(agents[0]["role"], "chat")
+
+    def test_a_task_the_queue_forgot_is_skipped(self):
+        self.store.record_task(self.conversation["id"], "gone")
+        self.queue.reject = cockpit_server.QueueRejected(404, "unknown task")
+        self.assertEqual(self.agents(), [])
+
+
+class StubQueue:
+    """In-process stand-in for cockpit_server.QueueActions."""
+
+    def __init__(self):
+        self.docs = {}
+        self.logs = {}
+        self.reject = None
+        self.calls = []
+
+    def task(self, task_id, timeout=None):
+        self.calls.append(("task", task_id, timeout))
+        if self.reject is not None:
+            raise self.reject
+        if task_id not in self.docs:
+            raise cockpit_server.QueueRejected(404, "unknown task")
+        return dict(self.docs[task_id])
+
+    def task_log(self, task_id, timeout=None):
+        self.calls.append(("log", task_id, timeout))
+        if self.reject is not None:
+            raise self.reject
+        return self.logs.get(task_id, ("log of %s" % task_id, False))
 
 
 if __name__ == "__main__":

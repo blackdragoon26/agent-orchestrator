@@ -210,9 +210,37 @@ class CockpitClient:
                              timeout=self._turn_timeout)
 
     def get_conversation(self, conversation_id):
-        """GET /v1/conversations/{id} -> {"conversation", "messages", "tasks"}."""
+        """GET /v1/conversations/{id} -> {"conversation", "messages", "tasks",
+        "agents", "turn", "confirm"}.
+
+        ``agents`` is who is working on this conversation right now: its own
+        live (or just finished) turn, any subagent that turn spawned, and every
+        queued task / worker / critic attempt of the tasks it submitted, each
+        as ``{"id", "role", "provider", "model", "effort", "machine", "status",
+        "activity", "steps", "started_at", "finished_at", "task_id"}``.
+        """
         path = "/v1/conversations/" + urllib.parse.quote(str(conversation_id), safe="")
         return self._request("GET", path)
+
+    def agent_log(self, conversation_id, agent_id):
+        """GET /v1/conversations/{id}/agents/{agent_id}/log ->
+        {"agent_id", "role", "provider", "model", "effort", "machine",
+        "status", "running", "lines": [str, ...]}.
+
+        ``lines`` are bounded, sanitized tail lines of that agent's own log (a
+        turn's live ring, or the queue's log of the task a worker/critic
+        attempt belongs to), so a caller can poll while ``running`` and read
+        something true. An id this conversation does not own is a 404.
+        """
+        path = ("/v1/conversations/"
+                + urllib.parse.quote(str(conversation_id), safe="")
+                + "/agents/" + urllib.parse.quote(str(agent_id), safe=":") + "/log")
+        doc = self._request("GET", path)
+        if not isinstance(doc, dict) or not isinstance(doc.get("lines"), list):
+            raise CockpitError(0, self._clean("malformed answer from "
+                                              "GET /v1/conversations/{id}/agents/"
+                                              "{agent}/log"))
+        return doc
 
     def send_message(self, conversation_id, text, async_=False):
         """POST /v1/conversations/{id}/messages {"text"} ->

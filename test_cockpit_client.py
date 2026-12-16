@@ -463,6 +463,82 @@ class CockpitClientActionsTest(unittest.TestCase):
         self.assertEqual(cm.exception.status, 400)
 
 
+class CockpitClientAgentsTest(unittest.TestCase):
+    """The live agents panel through the client: ``agents`` on a conversation
+    and one agent's own log, over a real server and a fake queue."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.fake_queue = FakeQueue(tmp / "qhome")
+        cls.srv = Cockpit(tmp / "srv", queue_url=cls.fake_queue.url, remotes=())
+        cls.srv.wait_listening()
+        cls.srv.set_stub_mode("ok")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.fake_queue.stop()
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        self.token_file = self.srv.tmp / "client.token"
+        self.token_file.write_text(self.srv.chat + "\n")
+        os.chmod(self.token_file, 0o600)
+        self.client = CockpitClient(self.srv.base, str(self.token_file))
+        self.fake_queue.set_task("fixture-1", {
+            "id": "fixture-1", "project": "seeded", "status": "review_pending",
+            "base_sha": "0" * 40, "task": "t", "paths": "p", "acceptance": "a",
+            "revisions": 0, "attempts": [
+                {"id": "worker_1", "task_id": "fixture-1", "kind": "worker",
+                 "runner": "worker1", "provider": "vibe", "status": "done",
+                 "started": 1.0, "ended": 2.0, "exit_code": 0, "verdict": None},
+            ]})
+
+    def _conversation_with_a_task(self):
+        """A conversation of its own, with fixture-1 submitted from it."""
+        created = self.client.create_conversation("seeded", "start")
+        conversation_id = created["conversation"]["id"]
+        self.srv.set_stub_mode("submit")
+        try:
+            self.client.send_message(conversation_id, "submit one")
+        finally:
+            self.srv.set_stub_mode("ok")
+        return conversation_id
+
+    def test_a_conversation_lists_its_agents_and_their_logs(self):
+        conversation_id = self._conversation_with_a_task()
+        got = self.client.get_conversation(conversation_id)
+        agents = got["agents"]
+        self.assertEqual([agent["id"] for agent in agents],
+                         ["turn:" + conversation_id, "attempt:worker_1"])
+        self.assertEqual((agents[0]["role"], agents[0]["status"]),
+                         ("chat", "done"))
+        log = self.client.agent_log(conversation_id, "turn:" + conversation_id)
+        self.assertEqual(log["agent_id"], "turn:" + conversation_id)
+        self.assertFalse(log["running"])
+        self.assertIn("done", log["lines"])
+        task_log = self.client.agent_log(conversation_id, "attempt:worker_1")
+        self.assertEqual(task_log["role"], "worker")
+        self.assertEqual(task_log["machine"], "worker1")
+        self.assertFalse(task_log["running"])
+        self.assertIn("log line 1 for fixture-1", task_log["lines"])
+        # the id travels percent-encoded-safe (its colon survives the path)
+        self.assertIn("attempt:worker_1", task_log["agent_id"])
+
+    def test_a_foreign_agent_is_a_readable_404(self):
+        conversation_id = self._conversation_with_a_task()
+        with self.assertRaises(CockpitError) as cm:
+            self.client.agent_log(conversation_id, "attempt:not-mine")
+        self.assertEqual(cm.exception.status, 404)
+        self.assertEqual(cm.exception.message, "unknown agent")
+        self.assertNotIn(self.srv.chat, str(cm.exception))
+        with self.assertRaises(CockpitError) as cm:
+            self.client.agent_log("no-such-conversation", "turn:x")
+        self.assertEqual(cm.exception.status, 404)
+
+
 class CockpitClientMachinesTest(unittest.TestCase):
     """The machine methods (list/prepare/confirm/abort) and pinned
     conversations through the client, against a real server + fake queue."""

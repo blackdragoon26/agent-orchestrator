@@ -72,6 +72,8 @@ from fleet_cockpit_agy import AgyRunner, AgySessions
 from fleet_cockpit_vibe import (ConfirmWaits, ProviderUnavailableError,
                                 SessionEnvMixin, VibeFailure, VibeRunner, tail)
 import fleet_ai_config
+import fleet_cockpit_chat
+import redact
 
 AGY_SESSIONS_NAME = "agy_sessions.json"
 MAX_BODY = 1024 * 1024
@@ -111,6 +113,12 @@ SUBMIT_SPOOL_LOCK_SUFFIX = ".lock"
 VIBE_CHUNK_MAX_TURNS = 100
 # How many recorded task ids GET /v1/conversations/{id} resolves and returns.
 TASKS_SHOWN_MAX = 5
+# The live agents panel: how long one queue call may take before the panel
+# answers from what the server already knows, how many log lines one agent's
+# log returns and how long each of them may be.
+QUEUE_AGENT_TIMEOUT = 3.0
+AGENT_LOG_TAIL_LINES = 200
+AGENT_LOG_LINE_CHARS = 400
 _GIT_REPO_OVERRIDE_VARS = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -673,10 +681,12 @@ class QueueActions:
             text = text.replace(token, "<redacted>")
         return text
 
-    def _request(self, method, path, body, token):
+    def _request(self, method, path, body, token, timeout=None):
         """One queue request; returns (status, raw bytes). Raises
         QueueRejected(status, message) on any non-2xx and QueueUnreachable
-        when the queue cannot be reached."""
+        when the queue cannot be reached. ``timeout`` bounds one call more
+        tightly than the client's own (the agents panel must never wait on a
+        wedged queue)."""
         if not token:
             raise QueueUnreachable("the queue token is not configured")
         data = None
@@ -687,7 +697,8 @@ class QueueActions:
         req = urllib.request.Request(self.url + path, data=data, method=method,
                                      headers=headers)
         try:
-            with self._opener.open(req, timeout=self._timeout) as resp:
+            with self._opener.open(req, timeout=self._timeout if timeout is None
+                                   else timeout) as resp:
                 status = resp.status
                 raw = resp.read()
         except urllib.error.HTTPError as error:
@@ -791,10 +802,10 @@ class QueueActions:
                 "base_sha": str(doc.get("base_sha") or ""),
                 "tree_id": str(doc.get("tree_id") or "")}
 
-    def task(self, task_id):
+    def task(self, task_id, timeout=None):
         """GET /v1/tasks/{id} with the actions token -> the task dict."""
         _status, raw = self._request("GET", self._task_path(task_id), None,
-                                     self._actions_token)
+                                     self._actions_token, timeout=timeout)
         try:
             doc = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
@@ -814,7 +825,7 @@ class QueueActions:
             raise QueueRejected(0, "malformed answer from the queue")
         return doc["id"]
 
-    def task_log(self, task_id, cap=LOG_CAP_BYTES):
+    def task_log(self, task_id, cap=LOG_CAP_BYTES, timeout=None):
         """GET /v1/tasks/{id}/log with the actions token -> (text, truncated).
 
         A queue without the log route falls back to GET /v1/tasks/{id}, which
@@ -824,13 +835,14 @@ class QueueActions:
         """
         try:
             _status, raw = self._request("GET", self._task_path(task_id, "/log"),
-                                         None, self._actions_token)
+                                         None, self._actions_token,
+                                         timeout=timeout)
             text, truncated = _log_text_from_body(raw)
         except QueueRejected as error:
             if error.status != 404:
                 raise
             _status, raw = self._request("GET", self._task_path(task_id), None,
-                                         self._actions_token)
+                                         self._actions_token, timeout=timeout)
             try:
                 doc = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
@@ -1041,13 +1053,23 @@ def machine_view(runner):
 # -- tasks recorded on the conversation that created them ---------------------
 
 
-def conversation_tasks(state, conversation, limit=TASKS_SHOWN_MAX):
+def conversation_tasks(state, conversation, limit=TASKS_SHOWN_MAX, docs=None):
     """Resolve the conversation's recorded task ids (newest last, at most
     ``limit``) into [{"id", "status"}]. A task id the queue no longer knows
     is skipped; a queue that cannot answer keeps the id with status
-    "unknown" so the screen never breaks."""
+    "unknown" so the screen never breaks.
+
+    ``docs`` are the task dicts the caller already fetched for this answer
+    (``conversation_task_docs``): one GET of a conversation then costs one
+    queue read per task, not two.
+    """
     raw = conversation.get("tasks")
     ids = [t for t in (raw or []) if isinstance(t, str)][-limit:]
+    if docs is not None:
+        by_id = {str(doc.get("id")): doc for doc in docs if isinstance(doc, dict)}
+        return [{"id": task_id,
+                 "status": str(by_id[task_id].get("status") or "unknown")}
+                for task_id in ids if task_id in by_id]
     queue = state.queue_actions
     out = []
     for task_id in ids:
@@ -1064,6 +1086,211 @@ def conversation_tasks(state, conversation, limit=TASKS_SHOWN_MAX):
                 status = "unknown"
         out.append({"id": task_id, "status": status})
     return out
+
+
+# -- the live agents of one conversation -------------------------------------
+#
+# GET /v1/conversations/{id} answers "agents": who is working on this
+# conversation right now. Two sources are joined -- the conversation's own
+# chat/boss turn (from the TurnBoard, with any subagent it spawned) and every
+# queued task, worker attempt and critic attempt of every task the
+# conversation submitted. An agent id either names a turn ("turn:<conv>", or
+# "turn:<conv>:s1" for its first subagent) or a queue row
+# ("attempt:<attempt_id>", "task:<task_id>"), and belongs to exactly one
+# conversation: the log route checks that before it answers anything.
+
+TURN_AGENT_PREFIX = "turn:"
+ATTEMPT_AGENT_PREFIX = "attempt:"
+TASK_AGENT_PREFIX = "task:"
+# Attempt statuses: launching is live, done finished, anything else stopped.
+ATTEMPT_RUNNING = frozenset({"launching"})
+ATTEMPT_DONE = frozenset({"done"})
+
+
+def conversation_task_docs(state, conversation, limit=TASKS_SHOWN_MAX):
+    """The conversation's recorded tasks (newest last, at most ``limit``) as
+    the queue's own dicts.
+
+    Every call is bounded by ``QUEUE_AGENT_TIMEOUT`` and a queue that cannot
+    answer degrades to the tasks it did answer: the agents panel is a view of
+    the chat, so it must never break the chat or wait on a wedged queue. A task
+    the queue no longer knows is skipped.
+    """
+    raw = conversation.get("tasks")
+    ids = [task_id for task_id in (raw or []) if isinstance(task_id, str)][-limit:]
+    queue = state.queue_actions
+    docs = []
+    if queue is None:
+        return docs
+    for task_id in ids:
+        try:
+            doc = queue.task(task_id, timeout=QUEUE_AGENT_TIMEOUT)
+        except (QueueRejected, QueueUnreachable):
+            continue
+        if isinstance(doc, dict):
+            docs.append(doc)
+    return docs
+
+
+def _attempt_status(attempt):
+    """"running", "done" or "failed" for one queue attempt row."""
+    status = str(attempt.get("status") or "").lower()
+    if status in ATTEMPT_RUNNING:
+        return "running"
+    if status in ATTEMPT_DONE:
+        return "done"
+    return "failed"
+
+
+def _attempt_activity(role, attempt):
+    """What one attempt is doing, in the panel's words."""
+    status = _attempt_status(attempt)
+    if status == "running":
+        return "reviewing the patch" if role == "critic" else "writing the patch"
+    if status == "queued":
+        return "queued"
+    if status == "done":
+        if role == "critic":
+            verdict = attempt.get("verdict")
+            decision = ""
+            if isinstance(verdict, dict):
+                for key in ("verdict", "decision", "outcome"):
+                    if isinstance(verdict.get(key), str) and verdict[key].strip():
+                        decision = " ".join(verdict[key].split())[:20]
+                        break
+            return ("verdict %s" % decision) if decision else "reviewed the patch"
+        return "patch ready"
+    return "stopped (%s)" % (str(attempt.get("status") or "unknown"),)
+
+
+def _attempt_agent(task, attempt, role):
+    """One worker/critic attempt as an agent entry (fields as agent_view)."""
+    return {
+        "id": ATTEMPT_AGENT_PREFIX + str(attempt.get("id") or ""),
+        "role": role,
+        "provider": str(attempt.get("provider") or ""),
+        "model": "",
+        "effort": "",
+        "machine": str(attempt.get("runner") or ""),
+        "status": _attempt_status(attempt),
+        "activity": _attempt_activity(role, attempt),
+        "steps": None,
+        "started_at": attempt.get("started"),
+        "finished_at": attempt.get("ended"),
+        "task_id": str(task.get("id") or ""),
+    }
+
+
+def _task_agent_entries(task):
+    """The agents one queue task contributes: its queued row, then each of its
+    worker and critic attempts (newest last, as the queue lists them)."""
+    task_id = str(task.get("id") or "")
+    if not task_id:
+        return []
+    entries = []
+    attempts = [attempt for attempt in (task.get("attempts") or [])
+                if isinstance(attempt, dict)]
+    status = str(task.get("status") or "").lower()
+    if status == "queued" and not attempts:
+        # Nothing has picked it up yet: it is still an agent of this
+        # conversation, waiting for a runner.
+        entries.append({
+            "id": TASK_AGENT_PREFIX + task_id,
+            "role": "worker",
+            "provider": str((task.get("ai") or {}).get("worker", {}).get("provider")
+                            if isinstance(task.get("ai"), dict) else ""),
+            "model": "",
+            "effort": "",
+            "machine": "",
+            "status": "queued",
+            "activity": "queued",
+            "steps": None,
+            "started_at": None,
+            "finished_at": None,
+            "task_id": task_id,
+        })
+    for attempt in attempts:
+        role = "critic" if str(attempt.get("kind") or "") == "review" else "worker"
+        entries.append(_attempt_agent(task, attempt, role))
+    return entries
+
+
+def conversation_agents(state, conversation, docs=None):
+    """Every agent of one conversation, in the ``agent_view`` shape.
+
+    The conversation's own live (or just finished) turn and its subagents come
+    first -- that is the agent the human is talking to -- then the queued tasks
+    and the worker/critic attempts of every task it submitted. ``docs`` are the
+    task dicts already fetched for the same answer. A pinned conversation whose
+    turn is parked on a plain-words card says so: the human is being waited on,
+    and the panel must not look stuck.
+    """
+    conversation_id = str(conversation.get("id") or "")
+    agents = state.active_turns.agents(conversation_id)
+    pending = None
+    if conversation.get("pinned"):
+        pending = state.confirms.pending(conversation_id)
+    if pending is not None:
+        for agent in agents:
+            if agent["status"] == "running":
+                agent["activity"] = "waiting for confirm"
+    if docs is None:
+        docs = conversation_task_docs(state, conversation)
+    for task in docs:
+        agents.extend(fleet_cockpit_chat.agent_view(entry)
+                      for entry in _task_agent_entries(task))
+    return [agent for agent in agents if agent is not None]
+
+
+def agent_log_view(state, conversation, agent_id):
+    """The answer of GET /v1/conversations/{id}/agents/{agent_id}/log.
+
+    ``agent_id`` must name an agent this conversation owns: a turn or subagent
+    of its own board entry, or the task/attempt row of one of its own tasks.
+    Anything else is a 404 with a generic body -- a conversation never learns
+    about another one's work, and never about a task id it did not submit.
+    """
+    conversation_id = str(conversation.get("id") or "")
+    agents = conversation_agents(state, conversation)
+    agent = next((item for item in agents if item["id"] == agent_id), None)
+    if agent is None:
+        raise HttpError(404, "unknown agent")
+    lines = _agent_lines(state, conversation, agent)
+    return {
+        "agent_id": agent["id"],
+        "role": agent["role"],
+        "provider": agent["provider"],
+        "model": agent["model"],
+        "effort": agent["effort"],
+        "machine": agent["machine"],
+        "status": agent["status"],
+        "running": agent["status"] in ("running", "queued"),
+        "lines": lines,
+    }
+
+
+def _agent_lines(state, conversation, agent):
+    """The bounded, sanitized log lines of one agent of one conversation."""
+    if agent["id"].startswith(TURN_AGENT_PREFIX):
+        # The turn's own ring: already sanitized when it was written, and cut
+        # again here so a client can never be handed an unbounded answer.
+        return redact.sanitize_lines(
+            state.active_turns.agent_log(str(conversation.get("id") or ""),
+                                         agent["id"]),
+            AGENT_LOG_TAIL_LINES, AGENT_LOG_LINE_CHARS)
+    task_id = agent.get("task_id") or ""
+    queue = state.queue_actions
+    if not task_id or queue is None:
+        return []
+    try:
+        text, _truncated = queue.task_log(task_id, timeout=QUEUE_AGENT_TIMEOUT)
+    except QueueRejected as error:
+        if error.status == 404:
+            raise HttpError(404, "unknown agent")
+        return []
+    except QueueUnreachable:
+        return []
+    return redact.sanitize_lines(text, AGENT_LOG_TAIL_LINES, AGENT_LOG_LINE_CHARS)
 
 
 def spool_lock_path(spool_path):
@@ -2406,13 +2633,38 @@ def get_conversation(handler, body, role, groups):
     # a stray entry for it could only be a bug.
     confirm = (state.confirms.pending(groups[0])
                if conversation.get("pinned") else None)
+    # One queue read per recorded task serves both the task line and the
+    # agents panel below.
+    docs = conversation_task_docs(state, conversation)
     handler._reply(200, {"conversation": conversation_view(
                              conversation, default_model(state),
                              active_ai(state, conversation)),
                          "messages": messages,
-                         "tasks": conversation_tasks(state, conversation),
+                         "tasks": conversation_tasks(state, conversation,
+                                                     docs=docs),
+                         # Who is working on this conversation right now: its
+                         # own turn (and any subagent), plus the queued tasks
+                         # and worker/critic attempts it submitted.
+                         "agents": conversation_agents(state, conversation,
+                                                       docs=docs),
                          "turn": state.active_turns.view(groups[0]),
                          "confirm": confirm})
+
+
+@route("GET", "/v1/conversations/{id}/agents/{agent}/log",
+       r"/v1/conversations/([^/]+)/agents/([^/]+)/log", {"chat", "actions"})
+def conversation_agent_log(handler, body, role, groups):
+    """One agent's live log: the turn's own bounded ring, or the queue's log
+    of the task a worker/critic attempt belongs to.
+
+    The agent id is checked against this conversation's own agents first, so a
+    conversation can never read another one's work: an id it does not own is a
+    404 with a generic body, never a hint about whose id it was.
+    """
+    state = handler.server.state
+    conversation = state.store.get_conversation(groups[0])
+    agent_id = urllib.parse.unquote(groups[1])
+    handler._reply(200, agent_log_view(state, conversation, agent_id))
 
 
 # -- the boss conversation's admin side --------------------------------------

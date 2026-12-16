@@ -351,6 +351,11 @@ sys.exit(1)
 '''
 
 
+#: A synthetic queue-log token, built from pieces so this file never carries a
+#: token-shaped string of its own.
+FAKE_LOG_KEY = "".join(["sk", "-", "Z9" * 12])
+
+
 class FakeQueueHandler(BaseHTTPRequestHandler):
     qhome = None
 
@@ -493,6 +498,12 @@ class FakeQueueHandler(BaseHTTPRequestHandler):
                 self._reply(404, {"error": "unknown task"})
             elif mode == "big_log":
                 self._reply(200, {"log": "x" * (300 * 1024)})
+            elif mode == "secret_log":
+                # A queue log that happens to carry a token: the cockpit must
+                # never hand it to a client. Built from pieces, never written
+                # out whole.
+                self._reply(200, {"log": "env API_KEY=" + FAKE_LOG_KEY
+                                  + "\nplain line"})
             else:
                 self._reply(200, {"log": "log line 1 for %s\nlog line 2 for %s"
                                   % (found.group(1), found.group(1))})
@@ -1934,6 +1945,10 @@ class StartupTest(unittest.TestCase):
             ("POST", "/v1/conversations"),
             ("POST", "/v1/conversations/{id}/messages"),
             ("GET", "/v1/conversations/{id}"),
+            # The live agents panel's log read: one agent of one conversation,
+            # behind the same chat/actions token (covered by
+            # TestConversationAgents).
+            ("GET", "/v1/conversations/{id}/agents/{agent}/log"),
             ("POST", "/v1/conversations/{id}/confirm"),
             ("POST", "/v1/admin/run"),
             ("GET", "/v1/admin/pending/{id}"),
@@ -1965,11 +1980,11 @@ class _StubQueueActions:
     def requeue(self, task_id):
         self.calls.append(("requeue", task_id))
 
-    def task(self, task_id):
+    def task(self, task_id, timeout=None):
         self.calls.append(("task", task_id))
         return dict(self.task_doc)
 
-    def task_log(self, task_id):
+    def task_log(self, task_id, timeout=None):
         self.calls.append(("log", task_id))
         return ("stub log for %s" % task_id, False)
 
@@ -2755,7 +2770,7 @@ class TestConversationTasksAndPin(unittest.TestCase):
         stub = state.queue_actions
         original = stub.task
 
-        def task(task_id):
+        def task(task_id, timeout=None):
             if task_id == "t-gone":
                 raise cockpit_server.QueueRejected(404, "unknown task")
             return original(task_id)
@@ -3703,7 +3718,7 @@ class _AdminQueue:
         self._maybe_reject("tasks")
         return [dict(task) for task in self.tasks]
 
-    def task(self, task_id):
+    def task(self, task_id, timeout=None):
         self._maybe_reject("task")
         return {"id": task_id, "status": "ready", "base_sha": "a" * 40}
 
@@ -3815,6 +3830,224 @@ class TestAdminOps(unittest.TestCase):
         out = self.ops(queue).machines()
         self.assertIn("vivobook", out)
         self.assertEqual(queue.calls, [])
+
+
+class TestConversationAgents(unittest.TestCase):
+    """The live agents panel over HTTP: ``agents`` on a conversation, and one
+    agent's log behind the same chat token.
+
+    The pinned conversation's own turn, a queued task and a worker/critic
+    attempt pair all appear in the one field shape the panel reads; an agent id
+    the conversation does not own is a 404, never a peek at someone else's
+    work, and a queue log is sanitized before it is answered.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.fake_queue = FakeQueue(tmp / "qhome")
+        cls.srv = Cockpit(tmp / "agents", queue_url=cls.fake_queue.url)
+        cls.srv.wait_listening()
+        # one conversation on the seeded project, with a task submitted from it
+        cls.srv.set_stub_mode("ok")
+        status, doc = cls.srv.call("POST", "/v1/conversations", token=cls.srv.chat,
+                                   body={"project": "seeded", "message": "start"})
+        assert status == 201, doc
+        cls.conv_id = doc["conversation"]["id"]
+        cls.srv.set_stub_mode("submit")
+        status, doc = cls.srv.call(
+            "POST", "/v1/conversations/%s/messages" % cls.conv_id,
+            token=cls.srv.chat, body={"text": "submit one"})
+        assert status == 200, doc
+        cls.srv.set_stub_mode("ok")
+        # a second conversation that never submitted anything
+        status, doc = cls.srv.call("POST", "/v1/conversations", token=cls.srv.chat,
+                                   body={"project": "seeded", "message": "quiet"})
+        assert status == 201, doc
+        cls.other_id = doc["conversation"]["id"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.fake_queue.stop()
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        # Every test starts from the same queue task: one finished worker
+        # attempt and one critic attempt still launching.
+        self.fake_queue.set_task("fixture-1", dict(
+            FIXTURE_TASK, status="review_pending",
+            attempts=[
+                {"id": "worker_1", "task_id": "fixture-1", "kind": "worker",
+                 "runner": "worker1", "provider": "vibe", "status": "done",
+                 "started": 10.0, "ended": 20.0, "exit_code": 0,
+                 "verdict": None},
+                {"id": "review_1", "task_id": "fixture-1", "kind": "review",
+                 "runner": "vivobook", "provider": "claude", "status": "launching",
+                 "started": 21.0, "ended": None, "verdict": None},
+            ]))
+
+    def agents(self, conversation_id=None, server=None):
+        server = server or self.srv
+        status, doc = server.call(
+            "GET", "/v1/conversations/" + (conversation_id or self.conv_id),
+            token=server.chat)
+        self.assertEqual(status, 200, doc)
+        return doc["agents"]
+
+    def task_agents(self, conversation_id=None):
+        """The agents that came from the queue (the turn's own is separate)."""
+        return [agent for agent in self.agents(conversation_id)
+                if not agent["id"].startswith("turn:")]
+
+    def test_the_linked_worker_and_critic_attempts_are_agents(self):
+        agents = self.task_agents()
+        self.assertEqual([agent["id"] for agent in agents],
+                         ["attempt:worker_1", "attempt:review_1"])
+        # the conversation's own finished turn is listed first, faded but true
+        own = self.agents()[0]
+        self.assertEqual(own["id"], "turn:" + self.conv_id)
+        self.assertEqual((own["role"], own["status"]), ("chat", "done"))
+        worker, critic = agents
+        self.assertEqual((worker["role"], worker["status"], worker["machine"]),
+                         ("worker", "done", "worker1"))
+        self.assertEqual(worker["provider"], "vibe")
+        self.assertEqual(worker["task_id"], "fixture-1")
+        self.assertEqual((worker["started_at"], worker["finished_at"]),
+                         (10.0, 20.0))
+        self.assertEqual(worker["activity"], "patch ready")
+        self.assertEqual((critic["role"], critic["status"]),
+                         ("critic", "running"))
+        self.assertEqual(critic["machine"], "vivobook")
+        for agent in agents:
+            self.assertEqual(set(agent), {"id", "role", "provider", "model",
+                                          "effort", "machine", "status",
+                                          "activity", "steps", "started_at",
+                                          "finished_at", "task_id"})
+        # the task the queue no longer knows is skipped, not guessed at
+        self.assertEqual(len(agents), 2)
+
+    def test_a_queued_task_without_an_attempt_is_an_agent(self):
+        self.fake_queue.set_task("fixture-1", dict(FIXTURE_TASK, status="queued",
+                                                   attempts=[]))
+        agents = self.task_agents()
+        self.assertEqual([agent["id"] for agent in agents], ["task:fixture-1"])
+        self.assertEqual((agents[0]["role"], agents[0]["status"]),
+                         ("worker", "queued"))
+        self.assertEqual(agents[0]["activity"], "queued")
+
+    def test_the_live_turn_is_an_agent_of_its_conversation(self):
+        s = self.srv
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "seeded", "message": None,
+                                   "pinned": True})
+        self.assertEqual(status, 201, doc)
+        conv_id = doc["conversation"]["id"]
+        s.set_stub_mode("slow")
+        try:
+            status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                                 token=s.chat, body={"text": "work", "async": True})
+            self.assertEqual(status, 202, doc)
+            deadline = time.time() + 10
+            live = []
+            while time.time() < deadline:
+                live = self.agents(conv_id)
+                if live and live[0]["status"] == "running":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(live[0]["id"], "turn:" + conv_id)
+            self.assertEqual(live[0]["role"], "boss")
+            self.assertEqual(live[0]["status"], "running")
+            self.assertEqual(live[0]["provider"], "vibe")
+            self.assertEqual(live[0]["model"], "mistral-large-4-0")
+            self.assertIsNone(live[0]["finished_at"])
+            # one line per live step: the turn's own log is readable while it runs
+            status, log = s.call("GET", "/v1/conversations/%s/agents/%s/log"
+                                 % (conv_id, "turn:" + conv_id), token=s.chat)
+            self.assertEqual(status, 200, log)
+            self.assertTrue(log["running"])
+            self.assertIn("started (vibe/mistral-large-4-0", "\n".join(log["lines"]))
+        finally:
+            (s.stub_home / "release").write_text("go")
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                agents = self.agents(conv_id)
+                if agents and agents[0]["status"] in ("done", "failed"):
+                    break
+                time.sleep(0.05)
+            s.set_stub_mode("ok")
+            (s.stub_home / "release").unlink()
+        # finished, and still there for the fade window
+        self.assertEqual(agents[0]["status"], "done")
+        self.assertIsNotNone(agents[0]["finished_at"])
+
+    def test_the_log_endpoint_is_401_bare_and_404_for_a_foreign_agent(self):
+        s = self.srv
+        path = "/v1/conversations/%s/agents/attempt:worker_1/log" % self.conv_id
+        self.assertEqual(s.call("GET", path)[0], 401)          # no token
+        self.assertEqual(s.call("GET", path, token="wrong")[0], 401)
+        # this agent belongs to the other conversation's task list, not ours
+        status, doc = s.call("GET", "/v1/conversations/%s/agents/attempt:worker_1/log"
+                             % self.other_id, token=s.chat)
+        self.assertEqual(status, 404, doc)
+        self.assertEqual(doc, {"error": "unknown agent"})
+        # an id nobody owns is the same generic 404
+        status, doc = s.call("GET", "/v1/conversations/%s/agents/turn:elsewhere/log"
+                             % self.conv_id, token=s.chat)
+        self.assertEqual((status, doc), (404, {"error": "unknown agent"}))
+        # and so is a conversation that does not exist
+        self.assertEqual(s.call("GET", "/v1/conversations/nope/agents/turn:nope/log",
+                                token=s.chat)[0], 404)
+
+    def test_a_task_agent_log_comes_from_the_queue_and_is_sanitized(self):
+        s = self.srv
+        status, doc = s.call("GET", "/v1/conversations/%s/agents/attempt:worker_1/log"
+                             % self.conv_id, token=s.chat)
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc["agent_id"], "attempt:worker_1")
+        self.assertEqual((doc["role"], doc["status"], doc["machine"]),
+                         ("worker", "done", "worker1"))
+        self.assertFalse(doc["running"])
+        self.assertIn("log line 1 for fixture-1", doc["lines"])
+        # a token in the queue's log never reaches the client
+        self.fake_queue.set_mode("secret_log")
+        try:
+            status, doc = s.call("GET", "/v1/conversations/%s/agents/attempt:worker_1/log"
+                                 % self.conv_id, token=s.chat)
+        finally:
+            self.fake_queue.set_mode("ok")
+        self.assertEqual(status, 200, doc)
+        body = "\n".join(doc["lines"])
+        self.assertNotIn(FAKE_LOG_KEY, body)
+        self.assertIn("REDACTED", body)
+
+    def test_an_unreachable_queue_still_answers_the_panel(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        srv = Cockpit(Path(tmp.name) / "offline",
+                      queue_url="http://127.0.0.1:%d" % port)
+        try:
+            srv.wait_listening()
+            status, doc = srv.call("POST", "/v1/conversations", token=srv.chat,
+                                   body={"project": "seeded", "message": "hi"})
+            self.assertEqual(status, 201, doc)
+            conv_id = doc["conversation"]["id"]
+            status, got = srv.call("GET", "/v1/conversations/" + conv_id,
+                                   token=srv.chat)
+            self.assertEqual(status, 200, got)
+            self.assertEqual(got["tasks"], [])
+            # the turn that just ran is the only agent: the queue is not
+            # configured here, and the panel still answers
+            self.assertEqual([agent["id"] for agent in got["agents"]],
+                             ["turn:" + conv_id])
+            self.assertEqual(got["agents"][0]["status"], "done")
+        finally:
+            srv.stop()
 
 
 if __name__ == "__main__":
