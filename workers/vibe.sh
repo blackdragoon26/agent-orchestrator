@@ -16,4 +16,5 @@ CDPATH= cd -- "$WORKDIR" || exit 3
 run_vibe python3 -I "$VIBE_LOOP" --vibe vibe --workdir "$PWD" \
     --prompt-file "$PROMPTFILE" --trust --auto-approve \
     --model "${ORCH_VIBE_MODEL:-}" --max-price "${ORCH_VIBE_MAXPRICE:-}" \
+    --guard-tokens "$(runaway_tokens)" \
     --guard-seconds "$(time_limit "${ORCH_VIBE_TIMELIMIT:-}")"

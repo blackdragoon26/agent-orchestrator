@@ -55,19 +55,20 @@ runaway_seconds() {
 
 time_limit() {
     # The wall clock of one adapter run. Each argument is an explicit override
-    # in priority order; with none, the guard's seconds, never more than the
-    # lease's ORCH_WORK_LIMIT when the runner set one (its own kill has that
-    # margin). Prints the number of seconds.
-    local override limit
+    # in priority order; with none, the lease's ORCH_WORK_LIMIT when the runner
+    # set one (it already carries the runner's own kill margin, and it is the
+    # same number runner.py hands reviewers), else the guard's seconds. Prints
+    # the number of seconds.
+    local override
     for override in "$@"; do
         if [[ "$override" =~ ^[1-9][0-9]*$ ]]; then
             printf '%s\n' "$override"
             return 0
         fi
     done
-    limit="$(runaway_seconds)"
-    if [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]] && (( ORCH_WORK_LIMIT < limit )); then
-        limit="$ORCH_WORK_LIMIT"
+    if [[ "${ORCH_WORK_LIMIT:-}" =~ ^[1-9][0-9]*$ ]]; then
+        printf '%s\n' "$ORCH_WORK_LIMIT"
+        return 0
     fi
-    printf '%s\n' "$limit"
+    runaway_seconds
 }

@@ -10,10 +10,18 @@ CDPATH= cd -- "$WORKDIR" || exit 3
 EFFORT="${ORCH_AGY_EFFORT:-high}"
 # agy has no token flag: its one limit is the shared runaway guard's wall clock
 # (ORCH_RUNAWAY_SECONDS, default 1800 s), an explicit ORCH_AGY_TIMEOUT wins (in
-# either the "900s" or the "900" form), and the lease's ORCH_WORK_LIMIT is the
+# the "900", "900s" or "30m" form), and the lease's ORCH_WORK_LIMIT is the
 # ceiling when the runner set one.
 AGY_TIMEOUT="${ORCH_AGY_TIMEOUT:-}"
-AGY_TIMEOUT="${AGY_TIMEOUT%s}"
+if [[ "$AGY_TIMEOUT" =~ ^([1-9][0-9]*)([sm]?)$ ]]; then
+    AGY_TIMEOUT="${BASH_REMATCH[1]}"
+    if [ "${BASH_REMATCH[2]}" = "m" ]; then
+        AGY_TIMEOUT=$(( AGY_TIMEOUT * 60 ))
+    fi
+else
+    # Not a duration: the shared guard's seconds stand, never an empty flag.
+    AGY_TIMEOUT=""
+fi
 TIMEOUT="$(time_limit "$AGY_TIMEOUT")s"
 EXTRA=()
 [ -n "${ORCH_AGY_MODEL:-}" ] && EXTRA+=(--model "$ORCH_AGY_MODEL")
