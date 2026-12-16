@@ -27,7 +27,10 @@ clickable, dense Textual dashboard:
 - a text-only ``FLEET`` map screen (``fleet_tui_map``: ``you`` -> ``queue``
   -> machines -> providers, with running-task dots walking the edges), opened
   by ``g`` at any time and shown as the launch splash (at most 2 s from the
-  local cache, skipped by any key press, ``FLEET_TUI_NO_SPLASH=1`` to skip).
+  local cache, skipped by any key press, ``FLEET_TUI_NO_SPLASH=1`` to skip),
+- the AI settings screen (``s``): which provider, model and effort each of the
+  three roles (``boss``, ``worker``, ``critic``) runs on, globally or per
+  project, saved through the cockpit so it applies on the next message or task.
 
 Provider logos are real images when ``textual-image`` and a graphics protocol
 (kitty / iTerm2 inline images) are available; otherwise the boxes show the
@@ -54,6 +57,7 @@ Public API:
   cockpit_client=None, splash=None, splash_seconds=2.0) -> int`` -- entry
   point used by ``fleet_queue_cli._cmd_tui``.
 - ``MapScreen`` -- the text-only map (``g``, and the launch splash).
+- ``SettingsScreen`` -- the AI settings (``s``): provider/model/effort per role.
 - ``FleetTuiApp`` -- the ``textual.app.App`` subclass.
 """
 
@@ -77,6 +81,7 @@ from textual.message import Message
 from textual.screen import Screen
 from textual.widgets import Button, Input, Static, TextArea
 
+import fleet_ai_config
 import fleet_tui_cache
 import fleet_tui_map
 import fleet_tui_model
@@ -3133,11 +3138,27 @@ class ChatScreen(Screen):
     # Rendering
     # ------------------------------------------------------------------
 
+    def _active_model(self):
+        """The model answering this conversation, as the server resolved it.
+
+        ``ai`` is the boss triple in force right now (the live settings, or the
+        provider a fallback switched to), so the header follows a settings
+        change and a Mistral fallback without a reload of its own; the stored
+        ``model`` is what an older server sends.
+        """
+        conversation = self.conversation or {}
+        ai = conversation.get("ai")
+        if isinstance(ai, dict):
+            model = _clean(str(ai.get("model") or ""))
+            if model:
+                return model
+        return _clean(str(conversation.get("model") or ""))
+
     def _render_header(self) -> None:
         conv = self.conversation
         title = _clean(str(conv.get("title") or conv.get("id") or "conversation"))
         project = _clean(str(conv.get("project") or ""))
-        model = _clean(str(conv.get("model") or ""))
+        model = self._active_model()
         ascii_only = bool(getattr(self.app, "ascii_only", False))
         sep = " | " if ascii_only else " \u00b7 "
         # ``chat · <project> · <title>``: the project only when it says
@@ -4294,6 +4315,433 @@ class MapScreen(Screen):
         self._stop_timers()
 
 
+# The roles the settings screen edits, in display order, and the three columns
+# each row cycles.  No provider or model name is written here: the catalog that
+# ``GET /v1/settings/ai`` answers with is the one source, so adding a provider
+# or a model stays ONE entry in ``fleet_ai_config`` with no change in the TUI.
+SETTINGS_ROLES = ("boss", "worker", "critic")
+SETTINGS_COLUMNS = ("provider", "model", "effort")
+#: What a successful save says: no restart is involved, so the words say when
+#: the change is picked up.
+SETTINGS_SAVED = "saved - applies on next message/task"
+
+
+class SettingsScreen(Screen):
+    """Which provider/model/effort each AI role runs on: the ``s`` screen.
+
+    One scope at a time -- ``global (default)`` or one registered project --
+    with three rows (``boss``, ``worker``, ``critic``).  Up/down picks the row,
+    left/right cycles the value under the cursor, Tab moves between the
+    provider, model and effort cells, and a model that cannot serve the role
+    (a Claude model for the worker, say) is never offered: every list comes
+    from the catalog, per role.
+
+    Nothing is written before ``enter``: the draft (never the stored settings)
+    is put through ``PUT /v1/settings/ai`` off the UI thread, so the screen
+    cannot freeze on the network, and the confirmation says the change applies
+    on the next message or task -- no restart.  ``R`` drops a project's
+    overrides, back to the global defaults.  Esc closes immediately, even
+    while a save is in flight: the answer then lands on a screen that is no
+    longer mounted, so it repaints nothing (the next visit reads the truth
+    from the server anyway).
+
+    Everything is drawn into five one-line Statics sized from the caller's
+    width, so the screen reads at ``80x24`` as well as at ``140x44``.
+    """
+
+    CSS = """
+    SettingsScreen { layout: vertical; }
+    #settings-root { height: 1fr; padding: 1 1; }
+    #settings-scope { height: 1; text-style: bold; }
+    #settings-head { height: 1; color: $text-muted; }
+    #settings-body { height: auto; }
+    #settings-hint { height: 1; color: $text-muted; }
+    #settings-status { height: 1; }
+    #settings-status.error { color: $error; }
+    """
+
+    BINDINGS = [
+        Binding("escape", "back", "Close", show=False),
+        Binding("up", "cursor_up", "Role up", show=False),
+        Binding("down", "cursor_down", "Role down", show=False),
+        Binding("left", "value_left", "Previous", show=False),
+        Binding("right", "value_right", "Next", show=False),
+        Binding("tab", "next_column", "Column", show=False),
+        Binding("enter", "save", "Save", show=False),
+        Binding("t", "cycle_scope", "Scope", show=False),
+        Binding("R", "reset_scope", "Reset", show=False),
+    ]
+
+    def __init__(self, scope="global", **kwargs):
+        super().__init__(**kwargs)
+        # The last answer from GET /v1/settings/ai (None until it lands).
+        self._view = None
+        self._scope = str(scope or "global")
+        # The rows being edited, never the stored document.
+        self._draft = {}
+        # (role index, column index) of the cell the cursor is on.
+        self._cursor = [0, 0]
+        self._saving = False
+        # Set the moment the screen starts closing, so an answer that lands
+        # after Esc paints nothing.
+        self._gone = False
+        self._status = ""
+        self._error = ""
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="settings-root"):
+            yield Static(Text(""), id="settings-scope")
+            yield Static(Text(""), id="settings-head")
+            yield Static(Text(""), id="settings-body")
+            yield Static(Text(""), id="settings-hint")
+            yield Static(Text(""), id="settings-status")
+
+    async def on_mount(self) -> None:
+        self._repaint()
+        _spawn(self, self._load())
+
+    def on_unmount(self) -> None:
+        self._gone = True
+
+    # ------------------------------------------------------------------
+    # The server side of the screen
+    # ------------------------------------------------------------------
+
+    def _client(self):
+        """The cockpit client, or None when this app has no cockpit."""
+        getter = getattr(self.app, "cockpit", None)
+        if not callable(getter):
+            return None
+        try:
+            return getter()
+        except Exception:
+            return None
+
+    async def _load(self) -> None:
+        """``GET /v1/settings/ai`` off the UI thread, then paint the rows."""
+        client = self._client()
+        if client is None or not callable(getattr(client, "get_ai_settings", None)):
+            self._error = COCKPIT_NOT_CONFIGURED
+            self._repaint()
+            return
+        try:
+            view = await asyncio.to_thread(client.get_ai_settings)
+        except CockpitError as exc:
+            self._error = _cockpit_error_message(exc)
+            self._repaint()
+            return
+        except Exception as exc:
+            self._error = _clean(str(exc))
+            self._repaint()
+            return
+        self._apply_view(view)
+
+    def _apply_view(self, view) -> None:
+        """Adopt one answer from the server: the scopes, then the draft rows."""
+        if not isinstance(view, dict) or not view:
+            self._error = "the cockpit sent no settings"
+            self._repaint()
+            return
+        self._view = view
+        if self._scope not in self._scopes():
+            self._scope = "global"
+        self._draft = self._draft_for(self._scope)
+        self._error = ""
+        self._repaint()
+
+    async def _save(self, roles=None, reset=False) -> None:
+        """``PUT /v1/settings/ai`` off the UI thread for the current scope."""
+        if self._saving:
+            return
+        client = self._client()
+        if client is None or not callable(getattr(client, "put_ai_settings", None)):
+            self._error = COCKPIT_NOT_CONFIGURED
+            self._repaint()
+            return
+        if roles is None:
+            roles = {role: dict(self._draft.get(role) or {}) for role in SETTINGS_ROLES}
+        # The wire calls the two scopes "global" and "project": the project's
+        # name travels beside it, never as the scope.
+        scope = "global" if self._scope == "global" else "project"
+        project = None if scope == "global" else self._scope
+        self._saving = True
+        self._error = ""
+        self._status = "saving..."
+        self._repaint()
+        try:
+            view = await asyncio.to_thread(
+                client.put_ai_settings, roles, scope, project
+            )
+        except CockpitError as exc:
+            self._saving = False
+            self._error = _cockpit_error_message(exc)
+            self._repaint()
+            return
+        except Exception as exc:
+            self._saving = False
+            self._error = _clean(str(exc))
+            self._repaint()
+            return
+        self._saving = False
+        if self._gone:
+            # Esc while the PUT was in flight: the screen is gone and a save
+            # that landed is reported by the next visit, not by a dead widget.
+            return
+        self._apply_view(view)
+        self._status = ("project reset to the global defaults" if reset
+                        else SETTINGS_SAVED)
+        self._repaint()
+
+    # ------------------------------------------------------------------
+    # The catalog (one source: the server's answer)
+    # ------------------------------------------------------------------
+
+    def _catalog(self):
+        catalog = (self._view or {}).get("catalog")
+        return catalog if isinstance(catalog, dict) else {}
+
+    def _scopes(self):
+        """``global`` first, then every project the server named, sorted."""
+        names = ["global"]
+        for block in ((self._view or {}).get("effective") or {},
+                      (self._view or {}).get("projects") or {}):
+            for name in block:
+                name = str(name)
+                if name != "global" and name not in names:
+                    names.append(name)
+        return [names[0]] + sorted(names[1:])
+
+    def _draft_for(self, scope):
+        """The three rows a scope starts editing from (its effective values)."""
+        effective = (self._view or {}).get("effective") or {}
+        block = effective.get(scope)
+        if not isinstance(block, dict):
+            block = (self._view or {}).get("defaults") or {}
+        draft = {}
+        for role in SETTINGS_ROLES:
+            entry = block.get(role) if isinstance(block, dict) else None
+            entry = entry if isinstance(entry, dict) else {}
+            draft[role] = {
+                "provider": str(entry.get("provider") or ""),
+                "model": str(entry.get("model") or ""),
+                "effort": str(entry.get("effort") or ""),
+            }
+        return draft
+
+    def _settle(self, role, triple):
+        """One row made valid for ``role``: a provider that serves it, then a
+        model it has, then an effort that model takes."""
+        catalog = self._catalog()
+        provider = str(triple.get("provider") or "")
+        model = str(triple.get("model") or "")
+        effort = str(triple.get("effort") or "")
+        providers = fleet_ai_config.providers_for(catalog, role)
+        if providers and provider not in providers:
+            provider = providers[0]
+        models = fleet_ai_config.models_for(catalog, provider, role)
+        if models and model not in models:
+            model = models[0]
+        efforts = fleet_ai_config.efforts_for(catalog, provider, model)
+        if efforts and effort not in efforts:
+            effort = efforts[0]
+        return {"provider": provider, "model": model, "effort": effort}
+
+    # ------------------------------------------------------------------
+    # Editing (local only: nothing is written before ``enter``)
+    # ------------------------------------------------------------------
+
+    def _move_row(self, step) -> None:
+        rows = len(SETTINGS_ROLES)
+        self._cursor[0] = (self._cursor[0] + step) % rows
+        self._repaint()
+
+    def _cycle_value(self, step) -> None:
+        if self._saving or not self._draft:
+            return
+        role = SETTINGS_ROLES[self._cursor[0]]
+        column = SETTINGS_COLUMNS[self._cursor[1]]
+        triple = dict(self._draft.get(role) or {})
+        catalog = self._catalog()
+        if column == "provider":
+            values = fleet_ai_config.providers_for(catalog, role)
+        elif column == "model":
+            values = fleet_ai_config.models_for(catalog, triple.get("provider"), role)
+        else:
+            values = fleet_ai_config.efforts_for(
+                catalog, triple.get("provider"), triple.get("model")
+            )
+        values = [str(value) for value in values]
+        if not values:
+            return
+        current = str(triple.get(column) or "")
+        index = values.index(current) if current in values else -1
+        triple[column] = values[(index + step) % len(values)]
+        self._draft[role] = self._settle(role, triple)
+        self._status = ""
+        self._repaint()
+
+    def action_cursor_up(self) -> None:
+        self._move_row(-1)
+
+    def action_cursor_down(self) -> None:
+        self._move_row(1)
+
+    def action_value_left(self) -> None:
+        self._cycle_value(-1)
+
+    def action_value_right(self) -> None:
+        self._cycle_value(1)
+
+    def action_next_column(self) -> None:
+        self._cursor[1] = (self._cursor[1] + 1) % len(SETTINGS_COLUMNS)
+        self._repaint()
+
+    def action_cycle_scope(self) -> None:
+        """``t``: global -> every registered project -> global again."""
+        scopes = self._scopes()
+        if not scopes:
+            return
+        index = scopes.index(self._scope) if self._scope in scopes else 0
+        self._scope = scopes[(index + 1) % len(scopes)]
+        if self._view is not None:
+            self._draft = self._draft_for(self._scope)
+        self._status = ""
+        self._repaint()
+
+    def action_reset_scope(self) -> None:
+        """``R``: drop this project's overrides (null per role) and save."""
+        if self._saving or self._scope == "global" or self._view is None:
+            return
+        _spawn(self, self._save({role: None for role in SETTINGS_ROLES}, reset=True))
+
+    def action_save(self) -> None:
+        """``enter``: save the draft for the scope being viewed."""
+        if self._saving or self._view is None or not self._draft:
+            return
+        _spawn(self, self._save())
+
+    def action_back(self) -> None:
+        self._gone = True
+        try:
+            self.app.pop_screen()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Rendering
+    # ------------------------------------------------------------------
+
+    def _cell_size(self):
+        try:
+            return max(20, int(self.size.width)), max(6, int(self.size.height))
+        except Exception:
+            return 80, 24
+
+    def _ascii_only(self):
+        return bool(getattr(self.app, "ascii_only", False))
+
+    def _provider_width(self):
+        catalog = self._catalog()
+        longest = max([len(str(name)) for name in catalog] or [8])
+        return max(8, min(12, longest))
+
+    def _effort_width(self):
+        longest = 6
+        for triple in (self._draft or {}).values():
+            longest = max(longest, len(str(triple.get("effort") or "")))
+        return max(6, min(8, longest))
+
+    def _columns(self, width):
+        """The four cell widths that fit ``width`` cells, role column first.
+
+        A row is ``"> "`` + role + the three cells, each followed by one space,
+        so the fixed cost is the marker (2), the role column and 3 separators.
+        """
+        role_width = max([len(role) for role in SETTINGS_ROLES] + [4]) + 2
+        provider_width = self._provider_width()
+        effort_width = self._effort_width()
+        model_width = width - role_width - provider_width - effort_width - 5
+        return role_width, provider_width, max(6, model_width), effort_width
+
+    def body_text(self) -> str:
+        """The painted role rows as plain text (the cursor is not shown)."""
+        return self._plain("#settings-body")
+
+    def status_text(self) -> str:
+        """The painted status line as plain text."""
+        return self._plain("#settings-status")
+
+    def selection(self):
+        """The (role, column) the cursor is on."""
+        return (SETTINGS_ROLES[self._cursor[0]],
+                SETTINGS_COLUMNS[self._cursor[1]])
+
+    def _plain(self, selector):
+        try:
+            renderable = self.query_one(selector, Static).render()
+        except Exception:
+            return ""
+        plain = getattr(renderable, "plain", None)
+        return plain if isinstance(plain, str) else str(renderable)
+
+    def _repaint(self) -> None:
+        if self._gone:
+            return
+        width, _height = self._cell_size()
+        ascii_only = self._ascii_only()
+        sep = " | " if ascii_only else " \u00b7 "
+        scope_label = ("global (default)" if self._scope == "global"
+                       else "%s (project)" % _clean(self._scope))
+        title = sep.join(["settings", "AI", "scope: %s" % scope_label])
+        role_width, provider_width, model_width, effort_width = self._columns(width)
+        head = "  " + "role".ljust(role_width) + "provider".ljust(provider_width) \
+            + "model".ljust(model_width) + "effort"
+        rows = Text()
+        for index, role in enumerate(SETTINGS_ROLES):
+            triple = (self._draft or {}).get(role) or {}
+            if index:
+                rows.append("\n")
+            marker = "> " if index == self._cursor[0] else "  "
+            rows.append(marker)
+            rows.append(role.ljust(role_width))
+            for column_index, column in enumerate(SETTINGS_COLUMNS):
+                cell_width = (provider_width, model_width, effort_width)[column_index]
+                value = _truncate(str(triple.get(column) or "-"), cell_width,
+                                  ascii_only).ljust(cell_width)
+                selected = (index == self._cursor[0]
+                            and column_index == self._cursor[1])
+                rows.append(value, style="reverse" if selected else "")
+                rows.append(" ")
+        hint = "up/down: role  left/right: value  enter: save  t: scope  esc: close"
+        if self._scope != "global":
+            hint = "R: reset to global  " + hint
+        status = self._error or self._status
+        self._paint("#settings-scope", _truncate(title, width, ascii_only),
+                    style="bold")
+        self._paint("#settings-head", _truncate(head, width, ascii_only),
+                    style="dim")
+        self._paint_widget("#settings-body", rows)
+        self._paint("#settings-hint", _truncate(hint, width, ascii_only),
+                    style="dim")
+        self._paint("#settings-status", _truncate(status, width, ascii_only),
+                    style="bold" if self._error else "")
+        try:
+            self.query_one("#settings-status", Static).set_class(
+                bool(self._error), "error"
+            )
+        except Exception:
+            pass
+
+    def _paint(self, selector, text, style="") -> None:
+        self._paint_widget(selector, Text(text, style=style or ""))
+
+    def _paint_widget(self, selector, renderable) -> None:
+        try:
+            self.query_one(selector, Static).update(renderable)
+        except Exception:
+            pass
+
+
 class FleetTuiApp(App):
     """Interactive fleet dashboard on top of ``fleet_tui_model``."""
 
@@ -4358,6 +4806,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         Binding("f", "cycle_filter", "Filter", show=False),
         Binding("m", "toggle_metrics", "Metrics", show=False),
         Binding("g", "open_map", "Map", show=False),
+        Binding("s", "open_settings", "Settings", show=False),
         Binding("a", "apply_ready", "Apply", show=False),
         Binding("enter", "show_logs", "Logs", show=False),
         Binding("?", "toggle_help", "Help", show=False),
@@ -4834,6 +5283,16 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 histories=self._map_history,
             )
         )
+
+    def action_open_settings(self) -> None:
+        """``s``: the AI settings -- provider, model and effort per role.
+
+        Pushed on the main screen only: a modal or a full-screen chat already
+        owns the keyboard, so the key never fires behind it.
+        """
+        if not self._is_main_screen():
+            return
+        self.push_screen(SettingsScreen())
 
     def action_new_project(self) -> None:
         """``+`` (or the sidebar's ``+ new project`` line): open the modal.
@@ -5705,6 +6164,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         segments = [
             ("?: help", 0),
             ("v: chat", 6),
+            ("s: settings", 3),
             ("+: new project", 7),
             ("m: metrics", 7),
             ("f: filter [%s]" % self._state_filter, 4),
@@ -6738,6 +7198,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "keys",
             "  ?/esc  close this help",
             "  v      conversations (cockpit chat with a project agent)",
+            "  s      settings: which provider/model/effort each role runs on",
             "  +      new project (name + optional GitHub url)",
             "  click  a task-pane tab (running/recent/all) filters at once",
             "  c      cancel selected task (press twice)",

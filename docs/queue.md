@@ -50,8 +50,9 @@ pin, the mismatch is recorded instead of filtering the candidate out:
 ## 2. A review is bounded in what it reads, and in one hidden guard
 
 The review adapters (`workers/vibe_review.sh`, `workers/codex_review.sh`,
-`workers/antigravity_review.sh`, `workers/stub_review.sh`) share the same
-contract:
+`workers/antigravity_review.sh`, `workers/claude_review.sh`,
+`workers/stub_review.sh`) share the same prompt, built once in
+`workers/_review_prompt.sh`, and the same contract:
 
 - the prompt states the touched paths (the task's `paths`, whitespace
   collapsed, at most 40) as what the change is **expected** to touch, not a
@@ -113,3 +114,36 @@ The guard is the same for writers and reviewers: `workers/vibe.sh`,
 still win), never the old 1400 s worker default.
 
 Each adapter keeps its output contract: one JSON verdict line on stdout.
+
+`workers/claude_review.sh` runs Claude Code as the **critic only**: `claude -p`
+with `Read`, `Grep`, `Glob` and the read-only git commands allowed, every edit,
+write, commit and push denied, and `--permission-prompts none` so a prompt can
+never hang a headless run. There is no `claude` worker adapter, so Claude is
+never used to write code. The registry marks it `roles: ["review"]`, and a
+runner advertises `claude` only when the binary is actually installed on that
+machine — `vivobook` reviews with Claude while `worker1` and `oracle-main`
+never claim a review they cannot run.
+
+## 3. Which provider writes a task, and the Mistral fallback
+
+A task may carry an `ai` attachment — the `worker` and `critic` triples the
+cockpit's AI settings resolved at submit time (`docs/cockpit.md`), stored on
+the task and validated on the way in (`POST /v1/tasks` answers 400 on anything
+malformed). The lease then hands the runner the exact role:
+
+- the worker lease goes to a runner advertising that provider for **work**;
+  when the named provider is benched, out of quota or advertised by no online
+  runner, the task runs on `vibe` / `mistral-large-4-0` with a plain-words
+  `fallback_note` recorded on the task and the attempt instead of waiting
+  forever — and when another online runner does advertise it, the task is left
+  for that runner rather than stolen;
+- the same rule places the review on the named critic, and a critic that
+  cannot take it here (benched, or the writer itself without self-review) falls
+  back to Mistral with the note.
+
+Work and review capability are separate lists on the runner (`providers` for
+work, `review_providers` when it differs), so a critic-only provider never
+makes a machine claim work. Each adapter receives the role as `ORCH_MODEL`
+(`--model`) and `ORCH_EFFORT` (`--thinking` for Vibe, `--effort` for agy and
+claude), so a task pinned to DeepSeek runs through the operator's own Vibe
+plan with no separate key.

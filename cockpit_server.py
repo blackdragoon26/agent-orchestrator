@@ -68,9 +68,12 @@ from fleet_cockpit_store import (
     load_runner_projects,
     validate_project_name,
 )
-from fleet_cockpit_vibe import (ConfirmWaits, VibeFailure,
-                               VibeRunner, tail)
+from fleet_cockpit_agy import AgyRunner, AgySessions
+from fleet_cockpit_vibe import (ConfirmWaits, ProviderUnavailableError,
+                                SessionEnvMixin, VibeFailure, VibeRunner, tail)
+import fleet_ai_config
 
+AGY_SESSIONS_NAME = "agy_sessions.json"
 MAX_BODY = 1024 * 1024
 DRAIN_CAP = 16 * 1024 * 1024
 MAX_MESSAGE_CHARS = 20000
@@ -1322,13 +1325,20 @@ def main():
         fail("cannot resolve the repo's HEAD")
 
     token = read_token(token_file)
-    body = json.dumps({
+    payload = {
         "project": args.repo,
         "base_sha": base_sha,
         "task": text,
         "paths": " ".join(paths),
         "acceptance": args.acceptance or "",
-    }).encode("utf-8")
+    }
+    # Which worker and critic this task should run on (from the cockpit's live
+    # settings): the queue routes by it and falls back to Mistral when the
+    # named provider is down, out of quota or served by no online runner.
+    roles = ai_roles(args.repo)
+    if roles is not None:
+        payload["ai"] = roles
+    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         queue_url + "/v1/tasks", data=body, method="POST",
         headers={"Authorization": "Bearer " + token,
@@ -1628,83 +1638,16 @@ def install_fleet_admin(vibe_home):
         return None
 
 
-class _SessionEnvVibe(VibeRunner):
-    """VibeRunner that tags every turn's environment with the fleet-submit
-    wiring: the session id (so the spool entry can be tied to the
-    conversation), the queue url / submit token file / project list / spool
-    paths, and <vibe-home>/bin on PATH so the agent can call fleet-submit by
-    name. The session id is thread-local because conversations run in
-    parallel; the token itself never enters the environment.
+class _SessionEnvVibe(SessionEnvMixin, VibeRunner):
+    """VibeRunner with the fleet-submit wiring and the boss-only admin
+    environment; both live in SessionEnvMixin so the agy runner gets the same
+    powers (see _SessionEnvAgy)."""
 
-    ``admin_env`` is the boss-only extra: a callable
-    ``(session_id) -> {} | {"FLEET_ADMIN_URL", "FLEET_ADMIN_TOKEN",
-    "FLEET_ADMIN_CONVERSATION"}``. It answers empty for every coding-only
-    conversation, so those sessions get neither the variables nor
-    ``<vibe-home>/admin-bin`` on PATH."""
 
-    def __init__(self, *args, submit_env=None, admin_env=None, admin_bin=None,
-                 **kwargs):
-        super().__init__(*args, **kwargs)
-        self._submit_env = dict(submit_env or {})
-        self._admin_env = admin_env
-        self._admin_bin = admin_bin
-        self._local = threading.local()
-
-    def _tag(self, session_id, budget):
-        """Remember which turn this thread is running, for ``_env``."""
-        budget = budget or {}
-        self._local.session = str(session_id)
-        self._local.conversation = str(budget.get("conversation") or "")
-        self._local.boss = budget.get("boss")
-
-    def _untag(self):
-        self._local.session = None
-        self._local.conversation = None
-        self._local.boss = None
-
-    def create(self, session_id, workdir, prompt, output_dir, on_step=None,
-               budget=None):
-        self._tag(session_id, budget)
-        try:
-            return super().create(session_id, workdir, prompt, output_dir,
-                                  on_step=on_step, budget=budget)
-        finally:
-            self._untag()
-
-    def resume(self, session_id, workdir, prompt, output_dir, on_step=None,
-               budget=None):
-        self._tag(session_id, budget)
-        try:
-            return super().resume(session_id, workdir, prompt, output_dir,
-                                  on_step=on_step, budget=budget)
-        finally:
-            self._untag()
-
-    def _env(self):
-        env = super()._env()
-        env.update(self._submit_env)
-        session = getattr(self._local, "session", None)
-        if session:
-            env["FLEET_COCKPIT_SESSION"] = session
-            # The admin wiring exists only for the pinned boss session: a
-            # coding-only turn gets no token, no url and no helper on PATH.
-            # The turn's own conversation travels with it, so a session
-            # rollover cannot lose the wiring to a store that has not caught up.
-            extra = {}
-            if self._admin_env is not None:
-                try:
-                    extra = dict(self._admin_env(
-                        session,
-                        getattr(self._local, "conversation", "") or None,
-                        getattr(self._local, "boss", None)) or {})
-                except Exception:
-                    extra = {}
-            if extra:
-                env.update(extra)
-                if self._admin_bin:
-                    env["PATH"] = (str(self._admin_bin) + os.pathsep
-                                   + env.get("PATH", ""))
-        return env
+class _SessionEnvAgy(SessionEnvMixin, AgyRunner):
+    """AgyRunner with the same fleet-submit wiring and boss-only admin
+    environment as the vibe runner: the Neon boss keeps full admin powers
+    whichever provider is answering."""
 
 
 # -- state -------------------------------------------------------------------
@@ -1719,7 +1662,8 @@ class CockpitState:
                  runner_projects=None, queue=None, git_identity=("", ""),
                  queue_actions_token=None, queue_actions=None, pending=None,
                  chat=None, active_turns=None, chat_config=None, confirms=None,
-                 admins=None, admin_executor=None):
+                 admins=None, admin_executor=None, ai_home=None, runners=None,
+                 fallback_role=None):
         self.store = store
         self.vibe = vibe
         self.projects_root = projects_root
@@ -1751,6 +1695,14 @@ class CockpitState:
         self._chat_guard = threading.Lock()
         self.chat = chat
         self.chat_config = chat_config
+        # Where ai_settings.json (and the optional ai_catalog.json overlay)
+        # live, and how to build a runner per provider. With no factory for a
+        # provider the engine keeps the single runner it was built with, so an
+        # in-process test needs no wiring at all.
+        self.ai_home = (self.store.home if ai_home is None
+                        else os.path.abspath(os.path.expanduser(str(ai_home))))
+        self.runners = dict(runners or {})
+        self.fallback_role = dict(fallback_role or fleet_ai_config.FALLBACK)
         self.active_turns = active_turns if active_turns is not None else TurnBoard()
         # The boss conversation's admin side: the pending confirmations (one
         # at a time, single-use, TTL-bounded), the per-conversation admin
@@ -1769,8 +1721,112 @@ class CockpitState:
                     store=self.store, vibe=self.vibe, turns_dir=self.turns_dir,
                     preamble=build_preamble,
                     config=self.chat_config or ChatConfig(),
-                    board=self.active_turns)
+                    board=self.active_turns,
+                    resolve=lambda project: self.role_for("boss", project),
+                    runner_factory=self.runner_for,
+                    fallback=self.fallback_role)
             return self.chat
+
+    # -- swappable AI -------------------------------------------------------
+
+    def ai_catalog(self):
+        """The provider/model catalog: built-in plus the user overlay."""
+        return fleet_ai_config.load_catalog(self.ai_home)
+
+    def ai_settings(self):
+        """The stored role settings (starting defaults when there is no file)."""
+        return fleet_ai_config.load_settings(self.ai_home, self.ai_catalog())
+
+    def save_ai_settings(self, settings):
+        """Validate and persist one settings document atomically (0600)."""
+        return fleet_ai_config.save_settings(self.ai_home, settings,
+                                            self.ai_catalog())
+
+    def role_for(self, role, project=None):
+        """The (provider, model, effort) one role runs with for a project."""
+        return fleet_ai_config.resolve_role(self.ai_settings(), role,
+                                            project=project,
+                                            catalog=self.ai_catalog())
+
+    def runner_for(self, role):
+        """The session runner for one resolved role; the built-in one when this
+        state knows no factory for that provider (so the chat still answers)."""
+        role = role or {}
+        factory = self.runners.get(str(role.get("provider") or ""))
+        if factory is None:
+            return self.vibe
+        return factory(str(role.get("provider") or ""),
+                       str(role.get("model") or ""),
+                       str(role.get("effort") or ""))
+
+    def settings_view(self):
+        """GET /v1/settings/ai: the catalog, both scopes and every effective
+        role (global plus one block per registered or overridden project)."""
+        catalog = self.ai_catalog()
+        settings = self.ai_settings()
+        names = [project.get("name") for project in self.store.list_projects()]
+        names += [name for name in (settings.get("projects") or {}) if name not in names]
+        effective = {"global": fleet_ai_config.effective(settings, catalog)}
+        for name in names:
+            effective[name] = fleet_ai_config.effective(settings, catalog,
+                                                        project=name)
+        return {"catalog": catalog, "defaults": settings["defaults"],
+                "projects": settings["projects"], "effective": effective}
+
+    def update_ai_settings(self, body):
+        """Apply one PUT /v1/settings/ai body and answer with the new view.
+
+        Either a scoped patch -- ``{"scope": "global", "roles": {...}}`` or
+        ``{"scope": "project", "project": NAME, "roles": {...}}``, where a role
+        maps to a triple (or to null to drop a project override) -- or a whole
+        document (``{"defaults": ..., "projects": ...}``). Everything is
+        validated against the catalog first, so an unknown provider, model,
+        role or effort is a 400 and nothing is written.
+        """
+        if not isinstance(body, dict):
+            raise ValueError("body must be a JSON object")
+        unknown = set(body) - {"scope", "project", "roles", "defaults", "projects"}
+        if unknown:
+            raise ValueError("unknown keys: %s" % ", ".join(sorted(unknown)))
+        catalog = self.ai_catalog()
+        settings = self.ai_settings()
+        if "defaults" in body or "projects" in body:
+            clean = fleet_ai_config.validate_settings(
+                {"defaults": body.get("defaults", settings["defaults"]),
+                 "projects": body.get("projects", settings["projects"])}, catalog)
+            self.save_ai_settings(clean)
+            return self.settings_view()
+        scope = body.get("scope", "global")
+        roles = body.get("roles")
+        if not isinstance(roles, dict) or not roles:
+            raise ValueError("roles must be a non-empty object")
+        if scope == "global":
+            defaults = dict(settings["defaults"])
+            defaults.update(roles)
+            clean = fleet_ai_config.validate_settings(
+                {"defaults": defaults, "projects": settings["projects"]}, catalog)
+        elif scope == "project":
+            name = body.get("project")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("project is required when scope is project")
+            name = name.strip()
+            overrides = dict((settings.get("projects") or {}).get(name) or {})
+            for role_name, entry in roles.items():
+                if entry is None:
+                    overrides.pop(role_name, None)
+                else:
+                    overrides[role_name] = entry
+            projects = dict(settings.get("projects") or {})
+            if overrides:
+                projects[name] = overrides
+            else:
+                projects.pop(name, None)
+            clean = fleet_ai_config.validate_settings(
+                {"defaults": settings["defaults"], "projects": projects}, catalog)
+        else:
+            raise ValueError("scope must be global or project")
+        self.save_ai_settings(clean)
+        return self.settings_view()
 
     def conversation_lock(self, conversation_id):
         with self._locks_guard:
@@ -1792,8 +1848,8 @@ def _token_total(value):
     return int(value)
 
 
-def conversation_view(conversation, default_model=None):
-    return {
+def conversation_view(conversation, default_model=None, ai=None):
+    view = {
         "id": conversation["id"],
         "project": conversation["project"],
         "title": conversation.get("title", "new conversation"),
@@ -1809,7 +1865,36 @@ def conversation_view(conversation, default_model=None):
         # stored on the entry, else the server's own default (entries written
         # by older versions carry no model). Empty only when neither is known.
         "model": str(conversation.get("model") or default_model or ""),
+        # The provider that answers this conversation ("" for entries written
+        # before providers were swappable, and for a session nobody has run).
+        "provider": str(conversation.get("provider") or ""),
     }
+    if ai is not None:
+        # The boss triple in force for this conversation, fallback included:
+        # what the chat header shows, resolved live from the settings.
+        view["ai"] = dict(ai)
+    return view
+
+
+def active_ai(state, conversation):
+    """The boss triple that answers one conversation right now.
+
+    What the session really runs on wins (its stored provider and model, which
+    a fallback updates), the resolved setting fills whatever the entry does not
+    know, and the effort always comes from the settings. Never raises: a broken
+    settings file leaves the stored values in place.
+    """
+    provider = str(conversation.get("provider") or "")
+    model = str(conversation.get("model") or "")
+    effort = ""
+    try:
+        role = state.role_for("boss", conversation.get("project"))
+        provider = provider or role["provider"]
+        model = model or role["model"]
+        effort = role.get("effort") or ""
+    except Exception:
+        pass
+    return {"provider": provider, "model": model, "effort": effort}
 
 
 def default_model(state):
@@ -1817,7 +1902,25 @@ def default_model(state):
     return str(getattr(getattr(state, "vibe", None), "model", "") or "")
 
 
-def ensure_boss_conversation(store, model=None):
+def boss_role(state, project=None):
+    """The boss role for one project, resolved from the live settings.
+
+    A settings file that does not validate (or a state with no AI wiring) falls
+    back to the built-in runner's own model with no provider named, so a
+    conversation can always be created and always gets an answer.
+    """
+    try:
+        return state.role_for("boss", project)
+    except Exception:
+        return {"provider": "", "model": default_model(state), "effort": ""}
+
+
+def boss_provider(state):
+    """The provider a new boss conversation starts on ("" when unknown)."""
+    return boss_role(state)["provider"]
+
+
+def ensure_boss_conversation(store, model=None, provider=None):
     """Ensure a pinned ``boss`` conversation exists; returns it when created.
 
     Idempotent and race-free: the check and the create run inside the store's
@@ -1829,7 +1932,7 @@ def ensure_boss_conversation(store, model=None):
     ``model`` (the server's default); with no project yet there is nothing to
     create in and this returns None.
     """
-    return store.ensure_boss_conversation(model)
+    return store.ensure_boss_conversation(model, provider)
 
 
 def project_view(state, stored):
@@ -2046,6 +2149,18 @@ def match_route(method, path):
     return None
 
 
+def methods_for(path):
+    """The methods that do have a route for ``path`` (empty: no such path).
+
+    A path the cockpit serves with another verb is a 405 that names the verbs
+    it takes (``PUT`` exists only for the AI settings), not a 404 that hides
+    the difference.
+    """
+    return [method for method in ("GET", "POST", "PUT")
+            if any(entry[0] == method and entry[2].fullmatch(path)
+                   for entry in ROUTES)]
+
+
 def require_keys(body, allowed, required=()):
     """Return an error string if body has unknown/missing keys, else None."""
     unknown = set(body) - allowed
@@ -2060,6 +2175,21 @@ def require_keys(body, allowed, required=()):
 @route("GET", "/v1/health", r"/v1/health", {"chat", "actions"})
 def health(handler, body, role, groups):
     handler._reply(200, {"ok": True, "version": 1})
+
+
+@route("GET", "/v1/settings/ai", r"/v1/settings/ai", {"chat", "actions"})
+def get_ai_settings(handler, body, role, groups):
+    """The provider/model catalog, both settings scopes and every effective
+    role: what the settings screen renders and what the chat header reads."""
+    handler._reply(200, handler.server.state.settings_view())
+
+
+@route("PUT", "/v1/settings/ai", r"/v1/settings/ai", {"chat", "actions"})
+def put_ai_settings(handler, body, role, groups):
+    """Update global defaults or one project's overrides (see
+    CockpitState.update_ai_settings); answers with the new view, 400 on an
+    unknown provider/model/role/effort."""
+    handler._reply(200, handler.server.state.update_ai_settings(body))
 
 
 @route("GET", "/v1/projects", r"/v1/projects", {"chat", "actions"})
@@ -2115,9 +2245,12 @@ def list_conversations(handler, body, role, groups):
     state = handler.server.state
     model = default_model(state)
     # A fresh or upgraded cockpit always has its pinned boss conversation
-    # ready: this is idempotent, so a repeated GET never duplicates it.
-    ensure_boss_conversation(state.store, model)
-    conversations = [conversation_view(c, model)
+    # ready: this is idempotent, so a repeated GET never duplicates it. It is
+    # created on the boss role's own model, so the header never claims the
+    # server's fallback default while the settings name something else.
+    boss = boss_role(state)
+    ensure_boss_conversation(state.store, boss["model"] or model, boss["provider"])
+    conversations = [conversation_view(c, model, active_ai(state, c))
                      for c in state.store.list_conversations(project)]
     handler._reply(200, {"conversations": conversations})
 
@@ -2145,8 +2278,10 @@ def create_conversation(handler, body, role, groups):
         state.store.get_project(project_name)
     except UnknownProject:
         raise HttpError(404, "unknown project")
+    role = boss_role(state, project_name)
     conversation = state.store.create_conversation(project_name, str(uuid4()),
-                                                   model=default_model(state))
+                                                   model=role["model"],
+                                                   provider=role["provider"])
     if pinned:
         # At most one pinned conversation: pinning this one unpins the rest.
         conversation = state.store.pin_conversation(conversation["id"])
@@ -2161,7 +2296,8 @@ def create_conversation(handler, body, role, groups):
             raise
         handler._reply(202, {"pending": True, "reply": None, "turn": turn,
                              "conversation": conversation_view(
-                                 conversation, default_model(state))})
+                                 conversation, default_model(state),
+                                 active_ai(state, conversation))})
         return
     lock = state.conversation_lock(conversation["id"])
     with lock:
@@ -2174,7 +2310,7 @@ def create_conversation(handler, body, role, groups):
                 raise
         updated = state.store.get_conversation(conversation["id"])
     handler._reply(201, {"conversation": conversation_view(
-        updated, default_model(state)), "reply": reply})
+        updated, default_model(state), active_ai(state, updated)), "reply": reply})
 
 
 def _wants_async(handler, body):
@@ -2218,7 +2354,8 @@ def post_message(handler, body, role, groups):
         conversation, turn = start_async_turn(state, conversation_id, text)
         handler._reply(202, {"pending": True, "turn": turn,
                              "conversation": conversation_view(
-                                 conversation, default_model(state))})
+                                 conversation, default_model(state),
+                                 active_ai(state, conversation))})
         return
     lock = state.conversation_lock(conversation_id)
     if not lock.acquire(blocking=False):
@@ -2231,7 +2368,7 @@ def post_message(handler, body, role, groups):
     finally:
         lock.release()
     handler._reply(200, {"message": message, "conversation": conversation_view(
-        updated, default_model(state))})
+        updated, default_model(state), active_ai(state, updated))})
 
 
 @route("GET", "/v1/conversations/{id}", r"/v1/conversations/([^/]+)", {"chat", "actions"})
@@ -2246,7 +2383,8 @@ def get_conversation(handler, body, role, groups):
     confirm = (state.confirms.pending(groups[0])
                if conversation.get("pinned") else None)
     handler._reply(200, {"conversation": conversation_view(
-                             conversation, default_model(state)),
+                             conversation, default_model(state),
+                             active_ai(state, conversation)),
                          "messages": messages,
                          "tasks": conversation_tasks(state, conversation),
                          "turn": state.active_turns.view(groups[0]),
@@ -2745,6 +2883,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._handle()
 
+    def do_PUT(self):
+        self._handle()
+
     def __getattr__(self, name):
         # Any method other than GET/POST lands here instead of the default 501.
         if name.startswith("do_"):
@@ -2769,7 +2910,8 @@ class Handler(BaseHTTPRequestHandler):
         if role is None:
             self._reply(401, {"error": "unauthorized"})
             return
-        self._reply(405, {"error": "method not allowed"}, headers={"Allow": "GET, POST"})
+        self._reply(405, {"error": "method not allowed"},
+                    headers={"Allow": "GET, POST, PUT"})
 
     def _handle(self):
         try:
@@ -2813,7 +2955,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def _dispatch(self):
-        if self.command != "POST":
+        if self.command not in ("POST", "PUT"):
             self._discard_body()
         path = self.path.split("?", 1)[0]
         route = match_route(self.command, path)
@@ -2826,6 +2968,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route is None:
             self._discard_body()
+            allowed = methods_for(path)
+            if allowed:
+                self._reply(405, {"error": "method not allowed"},
+                            headers={"Allow": ", ".join(allowed)})
+                return
             self._reply(404, {"error": "not found"})
             return
         pattern, roles, fn, groups = route
@@ -2835,7 +2982,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         body = None
-        if self.command == "POST":
+        if self.command in ("POST", "PUT"):
             length = self._content_length()
             if length < 0:
                 self._reply(400, {"error": "bad Content-Length"})
@@ -2949,7 +3096,14 @@ def main(argv=None):
                         help="vibe command as an argv prefix, e.g. 'vibe' or "
                              "'python3 /path/to/vibe'")
     parser.add_argument("--model", default="mistral-large-4",
-                        help="model alias pinned on every new conversation session")
+                        help="model alias pinned on every new conversation session "
+                             "when the AI settings name none")
+    parser.add_argument("--agy-cmd", default="agy",
+                        help="agy (Antigravity) command as an argv prefix, for the "
+                             "boss role when it runs on the agy provider")
+    parser.add_argument("--ai-home", default="",
+                        help="directory holding ai_settings.json and the optional "
+                             "ai_catalog.json (default: --home)")
     parser.add_argument("--projects-root", default="~/cockpit-projects",
                         help="directory project repositories are cloned/initialized into")
     parser.add_argument("--runner-projects", default=None,
@@ -3032,11 +3186,20 @@ def main(argv=None):
             sys.stderr.write("cockpit_server: seeded %d project(s) from %s\n"
                              % (seeded, args.runner_projects))
             sys.stderr.flush()
+    # Where ai_settings.json (and the optional ai_catalog.json overlay) live:
+    # read here too, because the pinned boss is created on the model its role
+    # names, not on a hard-coded one.
+    ai_home = os.path.abspath(os.path.expanduser(args.ai_home or home))
+    startup_catalog = fleet_ai_config.load_catalog(ai_home)
+    startup_boss = fleet_ai_config.resolve_role(
+        fleet_ai_config.load_settings(ai_home, startup_catalog), "boss",
+        catalog=startup_catalog)
     # No pinned conversation yet (a fresh cockpit, or one upgraded from a
     # version that did not create it): make the boss -- title "boss", in the
-    # first project of the sidebar, on the server's default model (pinned on
-    # its session at the first turn). Idempotent: never a second one.
-    boss = ensure_boss_conversation(store, args.model)
+    # first project of the sidebar, on the boss role's model (pinned on its
+    # session at the first turn). Idempotent: never a second one.
+    boss = ensure_boss_conversation(store, startup_boss["model"],
+                                   startup_boss["provider"])
     if boss is not None:
         sys.stderr.write("cockpit_server: pinned boss conversation %s in project %s\n"
                          % (boss["id"], boss["project"]))
@@ -3123,13 +3286,52 @@ def main(argv=None):
         sys.stderr.write("cockpit_server: --privacy-scan is unset; every admin "
                          "push is refused until it is configured\n")
         sys.stderr.flush()
-    vibe = _SessionEnvVibe(args.vibe_cmd, vibe_home, args.model,
-                           VIBE_CHUNK_MAX_TURNS,
-                           chat_config.runaway_tokens,
-                           max(1, int(chat_config.runaway_seconds)),
-                           args.turn_timeout,
-                           environ=turn_environ, submit_env=submit_env,
-                           admin_env=None, admin_bin=admin_bin)
+    # Swappable AI. The catalog says which provider/model/effort each role is
+    # on; a settings change is read per turn, so the very next message already
+    # uses it. Both factories hand the runner the same submit wiring and the
+    # same boss-only admin environment, so the agent keeps its powers whichever
+    # CLI answers.
+    catalog = fleet_ai_config.load_catalog(ai_home)
+    # fleet-submit reads the same live settings to pin each task's worker and
+    # critic: the file to read, and the directory the reader lives in (the
+    # session's PATH never carries this checkout).
+    submit_env["FLEET_AI_SETTINGS"] = os.path.join(ai_home,
+                                                  fleet_ai_config.SETTINGS_NAME)
+    submit_env["FLEET_AI_MODULE"] = os.path.dirname(
+        os.path.abspath(fleet_ai_config.__file__))
+    agy_sessions = AgySessions(os.path.join(ai_home, AGY_SESSIONS_NAME))
+    # Filled in once the sockets are bound (see admin_env below): the box is
+    # shared by every runner this server builds, including the per-turn ones.
+    admin_box = {}
+
+    def admin_env_now(session_id, conversation_id=None, is_boss=None):
+        provider = admin_box.get("fn")
+        if provider is None:
+            return {}
+        return provider(session_id, conversation_id, is_boss)
+
+    def vibe_runner(provider, model, effort):
+        return _SessionEnvVibe(
+            args.vibe_cmd, vibe_home, model or args.model,
+            VIBE_CHUNK_MAX_TURNS, chat_config.runaway_tokens,
+            max(1, int(chat_config.runaway_seconds)), args.turn_timeout,
+            environ=turn_environ, submit_env=submit_env,
+            admin_env=admin_env_now, admin_bin=admin_bin,
+            effort=(effort if fleet_ai_config.supports_effort_flag(
+                catalog, provider, model) else None))
+
+    def agy_runner(provider, model, effort):
+        return _SessionEnvAgy(
+            args.agy_cmd, model, effort=effort or "high",
+            turn_timeout=args.turn_timeout,
+            supports_effort=fleet_ai_config.supports_effort_flag(
+                catalog, provider, model),
+            sessions=agy_sessions, environ=turn_environ,
+            submit_env=submit_env, admin_env=admin_env_now,
+            admin_bin=admin_bin)
+
+    runners = {"vibe": vibe_runner, "agy": agy_runner}
+    vibe = vibe_runner("vibe", args.model, "")
     active_turns = TurnBoard(
         os.path.join(home, ACTIVE_TURNS_NAME),
         stale_after=max(DEFAULT_STALE_TURN_SECONDS,
@@ -3138,9 +3340,6 @@ def main(argv=None):
     # thinking, so that time is taken out of the message's guard and the
     # runner does not hard-kill the turn that is waiting on the answer.
     confirm_waits = ConfirmWaits()
-    chat = ChatEngine(store=store, vibe=vibe, turns_dir=turns_dir,
-                      preamble=build_preamble, config=chat_config,
-                      board=active_turns, waits=confirm_waits)
 
     state = CockpitState(store=store, vibe=vibe, projects_root=projects_root,
                          turns_dir=turns_dir, allowed_prefixes=prefixes,
@@ -3149,11 +3348,21 @@ def main(argv=None):
                          queue_actions_token=queue_actions_token,
                          queue_actions=queue_actions,
                          pending=PendingStore(ttl=args.pending_ttl),
-                         chat=chat, active_turns=active_turns,
+                         active_turns=active_turns,
                          chat_config=chat_config,
                          confirms=ConfirmBoard(ttl=args.confirm_ttl,
                                                waits=confirm_waits),
-                         admins=admin_tokens, admin_executor=admin_executor)
+                         admins=admin_tokens, admin_executor=admin_executor,
+                         ai_home=ai_home, runners=runners,
+                         fallback_role=fleet_ai_config.FALLBACK)
+    # Built from the state, so a turn resolves the boss role and picks its
+    # runner per message (and falls back to Mistral when it must).
+    state.chat = ChatEngine(store=store, vibe=vibe, turns_dir=turns_dir,
+                            preamble=build_preamble, config=chat_config,
+                            board=active_turns, waits=confirm_waits,
+                            resolve=lambda project: state.role_for("boss", project),
+                            runner_factory=state.runner_for,
+                            fallback=state.fallback_role)
     admin_executor.ops = QueueAdminOps(state)
 
     # Filled in once the sockets are bound, so a --port 0 run still tells the
@@ -3236,7 +3445,7 @@ def main(argv=None):
             "FLEET_ADMIN_CONVERSATION": cid,
         }
 
-    vibe._admin_env = admin_env
+    admin_box["fn"] = admin_env
     servers = [CockpitHTTPServer((host, args.port), Handler, state, token_entries,
                                  args.client_timeout, args.request_deadline)
                for host in hosts]

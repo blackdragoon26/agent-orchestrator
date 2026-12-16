@@ -68,6 +68,7 @@ else:
     events = sys.modules["textual.events"]
     Offset = sys.modules["textual.geometry"].Offset
 
+import fleet_ai_config
 import fleet_tui
 import fleet_tui_cache
 import fleet_tui_map
@@ -2760,6 +2761,13 @@ class _FakeCockpit:
         # The boss conversation's pending plain-words cards, by conversation.
         self.confirms = {}
         self._next_confirm = 0
+        # Which provider/model/effort each role runs on: the server's own
+        # catalog plus the two scopes (global defaults, project overrides). A
+        # save gate holds a PUT in flight, like a slow server.
+        self.ai_catalog = fleet_ai_config.load_catalog()
+        self.ai_defaults = fleet_ai_config.default_settings()["defaults"]
+        self.ai_projects = {}
+        self.save_gate = None
 
     def _record(self, name, args):
         self.calls.append((name, tuple(args), threading.get_ident()))
@@ -2907,6 +2915,50 @@ class _FakeCockpit:
             raise fleet_tui.CockpitError(400, "decision must be approve or cancel")
         card["status"] = "approved" if decision == "approve" else "cancelled"
         return {"ok": True, "status": card["status"], "confirm": None}
+
+    # -- AI settings (provider/model/effort per role) -------------------------
+
+    def ai_settings_view(self):
+        """The answer shape of GET/PUT /v1/settings/ai, from the live fake."""
+        defaults = {role: dict(triple)
+                    for role, triple in self.ai_defaults.items()}
+        projects = {name: {role: dict(triple) for role, triple in overrides.items()}
+                    for name, overrides in self.ai_projects.items()}
+        effective = {"global": {role: dict(triple) for role, triple in defaults.items()}}
+        names = [str(p.get("name")) for p in self.projects] + list(projects)
+        for name in names:
+            block = {}
+            for role in fleet_ai_config.ROLES:
+                block[role] = dict(projects.get(name, {}).get(role) or defaults[role])
+            effective.setdefault(name, block)
+        return {"catalog": self.ai_catalog, "defaults": defaults,
+                "projects": projects, "effective": effective}
+
+    def get_ai_settings(self):
+        self._record("get_ai_settings", ())
+        self._maybe_raise("get_ai_settings")
+        return self.ai_settings_view()
+
+    def put_ai_settings(self, roles, scope="global", project=None):
+        self._record("put_ai_settings", (roles, scope, project))
+        self._maybe_raise("put_ai_settings")
+        gate = self.save_gate
+        if gate is not None:
+            gate.wait(5.0)
+        if scope == "global":
+            for role, triple in (roles or {}).items():
+                if triple is not None:
+                    self.ai_defaults[role] = dict(triple)
+        else:
+            overrides = self.ai_projects.setdefault(str(project), {})
+            for role, triple in (roles or {}).items():
+                if triple is None:
+                    overrides.pop(role, None)
+                else:
+                    overrides[role] = dict(triple)
+            if not overrides:
+                self.ai_projects.pop(str(project), None)
+        return self.ai_settings_view()
 
     def get_conversation(self, conversation_id):
         self._record("get_conversation", (conversation_id,))
@@ -3087,8 +3139,8 @@ class _SyncReplyCockpit(_FakeCockpit):
 
 
 def _cockpit_conversation(cid, project, title, age_s, now=2000.0, message_count=1,
-                          total_tokens=0, model="mistral-large-4"):
-    return {
+                          total_tokens=0, model="mistral-large-4", ai=None):
+    conversation = {
         "id": cid,
         "project": project,
         "title": title,
@@ -3098,6 +3150,10 @@ def _cockpit_conversation(cid, project, title, age_s, now=2000.0, message_count=
         "total_tokens": total_tokens,
         "model": model,
     }
+    if ai is not None:
+        # The boss triple in force, as the cockpit resolves it per answer.
+        conversation["ai"] = dict(ai)
+    return conversation
 
 
 def _widget_plain(widget):
@@ -7963,6 +8019,288 @@ class TestFleetTuiConfirmCard(unittest.TestCase):
                 await pilot.pause(0.3)
                 self.assertIsNone(self._card(app))
                 self.assertNotIn("Restart fleet-cockpit", _screen_plain(app))
+
+        asyncio.run(_run())
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestSettingsScreen(unittest.TestCase):
+    """``s``: the screen that picks provider, model and effort per role.
+
+    Everything the screen offers comes from the catalog the cockpit answers
+    with, so these tests hold the TUI to the server's own rules: a role is only
+    offered models that declare it, an effort only the levels the model takes,
+    and nothing is written before Enter.
+    """
+
+    @staticmethod
+    def _app(cockpit=None, **kwargs):
+        return fleet_tui.FleetTuiApp(
+            client=_FakeClient(),
+            projects_file="/tmp/projects.json",
+            refresh=60.0,
+            clock=lambda: 2000.0,
+            cockpit_client=cockpit,
+            **kwargs,
+        )
+
+    async def _open(self, pilot, app):
+        await pilot.press("s")
+        self.assertTrue(
+            await _until(pilot, lambda: isinstance(app.screen, fleet_tui.SettingsScreen))
+        )
+        self.assertTrue(
+            await _until(pilot, lambda: "boss" in app.screen.body_text())
+        )
+        return app.screen
+
+    @staticmethod
+    def _text(screen, selector):
+        return _widget_plain(screen.query_one(selector))
+
+    def test_s_opens_settings_with_the_three_roles_and_the_shipped_defaults(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                body = screen.body_text()
+                for role in ("boss", "worker", "critic"):
+                    self.assertIn(role, body)
+                # the shipped defaults, as the catalog names them
+                self.assertIn("agy", body)
+                self.assertIn("Gemini 4 Neon (High)", body)
+                self.assertIn("deepseek-v4-1-flash-1017", body)
+                self.assertIn("sonnet", body)
+                self.assertIn("global (default)", self._text(screen, "#settings-scope"))
+                self.assertEqual(screen.selection(), ("boss", "provider"))
+                self.assertTrue(cockpit.calls_of("get_ai_settings"))
+
+        asyncio.run(_run())
+
+    def test_cycling_a_role_and_enter_saves_it_globally(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                # boss: agy -> vibe (the next provider that serves the boss)
+                await pilot.press("right")
+                self.assertEqual(screen._draft["boss"]["provider"], "vibe")
+                self.assertEqual(screen._draft["boss"]["model"],
+                                 "deepseek-v4-1-flash-1017")
+                # Tab moves to the model column: vibe's next boss model
+                await pilot.press("tab")
+                self.assertEqual(screen.selection(), ("boss", "model"))
+                await pilot.press("right")
+                self.assertEqual(screen._draft["boss"]["model"], "mistral-large-4-0")
+                # Tab again: the effort column cycles the model's own levels
+                await pilot.press("tab")
+                self.assertEqual(screen.selection(), ("boss", "effort"))
+                self.assertEqual(screen._draft["boss"]["effort"], "high")
+                await pilot.press("right")
+                self.assertEqual(screen._draft["boss"]["effort"], "xhigh")
+                # nothing is written before Enter
+                self.assertEqual(cockpit.calls_of("put_ai_settings"), [])
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: "saved" in screen.status_text()),
+                    screen.status_text(),
+                )
+                calls = cockpit.calls_of("put_ai_settings")
+                self.assertEqual(len(calls), 1)
+                roles, scope, project = calls[0][1]
+                self.assertEqual((scope, project), ("global", None))
+                self.assertEqual(roles["boss"],
+                                 {"provider": "vibe", "model": "mistral-large-4-0",
+                                  "effort": "xhigh"})
+                self.assertEqual(cockpit.ai_defaults["boss"]["provider"], "vibe")
+                self.assertIn("applies on next message/task", screen.status_text())
+
+        asyncio.run(_run())
+
+    def test_a_role_is_only_offered_models_that_declare_it(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                await pilot.press("down")  # worker row
+                self.assertEqual(screen.selection(), ("worker", "provider"))
+                providers = fleet_ai_config.providers_for(cockpit.ai_catalog, "worker")
+                seen = set()
+                for _ in range(len(providers)):
+                    await pilot.press("right")
+                    seen.add(screen._draft["worker"]["provider"])
+                # claude writes no code: the worker never sees it
+                self.assertNotIn("claude", seen)
+                await pilot.press("tab")  # model column
+                self.assertEqual(screen.selection(), ("worker", "model"))
+                models = set()
+                for _ in range(8):
+                    await pilot.press("right")
+                    models.add(screen._draft["worker"]["model"])
+                self.assertNotIn("sonnet", models)
+                self.assertNotIn("opus", models)
+                self.assertIn("mistral-large-4-0", models)
+
+        asyncio.run(_run())
+
+    def test_a_project_scope_edits_its_overrides_and_resets_to_global(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                await pilot.press("t")  # global -> the first project
+                self.assertEqual(screen._scope, "alpha")
+                self.assertIn("alpha (project)", self._text(screen, "#settings-scope"))
+                await pilot.press("down")
+                await pilot.press("down")  # critic row
+                self.assertEqual(screen.selection()[0], "critic")
+                await pilot.press("left")  # claude -> vibe (back one provider)
+                self.assertEqual(screen._draft["critic"]["provider"], "vibe")
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: "saved" in screen.status_text()),
+                    screen.status_text(),
+                )
+                roles, scope, project = cockpit.calls_of("put_ai_settings")[-1][1]
+                self.assertEqual((scope, project), ("project", "alpha"))
+                self.assertEqual(cockpit.ai_projects["alpha"]["critic"]["provider"], "vibe")
+                # the global defaults were not touched by a project save
+                self.assertEqual(cockpit.ai_defaults["critic"]["provider"], "claude")
+                # R drops the project's overrides: back to the global defaults
+                await pilot.press("R")
+                self.assertTrue(
+                    await _until(pilot, lambda: "reset" in screen.status_text()),
+                    screen.status_text(),
+                )
+                self.assertEqual(cockpit.ai_projects, {})
+                self.assertEqual(screen._draft["critic"]["provider"], "claude")
+
+        asyncio.run(_run())
+
+    def test_esc_during_a_save_closes_cleanly_and_paints_nothing_after(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            gate = threading.Event()
+            cockpit.save_gate = gate
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                await pilot.press("enter")  # the PUT is in flight, held by the gate
+                self.assertTrue(
+                    await _until_sleep(lambda: "saving" in screen.status_text())
+                )
+                await pilot.press("escape")
+                self.assertTrue(await _until(pilot, lambda: app.screen is not screen))
+                self.assertTrue(screen._gone)
+                gate.set()
+                # the answer lands on a screen that is gone: no widget touched,
+                # no exception raised, and the screen stays closed
+                await pilot.pause(0.3)
+                self.assertIsNot(app.screen, screen)
+                self.assertEqual(len(cockpit.calls_of("put_ai_settings")), 1)
+
+        asyncio.run(_run())
+
+    def test_the_chat_header_follows_the_active_boss_model_and_a_fallback(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(_cockpit_conversation(
+                "c-boss", "alpha", "boss", 60.0, model="mistral-large-4",
+                ai={"provider": "agy", "model": "Gemini 4 Neon (High)",
+                    "effort": "high"}))
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("v")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: isinstance(app.screen, fleet_tui.ConversationsScreen),
+                    )
+                )
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: len(app.screen.query(fleet_tui.ConversationRow)) == 1,
+                    )
+                )
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: isinstance(app.screen, fleet_tui.ChatScreen))
+                )
+                self.assertTrue(
+                    await _until(pilot, lambda: "Gemini" in self._text(
+                        app.screen, "#chat-model"))
+                )
+                # a Mistral fallback on the server's side moves the header too
+                conversation = dict(cockpit.conversations["c-boss"])
+                conversation["ai"] = {"provider": "vibe",
+                                      "model": "mistral-large-4-0", "effort": "high"}
+                cockpit.conversations["c-boss"] = conversation
+                await app.screen._load_transcript()
+                await pilot.pause(0.1)
+                header = self._text(app.screen, "#chat-model")
+                self.assertIn("mistral-large-4-0", header)
+                self.assertNotIn("Gemini", header)
+
+        asyncio.run(_run())
+
+    def test_it_reads_at_80x24_and_s_never_fires_behind_the_chat(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(_cockpit_conversation("c1", "alpha", "chat", 60.0))
+            app = self._app(cockpit)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                painted = _screen_plain(app)
+                self.assertIn("scope: global (default)", painted)
+                self.assertIn("enter: save", painted)
+                self.assertIn("esc: close", painted)
+                for role in ("boss", "worker", "critic"):
+                    self.assertIn(role, painted)
+                body = screen.body_text()
+                self.assertIn("Gemini 4 Neon (High)", body)
+                self.assertIn("sonnet", body)
+                for line in body.splitlines():
+                    self.assertLessEqual(len(line), 80, line)
+                await pilot.press("escape")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.SettingsScreen),
+                    )
+                )
+                # inside the chat the key is just a letter: no settings screen
+                await pilot.press("v")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: isinstance(app.screen, fleet_tui.ConversationsScreen),
+                    )
+                )
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: len(app.screen.query(fleet_tui.ConversationRow)) == 1,
+                    )
+                )
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: isinstance(app.screen, fleet_tui.ChatScreen))
+                )
+                await pilot.press("s")
+                await pilot.pause(0.2)
+                self.assertIsInstance(app.screen, fleet_tui.ChatScreen)
 
         asyncio.run(_run())
 

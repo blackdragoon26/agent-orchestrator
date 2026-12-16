@@ -87,12 +87,17 @@ secret).
 | POST | `/v1/machines/{runner}/action` | `{"action": "pause"\|"resume"}` | `{"pending", "expires_in", "summary"}` 201 |
 | POST | `/v1/machines/{runner}/confirm` | `{"pending"}` | `{"ok", "runner", "paused", "changed", "action"}` 200; 409 on any mismatch; 404 unknown runner |
 | POST | `/v1/machines/{runner}/abort` | `{"pending"}` | `{"ok": true}` 200; 409 on unknown/expired/used |
+| GET | `/v1/settings/ai` | — | `{"catalog", "defaults", "projects", "effective"}` |
+| PUT | `/v1/settings/ai` | `{"scope": "global"\|"project", "project": NAME, "roles": {...}}` or a whole `{"defaults", "projects"}` | the updated view; 400 on an unknown provider/model/role/effort |
 
 Shapes:
 
 ```
 project      {name, repo, url|null, kind: "remote"|"local", ready: bool, conversations: int}
-conversation {id, project, title, created, last_activity, message_count, pinned: bool}
+conversation {id, project, title, created, last_activity, message_count, pinned: bool,
+              model, provider, ai: {provider, model, effort}}
+             (``provider`` is the CLI that owns the session, ``ai`` the boss triple
+              in force right now -- the live setting, or the fallback that answered)
 message      {role: "user"|"assistant"|"system", text, ts, stopped: bool,
               usage: {input_tokens, output_tokens, total_tokens}|null}
 turn         {thinking: true, step: int, started_at: float, updated: float,
@@ -270,6 +275,58 @@ per turn by the server's vibe wrapper). Nothing else is exposed: the session
 prompt (the preamble of the first message) gains one paragraph — tasks are
 created with `fleet-submit`, never with `git`, `fleet` or `curl`, and the id
 it prints is the one to report.
+
+## Swappable AI: which provider, model and effort each role runs on
+
+Three roles do the work, and each resolves to one `(provider, model, effort)`
+triple from `<home>/ai_settings.json` (0600, written atomically):
+
+| role | what it does | starting default |
+|---|---|---|
+| `boss` | the chat in this cockpit | `agy` / `Gemini 4 Neon (High)` / `high` |
+| `worker` | writes the code (the queue's worker adapter) | `vibe` / `deepseek-v4-1-flash-1017` / `high` |
+| `critic` | reviews it (the queue's review adapter) | `claude` / `sonnet` / `medium` |
+
+`defaults` holds one triple per role and `projects` an optional override per
+project; a project override wins over the global one. Everything is validated
+against the catalog on the way in, so an unknown provider, model, role or
+effort is a 400 and nothing is written. A role's model must declare that role
+in the catalog: `claude` models are critics only, so the worker can never be
+pointed at one.
+
+The catalog lives in `fleet_ai_config.py` (`DEFAULT_CATALOG`), one entry per
+provider and one per model, and an optional `<home>/ai_catalog.json` merges
+over it -- adding a provider or a model later is **one entry**, no code change
+and nothing to touch in the TUI. Each model entry says its
+`context_window`, which `roles` it may serve, the `efforts` it takes, and
+whether the CLI accepts an effort flag at all (`supports_effort_flag`: the
+Gemini model names already carry their effort, so `agy` is never handed
+`--effort`).
+
+`vibe` / `mistral-large-4-0` can serve every role and is the fallback: a chat
+turn whose resolved provider is missing, signed out, out of quota (`429`,
+`RESOURCE_EXHAUSTED`) or otherwise unavailable is answered by Mistral instead,
+with one plain-words `system` row in the transcript saying so; a queued task
+whose worker or critic provider is benched, out of quota or advertised by no
+online runner runs on Mistral with a `fallback_note` on the attempt (see
+`docs/queue.md`).
+
+Nothing needs a restart: a change is read on the very next message or task. A
+safer bet on a provider that fails mid-session is a fresh session on the new
+provider with the old conversation carried over as a summary, which the
+transcript notes too.
+
+In the TUI, `s` opens the settings screen: one scope at a time (`global
+(default)` or a registered project), the three role rows, and provider, model
+and effort cycled independently (up/down picks the row, left/right the value,
+Tab the column, `enter` saves through `PUT /v1/settings/ai` off the UI thread,
+`R` drops a project's overrides, Esc closes). The chat header shows the model
+that is answering, so a fallback is visible there as well.
+
+Flags: `--ai-home` (default `--home`) is the directory holding
+`ai_settings.json` and the optional `ai_catalog.json`, and `--agy-cmd` is the
+Antigravity CLI prefix (default `agy`) the boss role uses when it runs on
+`agy`.
 
 ## The pinned boss conversation
 
@@ -503,7 +560,7 @@ conversation (`tasks`).
 ## Tests
 
 ```sh
-python3 -m unittest test_cockpit_store test_cockpit_vibe test_cockpit_chat test_cockpit_server test_cockpit_client test_cockpit_pending test_cockpit_admin -v
+python3 -m unittest test_ai_config test_cockpit_agy test_cockpit_store test_cockpit_vibe test_cockpit_chat test_cockpit_server test_cockpit_client test_cockpit_pending test_cockpit_admin -v
 python3 -m unittest discover -q
 ```
 

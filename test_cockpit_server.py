@@ -325,6 +325,31 @@ FIXTURE_RUNNERS = [
      "last_seen": None},
 ]
 
+# The AI settings a test server starts on: the boss answers on the stub vibe
+# CLI, so a test conversation never reaches for the real agy binary (a server
+# started without this file -- ai_settings=False -- sees the shipped defaults
+# instead, which is what the settings API tests want).
+TEST_AI_SETTINGS = {
+    "defaults": {
+        "boss": {"provider": "vibe", "model": "mistral-large-4-0", "effort": "high"},
+        "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017",
+                   "effort": "high"},
+        "critic": {"provider": "claude", "model": "sonnet", "effort": "medium"},
+    },
+    "projects": {},
+}
+
+# The agy stand-in: says it is unavailable and exits 1, so a boss turn that
+# somehow resolved to agy fails offline instead of calling a real API.
+AGY_STUB = r'''#!/usr/bin/env python3
+import json, os, sys
+home = os.environ.get("STUB_HOME") or os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(home, "agy_calls.jsonl"), "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"argv": sys.argv[1:]}) + "\n")
+sys.stderr.write("agy: not signed in\n")
+sys.exit(1)
+'''
+
 
 class FakeQueueHandler(BaseHTTPRequestHandler):
     qhome = None
@@ -559,7 +584,7 @@ class Cockpit:
     token files, projects root and runner-projects file."""
 
     def __init__(self, tmp, queue_url=None, turn_timeout=30.0, remotes=(), seed=True,
-                 request_deadline=None, extra_args=()):
+                 request_deadline=None, extra_args=(), ai_settings=True):
         self.tmp = Path(tmp)
         self.tmp.mkdir(parents=True, exist_ok=True)
         self.stub_home = self.tmp / "stubhome"
@@ -567,7 +592,13 @@ class Cockpit:
         self.stub = self.tmp / "vibe-stub"
         self.stub.write_text(STUB)
         self.stub.chmod(0o755)
+        self.agy_stub = self.tmp / "agy-stub"
+        self.agy_stub.write_text(AGY_STUB)
+        self.agy_stub.chmod(0o755)
         self.home = self.tmp / "home"
+        self.home.mkdir(exist_ok=True)
+        if ai_settings:
+            self.write_ai_settings()
         self.tokens = self.tmp / "tokens.json"
         self.chat = "chat-" + secrets.token_hex(16)
         self.actions = "actions-" + secrets.token_hex(16)
@@ -614,6 +645,7 @@ class Cockpit:
         argv = [sys.executable, str(ROOT / "cockpit_server.py"), "--host", "127.0.0.1",
                 "--port", "0", "--home", str(self.home), "--tokens", str(self.tokens),
                 "--vibe-home", str(self.vibe_home), "--vibe-cmd", str(self.stub),
+                "--agy-cmd", "%s %s" % (sys.executable, self.agy_stub),
                 "--projects-root", str(self.projects_root),
                 "--runner-projects", str(self.runner_projects),
                 "--allowed-remotes", str(self.allowed),
@@ -665,6 +697,13 @@ class Cockpit:
 
     def set_stub_mode(self, mode):
         (self.stub_home / "mode").write_text(mode)
+
+    def write_ai_settings(self, settings=None):
+        """Write <home>/ai_settings.json (0600): the roles a turn resolves."""
+        path = self.home / "ai_settings.json"
+        path.write_text(json.dumps(settings or TEST_AI_SETTINGS, indent=2, sort_keys=True))
+        os.chmod(path, 0o600)
+        return path
 
     def stub_calls(self):
         path = self.stub_home / "calls.jsonl"
@@ -995,7 +1034,10 @@ class CockpitServerTest(unittest.TestCase):
         conv = doc["conversation"]
         self.assertEqual(set(conv), {"id", "project", "title", "created", "last_activity",
                                      "message_count", "pinned", "total_tokens",
-                                     "model"})
+                                     "model", "provider", "ai"})
+        # the boss triple in force: the header's model, resolved per answer
+        self.assertEqual(conv["ai"]["model"], "mistral-large-4-0")
+        self.assertEqual(conv["ai"]["provider"], "vibe")
         # a conversation that ran one turn reports that turn's spend
         self.assertGreater(conv["total_tokens"], 0)
         self.assertEqual(conv["project"], "convproj")
@@ -1029,7 +1071,7 @@ class CockpitServerTest(unittest.TestCase):
         self.assertIn("--session-id", argv)
         self.assertEqual(argv[argv.index("--workdir") + 1],
                          os.path.realpath(str(s.projects_root / "convproj")))
-        self.assertEqual(argv[argv.index("--model") + 1], "mistral-large-4")
+        self.assertEqual(argv[argv.index("--model") + 1], "mistral-large-4-0")
         self.assertEqual(calls[0]["cwd"], os.path.realpath(str(s.projects_root / "convproj")))
         prompt = argv[argv.index("-p") + 1]
         self.assertTrue(prompt.endswith("\n\n" + text))
@@ -1154,7 +1196,7 @@ class CockpitServerTest(unittest.TestCase):
         self.assertEqual(cockpit_server.conversation_view(dict(base))["model"], "")
 
     def test_conversation_carries_the_model_over_http(self):
-        """POST and GET /v1/conversations both answer the server's model."""
+        """POST and GET /v1/conversations both answer the boss role's model."""
         s = self.srv
         s.set_stub_mode("ok")
         self.ensure_local_project("modelproj")
@@ -1162,13 +1204,17 @@ class CockpitServerTest(unittest.TestCase):
                              body={"project": "modelproj", "message": None})
         self.assertEqual(status, 201)
         conv = doc["conversation"]
-        self.assertEqual(conv["model"], "mistral-large-4")
+        self.assertEqual(conv["model"], "mistral-large-4-0")
+        self.assertEqual(conv["ai"], {"provider": "vibe", "model": "mistral-large-4-0",
+                                      "effort": "high"})
         status, got = s.call("GET", "/v1/conversations/" + conv["id"], token=s.chat)
         self.assertEqual(status, 200)
-        self.assertEqual(got["conversation"]["model"], "mistral-large-4")
+        self.assertEqual(got["conversation"]["model"], "mistral-large-4-0")
+        self.assertEqual(got["conversation"]["ai"]["model"], "mistral-large-4-0")
         listed = s.call("GET", "/v1/conversations?project=modelproj", token=s.chat)[1]
         row = [c for c in listed["conversations"] if c["id"] == conv["id"]][0]
-        self.assertEqual(row["model"], "mistral-large-4")
+        self.assertEqual(row["model"], "mistral-large-4-0")
+        self.assertEqual(row["ai"]["provider"], "vibe")
 
     def _fresh_cockpit(self):
         """A cockpit server nobody has talked to yet (its own tmp HOME)."""
@@ -1220,7 +1266,7 @@ class CockpitServerTest(unittest.TestCase):
         pinned = [c for c in listed if c["pinned"]]
         self.assertEqual(len(pinned), 1, listed)
         self.assertEqual(pinned[0]["title"], "boss")
-        self.assertEqual(pinned[0]["model"], "mistral-large-4")
+        self.assertEqual(pinned[0]["model"], "mistral-large-4-0")
         boss_id = pinned[0]["id"]
         # every racing answer named that same single row
         for _, doc in results:
@@ -1899,6 +1945,10 @@ class StartupTest(unittest.TestCase):
             ("POST", "/v1/machines/{runner}/action"),
             ("POST", "/v1/machines/{runner}/confirm"),
             ("POST", "/v1/machines/{runner}/abort"),
+            # The AI settings the ``s`` screen renders and saves: a read and a
+            # validated write, both behind the chat/actions token.
+            ("GET", "/v1/settings/ai"),
+            ("PUT", "/v1/settings/ai"),
         })
 
 
@@ -2836,11 +2886,222 @@ class TestConversationTasksAndPin(unittest.TestCase):
         self.assertEqual(others, filler)
 
 
-class FleetSubmitScriptTest(unittest.TestCase):
-    """The real embedded fleet-submit script, run as its own process against a
-    fake queue: it must record the new task id on the spool under the same
-    <spool>.lock the drain holds. (_SPOOL_APPENDER and STUB reimplement that
-    lock inline, so they alone would not notice a broken lock in the script.)"""
+class AISettingsHTTPTest(unittest.TestCase):
+    """GET/PUT /v1/settings/ai on a cockpit that starts on the shipped defaults.
+
+    One server for the class (it reads ``ai_settings.json`` on every request, so
+    a test that deletes the file starts from the defaults again). The boss role
+    is switched to the stub vibe CLI before any conversation runs: the real agy
+    is never reached from here.
+    """
+
+    SHIPPED = {
+        "boss": {"provider": "agy", "model": "Gemini 4 Neon (High)", "effort": "high"},
+        "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017",
+                   "effort": "high"},
+        "critic": {"provider": "claude", "model": "sonnet", "effort": "medium"},
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.srv = Cockpit(tmp / "ai", queue_url=None, remotes=(), ai_settings=False)
+        cls.srv.wait_listening()
+        status, doc = cls.srv.call("POST", "/v1/projects", token=cls.srv.chat,
+                                   body={"name": "aiproj", "url": None})
+        assert status == 201, doc
+        cls.settings_file = cls.srv.home / "ai_settings.json"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls._tmp.cleanup()
+
+    def tearDown(self):
+        # Back to the shipped defaults: the server reads the file per request.
+        if self.settings_file.exists():
+            self.settings_file.unlink()
+
+    def put(self, body, token=None):
+        return self.srv.call("PUT", "/v1/settings/ai", token=token or self.srv.chat,
+                             body=body)
+
+    def view(self, token=None):
+        status, doc = self.srv.call("GET", "/v1/settings/ai",
+                                    token=token or self.srv.chat)
+        self.assertEqual(status, 200, doc)
+        return doc
+
+    # -- read ----------------------------------------------------------------
+
+    def test_get_answers_the_catalog_both_scopes_and_every_effective_role(self):
+        s = self.srv
+        self.assertEqual(s.call("GET", "/v1/settings/ai")[0], 401)
+        self.assertEqual(s.call("GET", "/v1/settings/ai", token="wrong-token")[0], 401)
+        self.assertEqual(
+            s.call("GET", "/v1/settings/ai", token=s.actions)[0], 200
+        )
+        doc = self.view()
+        self.assertEqual(set(doc), {"catalog", "defaults", "projects", "effective"})
+        self.assertEqual(doc["defaults"], self.SHIPPED)
+        self.assertEqual(doc["projects"], {})
+        # every registered project resolves, and so does the global scope
+        self.assertEqual(doc["effective"]["global"], self.SHIPPED)
+        self.assertEqual(doc["effective"]["aiproj"], self.SHIPPED)
+        # the catalog is what the screen offers: agy first, and the Gemini
+        # names carry their effort inside the model, so the CLI takes no flag
+        self.assertEqual(set(doc["catalog"]), {"agy", "vibe", "claude"})
+        neon = doc["catalog"]["agy"]["models"]["Gemini 4 Neon (High)"]
+        self.assertFalse(neon["supports_effort_flag"])
+        self.assertIn("boss", neon["roles"])
+        # claude is a critic only: it is never offered to the boss or worker
+        sonnet = doc["catalog"]["claude"]["models"]["sonnet"]
+        self.assertEqual(sonnet["roles"], ["critic"])
+        self.assertEqual(sonnet["efforts"], ["low", "medium", "high", "max"])
+        # a GET never writes a settings file
+        self.assertFalse(self.settings_file.exists())
+
+    # -- write ---------------------------------------------------------------
+
+    def test_put_global_switches_the_next_message_and_the_header_model(self):
+        s = self.srv
+        s.set_stub_mode("ok")
+        status, doc = self.put({"scope": "global",
+                                "roles": {"boss": {"provider": "vibe",
+                                                   "model": "mistral-large-4-0",
+                                                   "effort": "high"}}})
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc["defaults"]["boss"],
+                         {"provider": "vibe", "model": "mistral-large-4-0",
+                          "effort": "high"})
+        self.assertEqual(doc["effective"]["global"]["boss"]["model"],
+                         "mistral-large-4-0")
+        # the other roles were left exactly as they were
+        self.assertEqual(doc["defaults"]["worker"], self.SHIPPED["worker"])
+        # persisted atomically, 0600 inside the cockpit's own 0700 home
+        self.assertTrue(self.settings_file.exists())
+        self.assertEqual(stat.S_IMODE(self.settings_file.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.srv.home.stat().st_mode), 0o700)
+        stored = json.loads(self.settings_file.read_text())
+        self.assertEqual(stored["defaults"]["boss"]["model"], "mistral-large-4-0")
+
+        # the very next message runs on that model, no restart
+        n0 = len(s.stub_calls())
+        status, created = s.call("POST", "/v1/conversations", token=s.chat,
+                                 body={"project": "aiproj", "message": "hi"})
+        self.assertEqual(status, 201, created)
+        argv = s.stub_calls()[n0]["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], "mistral-large-4-0")
+        conversation = created["conversation"]
+        self.assertEqual(conversation["ai"], {"provider": "vibe",
+                                             "model": "mistral-large-4-0",
+                                             "effort": "high"})
+        status, got = s.call("GET", "/v1/conversations/" + conversation["id"],
+                             token=s.chat)
+        self.assertEqual(status, 200)
+        self.assertEqual(got["conversation"]["ai"]["model"], "mistral-large-4-0")
+        self.assertEqual(got["conversation"]["provider"], "vibe")
+
+    def test_put_a_project_scope_overrides_it_and_null_drops_the_override(self):
+        s = self.srv
+        status, doc = self.put({"scope": "project", "project": "aiproj",
+                                "roles": {"critic": {"provider": "vibe",
+                                                     "model": "mistral-large-4-0",
+                                                     "effort": "medium"}}})
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc["projects"]["aiproj"]["critic"]["model"],
+                         "mistral-large-4-0")
+        self.assertEqual(doc["effective"]["aiproj"]["critic"]["provider"], "vibe")
+        # the global defaults are untouched by a project's override
+        self.assertEqual(doc["effective"]["global"]["critic"], self.SHIPPED["critic"])
+        # the other roles of that project still resolve to the global ones
+        self.assertEqual(doc["effective"]["aiproj"]["boss"], self.SHIPPED["boss"])
+        # null drops the override: back to the global value
+        status, doc = self.put({"scope": "project", "project": "aiproj",
+                                "roles": {"critic": None}})
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc["projects"], {})
+        self.assertEqual(doc["effective"]["aiproj"]["critic"], self.SHIPPED["critic"])
+
+    def test_a_whole_document_put_replaces_both_scopes(self):
+        status, doc = self.put({"defaults": self.SHIPPED,
+                                "projects": {"aiproj": {"worker": {
+                                    "provider": "vibe",
+                                    "model": "zai-glm-5-3",
+                                    "effort": "max"}}}})
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc["effective"]["aiproj"]["worker"]["model"], "zai-glm-5-3")
+        self.assertEqual(doc["effective"]["global"]["worker"], self.SHIPPED["worker"])
+
+    def test_put_refuses_anything_the_catalog_does_not_name_and_writes_nothing(self):
+        s = self.srv
+        bad = [
+            {"scope": "global", "roles": {"boss": {"provider": "openai",
+                                                   "model": "gpt", "effort": "high"}}},
+            {"scope": "global", "roles": {"boss": {"provider": "agy",
+                                                   "model": "Gemini 9", "effort": "high"}}},
+            # a critic-only model can never be the worker
+            {"scope": "global", "roles": {"worker": {"provider": "claude",
+                                                     "model": "sonnet",
+                                                     "effort": "medium"}}},
+            # sonnet takes low/medium/high/max, never xhigh
+            {"scope": "global", "roles": {"critic": {"provider": "claude",
+                                                     "model": "sonnet",
+                                                     "effort": "xhigh"}}},
+            {"scope": "global", "roles": {"janitor": self.SHIPPED["boss"]}},
+            {"scope": "global", "roles": {}},
+            {"scope": "planet", "roles": {"boss": self.SHIPPED["boss"]}},
+            {"scope": "project", "roles": {"boss": self.SHIPPED["boss"]}},
+            {"defaults": {"boss": self.SHIPPED["boss"]}},
+            {"nonsense": True},
+        ]
+        for body in bad:
+            status, doc = self.put(body)
+            self.assertEqual(status, 400, (body, doc))
+            self.assertIn("error", doc)
+            self.assertFalse(self.settings_file.exists(), body)
+        # a non-object body and an unknown token are refused too
+        self.assertEqual(s.call("PUT", "/v1/settings/ai", token=s.chat,
+                                raw=b"[1, 2]")[0], 400)
+        self.assertEqual(s.call("PUT", "/v1/settings/ai", token="nobody",
+                                body={"scope": "global",
+                                      "roles": {"boss": self.SHIPPED["boss"]}})[0], 401)
+        self.assertFalse(self.settings_file.exists())
+
+    def test_a_boss_provider_that_cannot_answer_falls_back_to_mistral(self):
+        """On the shipped defaults the boss is agy; the agy stub is signed out,
+        so the turn must be answered by Mistral with a plain-words note."""
+        s = self.srv
+        s.set_stub_mode("ok")
+        status, created = s.call("POST", "/v1/conversations", token=s.chat,
+                                 body={"project": "aiproj", "message": "hi"})
+        self.assertEqual(status, 201, created)
+        self.assertEqual(created["reply"]["text"], "Hello world")
+        conversation = created["conversation"]
+        status, doc = s.call("GET", "/v1/conversations/" + conversation["id"],
+                             token=s.chat)
+        self.assertEqual(status, 200)
+        # the note sits before the answer it explains, and says what happened
+        self.assertEqual([m["role"] for m in doc["messages"]],
+                         ["user", "system", "assistant"])
+        note = doc["messages"][1]["text"]
+        self.assertIn("agy", note)
+        self.assertIn("mistral-large-4-0", note)
+        self.assertIn("switched to Mistral", note)
+        # what really answered is what the header shows
+        self.assertEqual(doc["conversation"]["ai"],
+                         {"provider": "vibe", "model": "mistral-large-4-0",
+                          "effort": "high"})
+        self.assertEqual(doc["conversation"]["provider"], "vibe")
+
+
+class _FleetSubmitHarness(unittest.TestCase):
+    """One real fleet-submit script in its own tmp, against a fake queue.
+
+    No tests here: two suites share the setup (the script's own behaviour, and
+    the worker/critic roles it attaches from the AI settings).
+    """
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -2929,6 +3190,62 @@ class FleetSubmitScriptTest(unittest.TestCase):
         self.assertEqual(out, "t_new\n")
         self.assertEqual(self.spooled(), [{"session": "s1", "task_id": "t_new"}])
 
+
+class FleetSubmitScriptTest(_FleetSubmitHarness):
+    """The real embedded fleet-submit script, run as its own process against a
+    fake queue: it must record the new task id on the spool under the same
+    <spool>.lock the drain holds. (_SPOOL_APPENDER and STUB reimplement that
+    lock inline, so they alone would not notice a broken lock in the script.)"""
+
+
+class FleetSubmitScriptAITest(_FleetSubmitHarness):
+    """fleet-submit attaches the roles the live AI settings name.
+
+    The script reads them itself (``FLEET_AI_SETTINGS`` / ``FLEET_AI_MODULE``,
+    both set by the cockpit from its own paths -- never by the session), so a
+    task submitted right after a settings change carries the new worker and
+    critic, and a session without the wiring submits exactly as before.
+    """
+
+    def wired_env(self):
+        settings = self.home / "ai_settings.json"
+        settings.write_text(json.dumps({"defaults": {
+            "boss": {"provider": "agy", "model": "Gemini 4 Neon (High)",
+                     "effort": "high"},
+            "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017",
+                       "effort": "high"},
+            "critic": {"provider": "claude", "model": "sonnet", "effort": "medium"},
+        }, "projects": {}}))
+        os.chmod(settings, 0o600)
+        env = dict(self.env)
+        env["FLEET_AI_SETTINGS"] = str(settings)
+        env["FLEET_AI_MODULE"] = str(ROOT)
+        return env
+
+    def submitted_bodies(self):
+        return [json.loads(call["body"]) for call in self.queue.calls()
+                if call["path"] == "/v1/tasks"]
+
+    def test_the_task_carries_the_worker_and_critic_roles(self):
+        proc = subprocess.run(self.argv(), capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, env=self.wired_env(),
+                              timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        body = self.submitted_bodies()[-1]
+        self.assertEqual(body["ai"]["worker"],
+                         {"provider": "vibe", "model": "deepseek-v4-1-flash-1017",
+                          "effort": "high"})
+        self.assertEqual(body["ai"]["critic"],
+                         {"provider": "claude", "model": "sonnet",
+                          "effort": "medium"})
+        # the script's stdout stays the new task id alone
+        self.assertEqual(proc.stdout, "t_new\n")
+
+    def test_without_the_wiring_the_task_is_submitted_as_before(self):
+        proc = subprocess.run(self.argv(), capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, env=self.env, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("ai", self.submitted_bodies()[-1])
 
 class TestAdminBoss(unittest.TestCase):
     """The pinned boss conversation's admin side over real HTTP.

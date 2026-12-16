@@ -665,5 +665,91 @@ class CockpitClientConfirmTest(unittest.TestCase):
         self.assertIn("boss conversation", str(caught.exception))
 
 
+class CockpitClientSettingsTest(unittest.TestCase):
+    """The client's AI-settings half against a real server on the shipped
+    defaults: what the ``s`` screen reads, saves and is refused."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.srv = Cockpit(Path(cls._tmp.name) / "srv", queue_url=None, remotes=(),
+                          ai_settings=False)
+        cls.srv.wait_listening()
+        status, doc = cls.srv.call("POST", "/v1/projects", token=cls.srv.chat,
+                                   body={"name": "aiproj", "url": None})
+        assert status == 201, doc
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        self.settings_file = self.srv.home / "ai_settings.json"
+        self.token_file = self.srv.tmp / "ai.token"
+        self.token_file.write_text(self.srv.chat + "\n")
+        os.chmod(self.token_file, 0o600)
+        self.client = CockpitClient(self.srv.base, str(self.token_file))
+
+    def tearDown(self):
+        if self.settings_file.exists():
+            self.settings_file.unlink()
+
+    def test_get_and_put_round_trip(self):
+        doc = self.client.get_ai_settings()
+        self.assertEqual(doc["defaults"]["boss"]["provider"], "agy")
+        updated = self.client.put_ai_settings(
+            {"boss": {"provider": "vibe", "model": "mistral-large-4-0",
+                      "effort": "high"}})
+        self.assertEqual(updated["defaults"]["boss"]["model"], "mistral-large-4-0")
+        self.assertEqual(updated["effective"]["global"]["boss"]["provider"], "vibe")
+        # the screen reopens on what was saved, and the other roles are intact
+        again = self.client.get_ai_settings()
+        self.assertEqual(again["effective"]["global"]["boss"]["model"],
+                         "mistral-large-4-0")
+        self.assertEqual(again["defaults"]["critic"]["provider"], "claude")
+
+    def test_a_project_override_and_its_reset(self):
+        self.client.put_ai_settings(
+            {"worker": {"provider": "vibe", "model": "zai-glm-5-3", "effort": "max"}},
+            scope="project", project="aiproj")
+        doc = self.client.get_ai_settings()
+        self.assertEqual(doc["projects"]["aiproj"]["worker"]["model"], "zai-glm-5-3")
+        self.assertEqual(doc["effective"]["aiproj"]["worker"]["effort"], "max")
+        self.assertEqual(doc["effective"]["global"]["worker"]["model"],
+                         "deepseek-v4-1-flash-1017")
+        self.client.put_ai_settings({"worker": None}, scope="project",
+                                    project="aiproj")
+        self.assertEqual(self.client.get_ai_settings()["projects"], {})
+
+    def test_an_unknown_provider_is_a_readable_400_and_writes_nothing(self):
+        with self.assertRaises(CockpitError) as caught:
+            self.client.put_ai_settings(
+                {"boss": {"provider": "openai", "model": "gpt-4", "effort": "high"}})
+        self.assertEqual(caught.exception.status, 400)
+        self.assertIn("unknown provider", caught.exception.message)
+        self.assertFalse(self.settings_file.exists())
+        # a critic-only model can never be the worker
+        with self.assertRaises(CockpitError) as caught:
+            self.client.put_ai_settings(
+                {"worker": {"provider": "claude", "model": "sonnet",
+                            "effort": "medium"}})
+        self.assertEqual(caught.exception.status, 400)
+        self.assertFalse(self.settings_file.exists())
+
+    def test_the_token_is_required_and_never_echoed(self):
+        bad = self.srv.tmp / "bad-ai.token"
+        bad.write_text("not-a-token-" + "0" * 8 + "\n")
+        os.chmod(bad, 0o600)
+        client = CockpitClient(self.srv.base, str(bad))
+        for call in (client.get_ai_settings, lambda: client.put_ai_settings(
+                {"boss": {"provider": "vibe", "model": "mistral-large-4-0",
+                          "effort": "high"}})):
+            with self.assertRaises(CockpitError) as caught:
+                call()
+            self.assertEqual(caught.exception.status, 401)
+            self.assertNotIn("not-a-token", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

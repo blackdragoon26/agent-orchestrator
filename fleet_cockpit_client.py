@@ -231,6 +231,37 @@ class CockpitClient:
         return self._request("POST", path, body,
                              timeout=self._turn_timeout)
 
+    # -- AI settings (which provider/model/effort each role runs on) ----------
+
+    def get_ai_settings(self):
+        """GET /v1/settings/ai -> {"catalog", "defaults", "projects",
+        "effective"}.
+
+        ``catalog`` is the provider/model catalog the settings screen renders
+        (one entry per provider, one per model, each with its roles, allowed
+        efforts, context window and whether the CLI takes an effort flag),
+        ``defaults`` the global role triples, ``projects`` the per-project
+        overrides, and ``effective`` every role as it resolves right now (a
+        ``global`` block plus one block per registered project).
+        """
+        return self._request("GET", "/v1/settings/ai")
+
+    def put_ai_settings(self, roles, scope="global", project=None):
+        """PUT /v1/settings/ai -> the updated view (see get_ai_settings).
+
+        ``roles`` maps a role name (``boss``/``worker``/``critic``) to
+        ``{"provider", "model", "effort"}`` -- or to None to drop that project's
+        override and fall back to the global one. ``scope`` is ``"global"`` or
+        ``"project"`` (with ``project`` naming it). The server validates
+        everything against the catalog first, so an unknown provider, model,
+        role or effort raises CockpitError(400, ...) and nothing is written.
+        The change applies to the next message or task; no restart.
+        """
+        body = {"scope": str(scope), "roles": roles}
+        if project is not None:
+            body["project"] = str(project)
+        return self._request("PUT", "/v1/settings/ai", body)
+
     def resolve_confirm(self, conversation_id, confirm_id, decision):
         """POST /v1/conversations/{id}/confirm {"confirm_id", "decision"} ->
         {"ok": true, "status": "approved"|"cancelled", "confirm": None}.
