@@ -60,8 +60,9 @@ CONTINUE_PROMPT = "continue"
 ACTIVE_TURNS_NAME = "active_turns.json"
 ROLLOVER_MARKER = ("started a fresh session - the earlier conversation was "
                    "summarized and carried over")
-SWITCH_MARKER = ("started a fresh session on the newly selected provider - the "
-                 "earlier conversation was summarized and carried over")
+SWITCH_MARKER = ("started a fresh session on the newly selected provider, model "
+                 "or effort - the earlier conversation was summarized and "
+                 "carried over")
 GUARD_NOTE = ("I stopped this message at the safety guard after about %(tokens)s "
               "tokens and %(minutes)d minutes so one message cannot run away "
               "with the plan's budget. Nothing is lost: say \"continue\" and I "
@@ -478,12 +479,16 @@ class ChatEngine:
             self.store.add_usage(conversation_id, run.tokens,
                                  session_tokens=run.session_spend)
         if run.role:
-            # Which provider and model the conversation's session really runs
-            # on now: the header and GET /v1/conversations/{id} read this, so a
-            # fallback is visible instead of guessed at.
+            # Which provider, model and effort the conversation's session really
+            # runs on now: the header and GET /v1/conversations/{id} read this,
+            # so a fallback is visible instead of guessed at, and the next
+            # message knows whether the stored session still matches the
+            # resolved triple.
             self.store.set_session_provider(conversation_id,
                                             run.role["provider"],
-                                            model=run.role.get("model"))
+                                            model=run.role.get("model"),
+                                            effort=run.role.get("effort"),
+                                            fallback=run.fallback)
         return TurnRun(message, run.session_ids, run.sessions_used,
                        run.iterations, run.rollovers)
 
@@ -532,12 +537,20 @@ class ChatEngine:
         transcript_note = None
         fallback_used = False
         if role and not create:
-            # The session on file belongs to another provider (the role was
-            # changed since, or the previous answer came from the fallback): a
-            # new session on the resolved provider carries the conversation on
-            # from a summary instead of resuming someone else's session.
-            session_provider = str(conversation.get("provider") or "")
-            if session_provider and session_provider != role["provider"]:
+            # The session on file must belong to exactly the resolved triple
+            # (the role was changed since, or the previous answer came from the
+            # fallback): a new session carries the conversation on from a
+            # summary instead of resuming one started on another provider, on
+            # another model of the same provider (vibe switched from
+            # mistral-large-4-0 to deepseek-v4-1-flash-1017) or on another
+            # effort, all of which a resumed session would keep.
+            session_triple = (str(conversation.get("provider") or ""),
+                              str(conversation.get("model") or ""),
+                              str(conversation.get("effort") or ""))
+            wanted_triple = (str(role.get("provider") or ""),
+                             str(role.get("model") or ""),
+                             str(role.get("effort") or ""))
+            if session_triple[0] and session_triple != wanted_triple:
                 create = True
                 pending_session = str(uuid4())
                 pending_reason = "switch"
@@ -545,9 +558,10 @@ class ChatEngine:
                                                raw_text, pieces,
                                                is_boss=is_boss)
         def finish(*args, **kwargs):
-            """_result tagged with this message's provider and note."""
+            """_result tagged with this message's provider, note and fallback."""
             kwargs.setdefault("role", active_role)
             kwargs.setdefault("transcript_note", transcript_note)
+            kwargs.setdefault("fallback", fallback_used)
             return self._result(*args, **kwargs)
 
         while True:
@@ -788,7 +802,7 @@ class ChatEngine:
 
     def _result(self, pieces, usage, tokens, session_ids, stopped=False,
                 iterations=1, rollovers=0, note=None, session_spend=0,
-                role=None, transcript_note=None):
+                role=None, transcript_note=None, fallback=False):
         reply = "\n\n".join(piece for piece in pieces if piece)
         if note:
             reply = (reply + "\n\n" + note) if reply else note
@@ -797,19 +811,21 @@ class ChatEngine:
                          session_ids=session_ids, iterations=iterations,
                          rollovers=rollovers, sessions_used=len(session_ids),
                          session_spend=session_spend, role=role,
-                         note=transcript_note)
+                         note=transcript_note, fallback=fallback)
 
 
 class _Progress:
     """The engine's internal result of one message (see TurnRun).
 
     ``note`` is the one plain-words row the transcript gets before the answer
-    (a fallback, never a limit), and ``role`` the provider/model that actually
-    answered -- the fallback's when the resolved one could not.
+    (a fallback, never a limit), ``role`` the provider/model that actually
+    answered -- the fallback's when the resolved one could not -- and
+    ``fallback`` says whether that role is the fallback one.
     """
 
     def __init__(self, reply, stopped, usage, tokens, session_ids, iterations,
-                 rollovers, sessions_used, session_spend=0, role=None, note=None):
+                 rollovers, sessions_used, session_spend=0, role=None, note=None,
+                 fallback=False):
         self.reply = reply
         self.stopped = stopped
         self.usage = usage
@@ -823,3 +839,4 @@ class _Progress:
         self.session_spend = int(session_spend)
         self.role = role
         self.note = note
+        self.fallback = bool(fallback)

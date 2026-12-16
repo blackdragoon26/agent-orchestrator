@@ -528,14 +528,18 @@ class CockpitStore:
             self._save(self.conversations_path, doc)
             return dict(entry)
 
-    def set_session_provider(self, conversation_id, provider, model=None):
-        """Record which provider (and, when given, which model) answers this
-        conversation now.
+    def set_session_provider(self, conversation_id, provider, model=None,
+                             effort=None, fallback=False):
+        """Record which provider, model and effort answer this conversation now.
 
         The chat engine calls this after every turn, including a turn its
         provider fell back on, so the header and the API show what really
         answered -- and so the next message knows whether the stored session
-        still belongs to the resolved provider. Returns the updated entry.
+        still belongs to the resolved triple (a changed model or effort needs a
+        fresh session just as a changed provider does). ``fallback`` says the
+        session is on the fallback provider because the resolved one could not
+        serve it, which is the one case where the header keeps the stored
+        values instead of the live settings. Returns the updated entry.
         """
         if not isinstance(provider, str) or not provider.strip():
             raise ValueError("provider must be a non-empty string")
@@ -551,6 +555,12 @@ class CockpitStore:
             entry["provider"] = provider.strip()
             if model:
                 entry["model"] = str(model)
+            if effort:
+                entry["effort"] = str(effort)
+            if fallback:
+                entry["fallback"] = True
+            else:
+                entry.pop("fallback", None)
             self._save(self.conversations_path, doc)
             return dict(entry)
 

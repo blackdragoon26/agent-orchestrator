@@ -2896,7 +2896,8 @@ class AISettingsHTTPTest(unittest.TestCase):
     """
 
     SHIPPED = {
-        "boss": {"provider": "agy", "model": "Gemini 4 Neon (High)", "effort": "high"},
+        "boss": {"provider": "antigravity", "model": "Gemini 4 Neon (High)",
+                 "effort": "high"},
         "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017",
                    "effort": "high"},
         "critic": {"provider": "claude", "model": "sonnet", "effort": "medium"},
@@ -2949,10 +2950,12 @@ class AISettingsHTTPTest(unittest.TestCase):
         # every registered project resolves, and so does the global scope
         self.assertEqual(doc["effective"]["global"], self.SHIPPED)
         self.assertEqual(doc["effective"]["aiproj"], self.SHIPPED)
-        # the catalog is what the screen offers: agy first, and the Gemini
-        # names carry their effort inside the model, so the CLI takes no flag
-        self.assertEqual(set(doc["catalog"]), {"agy", "vibe", "claude"})
-        neon = doc["catalog"]["agy"]["models"]["Gemini 4 Neon (High)"]
+        # the catalog is what the screen offers: Antigravity first (under the
+        # name runners advertise, "antigravity"; "agy" is only the CLI's own
+        # name and is accepted as an alias), and the Gemini names carry their
+        # effort inside the model, so the CLI takes no flag
+        self.assertEqual(set(doc["catalog"]), {"antigravity", "vibe", "claude"})
+        neon = doc["catalog"]["antigravity"]["models"]["Gemini 4 Neon (High)"]
         self.assertFalse(neon["supports_effort_flag"])
         self.assertIn("boss", neon["roles"])
         # claude is a critic only: it is never offered to the boss or worker
@@ -3039,7 +3042,7 @@ class AISettingsHTTPTest(unittest.TestCase):
         bad = [
             {"scope": "global", "roles": {"boss": {"provider": "openai",
                                                    "model": "gpt", "effort": "high"}}},
-            {"scope": "global", "roles": {"boss": {"provider": "agy",
+            {"scope": "global", "roles": {"boss": {"provider": "antigravity",
                                                    "model": "Gemini 9", "effort": "high"}}},
             # a critic-only model can never be the worker
             {"scope": "global", "roles": {"worker": {"provider": "claude",
@@ -3069,6 +3072,54 @@ class AISettingsHTTPTest(unittest.TestCase):
                                       "roles": {"boss": self.SHIPPED["boss"]}})[0], 401)
         self.assertFalse(self.settings_file.exists())
 
+    def test_a_save_reaches_an_existing_conversations_header_and_session(self):
+        """Saving the boss role in `s` moves the header of a conversation that
+        already exists, and the next message really runs the new model -- in a
+        fresh session, because a resumed one keeps the model it started with."""
+        s = self.srv
+        s.set_stub_mode("ok")
+        status, doc = self.put({"scope": "global",
+                                "roles": {"boss": {"provider": "vibe",
+                                                   "model": "mistral-large-4-0",
+                                                   "effort": "high"}}})
+        self.assertEqual(status, 200, doc)
+        status, created = s.call("POST", "/v1/conversations", token=s.chat,
+                                 body={"project": "aiproj", "message": "hi"})
+        self.assertEqual(status, 201, created)
+        conversation = created["conversation"]
+        self.assertEqual(conversation["ai"]["model"], "mistral-large-4-0")
+        n0 = len(s.stub_calls())
+        status, doc = self.put({"scope": "global",
+                                "roles": {"boss": {"provider": "vibe",
+                                                   "model": "deepseek-v4-1-flash-1017",
+                                                   "effort": "xhigh"}}})
+        self.assertEqual(status, 200, doc)
+        # the header of the conversation that already exists follows at once
+        status, got = s.call("GET", "/v1/conversations/" + conversation["id"],
+                             token=s.chat)
+        self.assertEqual(status, 200, got)
+        self.assertEqual(got["conversation"]["ai"],
+                         {"provider": "vibe",
+                          "model": "deepseek-v4-1-flash-1017",
+                          "effort": "xhigh"})
+        # and the next message runs the new model, on a fresh session
+        status, again = s.call("POST",
+                               "/v1/conversations/%s/messages" % conversation["id"],
+                               token=s.chat, body={"text": "again"})
+        self.assertEqual(status, 200, again)
+        argv = s.stub_calls()[n0]["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1],
+                         "deepseek-v4-1-flash-1017")
+        self.assertEqual(argv[argv.index("--thinking") + 1], "xhigh")
+        # a fresh session, not the one that ran on the previous model
+        def session_of(index):
+            argv = s.stub_calls()[index]["argv"]
+            return argv[argv.index("--session-id") + 1]
+
+        self.assertNotEqual(session_of(n0 - 1), session_of(n0))
+        self.assertEqual(again["conversation"]["ai"]["model"],
+                         "deepseek-v4-1-flash-1017")
+
     def test_a_boss_provider_that_cannot_answer_falls_back_to_mistral(self):
         """On the shipped defaults the boss is agy; the agy stub is signed out,
         so the turn must be answered by Mistral with a plain-words note."""
@@ -3086,7 +3137,7 @@ class AISettingsHTTPTest(unittest.TestCase):
         self.assertEqual([m["role"] for m in doc["messages"]],
                          ["user", "system", "assistant"])
         note = doc["messages"][1]["text"]
-        self.assertIn("agy", note)
+        self.assertIn("antigravity", note)
         self.assertIn("mistral-large-4-0", note)
         self.assertIn("switched to Mistral", note)
         # what really answered is what the header shows
@@ -3094,6 +3145,69 @@ class AISettingsHTTPTest(unittest.TestCase):
                          {"provider": "vibe", "model": "mistral-large-4-0",
                           "effort": "high"})
         self.assertEqual(doc["conversation"]["provider"], "vibe")
+
+
+class ActiveAiTest(unittest.TestCase):
+    """The boss triple the chat header shows, resolved live from the settings."""
+
+    class State:
+        def __init__(self, role=None):
+            self.role = role
+
+        def role_for(self, role, project=None):
+            if self.role is None:
+                raise ValueError("the settings file does not validate")
+            return dict(self.role)
+
+    def test_the_live_settings_win_over_the_entry_an_old_session_wrote(self):
+        # the conversation was created when the boss was on mistral-large-4-0
+        conversation = {"project": "p", "provider": "vibe",
+                        "model": "mistral-large-4-0"}
+        state = self.State({"provider": "vibe",
+                            "model": "deepseek-v4-1-flash-1017",
+                            "effort": "xhigh"})
+        self.assertEqual(cockpit_server.active_ai(state, conversation),
+                         {"provider": "vibe",
+                          "model": "deepseek-v4-1-flash-1017",
+                          "effort": "xhigh"})
+
+    def test_a_settings_change_moves_the_header_of_the_pinned_boss(self):
+        conversation = {"project": "p", "provider": "antigravity",
+                        "model": "Gemini 4 Neon (High)", "pinned": True}
+        state = self.State({"provider": "vibe", "model": "zai-glm-5-3",
+                            "effort": "high"})
+        self.assertEqual(cockpit_server.active_ai(state, conversation),
+                         {"provider": "vibe", "model": "zai-glm-5-3",
+                          "effort": "high"})
+
+    def test_a_fallen_back_session_keeps_showing_what_answered(self):
+        # the turn that fell back recorded it, so the header never claims the
+        # provider the transcript did not get
+        conversation = {"project": "p", "provider": "vibe",
+                        "model": "mistral-large-4-0", "fallback": True}
+        state = self.State({"provider": "antigravity",
+                            "model": "Gemini 4 Neon (High)", "effort": "high"})
+        self.assertEqual(cockpit_server.active_ai(state, conversation),
+                         {"provider": "vibe", "model": "mistral-large-4-0",
+                          "effort": "high"})
+
+    def test_broken_settings_leave_the_stored_values_in_place(self):
+        conversation = {"project": "p", "provider": "vibe",
+                        "model": "mistral-large-4-0"}
+        self.assertEqual(cockpit_server.active_ai(self.State(None), conversation),
+                         {"provider": "vibe", "model": "mistral-large-4-0",
+                          "effort": ""})
+
+    def test_the_conversation_view_carries_the_same_triple(self):
+        conversation = {"id": "c1", "project": "p", "provider": "vibe",
+                        "model": "mistral-large-4-0"}
+        ai = {"provider": "vibe", "model": "deepseek-v4-1-flash-1017",
+              "effort": "high"}
+        view = cockpit_server.conversation_view(conversation, "mistral-large-4",
+                                               ai)
+        self.assertEqual(view["ai"], ai)
+        self.assertEqual((view["provider"], view["model"]),
+                         ("vibe", "deepseek-v4-1-flash-1017"))
 
 
 class _FleetSubmitHarness(unittest.TestCase):
@@ -3210,8 +3324,8 @@ class FleetSubmitScriptAITest(_FleetSubmitHarness):
     def wired_env(self):
         settings = self.home / "ai_settings.json"
         settings.write_text(json.dumps({"defaults": {
-            "boss": {"provider": "agy", "model": "Gemini 4 Neon (High)",
-                     "effort": "high"},
+            "boss": {"provider": "antigravity",
+                     "model": "Gemini 4 Neon (High)", "effort": "high"},
             "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017",
                        "effort": "high"},
             "critic": {"provider": "claude", "model": "sonnet", "effort": "medium"},
@@ -3246,6 +3360,26 @@ class FleetSubmitScriptAITest(_FleetSubmitHarness):
                               stdin=subprocess.DEVNULL, env=self.env, timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("ai", self.submitted_bodies()[-1])
+
+    def test_a_fresh_install_submits_the_shipped_defaults(self):
+        # No ai_settings.json: nobody has opened the settings screen yet, and
+        # the task still carries the worker and critic a fresh install ships.
+        settings = self.home / "ai_settings.json"
+        self.assertFalse(settings.exists())
+        env = dict(self.env)
+        env["FLEET_AI_SETTINGS"] = str(settings)
+        env["FLEET_AI_MODULE"] = str(ROOT)
+        proc = subprocess.run(self.argv(), capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, env=env, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        body = self.submitted_bodies()[-1]
+        self.assertEqual(body["ai"]["worker"],
+                         {"provider": "vibe", "model": "deepseek-v4-1-flash-1017",
+                          "effort": "high"})
+        self.assertEqual(body["ai"]["critic"],
+                         {"provider": "claude", "model": "sonnet",
+                          "effort": "medium"})
+        self.assertFalse(settings.exists(), "the submit helper must not write settings")
 
 class TestAdminBoss(unittest.TestCase):
     """The pinned boss conversation's admin side over real HTTP.

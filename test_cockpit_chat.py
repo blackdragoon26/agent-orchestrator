@@ -24,6 +24,7 @@ from fleet_cockpit_chat import (
     NO_PROGRESS_NOTE,
     ROLLOVER_MARKER,
     STEP_TIMEOUT_NOTE,
+    SWITCH_MARKER,
     GUARD_NOTE,
     TurnBoard,
     build_summary,
@@ -736,3 +737,113 @@ class ConfirmWaitTest(EngineFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoleTripleSwitchTest(EngineFixture):
+    """A live settings change reaches an existing conversation.
+
+    The session on file belongs to the (provider, model, effort) it was created
+    with, so switching any part of the triple -- not just the provider -- starts
+    a fresh session with the summary carried over. Otherwise `s` could save
+    vibe/deepseek while the conversation kept answering on vibe/mistral-large-4-0
+    and the header claimed the new model.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.current = {"provider": "vibe", "model": "mistral-large-4-0",
+                        "effort": "high"}
+        self.asked = []
+
+    def engine_with_roles(self, results, fallback=None):
+        vibe = FakeVibe(results)
+        self.factory = []
+
+        def resolve(project):
+            return dict(self.current)
+
+        def runner_factory(role):
+            self.factory.append(dict(role))
+            return vibe
+
+        engine = ChatEngine(
+            store=self.store, vibe=vibe, turns_dir=str(self.turns),
+            preamble=lambda name, repo, is_boss=False: "PREAMBLE %s" % name,
+            config=ChatConfig(), board=self.board, clock=self.clock,
+            resolve=resolve, runner_factory=runner_factory, fallback=fallback)
+        return engine, vibe
+
+    def test_an_intra_provider_model_switch_starts_a_fresh_session(self):
+        engine, vibe = self.engine_with_roles([finished("first"), finished("second")])
+        conversation = self.store.create_conversation(
+            "proj", "session-1", model="mistral-large-4-0", provider="vibe")
+        engine.run(conversation["id"], "one")
+        stored = self.store.get_conversation(conversation["id"])
+        self.assertEqual((stored["provider"], stored["model"], stored["effort"]),
+                         ("vibe", "mistral-large-4-0", "high"))
+        # the settings screen now saves another model on the same provider
+        self.current["model"] = "deepseek-v4-1-flash-1017"
+        engine.run(conversation["id"], "two")
+        self.assertEqual([call["kind"] for call in vibe.calls], ["create", "create"])
+        self.assertNotEqual(vibe.calls[0]["session"], vibe.calls[1]["session"])
+        # the conversation points at the fresh session, and the transcript says
+        # why (one plain-words row, before the answer it explains)
+        stored = self.store.get_conversation(conversation["id"])
+        self.assertEqual(stored["session_id"], vibe.calls[1]["session"])
+        self.assertEqual(stored["model"], "deepseek-v4-1-flash-1017")
+        self.assertIn(SWITCH_MARKER, [m["text"] for m in
+                                      self.messages(conversation)])
+
+    def test_an_effort_switch_starts_a_fresh_session(self):
+        engine, vibe = self.engine_with_roles([finished("first"), finished("second")])
+        conversation = self.store.create_conversation(
+            "proj", "session-1", model="mistral-large-4-0", provider="vibe")
+        engine.run(conversation["id"], "one")
+        self.current["effort"] = "xhigh"
+        engine.run(conversation["id"], "two")
+        self.assertEqual([call["kind"] for call in vibe.calls], ["create", "create"])
+        self.assertEqual(self.store.get_conversation(conversation["id"])["effort"],
+                         "xhigh")
+
+    def test_an_unchanged_triple_resumes_the_same_session(self):
+        engine, vibe = self.engine_with_roles([finished("first"), finished("second")])
+        conversation = self.store.create_conversation(
+            "proj", "session-1", model="mistral-large-4-0", provider="vibe")
+        engine.run(conversation["id"], "one")
+        engine.run(conversation["id"], "two")
+        self.assertEqual([call["kind"] for call in vibe.calls], ["create", "resume"])
+        self.assertEqual(vibe.calls[0]["session"], vibe.calls[1]["session"])
+        self.assertNotIn(SWITCH_MARKER, [m["text"] for m in
+                                         self.messages(conversation)])
+
+    def test_a_provider_switch_still_starts_a_fresh_session(self):
+        self.current = {"provider": "antigravity",
+                        "model": "Gemini 4 Neon (High)", "effort": "high"}
+        engine, vibe = self.engine_with_roles([finished("first"), finished("second")])
+        conversation = self.store.create_conversation(
+            "proj", "session-1", model="Gemini 4 Neon (High)",
+            provider="antigravity")
+        engine.run(conversation["id"], "one")
+        self.current = {"provider": "vibe", "model": "mistral-large-4-0",
+                        "effort": "high"}
+        engine.run(conversation["id"], "two")
+        self.assertEqual([call["kind"] for call in vibe.calls], ["create", "create"])
+        self.assertEqual(self.store.get_conversation(conversation["id"])["model"],
+                         "mistral-large-4-0")
+
+    def test_a_fallback_is_recorded_on_the_conversation(self):
+        def boom(record):
+            raise VibeFailure("vibe is unavailable or out of quota")
+
+        engine, vibe = self.engine_with_roles(
+            [boom, finished("answered")],
+            fallback={"provider": "vibe", "model": "mistral-large-4-0",
+                      "effort": "high"})
+        conversation = self.store.create_conversation(
+            "proj", "session-1", model="deepseek-v4-1-flash-1017", provider="vibe")
+        engine.run(conversation["id"], "one")
+        stored = self.store.get_conversation(conversation["id"])
+        self.assertEqual((stored["provider"], stored["model"]),
+                         ("vibe", "mistral-large-4-0"))
+        self.assertIs(stored["fallback"], True)
+        self.assertIn("Mistral", [m["text"] for m in self.messages(conversation)][1])

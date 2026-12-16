@@ -1550,3 +1550,58 @@ class RunawayGuardUnitTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoleWiringTest(unittest.TestCase):
+    """The AI roles and the review-only half: a provider that can only review is
+    advertised, never leased for work, and the role's model and effort reach the
+    adapter through ORCH_MODEL / ORCH_EFFORT."""
+
+    def make_runner(self, adapters=None, reviews=None, providers=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        args = SimpleNamespace(
+            queue="http://127.0.0.1:9", token="tok",
+            providers=list(providers or ["vibe", "claude"]),
+            adapters=dict(adapters if adapters is not None else {"vibe": "vibe.sh"}),
+            reviews=dict(reviews if reviews is not None
+                         else {"vibe": "vibe_review.sh",
+                               "claude": "claude_review.sh"}),
+            home=tmp.name, heartbeat=30.0, idle=30.0, pool=1, arch=None,
+            tags=[], opt_in_tags=[], roles=None, auth_checks={}, projects={},
+            projects_path=None, allowed_remotes=None, clone_dir=tmp.name,
+            _defer_auto_load=True,
+        )
+        return runner.Runner(args)
+
+    def test_a_review_only_provider_is_advertised_but_never_a_worker(self):
+        r = self.make_runner()
+        self.assertEqual(r.work_providers, ["vibe"])
+        self.assertEqual(r.review_providers, ["vibe", "claude"])
+        # the health payload advertises the union, so the queue never thinks
+        # claude vanished while this machine idles on work
+        self.assertEqual(r._health_payload(True)["providers"],
+                         ["vibe", "claude"])
+
+    def test_a_provider_with_no_review_adapter_is_left_out_of_reviews(self):
+        r = self.make_runner(reviews={"vibe": None})
+        self.assertEqual(r.review_providers, [])
+        self.assertEqual(r.work_providers, ["vibe"])
+
+    def test_the_role_triple_reaches_the_adapter_environment(self):
+        env = runner._apply_role_env({}, {"provider": "vibe",
+                                         "model": "deepseek-v4-1-flash-1017",
+                                         "effort": "xhigh"})
+        self.assertEqual(env["ORCH_MODEL"], "deepseek-v4-1-flash-1017")
+        self.assertEqual(env["ORCH_EFFORT"], "xhigh")
+
+    def test_a_role_without_a_model_leaves_the_adapter_default_alone(self):
+        env = {"ORCH_MODEL": "keep"}
+        self.assertEqual(runner._apply_role_env(env, {"provider": "vibe"}), env)
+        self.assertEqual(env, {"ORCH_MODEL": "keep"})
+
+    def test_an_absent_or_blank_role_changes_nothing(self):
+        self.assertEqual(runner._apply_role_env({"A": "b"}, None), {"A": "b"})
+        self.assertEqual(runner._apply_role_env({"A": "b"}, {}), {"A": "b"})
+        self.assertEqual(runner._apply_role_env({}, {"model": "  ", "effort": ""}),
+                         {})
