@@ -502,6 +502,140 @@ class ReviewStoreTest(unittest.TestCase):
             s.export("x")
 
 
+class RereviewStoreTest(unittest.TestCase):
+    """Review-only requeue: a stored patch is reviewed again, the worker is
+    never asked to write the change a second time."""
+
+    def make(self, self_review=()):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.clock = Clock()
+        self.path = str(Path(tmp.name) / "queue.db")
+        return QueueStore(self.path, clock=self.clock, self_review=self_review)
+
+    def candidate(self, s, task_id="x"):
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id=task_id,
+                 acceptance="true")
+        a = s.lease_work("vm", ["codex"])
+        self.assertEqual(a["task_id"], task_id)
+        self.assertEqual(s.complete_work(a["attempt_id"], "vm", 0, PATCH, TREE),
+                         "review_pending")
+        return a
+
+    def escalated(self, s, task_id="x"):
+        """A task whose stored patch exists and whose reviews went unusable
+        three times: escalated with no worker work left to do."""
+        self.candidate(s, task_id)
+        for _ in range(3):
+            r = s.lease_review("vivo", ["vibe"])
+            s.complete_review(r["attempt_id"], "vivo", "retry", "unparseable",
+                              TREE, DIGEST)
+        self.assertEqual(s.get_task(task_id)["status"], "escalated")
+        return task_id
+
+    def test_rereview_from_escalated_reviews_the_existing_patch(self):
+        s = self.make()
+        self.escalated(s)
+        before = s.get_task("x")
+        s.rereview("x")
+        task = s.get_task("x")
+        self.assertEqual(task["status"], "review_pending")
+        self.assertEqual(task["review_retries"], 0)
+        self.assertEqual(task["last_feedback"], "")
+        # the patch is untouched and every prior attempt stays for audit
+        self.assertEqual(s.get_patch("x"), PATCH)
+        self.assertEqual(len(task["attempts"]), len(before["attempts"]))
+        # the next lease is a REVIEW of that patch, never a worker rewrite
+        self.assertIsNone(s.lease_work("vm", ["codex"]))
+        r = s.lease_review("vivo", ["vibe"])
+        self.assertEqual((r["kind"], r["patch"], r["tree_id"]), ("review", PATCH, TREE))
+        self.assertEqual(r["revisions"], 0)
+        self.assertEqual(s.get_task("x")["status"], "reviewing")
+        # and the re-review can pass the same artifact
+        self.assertEqual(s.complete_review(r["attempt_id"], "vivo", "pass", "", TREE,
+                                           DIGEST), "ready")
+        self.assertEqual(s.export("x")["patch"], PATCH)
+
+    def test_rereview_from_rejected_and_ready(self):
+        s = self.make()
+        self.candidate(s)
+        r = s.lease_review("vivo", ["vibe"])
+        self.assertEqual(s.complete_review(r["attempt_id"], "vivo", "reject", "nope",
+                                           TREE, DIGEST), "queued")
+        # the revision produced nothing, so the task is rejected while the
+        # first patch is still stored: re-reviewing it is exactly the point
+        w = s.lease_work("vm", ["codex"])
+        self.assertEqual(s.complete_work(w["attempt_id"], "vm", 0, b"", ""), "rejected")
+        self.assertEqual(s.get_patch("x"), PATCH)
+        s.rereview("x")
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
+        r = s.lease_review("vivo", ["vibe"])
+        self.assertEqual(s.complete_review(r["attempt_id"], "vivo", "pass", "", TREE,
+                                           DIGEST), "ready")
+        s.rereview("x")
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
+        self.assertEqual(s.get_patch("x"), PATCH)
+
+    def test_rereview_rejects_invalid_states_and_missing_patch(self):
+        s = self.make()
+        s.submit(project="sandbox", base_sha=SHA, task="queued one", task_id="q")
+        with self.assertRaises(ValueError):        # queued: a worker still owes the patch
+            s.rereview("q")
+        # rejected without any stored patch (the worker produced nothing)
+        w = s.lease_work("vm", ["codex"])
+        self.assertEqual(s.complete_work(w["attempt_id"], "vm", 0, b"", ""), "rejected")
+        with self.assertRaises(ValueError):
+            s.rereview("q")
+        # running / reviewing / cancelled are refused too
+        self.candidate(s, "x")
+        r = s.lease_review("vivo", ["vibe"])
+        with self.assertRaises(ValueError):
+            s.rereview("x")                        # reviewing
+        s.cancel("x")
+        s.complete_review(r["attempt_id"], "vivo", "escalate", "stop", TREE, DIGEST)
+        self.assertEqual(s.get_task("x")["status"], "cancelled")
+        with self.assertRaises(ValueError):
+            s.rereview("x")                        # cancelled
+        with self.assertRaises(UnknownTask):
+            s.rereview("nope")
+
+    def test_review_retries_counts_consecutive_retries_and_resets(self):
+        s = self.make()
+        self.candidate(s)
+        for n in range(3):
+            r = s.lease_review("vivo", ["vibe"])
+            st = s.complete_review(r["attempt_id"], "vivo", "retry", "unparseable",
+                                   TREE, DIGEST)
+            self.assertEqual(st, "review_pending" if n < 2 else "escalated")
+            self.assertEqual(s.get_task("x")["review_retries"], n + 1)
+        self.assertEqual(s.get_task("x")["last_feedback"], "review unusable 3x (vibe)")
+        # a pass resets the counter
+        s.rereview("x")
+        self.assertEqual(s.get_task("x")["review_retries"], 0)
+        r = s.lease_review("vivo", ["vibe"])
+        s.complete_review(r["attempt_id"], "vivo", "retry", "unparseable", TREE, DIGEST)
+        self.assertEqual(s.get_task("x")["review_retries"], 1)
+        r = s.lease_review("vivo", ["vibe"])
+        s.complete_review(r["attempt_id"], "vivo", "pass", "", TREE, DIGEST)
+        self.assertEqual(s.get_task("x")["review_retries"], 0)
+
+    def test_a_new_worker_patch_resets_the_retry_count(self):
+        s = self.make()
+        self.candidate(s)
+        r = s.lease_review("vivo", ["vibe"])
+        s.complete_review(r["attempt_id"], "vivo", "retry", "unparseable", TREE, DIGEST)
+        self.assertEqual(s.get_task("x")["review_retries"], 1)
+        r = s.lease_review("vivo", ["vibe"])
+        self.assertEqual(s.complete_review(r["attempt_id"], "vivo", "reject", "redo it",
+                                           TREE, DIGEST), "queued")
+        self.assertEqual(s.get_task("x")["review_retries"], 0)
+        w = s.lease_work("vm", ["codex"])
+        patch2 = b"diff --git a/y b/y\n"
+        s.complete_work(w["attempt_id"], "vm", 0, patch2, "d" * 40)
+        self.assertEqual(s.get_task("x")["review_retries"], 0)
+        self.assertEqual(s.get_patch("x"), patch2)
+
+
 class ReviewArchPinTest(unittest.TestCase):
     """The writer's require_arch / require_tags pin where a task may be WRITTEN,
     never who may review it: a review lease is granted across arches and the

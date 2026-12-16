@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     interruptions INTEGER NOT NULL DEFAULT 0,
     cancel_confirmed INTEGER NOT NULL DEFAULT 0,
+    review_retries INTEGER NOT NULL DEFAULT 0,
     writer TEXT,
     require_arch TEXT,
     require_tags TEXT
@@ -120,7 +121,7 @@ CREATE INDEX IF NOT EXISTS patches_by_task ON patches(task_id)
 _TASK_FIELDS = """
     id, project, base_sha, task, paths, acceptance, work_limit,
     status, revisions, priority, created, last_feedback, cancel_requested,
-    cancel_confirmed, writer, require_arch, require_tags
+    cancel_confirmed, review_retries, writer, require_arch, require_tags
 """
 
 
@@ -564,6 +565,7 @@ class QueueStore:
                     ("writer", "TEXT"),
                     ("require_arch", "TEXT"),
                     ("require_tags", "TEXT"),
+                    ("review_retries", "INTEGER NOT NULL DEFAULT 0"),
                 ):
                     if col not in task_columns:
                         db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_type}")
@@ -1123,7 +1125,8 @@ class QueueStore:
             else:
                 db.execute(
                     """
-                    UPDATE tasks SET status = ?, last_feedback = COALESCE(?, last_feedback)
+                    UPDATE tasks SET status = ?, last_feedback = COALESCE(?, last_feedback),
+                                     review_retries = 0
                     WHERE id = ?
                     """,
                     (status, feedback, task_id),
@@ -1179,6 +1182,7 @@ class QueueStore:
                  json.dumps(verdict_obj), attempt_id),
             )
             feedback = None
+            review_retries = 0
             if cancelled:
                 status = "cancelled"
             elif verdict == "pass":
@@ -1186,17 +1190,16 @@ class QueueStore:
             elif verdict == "escalate":
                 status, feedback = "escalated", reason
             elif verdict == "retry":
-                retries = 0
-                for row in db.execute(
-                    "SELECT verdict FROM attempts WHERE task_id = ? AND kind = 'review'",
-                    (task_id,),
-                ):
-                    parsed = _parse_verdict(row["verdict"])
-                    if parsed is not None and parsed.get("verdict") == "retry":
-                        retries += 1
-                if retries >= 3:
+                # Consecutive retries of one patch, counted on the task instead
+                # of by scanning every historical review attempt: a review that
+                # could not produce a verdict is retried twice, and the third
+                # one escalates instead of looping forever.
+                review_retries = db.execute(
+                    "SELECT review_retries FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()["review_retries"] + 1
+                if review_retries >= 3:
                     status = "escalated"
-                    feedback = f"review unusable {retries}x ({attempt['provider']})"
+                    feedback = f"review unusable {review_retries}x ({attempt['provider']})"
                 else:
                     status = "review_pending"
             else:  # reject
@@ -1214,18 +1217,21 @@ class QueueStore:
                 db.execute(
                     """
                     UPDATE tasks SET status = ?, cancel_confirmed = ?,
-                                     last_feedback = COALESCE(?, last_feedback)
+                                     last_feedback = COALESCE(?, last_feedback),
+                                     review_retries = ?
                     WHERE id = ?
                     """,
-                    (status, 1 if cancel_confirmed else 0, feedback, task_id),
+                    (status, 1 if cancel_confirmed else 0, feedback, review_retries,
+                     task_id),
                 )
             else:
                 db.execute(
                     """
-                    UPDATE tasks SET status = ?, last_feedback = COALESCE(?, last_feedback)
+                    UPDATE tasks SET status = ?, last_feedback = COALESCE(?, last_feedback),
+                                     review_retries = ?
                     WHERE id = ?
                     """,
-                    (status, feedback, task_id),
+                    (status, feedback, review_retries, task_id),
                 )
             return status
 
@@ -1502,6 +1508,35 @@ class QueueStore:
                 """
                 UPDATE tasks SET status = 'queued', interruptions = 0, cancel_requested = 0,
                                  cancel_confirmed = 0
+                WHERE id = ?
+                """,
+                (task_id,),
+            )
+            db.execute("DELETE FROM placement_failures WHERE task_id = ?", (task_id,))
+
+    def rereview(self, task_id):
+        """Send a task back for REVIEW ONLY: the stored patch is reviewed again
+        as it is, and no worker is asked to write the change a second time.
+
+        Valid from escalated, rejected or ready when a patch is stored. The
+        task flips to review_pending with a fresh retry count and no leftover
+        feedback, so the next lease is a review of the existing patch. Every
+        stored patch and every prior attempt stays for audit; nothing is
+        deleted and the patch bytes are never rewritten.
+        """
+        with self._transaction() as db:
+            status = _find_task(db, task_id, "status")["status"]
+            if status not in ("escalated", "rejected", "ready"):
+                raise ValueError(f"cannot re-review a {status} task")
+            stored = db.execute(
+                "SELECT 1 FROM patches WHERE task_id = ? LIMIT 1", (task_id,)
+            ).fetchone()
+            if stored is None:
+                raise ValueError("cannot re-review a task with no stored patch")
+            db.execute(
+                """
+                UPDATE tasks SET status = 'review_pending', review_retries = 0,
+                                 last_feedback = '', cancel_requested = 0
                 WHERE id = ?
                 """,
                 (task_id,),

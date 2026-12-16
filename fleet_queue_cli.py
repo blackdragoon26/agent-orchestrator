@@ -5,7 +5,7 @@
     python3 fleet_queue_cli.py submit-batch  --repo PATH [--base REF] --file tasks.jsonl
     python3 fleet_queue_cli.py runners
     python3 fleet_queue_cli.py status        [--id ID] [--all]
-    python3 fleet_queue_cli.py requeue       [--status STATUS] [--id ID]
+    python3 fleet_queue_cli.py requeue       [--status STATUS] [--id ID] [--review-only]
     python3 fleet_queue_cli.py cancel        (--id ID | --status STATUS) [--as applied|dropped]
     python3 fleet_queue_cli.py watch         --id ID [--interval SECONDS] [--timeout SECONDS]
     python3 fleet_queue_cli.py export        --id ID [--repo PATH] [--out DIR]
@@ -289,11 +289,20 @@ def _ids_for(args, client):
 
 
 def _cmd_requeue(args, client, projects_file, settings):
+    review_only = getattr(args, "review_only", False)
+    if review_only and args.id is None:
+        raise ValueError("requeue --review-only needs --id")
     ids = _ids_for(args, client)
     for task_id in ids:
-        client.requeue(task_id)
-        print("requeued %s" % task_id)
-    print("%d task(s) requeued" % len(ids))
+        if review_only:
+            # Review only: the stored patch is reviewed again, no worker is
+            # asked to write the change a second time.
+            client.rereview(task_id)
+            print("re-review queued %s" % task_id)
+        else:
+            client.requeue(task_id)
+            print("requeued %s" % task_id)
+    print("%d task(s) %s" % (len(ids), "re-review queued" if review_only else "requeued"))
     return 0
 
 
@@ -802,9 +811,12 @@ def build_parser():
     rn = sub.add_parser("runners", help="list runners known to the queue")
     rn.set_defaults(fn=_cmd_runners, needs_client=True)
 
-    rq = sub.add_parser("requeue")
+    rq = sub.add_parser("requeue", help="queue a task again (or re-review its stored patch)")
     rq.add_argument("--status", default="escalated")
     rq.add_argument("--id")
+    rq.add_argument("--review-only", dest="review_only", action="store_true",
+                    help="review the stored patch again instead of rewriting it "
+                         "(needs --id; valid from escalated, rejected or ready)")
     rq.set_defaults(fn=_cmd_requeue)
 
     cl = sub.add_parser("cancel")

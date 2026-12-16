@@ -217,6 +217,39 @@ class FleetQueueCliTest(unittest.TestCase):
         r = self.cli("status", "--id", "c1")
         self.assertIn("queued", r.stdout)
 
+    def test_requeue_review_only_reviews_the_stored_patch(self):
+        client = self.client()
+        client.submit({"project": "sandbox", "base_sha": self.head, "task": "t",
+                       "id": "rv1"})
+        store = QueueStore(str(self.srv.tmp / "home" / "queue.db"))
+        w = store.lease_work("vm", ["codex"])
+        patch = b"diff --git a b\n"
+        digest = hashlib.sha256(patch).hexdigest()
+        store.complete_work(w["attempt_id"], "vm", 0, patch, "b" * 40)
+        for _ in range(3):  # three unusable reviews escalate it, patch stored
+            r = store.lease_review("vivo", ["vibe"])
+            store.complete_review(r["attempt_id"], "vivo", "retry", "unparseable",
+                                  "b" * 40, digest)
+        self.assertEqual(client.status("rv1")["status"], "escalated")
+        r = self.cli("requeue", "--id", "rv1", "--review-only")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("re-review queued rv1", r.stdout)
+        doc = client.status("rv1")
+        self.assertEqual((doc["status"], doc["review_retries"]), ("review_pending", 0))
+        # review only: no worker rewrite, the same patch is leased to a reviewer
+        self.assertIsNone(store.lease_work("vm", ["codex"]))
+        self.assertEqual(store.lease_review("vivo", ["vibe"])["patch"], patch)
+        # the flag needs an id, and the plain requeue path still works
+        r = self.cli("requeue", "--review-only")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--review-only needs --id", r.stderr)
+        store.submit("sandbox", self.head, "other", task_id="plain")
+        store.cancel("plain")
+        r = self.cli("requeue", "--id", "plain")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("requeued plain", r.stdout)
+        self.assertEqual(client.status("plain")["status"], "queued")
+
     # -- failures: nonzero exit, one-line error, no token leak ---------------
 
     def test_wrong_token_exits_nonzero_without_leaking_it(self):

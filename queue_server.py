@@ -772,6 +772,7 @@ _ACTION_SHAPES = {
     "pause_runner": {"action", "runner"},
     "resume_runner": {"action", "runner"},
     "requeue": {"action", "task_id"},
+    "rereview": {"action", "task_id"},
     "cancel": {"action", "task_id"},
     "set_priority": {"action", "task_id", "priority"},
 }
@@ -796,13 +797,17 @@ def actions(handler, body, runner, groups):
             store.pause_runner(name)
         else:
             store.resume_runner(name)
-    elif action in ("requeue", "cancel"):
+    elif action in ("requeue", "rereview", "cancel"):
         task_id = body["task_id"]
         if not isinstance(task_id, str):
             handler._reply(400, {"error": "task_id must be a string"})
             return
         if action == "requeue":
             store.requeue(task_id)
+        elif action == "rereview":
+            # Review only: the stored patch is reviewed again, the writer is
+            # not asked to rewrite it.
+            store.rereview(task_id)
         else:
             store.cancel(task_id)
     else:

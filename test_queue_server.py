@@ -406,6 +406,39 @@ class ReviewServerTest(ServerTest):
         code, w = self.srv.call("POST", "/v1/lease", self.VM, {"providers": ["codex"]})
         self.assertEqual((w["kind"], w["revisions"], w["last_feedback"]), ("worker", 1, "wrong file"))
 
+    def test_rereview_action_reviews_the_stored_patch_only(self):
+        self.make_candidate()
+        # three unusable reviews escalate the task with its patch stored
+        for _ in range(3):
+            code, r = self.srv.call("POST", "/v1/lease", self.VIVO, {"providers": ["vibe"]})
+            self.assertEqual(code, 200)
+            code, body = self.srv.call("POST", f"/v1/attempts/{r['attempt_id']}/review",
+                                       self.VIVO, self.review_body("retry"))
+            self.assertEqual(code, 200)
+        self.assertEqual(self.task("x")["status"], "escalated")
+        attempts = len(self.task("x")["attempts"])
+        code, body = self.srv.call("POST", "/v1/actions", self.ACT,
+                                   {"action": "rereview", "task_id": "x"})
+        self.assertEqual((code, body), (200, {"ok": True}))
+        task = self.task("x")
+        self.assertEqual((task["status"], task["review_retries"]), ("review_pending", 0))
+        self.assertEqual(len(task["attempts"]), attempts)      # attempts kept
+        # a worker lease finds nothing to write; a review lease gets the
+        # existing patch again
+        self.assertEqual(self.srv.call("POST", "/v1/lease", self.VM,
+                                       {"providers": ["codex"]})[0], 204)
+        code, r = self.srv.call("POST", "/v1/lease", self.VIVO, {"providers": ["vibe"]})
+        self.assertEqual((code, r["kind"], r["tree_id"]), (200, "review", TREE))
+        self.assertEqual(base64.b64decode(r["patch_b64"]), b"diff --git a b\n")
+        # invalid states and unknown ids are refused cleanly
+        self.assertEqual(self.srv.call("POST", "/v1/actions", self.ACT,
+                                      {"action": "rereview", "task_id": "x"})[0], 400)
+        self.assertEqual(self.srv.call("POST", "/v1/actions", self.ACT,
+                                      {"action": "rereview", "task_id": "nope"})[0], 404)
+        self.assertEqual(self.srv.call("POST", "/v1/actions", self.ACT,
+                                      {"action": "rereview", "task_id": "x",
+                                       "paths": "a.py"})[0], 400)
+
     def test_review_lease_across_arch_carries_the_mismatch(self):
         # a task pinned to amd64 (its writer needed that arch) is reviewed by an
         # arm64 runner: the lease is granted and records the mismatch

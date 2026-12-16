@@ -165,6 +165,11 @@ class QueueClient:
         """POST /v1/actions {"action": "requeue", "task_id": ...}."""
         return self._request("POST", "/v1/actions", {"action": "requeue", "task_id": task_id})
 
+    def rereview(self, task_id):
+        """POST /v1/actions {"action": "rereview", "task_id": ...}: review the
+        stored patch again without asking a worker to rewrite it."""
+        return self._request("POST", "/v1/actions", {"action": "rereview", "task_id": task_id})
+
     def cancel(self, task_id):
         """POST /v1/actions {"action": "cancel", "task_id": ...}."""
         return self._request("POST", "/v1/actions", {"action": "cancel", "task_id": task_id})
