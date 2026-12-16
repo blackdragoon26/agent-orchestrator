@@ -42,17 +42,6 @@ CONTEXT_PHRASES = ("context_too_long", "context too long", "context length",
 PREVIEW_CHARS = 4000
 
 
-class VibeFailure(Exception):
-    """The turn failed before producing a usable reply. `message` is sent to
-    the HTTP client as the 500 body; `raw` (a stdout/stderr tail) is for the
-    server log only and is never returned to the client."""
-
-    def __init__(self, message, raw=None):
-        super().__init__(message)
-        self.message = " ".join(str(message).split())
-        self.raw = raw
-
-
 class ProviderUnavailableError(Exception):
     """The provider cannot serve this turn at all: its CLI is not installed,
     it is signed out, it answered 429 / RESOURCE_EXHAUSTED, or the plan's quota
@@ -70,6 +59,20 @@ class ProviderUnavailableError(Exception):
         self.provider = str(provider)
         self.message = " ".join(str(message).split())
         self.raw = raw
+
+
+class VibeFailure(ProviderUnavailableError):
+    """The turn failed before producing a usable reply. `message` is sent to
+    the client as the failure body; `raw` (a stdout/stderr tail) is for the
+    server log only and is never returned to the client.
+
+    It is a ProviderUnavailableError, which is what makes the chat engine's
+    automatic Mistral fallback fire when the boss is configured on a
+    non-Mistral Vibe model (deepseek, glm) and the turn cannot be served.
+    """
+
+    def __init__(self, message, raw=None, provider="vibe"):
+        super().__init__(provider, message, raw=raw)
 
 
 # Phrases that mean "this provider will not serve another call right now" when
@@ -626,16 +629,24 @@ class VibeRunner:
         os.chmod(output_dir, 0o700)
         # Never read a previous run's export.json as this run's answer.
         clear_export(output_dir)
-        proc = subprocess.Popen(
-            argv,
-            cwd=str(workdir),
-            env=self._env(),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(workdir),
+                env=self._env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as error:
+            # The CLI is not installed (or not executable) on this machine: the
+            # provider cannot serve the turn, so the caller falls back instead
+            # of reporting a broken turn.
+            raise ProviderUnavailableError(
+                "vibe", "the vibe CLI is not installed: %s"
+                % (error.strerror or "cannot be started"))
         out_reader = _StreamReader(proc.stdout, on_step, parse=True)
         err_reader = _StreamReader(proc.stderr, None, parse=False)
         out_reader.start()
@@ -682,6 +693,12 @@ class VibeRunner:
             return TurnResult(reply, True, info.get("usage"),
                               stop_reason="context_too_long",
                               context_too_long=True, steps=steps)
+        if looks_provider_unavailable(stderr):
+            # Signed out, rate limited, out of quota or over the plan's usage
+            # cap: no chunk of this turns it into an answer, so the caller
+            # switches to the fallback provider instead of continuing here.
+            raise ProviderUnavailableError(
+                "vibe", "vibe is unavailable or out of quota", raw=tail(stderr))
         if returncode in stopped_codes:
             reason = outcome
             if not reason:

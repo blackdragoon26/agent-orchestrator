@@ -15,10 +15,14 @@ import time
 import unittest
 from pathlib import Path
 
+from fleet_cockpit_chat import ChatConfig, ChatEngine, TurnBoard
+from fleet_cockpit_store import CockpitStore
 from fleet_cockpit_vibe import (
     CHUNK_STOP_REASONS,
     ConfirmWaits,
     PREVIEW_CHARS,
+    ProviderUnavailableError,
+    TurnResult,
     VibeFailure,
     VibeRunner,
     _StreamReader,
@@ -112,6 +116,10 @@ if mode == "notjson":
 
 if mode == "flag":
     sys.stderr.write("error: unexpected argument '--bogus' found\n\nUsage: vibe [OPTIONS]\n")
+    sys.exit(1)
+
+if mode == "quota":
+    sys.stderr.write("Error: 429 RESOURCE_EXHAUSTED: quota exceeded for this plan\n")
     sys.exit(1)
 
 if mode == "denied":
@@ -659,3 +667,95 @@ class ConfirmWaitKillTest(VibeRunnerTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VibeOutageTest(VibeRunnerTest):
+    """A provider that cannot serve the turn at all raises the one error the
+    chat engine answers with Mistral: missing CLI, signed out, 429, quota."""
+
+    def test_a_missing_cli_is_a_provider_outage(self):
+        runner = VibeRunner([str(self.tmp / "nowhere" / "vibe")], self.vibe_home,
+                            "deepseek-v4-1-flash-1017", 6, 60000, 180, 5.0,
+                            environ=self.env)
+        with self.assertRaises(ProviderUnavailableError) as caught:
+            runner.create("sid-1", str(self.workdir), "hi", str(self.out))
+        self.assertEqual(caught.exception.provider, "vibe")
+        self.assertIn("not installed", caught.exception.message)
+
+    def test_a_quota_error_is_a_provider_outage(self):
+        self.set_mode("quota")
+        with self.assertRaises(ProviderUnavailableError) as caught:
+            self.runner.create("sid-1", str(self.workdir), "hi", str(self.out))
+        self.assertEqual(caught.exception.provider, "vibe")
+        self.assertIn("quota", caught.exception.message)
+        # the raw status line stays in the server log, never in the message
+        self.assertNotIn("429", caught.exception.message)
+
+    def test_a_broken_turn_is_also_a_provider_outage(self):
+        # VibeFailure IS the provider-outage error, which is what makes the
+        # engine fall back instead of reporting a failed turn.
+        self.assertTrue(issubclass(VibeFailure, ProviderUnavailableError))
+        self.set_mode("flag")
+        with self.assertRaises(ProviderUnavailableError):
+            self.runner.create("sid-1", str(self.workdir), "hi", str(self.out))
+
+
+class VibeFallbackTest(VibeRunnerTest):
+    """The engine's automatic Mistral fallback fires on a real VibeRunner."""
+
+    class Fallback:
+        """A runner that always answers (the fallback provider)."""
+
+        model = "mistral-large-4-0"
+
+        def __init__(self):
+            self.calls = []
+
+        def _answer(self, kind, session_id, workdir, prompt, output_dir,
+                    on_step=None, budget=None):
+            self.calls.append({"kind": kind, "session": session_id})
+            return TurnResult("Hello world", False,
+                              {"input_tokens": 1, "output_tokens": 1,
+                               "total_tokens": 2})
+
+        def create(self, session_id, workdir, prompt, output_dir, on_step=None,
+                   budget=None):
+            return self._answer("create", session_id, workdir, prompt,
+                                output_dir, on_step, budget)
+
+        def resume(self, session_id, workdir, prompt, output_dir, on_step=None,
+                   budget=None):
+            return self._answer("resume", session_id, workdir, prompt,
+                                output_dir, on_step, budget)
+
+    def test_a_quota_error_is_answered_by_the_fallback_provider(self):
+        self.set_mode("quota")
+        store = CockpitStore(self.tmp / "cockpit")
+        store.add_project("proj", str(self.workdir), None, "local")
+        conversation = store.create_conversation(
+            "proj", "session-1", model="deepseek-v4-1-flash-1017",
+            provider="vibe")
+        fallback = self.Fallback()
+        engine = ChatEngine(
+            store=store, vibe=self.runner, turns_dir=str(self.tmp / "turns"),
+            preamble=None, config=ChatConfig(), board=TurnBoard(),
+            resolve=lambda project: {"provider": "vibe",
+                                     "model": "deepseek-v4-1-flash-1017",
+                                     "effort": "high"},
+            runner_factory=lambda role: (self.runner
+                                         if role["model"] != "mistral-large-4-0"
+                                         else fallback),
+            fallback={"provider": "vibe", "model": "mistral-large-4-0",
+                      "effort": "high"})
+        run = engine.run(conversation["id"], "hi")
+        self.assertEqual(run.message["text"], "Hello world")
+        self.assertEqual(len(fallback.calls), 1)
+        roles = [message["role"] for message in
+                 store.read_messages(conversation["id"])]
+        self.assertEqual(roles, ["user", "system", "assistant"])
+        self.assertIn("Mistral",
+                      store.read_messages(conversation["id"])[1]["text"])
+        stored = store.get_conversation(conversation["id"])
+        self.assertEqual((stored["provider"], stored["model"]),
+                         ("vibe", "mistral-large-4-0"))
+        self.assertIs(stored["fallback"], True)
