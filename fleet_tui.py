@@ -23,7 +23,11 @@ clickable, dense Textual dashboard:
   cockpit and task token totals), hidden until ``m`` so the default screen
   stays clean,
 - a one-line footer, and a ``?`` help overlay (keys, dot/colour legend,
-  image fallback note).
+  image fallback note),
+- a text-only ``FLEET`` map screen (``fleet_tui_map``: ``you`` -> ``queue``
+  -> machines -> providers, with running-task dots walking the edges), opened
+  by ``g`` at any time and shown as the launch splash (at most 2 s from the
+  local cache, skipped by any key press, ``FLEET_TUI_NO_SPLASH=1`` to skip).
 
 Provider logos are real images when ``textual-image`` and a graphics protocol
 (kitty / iTerm2 inline images) are available; otherwise the boxes show the
@@ -47,8 +51,9 @@ Public API:
 
 - ``run_tui(client, projects_file=None, settings=None, project='all',
   refresh=2.0, ascii_only=False, cockpit_url=None, cockpit_token_file=None,
-  cockpit_client=None) -> int`` -- entry point used by
-  ``fleet_queue_cli._cmd_tui``.
+  cockpit_client=None, splash=None, splash_seconds=2.0) -> int`` -- entry
+  point used by ``fleet_queue_cli._cmd_tui``.
+- ``MapScreen`` -- the text-only map (``g``, and the launch splash).
 - ``FleetTuiApp`` -- the ``textual.app.App`` subclass.
 """
 
@@ -57,6 +62,7 @@ import io
 import json
 import os
 import re
+import sys
 import time
 from urllib.parse import urlparse
 
@@ -71,6 +77,7 @@ from textual.screen import Screen
 from textual.widgets import Button, Input, Static, TextArea
 
 import fleet_tui_cache
+import fleet_tui_map
 import fleet_tui_model
 
 # ``textual-image`` is strictly optional: when the package (or the terminal's
@@ -126,6 +133,7 @@ __all__ = [
     "NewConversationScreen",
     "ChatScreen",
     "LogScreen",
+    "MapScreen",
     "NoteScreen",
     "ChatTextArea",
     "CockpitError",
@@ -3698,6 +3706,237 @@ class NoteScreen(Screen):
         self.app.pop_screen()
 
 
+def _map_text(frame):
+    """A ``fleet_tui_map.MapFrame`` as a rich ``Text`` (colours from its spans)."""
+    text = Text()
+    for index, pieces in enumerate(frame.segments()):
+        if index:
+            text.append("\n")
+        for chunk, color in pieces:
+            if color:
+                text.append(chunk, style=color)
+            else:
+                text.append(chunk)
+    return text
+
+
+class MapScreen(Screen):
+    """The text-only fleet map: the launch splash, or ``g`` on the main screen.
+
+    Draws ``fleet_tui_map``'s picture -- ``you`` on top, then ``queue``, the
+    runner machines with their online dots and rolling cpu sparklines, then the
+    provider boxes -- from the data the app already holds (the local snapshot
+    cache on open, the last applied refresh afterwards).  Opening it never
+    touches the network and never waits on a fetch.
+
+    With ``splash=True`` it is the short launch splash: it paints at once from
+    the cache, skips on any key press or click, and auto-dismisses after
+    ``splash_seconds`` (2 s by default).  Opened with ``g`` it stays until
+    ``g``, Esc or ``q``.  The animation timer stops on unmount, so a closed map
+    costs no idle cpu.
+    """
+
+    CSS = """
+    MapScreen { layout: vertical; }
+    #map-body { width: 1fr; height: 1fr; padding: 0 1; }
+    """
+
+    BINDINGS = [
+        Binding("g", "close", "Map", show=False),
+        Binding("escape", "close", "Close", show=False),
+        Binding("q", "close", "Close", show=False),
+    ]
+
+    def __init__(
+        self,
+        state_provider=None,
+        state=None,
+        splash=False,
+        splash_seconds=2.0,
+        ascii_only=False,
+        history_size=8,
+        interval=0.25,
+        **kwargs
+    ):
+        super().__init__(**kwargs)
+        # The app hands in a callable so the map follows live updates while it
+        # is open; a plain ``state`` dict is the offline/splash path.
+        self.state_provider = state_provider
+        self._state = dict(state or {})
+        self.splash = bool(splash)
+        try:
+            seconds = float(splash_seconds)
+        except (TypeError, ValueError):
+            seconds = 2.0
+        # A splash never outlives the 2 s budget, and a zero/negative value
+        # (a bad config) still shows the picture for a moment.
+        self.splash_seconds = seconds if 0 < seconds <= 2.0 else 2.0
+        self.ascii_only = bool(ascii_only)
+        try:
+            self._history_size = max(1, int(history_size))
+        except (TypeError, ValueError):
+            self._history_size = 8
+        try:
+            interval = float(interval)
+        except (TypeError, ValueError):
+            interval = 0.25
+        self._interval = interval if interval > 0 else 0.25
+        # One rolling cpu history per machine name, kept while this screen
+        # lives: reopening the map starts from the fresh reading.
+        self._history = {}
+        self._frame = 0
+        self._timer = None
+        self._splash_timer = None
+        self._dismissed = False
+        self._frame_obj = None
+
+    def compose(self) -> ComposeResult:
+        yield Static(Text(""), id="map-body")
+
+    def on_mount(self) -> None:
+        self._paint()
+        if self._dismissed:
+            return
+        try:
+            self._timer = self.set_interval(self._interval, self._tick)
+        except Exception:
+            self._timer = None
+        if self.splash:
+            try:
+                self._splash_timer = self.set_timer(
+                    self.splash_seconds, self._splash_done
+                )
+            except Exception:
+                self._splash_timer = None
+
+    # ------------------------------------------------------------------
+    # State + painting
+    # ------------------------------------------------------------------
+
+    def _state_now(self):
+        """The current picture state (the app's live provider, else the seed)."""
+        if self.state_provider is not None:
+            try:
+                state = self.state_provider() or {}
+            except Exception:
+                state = None
+            if isinstance(state, dict) and state:
+                self._state = state
+        return self._state or {}
+
+    def _sample(self, state) -> None:
+        """Fold this frame's cpu reading into every machine's history."""
+        for machine in state.get("machines") or []:
+            if not isinstance(machine, dict):
+                continue
+            name = str(machine.get("name") or "")
+            history = self._history.get(name)
+            if history is None:
+                history = fleet_tui_map.SparkHistory(size=self._history_size)
+                self._history[name] = history
+            history.push(machine.get("cpu"))
+
+    def map_text(self) -> str:
+        """Plain text of the map currently painted (one line per row)."""
+        try:
+            renderable = self.query_one("#map-body", Static).render()
+        except Exception:
+            renderable = None
+        plain = getattr(renderable, "plain", None)
+        if isinstance(plain, str):
+            return plain
+        if self._frame_obj is not None:
+            return self._frame_obj.plain
+        return ""
+
+    def _paint(self) -> None:
+        state = self._state_now()
+        self._sample(state)
+        try:
+            size = self.size
+            width, height = int(size.width), int(size.height)
+        except Exception:
+            width, height = 80, 24
+        frame = fleet_tui_map.render_map(
+            state,
+            width=width or 80,
+            height=height or 24,
+            frame=self._frame,
+            ascii_only=self.ascii_only,
+            histories=self._history,
+            hint="any key: skip" if self.splash else None,
+        )
+        self._frame_obj = frame
+        try:
+            self.query_one("#map-body", Static).update(_map_text(frame))
+        except Exception:
+            pass
+
+    def _tick(self) -> None:
+        if self._dismissed:
+            return
+        self._frame += 1
+        self._paint()
+
+    # ------------------------------------------------------------------
+    # Dismissal (any key/click on the splash, ``g``/Esc/``q`` on the map)
+    # ------------------------------------------------------------------
+
+    def _stop_timers(self) -> None:
+        for attr in ("_timer", "_splash_timer"):
+            timer = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
+
+    def _pop(self) -> None:
+        """Dismiss this screen once: stop the timers, then pop if on top."""
+        if self._dismissed:
+            return
+        self._dismissed = True
+        self._stop_timers()
+        try:
+            if self.app.screen is self:
+                self.app.pop_screen()
+        except Exception:
+            pass
+
+    def _splash_done(self) -> None:
+        if self.splash:
+            self._pop()
+
+    def on_key(self, event) -> None:
+        # The splash is skipped by ANY key: it is shown for a moment, never a
+        # gate in front of the dashboard.
+        if not self.splash:
+            return
+        try:
+            event.prevent_default()
+            event.stop()
+        except Exception:
+            pass
+        self._pop()
+
+    def on_click(self, event) -> None:
+        if not self.splash:
+            return
+        try:
+            event.stop()
+        except Exception:
+            pass
+        self._pop()
+
+    def action_close(self) -> None:
+        self._pop()
+
+    def on_unmount(self) -> None:
+        self._dismissed = True
+        self._stop_timers()
+
+
 class FleetTuiApp(App):
     """Interactive fleet dashboard on top of ``fleet_tui_model``."""
 
@@ -3761,6 +4000,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         Binding("p", "cycle_project", "Project", show=False),
         Binding("f", "cycle_filter", "Filter", show=False),
         Binding("m", "toggle_metrics", "Metrics", show=False),
+        Binding("g", "open_map", "Map", show=False),
         Binding("a", "apply_ready", "Apply", show=False),
         Binding("enter", "show_logs", "Logs", show=False),
         Binding("?", "toggle_help", "Help", show=False),
@@ -3783,6 +4023,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         cockpit_client=None,
         cockpit_url=None,
         cockpit_token_file=None,
+        splash=False,
+        splash_seconds=2.0,
     ):
         super().__init__()
         self.client = client
@@ -3800,6 +4042,15 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # ``App.refresh()`` method and must stay callable.
         self.refresh_interval = refresh_value
         self.ascii_only = bool(ascii_only)
+        # The launch splash (``fleet_tui_map``'s picture, at most 2 s, skipped
+        # by any key): on for an interactive ``fleet tui`` launch, off for a
+        # headless run (a test harness builds the app directly).
+        self.splash = bool(splash)
+        try:
+            splash_seconds = float(splash_seconds)
+        except (TypeError, ValueError):
+            splash_seconds = 2.0
+        self.splash_seconds = splash_seconds if 0 < splash_seconds <= 2.0 else 2.0
         self.apply_fn = apply_fn
         self.log_reader = log_reader
         self.clock = clock
@@ -4080,6 +4331,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # cache this paints the empty state; the first fetch fills it in.
         self._load_cached_snapshot()
         await self._refresh_local()
+        # The launch splash: the map picture painted from the snapshot that
+        # was just loaded, before any network call starts.  It is a screen on
+        # top of the dashboard, so skipping it only pops back to a main screen
+        # that is already built.
+        if self.splash:
+            self._push_map_splash()
         if self.refresh_interval > 0:
             self.set_interval(self.refresh_interval, self._on_refresh_timer)
         self.set_interval(0.25, self._on_animation_timer)
@@ -4173,6 +4430,39 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     def open_chat(self, conversation) -> None:
         """Push the chat screen for one conversation."""
         self.push_screen(ChatScreen(conversation=conversation))
+
+    def _map_state(self):
+        """The map picture's data, from the raw payloads already in hand.
+
+        Never calls the client: the last applied refresh (or the snapshot the
+        app opened on) is the source, so both the splash and ``g`` paint
+        without waiting on the queue.
+        """
+        return fleet_tui_map.build_map_state(
+            self._tasks_raw, self._runners_raw, now=self._now()
+        )
+
+    def _push_map_splash(self) -> None:
+        """Push the launch splash: the map, from cache, at most 2 seconds."""
+        self.push_screen(
+            MapScreen(
+                state_provider=self._map_state,
+                splash=True,
+                splash_seconds=self.splash_seconds,
+                ascii_only=self.ascii_only,
+            )
+        )
+
+    def action_open_map(self) -> None:
+        """``g``: open the text map; ``g``/Esc/``q`` closes it again."""
+        if not self._is_main_screen():
+            return
+        self.push_screen(
+            MapScreen(
+                state_provider=self._map_state,
+                ascii_only=self.ascii_only,
+            )
+        )
 
     def action_new_project(self) -> None:
         """``+`` (or the sidebar's ``+ new project`` line): open the modal.
@@ -5022,6 +5312,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             ("P/U: machine", 8),
             ("p: project", 2),
             ("a: apply", 1),
+            # The map is also on ``g`` and in the help panel; like ``a`` it is
+            # the first segment a narrow footer drops, so the task keys, the
+            # filter and the quit key keep their room.
+            ("g: map", 1),
         ]
         tail = "q: quit"
         kept = list(segments)
@@ -6053,6 +6347,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "  U      resume the selected machine (press twice)",
             "  f      filter running -> recent -> all (or click a tab)",
             "  m      metrics panel (cpu/mem/disk bars + token totals)",
+            "  g      map: you -> queue -> machines -> providers (any key",
+            "         skips it at launch)",
             "  p      cycle project (sidebar is primary)",
             "  a      apply ready task (press twice)",
             "  enter  log tail in DETAILS",
@@ -6400,6 +6696,22 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         return [item for item in data if isinstance(item, (dict, str))]
 
 
+def _splash_default() -> bool:
+    """The launch splash: on for an interactive terminal, off when asked.
+
+    ``FLEET_TUI_NO_SPLASH=1`` turns it off (a scripted run, a recording),
+    and a non-tty stdout never gets it: the map is a screen for a human.
+    """
+    if os.environ.get("FLEET_TUI_NO_SPLASH", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    ):
+        return False
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:
+        return False
+
+
 def run_tui(
     client,
     projects_file=None,
@@ -6411,8 +6723,15 @@ def run_tui(
     cockpit_url=None,
     cockpit_token_file=None,
     cockpit_client=None,
+    splash=None,
+    splash_seconds=2.0,
 ) -> int:
-    """Run the interactive fleet TUI; returns 0 once the app exits."""
+    """Run the interactive fleet TUI; returns 0 once the app exits.
+
+    ``splash`` defaults to ``_splash_default()`` (the map splash on an
+    interactive terminal, off with ``FLEET_TUI_NO_SPLASH=1``); an explicit
+    ``True``/``False`` always wins.
+    """
     app = FleetTuiApp(
         client=client,
         projects_file=projects_file,
@@ -6424,6 +6743,8 @@ def run_tui(
         cockpit_url=cockpit_url,
         cockpit_token_file=cockpit_token_file,
         cockpit_client=cockpit_client,
+        splash=_splash_default() if splash is None else bool(splash),
+        splash_seconds=splash_seconds,
     )
     app.run()
     return 0

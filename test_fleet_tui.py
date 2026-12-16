@@ -7008,5 +7008,239 @@ class TestPart2bChatProjectsAndTabs(unittest.TestCase):
         asyncio.run(_run())
 
 
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiMap(unittest.TestCase):
+    """The text-only map screen (``g``) and the short launch splash."""
+
+    def _app(self, splash=False, splash_seconds=2.0, cache_dir=None, client=None):
+        return fleet_tui.FleetTuiApp(
+            client=client if client is not None else _FakeClient(),
+            projects_file="/tmp/projects.json",
+            refresh=60.0,
+            clock=lambda: 2000.0,
+            splash=splash,
+            splash_seconds=splash_seconds,
+            cache_dir=cache_dir,
+        )
+
+    def test_g_opens_the_map_and_g_esc_q_close_it_again(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                main = app.screen
+                await pilot.press("g")
+                await pilot.pause(0.05)
+                self.assertIsInstance(app.screen, fleet_tui.MapScreen)
+                self.assertFalse(app.screen.splash)
+                text = app.screen.map_text()
+                # Every node of the topology, at 80x24.
+                for token in ("you", "queue", "vivobook", "worker1", "mac",
+                              "mistral", "gemini", "claude"):
+                    self.assertIn(token, text)
+                self.assertIn("\u2588", text, "no block-letter FLEET title")
+                for line in text.split("\n"):
+                    self.assertLessEqual(len(line), 80)
+                self.assertLessEqual(len(text.split("\n")), 24)
+
+                # `g` closes it and lands back on the same main screen.
+                await pilot.press("g")
+                await pilot.pause(0.05)
+                self.assertIs(app.screen, main)
+                # Esc closes it.
+                await pilot.press("g")
+                await pilot.pause(0.05)
+                self.assertIsInstance(app.screen, fleet_tui.MapScreen)
+                await pilot.press("escape")
+                await pilot.pause(0.05)
+                self.assertIs(app.screen, main)
+                # `q` closes the map -- it never quits the app.
+                await pilot.press("g")
+                await pilot.pause(0.05)
+                self.assertIsInstance(app.screen, fleet_tui.MapScreen)
+                await pilot.press("q")
+                await pilot.pause(0.05)
+                self.assertIs(app.screen, main)
+                self.assertTrue(app.is_running)
+
+        asyncio.run(_run())
+
+    def test_the_open_map_animates_and_stops_its_timer_on_unmount(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                await pilot.press("g")
+                await pilot.pause(0.05)
+                screen = app.screen
+                self.assertIsInstance(screen, fleet_tui.MapScreen)
+                self.assertIsNotNone(screen._timer, "no animation timer")
+                timer = screen._timer
+                first = screen.map_text()
+                await pilot.pause(0.5)
+                self.assertNotEqual(
+                    first, screen.map_text(), "the running-task dots never moved"
+                )
+                await pilot.press("escape")
+                await pilot.pause(0.05)
+                self.assertNotIsInstance(app.screen, fleet_tui.MapScreen)
+                # Unmount stopped the timer: no idle cpu is spent on a closed map.
+                self.assertIsNone(screen._timer)
+                self.assertIsNone(screen._splash_timer)
+                self.assertTrue(screen._dismissed)
+                if hasattr(timer, "_task"):
+                    self.assertIsNone(timer._task, "the timer is still running")
+
+        asyncio.run(_run())
+
+    def test_splash_paints_from_the_cache_and_any_key_skips_it(self):
+        class SlowClient(_FakeClient):
+            """A client that answers far too late to paint a screen."""
+
+            def status(self):
+                time.sleep(5.0)
+                return super().status()
+
+            def list_runners(self):
+                time.sleep(5.0)
+                return super().list_runners()
+
+        async def _run():
+            cache = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, cache, True)
+            tasks, runners, projects = _sample_snapshot(2000.0)
+            self.assertTrue(
+                fleet_tui_cache.save_snapshot(cache, tasks, runners, projects, 1999.0)
+            )
+            app = self._app(splash=True, cache_dir=cache, client=SlowClient())
+            async with app.run_test(size=(80, 24)) as pilot:
+                # No network answer can have arrived yet: this is the cache.
+                await pilot.pause(0.05)
+                screen = app.screen
+                self.assertIsInstance(screen, fleet_tui.MapScreen)
+                self.assertTrue(screen.splash)
+                self.assertEqual(screen.splash_seconds, 2.0)
+                text = screen.map_text()
+                for token in ("you", "queue", "vivobook", "mistral",
+                              "any key: skip"):
+                    self.assertIn(token, text)
+                self.assertIn("\u2588", text)
+                # Any key skips it at once.
+                began = time.perf_counter()
+                await pilot.press("x")
+                self.assertTrue(
+                    await _wait_until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.MapScreen),
+                        timeout=2.0,
+                    ),
+                    "no key press skipped the splash",
+                )
+                self.assertLess(time.perf_counter() - began, 1.0)
+                self.assertIs(app.screen, app._main_screen)
+                # A click skips it too.
+                await pilot.press("escape")   # close nothing: the map is gone
+                self.assertTrue(app.is_running)
+
+        asyncio.run(_run())
+
+    def test_splash_click_skips_it(self):
+        async def _run():
+            app = self._app(splash=True)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.02)
+                if not isinstance(app.screen, fleet_tui.MapScreen):
+                    self.skipTest("the splash already dismissed")
+                await pilot.click()
+                self.assertTrue(
+                    await _wait_until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.MapScreen),
+                        timeout=2.0,
+                    ),
+                    "a click did not skip the splash",
+                )
+                self.assertIs(app.screen, app._main_screen)
+
+        asyncio.run(_run())
+
+    def test_splash_auto_dismisses_within_its_budget(self):
+        async def _run():
+            app = self._app(splash=True, splash_seconds=0.15)
+            async with app.run_test(size=(80, 24)) as pilot:
+                self.assertTrue(
+                    await _wait_until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.MapScreen),
+                        timeout=2.0,
+                    ),
+                    "the splash never auto-dismissed",
+                )
+                self.assertIs(app.screen, app._main_screen)
+                self.assertTrue(app.is_running)
+
+        asyncio.run(_run())
+
+    def test_splash_seconds_is_capped_at_two_seconds(self):
+        # A config that asks for a long splash still gets at most 2 s.
+        self.assertEqual(self._app(splash=True, splash_seconds=30.0).splash_seconds, 2.0)
+        self.assertEqual(self._app(splash=True, splash_seconds=0).splash_seconds, 2.0)
+        self.assertEqual(self._app(splash=True, splash_seconds=0.4).splash_seconds, 0.4)
+        self.assertEqual(fleet_tui.MapScreen(splash=True, splash_seconds=9.0).splash_seconds, 2.0)
+
+    def test_footer_and_help_document_the_map_key(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                # The footer carries it on a wide terminal (a narrow one drops
+                # it first, like every other low-priority segment).
+                self.assertIn("g: map", _plain(app.query_one("#footer")))
+                # The help panel always documents it.
+                await _press_help_key(pilot)
+                help_text = _plain(app.query_one("#help-content"))
+                self.assertIn("g      map", help_text)
+                self.assertIn("you -> queue -> machines -> providers", help_text)
+                await pilot.press("escape")
+                await pilot.pause(0.05)
+
+        asyncio.run(_run())
+
+    def test_default_launch_has_no_splash_unless_asked(self):
+        # A harness (and tui_latency.py) builds the app directly: no splash.
+        self.assertFalse(self._app().splash)
+
+
+class TestSplashDefault(unittest.TestCase):
+    """``run_tui``'s splash default: on a terminal, off when asked to be off."""
+
+    class _Tty:
+        def isatty(self):
+            return True
+
+    class _Pipe:
+        def isatty(self):
+            return False
+
+    def _default(self, env, stdout):
+        with mock.patch.object(fleet_tui.sys, "stdout", stdout):
+            with mock.patch.dict(os.environ, env):
+                return fleet_tui._splash_default()
+
+    def test_interactive_terminal_gets_the_splash(self):
+        self.assertTrue(self._default({}, self._Tty()))
+        self.assertTrue(self._default({"FLEET_TUI_NO_SPLASH": "0"}, self._Tty()))
+
+    def test_no_splash_env_wins(self):
+        for value in ("1", "true", "YES", "on"):
+            self.assertFalse(
+                self._default({"FLEET_TUI_NO_SPLASH": value}, self._Tty()),
+                value,
+            )
+
+    def test_piped_output_never_gets_the_splash(self):
+        self.assertFalse(self._default({}, self._Pipe()))
+
+
 if __name__ == "__main__":
     unittest.main()
