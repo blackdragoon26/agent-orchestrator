@@ -505,8 +505,10 @@ class PreambleTest(EngineFixture):
         engine.run(conversation["id"], "queue a review of the parser")
         prompt = vibe.calls[0]["prompt"]
         self.assertIn("fleet-submit", prompt)
-        self.assertIn("straight away", prompt)
-        self.assertIn("Read repository files only", prompt)
+        self.assertIn("very first tool call", prompt)
+        self.assertIn("Do not run git, grep, cat, ls, ps or curl", prompt)
+        self.assertIn("the fleet workers do the reading and the coding", prompt)
+        self.assertIn("inside the BRIEF", prompt)
         # it is context, never part of the stored transcript
         self.assertEqual(self.messages(conversation)[0]["text"],
                          "queue a review of the parser")

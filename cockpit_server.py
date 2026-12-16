@@ -422,42 +422,34 @@ def git_branch(repo):
     return branch or None
 
 
-def top_level_names(repo, cap=40):
-    try:
-        return sorted(os.listdir(repo))[:cap]
-    except OSError:
-        return []
-
-
 def build_preamble(project_name, repo):
     """Small context header for the first message of a conversation: project
-    name, absolute repo path, branch, top-level entry names and one line about
-    the fleet queue. No file contents. At most ~15 lines."""
+    name, absolute repo path, branch and one literal, copy-pasteable
+    `fleet-submit` command template. No file contents and no top-level
+    listing (the listing invited repo archaeology and, with the queueing rules
+    below, ate the 15-line cap). At most ~15 lines."""
     lines = [
         "Project: %s" % project_name,
         "Repository: %s" % (repo or "(none)"),
     ]
     usable = bool(repo) and os.path.isdir(repo)
     lines.append("Branch: %s" % (git_branch(repo) if usable else "unknown"))
-    names = top_level_names(repo) if usable else []
-    if names:
-        per_line = 8
-        chunks = [names[i:i + per_line] for i in range(0, len(names), per_line)]
-        for index, chunk in enumerate(chunks):
-            prefix = "Top-level:" if index == 0 else " " * 11
-            lines.append("%s %s" % (prefix, ", ".join(chunk)))
-    else:
-        lines.append("Top-level: (empty or not cloned yet)")
     lines.append("The fleet queue is available through this cockpit server "
                  "(projects and tasks over HTTP).")
-    lines.append("Queue the work straight away with `fleet-submit` (e.g. "
-                 "`fleet-submit --repo %s --task-file - --paths ... "
-                 "--acceptance ...`), never with `git`, `fleet` or `curl`; the "
-                 "task id it prints is the one to report." % project_name)
-    lines.append("The fleet workers do the reading and the coding: write the "
-                 "task brief and submit it first. Read repository files only "
-                 "when the brief genuinely cannot be written without them."
-                 )
+    lines.append("Queue the work with fleet-submit. When the user asks to create "
+                 "or queue a task, call it on your very first tool call, exactly "
+                 "like this:")
+    lines.append('fleet-submit --repo %s --task-file - --paths "a.py b.py" '
+                 '--acceptance "<cmd>" <<\'BRIEF\'' % project_name)
+    lines.append("<the brief: what to change, where, and how to check it>")
+    lines.append("BRIEF")
+    lines.append("Do not run git, grep, cat, ls, ps or curl, and do not read "
+                 "repository files before queueing: the fleet workers do the "
+                 "reading and the coding.")
+    lines.append("Put any \"check whether X is supported\" or \"find how Y works\" "
+                 "instruction inside the BRIEF; the worker investigates it.")
+    lines.append("As soon as fleet-submit prints the task id, report that id to "
+                 "the user and stop.")
     return "\n".join(lines[:15])
 
 

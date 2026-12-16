@@ -1031,10 +1031,18 @@ class CockpitServerTest(unittest.TestCase):
         self.assertIn("Project: convproj", preamble)
         self.assertIn("Repository: ", preamble)
         self.assertIn("Branch: main", preamble)
-        self.assertIn("Top-level:", preamble)
-        self.assertIn("README.md", preamble)      # names only
+        # no top-level listing: it invited repo archaeology
+        self.assertNotIn("Top-level:", preamble)
+        self.assertNotIn("README.md", preamble)
         self.assertNotIn("# convproj", preamble)  # no file contents
         self.assertIn("fleet queue", preamble)
+        # one literal, copy-pasteable heredoc template for the first tool call
+        self.assertIn('fleet-submit --repo convproj --task-file - --paths "a.py b.py" '
+                      '--acceptance "<cmd>" <<\'BRIEF\'', preamble)
+        self.assertIn("very first tool call", preamble)
+        self.assertIn("Do not run git, grep, cat, ls, ps or curl", preamble)
+        self.assertIn("inside the BRIEF", preamble)
+        self.assertIn("report that id", preamble)
 
         status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id, token=s.chat,
                              body={"text": "second message"})
@@ -1429,9 +1437,16 @@ class ChatTurnOverHTTPTest(unittest.TestCase):
         self.conversation("preambleproj")
         argv = self.srv.stub_calls()[-1]["argv"]
         prompt = argv[argv.index("-p") + 1]
-        self.assertIn("fleet-submit", prompt)
-        self.assertIn("straight away", prompt)
-        self.assertIn("Read repository files only", prompt)
+        # the literal command template, the first-call rule and the ban on
+        # exploring before queueing
+        self.assertIn('fleet-submit --repo preambleproj --task-file - --paths "a.py b.py" '
+                      '--acceptance "<cmd>" <<\'BRIEF\'', prompt)
+        self.assertIn("very first tool call", prompt)
+        self.assertIn("Do not run git, grep, cat, ls, ps or curl", prompt)
+        self.assertIn("the fleet workers do the reading and the coding", prompt)
+        self.assertIn("inside the BRIEF", prompt)
+        self.assertIn("report that id to the user and stop", prompt)
+        self.assertNotIn("Top-level:", prompt)
 
     def test_a_chunked_message_is_continued_without_a_synthetic_row(self):
         s = self.srv
