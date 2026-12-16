@@ -501,3 +501,82 @@ class CodexWorkerAdapterTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AntigravityEffortTest(unittest.TestCase):
+    """agy is only handed --effort for a model that takes one.
+
+    The Gemini family (Neon, Carbon, Hydrogen) already carries its effort in the
+    model name -- the same thing fleet_ai_config's catalog records as
+    supports_effort_flag=False -- so both agy adapters must leave the flag off
+    there and pass it for every other model.
+    """
+
+    ADAPTERS = ("antigravity.sh", "antigravity_review.sh")
+
+    def argv_for(self, adapter, env_extra):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tmp_path = Path(tmp.name)
+        wt = tmp_path / "wt"
+        wt.mkdir()
+        prompt_file = tmp_path / "prompt.txt"
+        prompt_file.write_text("Edit hello.py\n", encoding="utf-8")
+        spec = tmp_path / "spec.json"
+        spec.write_text(json.dumps({"task": "Edit hello.py", "acceptance": "true",
+                                    "paths": "hello.py", "base": "d" * 40}),
+                        encoding="utf-8")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        dump = tmp_path / "argv.json"
+        _make_stub_cli(bin_dir, "agy", dump)
+        env = {"PATH": str(bin_dir) + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+               "HOME": os.environ.get("HOME", "/tmp")}
+        env.update(env_extra)
+        second = spec if adapter == "antigravity_review.sh" else prompt_file
+        proc = subprocess.run(["bash", str(ROOT / "workers" / adapter), str(wt),
+                               str(second)],
+                              env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(dump.read_text(encoding="utf-8"))
+
+    def test_a_gemini_model_is_never_handed_an_effort_flag(self):
+        for model in ("Gemini 4 Neon (High)", "Gemini 4 Carbon (High)",
+                      "Gemini 4 Hydrogen (High)", "Orchestrator (Neon)"):
+            for adapter in self.ADAPTERS:
+                with self.subTest(adapter=adapter, model=model):
+                    argv = self.argv_for(adapter, {"ORCH_AGY_MODEL": model,
+                                                   "ORCH_AGY_EFFORT": "high"})
+                    self.assertEqual(argv[argv.index("--model") + 1], model)
+                    self.assertNotIn("--effort", argv)
+
+    def test_a_model_that_takes_an_effort_is_handed_one(self):
+        for adapter in self.ADAPTERS:
+            with self.subTest(adapter=adapter):
+                argv = self.argv_for(adapter, {"ORCH_AGY_MODEL": "claude-sonnet-4-5",
+                                               "ORCH_AGY_EFFORT": "xhigh"})
+                self.assertIn("--effort", argv)
+                self.assertEqual(argv[argv.index("--effort") + 1], "xhigh")
+
+    def test_no_model_named_means_no_effort_flag(self):
+        for adapter in self.ADAPTERS:
+            with self.subTest(adapter=adapter):
+                argv = self.argv_for(adapter, {"ORCH_AGY_EFFORT": "high"})
+                self.assertNotIn("--effort", argv)
+
+    def test_orch_effort_flag_zero_forces_the_flag_off(self):
+        for adapter in self.ADAPTERS:
+            with self.subTest(adapter=adapter):
+                argv = self.argv_for(adapter, {"ORCH_AGY_MODEL": "claude-sonnet-4-5",
+                                               "ORCH_AGY_EFFORT": "high",
+                                               "ORCH_EFFORT_FLAG": "0"})
+                self.assertNotIn("--effort", argv)
+
+    def test_orch_effort_flag_one_forces_the_flag_on(self):
+        for adapter in self.ADAPTERS:
+            with self.subTest(adapter=adapter):
+                argv = self.argv_for(adapter, {"ORCH_AGY_MODEL": "Gemini 4 Neon (High)",
+                                               "ORCH_AGY_EFFORT": "high",
+                                               "ORCH_EFFORT_FLAG": "1"})
+                self.assertIn("--effort", argv)
+                self.assertEqual(argv[argv.index("--effort") + 1], "high")

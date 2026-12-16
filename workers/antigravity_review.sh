@@ -10,9 +10,12 @@
 # ORCH_WORK_LIMIT is the ceiling. The diff handed to the reviewer is never
 # trimmed to a token budget.
 # ORCH_MODEL / ORCH_EFFORT are the critic role's model and effort level, set by
-# the runner from the task's settings (ORCH_AGY_* and "high" as before).
+# the runner from the task's settings (ORCH_AGY_* and "high" as before). agy is
+# only handed --effort for a model that takes one: the Gemini family carries its
+# effort in its name (see _agy_effort.sh).
 set -u
 source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
+source "$(dirname -- "${BASH_SOURCE[0]}")/_agy_effort.sh" || exit 3
 source "$(dirname -- "${BASH_SOURCE[0]}")/_review_prompt.sh" || exit 3
 WT="$1"; SPEC="$2"
 [[ "$SPEC" = /* ]] || SPEC="$PWD/$SPEC"
@@ -23,5 +26,6 @@ MODEL="${ORCH_MODEL:-${ORCH_AGY_MODEL:-}}"
 EFFORT="${ORCH_EFFORT:-${ORCH_AGY_EFFORT:-high}}"
 EXTRA=()
 [ -n "$MODEL" ] && EXTRA+=(--model "$MODEL")
+agy_takes_effort_flag "$MODEL" && EXTRA+=(--effort "$EFFORT")
 run_worker agy -p "$PROMPT" --dangerously-skip-permissions \
-    --effort "$EFFORT" --print-timeout "$TIMEOUT" "${EXTRA[@]}"
+    --print-timeout "$TIMEOUT" "${EXTRA[@]}"
