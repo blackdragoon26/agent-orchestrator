@@ -86,6 +86,37 @@ class ValidateTest(unittest.TestCase):
         problems = self.bad_worker(lambda w: w["workers"][1].pop("worker"))
         self.assertTrue(any("workers[1]" in p for p in problems), problems)
 
+    def test_review_only_worker_needs_no_worker_adapter(self):
+        """A provider marked roles: ["review"] writes no code (claude is the
+        critic), so the registry gives it a review adapter and no worker one."""
+        def review_only(workers):
+            entry = workers["workers"][2]
+            entry.pop("worker")
+            entry.update(roles=["review"], review="workers/a_review.sh")
+            return entry
+
+        w = copy.deepcopy(WORKERS)
+        review_only(w)
+        self.assertEqual(self.write(workers=w), [])
+
+        # it still needs the review adapter it exists for
+        w = copy.deepcopy(WORKERS)
+        review_only(w).pop("review")
+        self.assertTrue(any(".review: required key is missing" in p
+                            for p in self.write(workers=w)))
+
+        # and it may neither keep a worker adapter nor drain work it cannot take
+        for flag in ({"worker": "workers/a.sh"}, {"drain": True}):
+            w = copy.deepcopy(WORKERS)
+            review_only(w).update(flag)
+            problems = self.write(workers=w)
+            self.assertTrue(any("review-only" in p for p in problems), problems)
+
+        # a role outside work/review is refused
+        w = copy.deepcopy(WORKERS)
+        review_only(w).update(roles=["reviews"])
+        self.assertTrue(any(".roles[0]" in p for p in self.write(workers=w)))
+
     def test_exclusion_errors(self):
         self.bad_excl(lambda e: e.update(paths=["etc"]))
         self.bad_excl(lambda e: e.update(paths="/etc"))

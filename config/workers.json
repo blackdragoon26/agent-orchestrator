@@ -57,7 +57,7 @@
       ],
       "review": "workers/claude_review.sh",
       "reset": {
-        "type": "request",
+        "type": "plan",
         "note": "Claude Code, critic only (read-only tools, no worker adapter)."
       }
     }

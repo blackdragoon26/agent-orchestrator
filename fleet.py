@@ -487,7 +487,9 @@ def _workers_config_path():
 
 def worker_pool():
     """Enabled workers as {name, weight, drain, fallback, worker, review} dicts.
-    Adapter paths resolve relative to fleet.py's folder unless absolute."""
+    Adapter paths resolve relative to fleet.py's folder unless absolute. A
+    review-only provider (claude: the critic) has no worker adapter, so it is
+    never in the pool -- nothing here can hand it work."""
     if _SINGLE_WORKER:
         # A single-adapter override keeps the old env-based tests working. With
         # exactly one provider there is nobody else to review, so it is treated
@@ -498,6 +500,8 @@ def worker_pool():
     pool = []
     for w in cfg.get("workers", []):
         if not w.get("enabled", True):
+            continue
+        if list(w.get("roles") or []) == ["review"]:
             continue
         pool.append({
             "name": w["name"], "weight": float(w.get("weight", 1.0)) or 1.0,

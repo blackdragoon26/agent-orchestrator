@@ -484,17 +484,35 @@ class RunnerReasonsTest(unittest.TestCase):
         self.assertEqual(lines.count(NO_TEST_LINE), 1)
         self.assertEqual(prompt.count(NO_TEST_LINE), 1)
 
-    def test_5_review_scripts_have_no_test_line_and_preserve_vibe_sentence(self):
-        vibe_text = (ROOT / "workers" / "vibe_review.sh").read_text(encoding="utf-8")
-        agy_text = (ROOT / "workers" / "antigravity_review.sh").read_text(
-            encoding="utf-8"
-        )
-        self.assertEqual(vibe_text.count(NO_TEST_LINE), 1)
-        self.assertIn(NO_TEST_LINE, vibe_text.splitlines())
-        self.assertIn(VIBE_EXISTING_DONT_RUN, vibe_text)
+    def _shared_review_prompt(self):
+        """The prompt a review adapter hands its reviewer, as built by the one
+        shared workers/_review_prompt.sh (source it, call review_prompt)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "review_input.json"
+            spec.write_text(json.dumps({"task": "Read it", "acceptance": "",
+                                        "paths": "", "base": "abc123"}),
+                            encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", "-c", 'source "$1"; review_prompt "$2"', "review_prompt",
+                 str(ROOT / "workers" / "_review_prompt.sh"), str(spec)],
+                capture_output=True, text=True, timeout=120,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
 
-        self.assertEqual(agy_text.count(NO_TEST_LINE), 1)
-        self.assertIn(NO_TEST_LINE, agy_text.splitlines())
+    def test_5_review_scripts_have_no_test_line_and_preserve_vibe_sentence(self):
+        """The reviewer's words live once, in workers/_review_prompt.sh: the
+        prompt it builds carries both sentences exactly once, and every review
+        adapter sources it instead of keeping a copy that can drift."""
+        prompt = self._shared_review_prompt()
+        self.assertEqual(prompt.count(NO_TEST_LINE), 1)
+        self.assertEqual(prompt.count(VIBE_EXISTING_DONT_RUN), 1)
+        for rel in ("workers/vibe_review.sh", "workers/antigravity_review.sh",
+                    "workers/claude_review.sh"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn(NO_TEST_LINE, text, rel)
+            self.assertNotIn(VIBE_EXISTING_DONT_RUN, text, rel)
+            self.assertIn("_review_prompt.sh", text, rel)
 
     def test_6_prompt_file_and_review_scripts_contain_line_once(self):
         r = self._make_runner()
@@ -520,9 +538,14 @@ class RunnerReasonsTest(unittest.TestCase):
         )
         self.assertEqual(prompt_text.count(NO_TEST_LINE), 1)
 
-        for rel in ("workers/vibe_review.sh", "workers/antigravity_review.sh"):
+        # every review adapter gets it from the one shared prompt
+        shared = self._shared_review_prompt()
+        self.assertEqual(shared.count(NO_TEST_LINE), 1)
+        for rel in ("workers/vibe_review.sh", "workers/antigravity_review.sh",
+                    "workers/claude_review.sh"):
             text = (ROOT / rel).read_text(encoding="utf-8")
-            self.assertEqual(text.count(NO_TEST_LINE), 1, rel)
+            self.assertIn("_review_prompt.sh", text, rel)
+            self.assertNotIn(NO_TEST_LINE, text, rel)
 
 
 if __name__ == "__main__":

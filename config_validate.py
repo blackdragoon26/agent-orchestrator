@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 NUMBER = (int, float)
 RESET_TYPES = ("rolling", "credits", "plan")
+WORKER_ROLES = ("work", "review")
 
 
 def check_object(value, location, problems, *, required, optional=None, allow_extra=True):
@@ -70,6 +71,22 @@ def check_auth_check(value, location, problems):
             problems.append(f"{location}[{index}]: expected a non-empty string")
 
 
+def check_roles(value, location, problems):
+    """roles is a non-empty list naming the capabilities a provider serves."""
+    if not isinstance(value, list) or not value:
+        problems.append(f"{location}: expected a non-empty list of roles")
+        return
+    for index, role in enumerate(value):
+        if role not in WORKER_ROLES:
+            problems.append(f"{location}[{index}]: expected one of {', '.join(WORKER_ROLES)}")
+
+
+def is_review_only(worker):
+    """A provider that reviews and never writes: the registry says so with
+    ``roles: ["review"]``, and it has no worker adapter at all (claude)."""
+    return isinstance(worker, dict) and list(worker.get("roles") or []) == ["review"]
+
+
 def check_reset(reset, location, problems):
     required = {"type": str}
     optional = {"window_hours": NUMBER, "est_calls": int, "note": str}
@@ -97,16 +114,31 @@ def check_workers(config, location, problems, root):
         names = set()
         for index, worker in enumerate(workers):
             worker_location = f"{location}.workers[{index}]"
+            # A review-only provider has no worker adapter (claude is the
+            # critic and never a writer), so it needs a review one instead.
+            review_only = is_review_only(worker)
+            required = {"name": str, "reset": dict}
+            required["review" if review_only else "worker"] = str
             if not check_object(
                 worker, worker_location, problems,
-                required={"name": str, "worker": str, "reset": dict},
+                required=required,
                 optional={"enabled": bool, "weight": NUMBER, "drain": bool,
-                          "fallback": bool,
+                          "fallback": bool, "roles": list,
+                          "worker": str,
                           "review": str, "bin": str, "cmd": str, "note": str,
                           "auth_check": list},
                 allow_extra=False,
             ):
                 continue
+
+            if "roles" in worker:
+                check_roles(worker["roles"], f"{worker_location}.roles", problems)
+            if review_only and "worker" in worker:
+                problems.append(f"{worker_location}.worker: a review-only provider "
+                                "serves no work, so it must have no worker adapter")
+            if review_only and worker.get("drain") is True:
+                problems.append(f"{worker_location}.drain: a review-only provider "
+                                "takes no work, so it cannot drain")
 
             if "auth_check" in worker:
                 check_auth_check(worker["auth_check"], f"{worker_location}.auth_check", problems)
