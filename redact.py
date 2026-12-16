@@ -88,6 +88,53 @@ def _bearer_repl(match, kinds):
     return match.group("prefix") + _PLACEHOLDER.format("bearer-token")
 
 
+# A log line is short by construction: the live agents panel and the log
+# modal show tails, never a whole transcript.
+LOG_LINE_CHARS = 400
+LOG_LINES_MAX = 200
+# Control characters a terminal would obey (cursor moves, bell, screen
+# switches) but a human never wants to read. Tabs and newlines are handled
+# separately, so a line can never carry a line break of its own.
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def sanitize_line(text, limit=LOG_LINE_CHARS):
+    """One log line that can never carry a secret or a terminal escape.
+
+    Control characters are dropped (``ESC`` included, so a child's coloured
+    output cannot move the cursor of whatever reads the line), every run of
+    whitespace -- tabs and newlines too -- becomes one space, a recognized
+    secret becomes ``[REDACTED:<kind>]`` and the result is capped at ``limit``
+    characters. ``None`` renders as ``""``.
+    """
+    if text is None:
+        return ""
+    line = _CONTROL_CHARS.sub("", str(text).replace("\t", " "))
+    line = " ".join(line.split())
+    line = redact(line)
+    if limit is not None and limit > 0 and len(line) > int(limit):
+        line = line[: int(limit) - 3] + "..."
+    return line
+
+
+def sanitize_lines(lines, max_lines=LOG_LINES_MAX, limit=LOG_LINE_CHARS):
+    """The last ``max_lines`` of ``lines``, each sanitized, empty ones dropped.
+
+    A ``str`` counts as one line (its own newlines are collapsed), so a caller
+    that already holds a blob can hand it over unchanged.
+    """
+    if isinstance(lines, str):
+        lines = lines.splitlines()
+    kept = []
+    for line in lines or []:
+        clean = sanitize_line(line, limit)
+        if clean:
+            kept.append(clean)
+    if max_lines is not None and max_lines > 0:
+        kept = kept[-int(max_lines):]
+    return kept
+
+
 def find_secrets(text):
     """Return (redacted text, list of kinds), one entry per match."""
     kinds = []

@@ -137,5 +137,31 @@ class RedactTest(unittest.TestCase):
                 self.assertIn(store, doc)
 
 
+class LogLineTest(unittest.TestCase):
+    """The live agents panel's lines: printable, secret-free and short."""
+
+    def setUp(self):
+        import redact
+        self.r = importlib.reload(redact)
+
+    def test_a_line_loses_its_secrets_control_characters_and_length(self):
+        secret = SECRETS["openai"]
+        line = self.r.sanitize_line("key " + secret + "\x00\x07 tail")
+        self.assertNotIn(secret, line)
+        self.assertNotIn("\x00", line)
+        self.assertNotIn("\x07", line)
+        self.assertIn("tail", line)
+        long_line = self.r.sanitize_line("x" * 900)
+        self.assertLessEqual(len(long_line), self.r.LOG_LINE_CHARS)
+        self.assertTrue(long_line.endswith("..."))
+        self.assertEqual(self.r.sanitize_line(None), "")
+
+    def test_a_blob_is_split_capped_and_emptied(self):
+        lines = self.r.sanitize_lines("one\ntwo\n\nthree", max_lines=2)
+        self.assertEqual(lines, ["two", "three"])
+        self.assertEqual(self.r.sanitize_lines([], 10), [])
+        self.assertEqual(self.r.sanitize_lines(["", "   "], 10), [])
+
+
 if __name__ == "__main__":
     unittest.main()
