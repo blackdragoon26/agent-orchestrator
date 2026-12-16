@@ -7,8 +7,10 @@
 # (config/workers.json marks it review-only), and this script runs it with a
 # read-only tool set -- Read, Grep, Glob and the read-only git commands are
 # allowed, every edit/write/commit/push tool is denied, and --permission-prompts
-# none means anything else that would ask for permission is denied instead of
-# waiting for a human who is not there. Its edits, if any slipped through, land
+# none (a real flag on Claude Code 2.1.339: "host", the SDK host or
+# --permission-prompt-tool, or "none": anything that would prompt is denied)
+# means anything else that would ask for permission is denied instead of waiting
+# for a human who is not there. Its edits, if any slipped through, land
 # in the throwaway review worktree the runner discards; only the JSON verdict on
 # stdout is used.
 # Bounded by the shared runaway guard's wall clock (an explicit
@@ -19,19 +21,21 @@
 # runner from the task's settings (sonnet / medium when nobody says).
 set -u
 # Claude's own credentials are the one thing _scrub.sh strips that this adapter
-# genuinely needs: they are kept out of the adapter's environment (so the prompt
-# can never read them back) and handed to the claude child alone.
+# genuinely needs: they are copied aside as plain shell variables, so the
+# scrubbed environment (and every command substitution that builds the prompt)
+# runs without them, and they are exported again only for the claude child --
+# nothing else in this script ever sees them in its environment.
 CLAUDE_KEY="${ANTHROPIC_API_KEY:-}"
 CLAUDE_TOKEN="${CLAUDE_CODE_OAUTH_TOKEN:-}"
 source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
 source "$(dirname -- "${BASH_SOURCE[0]}")/_review_prompt.sh" || exit 3
-[ -n "$CLAUDE_KEY" ] && export ANTHROPIC_API_KEY="$CLAUDE_KEY"
-[ -n "$CLAUDE_TOKEN" ] && export CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_TOKEN"
-unset CLAUDE_KEY CLAUDE_TOKEN
 WT="$1"; SPEC="$2"
 [[ "$SPEC" = /* ]] || SPEC="$PWD/$SPEC"
 CDPATH= cd -- "$WT" || exit 3
 PROMPT="$(review_prompt "$SPEC")" || exit 3
+[ -n "$CLAUDE_KEY" ] && export ANTHROPIC_API_KEY="$CLAUDE_KEY"
+[ -n "$CLAUDE_TOKEN" ] && export CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_TOKEN"
+unset CLAUDE_KEY CLAUDE_TOKEN
 LIMIT="$(time_limit "${ORCH_REVIEW_TIMELIMIT:-}" "${ORCH_VIBE_TIMELIMIT:-}")"
 MODEL="${ORCH_MODEL:-${ORCH_CLAUDE_MODEL:-sonnet}}"
 EFFORT="${ORCH_EFFORT:-${ORCH_CLAUDE_EFFORT:-medium}}"

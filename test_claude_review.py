@@ -9,6 +9,7 @@ Run from the repo root: python3 -m unittest -v test_claude_review
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -267,3 +268,53 @@ class RoleEnvTest(AdapterFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+CLAUDE_BIN = shutil.which("claude")
+
+
+@unittest.skipUnless(CLAUDE_BIN, "the claude CLI is not installed here")
+class RealClaudeFlagsTest(unittest.TestCase):
+    """Every flag the adapter passes exists on the installed Claude Code CLI.
+
+    The stub tests above pin the argv the script builds; this one checks that
+    argv against the real ``claude --help`` (2.1.339 when written), so a flag
+    the CLI does not have -- ``--permission-prompts none`` was suspected of
+    being one -- cannot reach a real review.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.help = subprocess.run([CLAUDE_BIN, "--help"], capture_output=True,
+                                  text=True, timeout=120).stdout
+        cls.script = (WORKERS / "claude_review.sh").read_text(encoding="utf-8")
+
+    def adapter_flags(self):
+        """Every long flag the adapter's ARGS array passes to claude."""
+        block = self.script.split("ARGS=(", 1)[1].split(")\n", 1)[0]
+        return sorted(set(re.findall(r"--[A-Za-z][A-Za-z-]*", block)))
+
+    def test_the_help_is_the_cli_we_are_checking(self):
+        self.assertIn("Usage: claude", self.help)
+        self.assertIn("--print", self.help)
+
+    def test_every_flag_the_adapter_passes_exists_on_the_installed_cli(self):
+        flags = self.adapter_flags()
+        self.assertIn("--permission-prompts", flags)
+        missing = [flag for flag in flags if flag not in self.help]
+        self.assertEqual(missing, [], "flags the installed claude CLI does not know")
+
+    def test_permission_prompts_none_is_a_documented_choice(self):
+        # "host" (an SDK host or --permission-prompt-tool) or "none" (anything
+        # that would prompt is denied): the adapter wants "none", there is no
+        # human to answer a card.
+        self.assertRegex(self.help, r"--permission-prompts <target>[\s\S]{0,400}\"none\"")
+        self.assertIn("--permission-prompts none", self.script)
+
+    def test_the_credentials_are_exported_only_after_the_prompt_is_built(self):
+        # _scrub.sh strips both keys from the adapter's environment; they are
+        # exported again for the claude child alone, after review_prompt ran,
+        # so nothing that builds or reads the prompt ever sees them.
+        prompt_at = self.script.index('PROMPT="$(review_prompt')
+        export_at = self.script.index("export ANTHROPIC_API_KEY")
+        self.assertLess(prompt_at, export_at)
