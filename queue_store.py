@@ -1500,6 +1500,13 @@ class QueueStore:
                 )
 
     def requeue(self, task_id):
+        """Send a task back to the queue for a fresh worker run.
+
+        Valid from escalated, rejected or cancelled. The retry counters are
+        cleared with the interruption state, so a requeued task is not stuck
+        behind an old "review unusable 3x" count: the next review gets its own
+        three attempts.
+        """
         with self._transaction() as db:
             status = _find_task(db, task_id, "status")["status"]
             if status not in ("escalated", "rejected", "cancelled"):
@@ -1507,7 +1514,7 @@ class QueueStore:
             db.execute(
                 """
                 UPDATE tasks SET status = 'queued', interruptions = 0, cancel_requested = 0,
-                                 cancel_confirmed = 0
+                                 cancel_confirmed = 0, review_retries = 0
                 WHERE id = ?
                 """,
                 (task_id,),

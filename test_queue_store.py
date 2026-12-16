@@ -619,6 +619,25 @@ class RereviewStoreTest(unittest.TestCase):
         s.complete_review(r["attempt_id"], "vivo", "pass", "", TREE, DIGEST)
         self.assertEqual(s.get_task("x")["review_retries"], 0)
 
+    def test_requeue_resets_the_review_retry_count(self):
+        s = self.make()
+        self.escalated(s)
+        self.assertEqual(s.get_task("x")["review_retries"], 3)
+        s.requeue("x")
+        task = s.get_task("x")
+        self.assertEqual(task["status"], "queued")
+        self.assertEqual(task["review_retries"], 0)
+        # the fresh worker run gets its own three reviews
+        w = s.lease_work("vm", ["codex"])
+        self.assertEqual(s.complete_work(w["attempt_id"], "vm", 0, PATCH, TREE),
+                         "review_pending")
+        for n in range(3):
+            r = s.lease_review("vivo", ["vibe"])
+            st = s.complete_review(r["attempt_id"], "vivo", "retry", "unparseable",
+                                   TREE, DIGEST)
+            self.assertEqual(st, "review_pending" if n < 2 else "escalated")
+            self.assertEqual(s.get_task("x")["review_retries"], n + 1)
+
     def test_a_new_worker_patch_resets_the_retry_count(self):
         s = self.make()
         self.candidate(s)
@@ -987,6 +1006,57 @@ class RunnerHealthMetricsTest(unittest.TestCase):
         self.assertEqual((r["mem_available_mb"], r["mem_total_mb"], r["load1"], r["cpu_count"]),
                          (100, 200, 2.25, 4))
         self.assertEqual(r["last_seen"], self.clock.t)
+
+
+class TasksTableMigrationTest(unittest.TestCase):
+    """A queue.db written before the newer task columns existed gains them on
+    open, keeps its rows, and is usable straight away: review_retries is the
+    newest column (NOT NULL DEFAULT 0), so an old escalated row must not fail
+    the ALTER or a following requeue."""
+
+    def test_pre_column_tasks_table_gains_review_retries(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = str(Path(tmp.name) / "queue.db")
+        tasks_ddl = [part for part in queue_store._SCHEMA.split(";")
+                     if "CREATE TABLE IF NOT EXISTS tasks" in part][0]
+        body = tasks_ddl[tasks_ddl.index("(") + 1:tasks_ddl.rindex(")")]
+        columns = [line.strip().rstrip(",") for line in body.splitlines() if line.strip()]
+        old_columns = ("review_retries", "writer", "require_arch", "require_tags",
+                       "cancel_confirmed")
+        kept = [column for column in columns
+                if not column.startswith(old_columns)]
+        self.assertEqual(len(kept), len(columns) - len(old_columns))
+        old_ddl = ("CREATE TABLE IF NOT EXISTS tasks (\n    "
+                   + ",\n    ".join(kept) + "\n)")
+        self.assertNotIn("review_retries", old_ddl)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute(old_ddl)
+            db.execute(
+                "INSERT INTO tasks (id, project, base_sha, task, paths, acceptance,"
+                " work_limit, status, priority, created)"
+                " VALUES ('x', 'sandbox', ?, 'do it', 'a.py', 'true', 1800,"
+                " 'escalated', ?, 1.0)",
+                (SHA, queue_store._encode_priority(0)))
+            db.commit()
+        clock = Clock()
+        s = QueueStore(path, clock=clock)          # the migration runs here
+        with closing(sqlite3.connect(path)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
+        self.assertTrue({"review_retries", "writer", "require_arch",
+                         "require_tags", "cancel_confirmed"} <= columns)
+        task = s.get_task("x")                     # the row survived
+        self.assertEqual((task["id"], task["status"], task["task"]),
+                         ("x", "escalated", "do it"))
+        self.assertEqual(task["review_retries"], 0)
+        self.assertIsNone(task["writer"])
+        # the migrated column is live: requeue resets it and the task re-queues
+        s.set_priority("x", 0)
+        s.requeue("x")
+        task = s.get_task("x")
+        self.assertEqual((task["status"], task["review_retries"]), ("queued", 0))
+        a = s.lease_work("vm", ["codex"])
+        self.assertEqual(a["task_id"], "x")
 
 
 if __name__ == "__main__":
