@@ -500,7 +500,7 @@ def require_keys(body, allowed, required=()):
 def create_task(handler, body, runner, groups):
     error = require_keys(body, {"project", "base_sha", "task", "paths", "acceptance",
                                 "work_limit", "id", "priority",
-                                "writer", "require_arch", "require_tags"},
+                                "writer", "require_arch", "require_tags", "ai"},
                          {"project", "base_sha", "task"})
     if error:
         handler._reply(400, {"error": error})
@@ -527,6 +527,10 @@ def create_task(handler, body, runner, groups):
         writer=body.get("writer"),
         require_arch=body.get("require_arch"),
         require_tags=body.get("require_tags"),
+        # Which provider/model/effort the worker and the critic run on: the
+        # cockpit attaches it from its live AI settings at submit time, and the
+        # store validates it (400 on anything malformed).
+        ai=body.get("ai"),
     )
     handler._reply(200 if existed else 201, {"id": new_id})
 
@@ -595,7 +599,8 @@ def get_task(handler, body, runner, groups):
 def lease(handler, body, runner, groups):
     error = require_keys(
         body,
-        {"providers", "projects", "arch", "tags", "opt_in_tags", "roles", "health"},
+        {"providers", "review_providers", "projects", "arch", "tags",
+         "opt_in_tags", "roles", "health"},
         {"providers"},
     )
     if error:
@@ -615,11 +620,29 @@ def lease(handler, body, runner, groups):
     }
     store = handler.server.store
     lease_seconds = handler.server.lease_seconds
-    lease_dict = store.lease_review(runner, body["providers"],
-                                    lease_seconds=lease_seconds, projects=projects,
-                                    **meta)
-    if lease_dict is None:
-        lease_dict = store.lease_work(runner, body["providers"],
+    # A runner may be able to review on a provider it cannot work on (claude is
+    # the critic only), so the review candidate list travels separately. A list
+    # that is missing (an older runner) means "the same providers", and an empty
+    # one means "this runner cannot do that half" -- which is how a review-only
+    # machine leases reviews and nothing else.
+    work_providers = body["providers"]
+    review_providers = body.get("review_providers", work_providers)
+    for name, value in (("providers", work_providers),
+                        ("review_providers", review_providers)):
+        if not isinstance(value, list) or not all(
+                isinstance(item, str) and item for item in value):
+            handler._reply(400, {"error": "%s must be a list of names" % name})
+            return
+    if not work_providers and not review_providers:
+        handler._reply(400, {"error": "providers must be a non-empty list"})
+        return
+    lease_dict = None
+    if review_providers:
+        lease_dict = store.lease_review(runner, review_providers,
+                                        lease_seconds=lease_seconds,
+                                        projects=projects, **meta)
+    if lease_dict is None and work_providers:
+        lease_dict = store.lease_work(runner, work_providers,
                                       lease_seconds=lease_seconds, projects=projects,
                                       **meta)
     if lease_dict is None:

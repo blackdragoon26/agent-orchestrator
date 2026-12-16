@@ -1061,3 +1061,138 @@ class TasksTableMigrationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AiRoutingTest(unittest.TestCase):
+    """Task 4c: a task's worker/critic role decides where it runs, and a
+    provider that cannot serve it is replaced by Mistral with a plain note."""
+
+    def make(self, **kw):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.clock = Clock()
+        self.path = str(Path(tmp.name) / "queue.db")
+        return QueueStore(self.path, clock=self.clock, **kw)
+
+    def submit(self, s, **kw):
+        args = dict(project="sandbox", base_sha=SHA, task="do it",
+                    acceptance="true")
+        args.update(kw)
+        return s.submit(**args)
+
+    def bench(self, s, provider):
+        """Bench one provider the way a real out-of-quota run does: a task is
+        leased on it, then its attempt reports the limit."""
+        s.submit(project="sandbox", base_sha=SHA, task="victim",
+                 task_id="victim", acceptance="true")
+        lease = s.lease_work("victim-runner", [provider])
+        self.assertEqual(lease["provider"], provider)
+        s.report_limit(lease["attempt_id"], "victim-runner",
+                       self.clock.t + 3600)
+        # the victim task itself is done with: it must not be leased again
+        s.cancel("victim")
+
+    def ai(self, worker=None, critic=None):
+        roles = {}
+        if worker:
+            roles["worker"] = {"provider": worker, "model": worker + "-model",
+                               "effort": "high"}
+        if critic:
+            roles["critic"] = {"provider": critic, "model": critic + "-model",
+                               "effort": "medium"}
+        return roles
+
+    def test_the_worker_pin_decides_the_provider_and_reaches_the_lease(self):
+        s = self.make()
+        self.submit(s, task_id="x", ai=self.ai(worker="vibe", critic="claude"))
+        lease = s.lease_work("vm", ["codex", "vibe"])
+        self.assertEqual(lease["provider"], "vibe")
+        self.assertEqual(lease["ai"]["worker"],
+                         {"provider": "vibe", "model": "vibe-model",
+                          "effort": "high"})
+        self.assertEqual(lease["ai"]["critic"]["provider"], "claude")
+        self.assertEqual(lease["fallback_note"], "")
+        task = s.get_task("x")
+        self.assertEqual(task["ai"]["worker"]["model"], "vibe-model")
+        self.assertEqual(task["fallback_note"], "")
+
+    def test_another_online_runner_that_has_the_pin_keeps_the_task(self):
+        s = self.make()
+        self.submit(s, task_id="x", ai=self.ai(worker="antigravity"))
+        # a runner that does not advertise it reports itself, then leaves it
+        self.assertIsNone(s.lease_work("vm", ["codex"]))
+        # a runner that does (and is online) may take it
+        lease = s.lease_work("gpu", ["antigravity"])
+        self.assertEqual(lease["provider"], "antigravity")
+
+    def test_a_benched_provider_falls_back_to_mistral_with_a_note(self):
+        s = self.make()
+        self.submit(s, task_id="x", ai=self.ai(worker="antigravity", critic="claude"))
+        self.bench(s, "antigravity")
+        lease = s.lease_work("vm", ["vibe", "antigravity"])
+        self.assertEqual(lease["provider"], "vibe")
+        self.assertIn("antigravity", lease["fallback_note"])
+        self.assertIn("Mistral", lease["fallback_note"])
+        self.assertEqual(lease["ai"]["worker"],
+                         {"provider": "vibe", "model": "mistral-large-4-0",
+                          "effort": "high"})
+        self.assertEqual(s.get_task("x")["fallback_note"], lease["fallback_note"])
+
+    def test_without_the_fallback_available_the_task_waits(self):
+        s = self.make()
+        self.submit(s, task_id="x", ai=self.ai(worker="antigravity"))
+        self.bench(s, "antigravity")
+        self.assertIsNone(s.lease_work("vm", ["codex"]))
+        self.assertEqual(s.get_task("x")["status"], "queued")
+
+    def test_the_critic_pin_decides_the_reviewer(self):
+        s = self.make()
+        self.submit(s, task_id="x", ai=self.ai(worker="codex", critic="claude"))
+        work = s.lease_work("vm", ["codex"])
+        s.complete_work(work["attempt_id"], "vm", 0, PATCH, TREE)
+        review = s.lease_review("vivo", ["vibe", "claude"])
+        self.assertEqual(review["provider"], "claude")
+        self.assertEqual(review["ai"]["critic"],
+                         {"provider": "claude", "model": "claude-model",
+                          "effort": "medium"})
+        self.assertEqual(review["fallback_note"], "")
+
+    def test_a_critic_pin_this_runner_lacks_falls_back_to_mistral(self):
+        s = self.make()
+        self.submit(s, task_id="x", ai=self.ai(worker="codex", critic="claude"))
+        work = s.lease_work("vm", ["codex"])
+        s.complete_work(work["attempt_id"], "vm", 0, PATCH, TREE)
+        review = s.lease_review("vivo", ["vibe"])
+        self.assertEqual(review["provider"], "vibe")
+        self.assertIn("claude", review["fallback_note"])
+        self.assertIn("Mistral", review["fallback_note"])
+        self.assertEqual(review["ai"]["critic"]["model"], "mistral-large-4-0")
+
+    def test_a_critic_pin_served_by_another_online_runner_is_left_alone(self):
+        s = self.make()
+        self.submit(s, task_id="x", ai=self.ai(worker="codex", critic="claude"))
+        work = s.lease_work("vm", ["codex"])
+        s.complete_work(work["attempt_id"], "vm", 0, PATCH, TREE)
+        # "vivo" is online and advertises claude, so this runner does not steal
+        s.report_health("vivo", {"ok": True}, providers=["vibe", "claude"])
+        self.assertIsNone(s.lease_review("other", ["vibe"]))
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
+
+    def test_a_task_without_an_attachment_leases_exactly_as_before(self):
+        s = self.make()
+        self.submit(s, task_id="x")
+        lease = s.lease_work("vm", ["codex", "vibe"])
+        self.assertEqual(lease["provider"], "codex")
+        self.assertEqual(lease["ai"], {"worker": {}, "critic": {}})
+        self.assertEqual(lease["fallback_note"], "")
+        self.assertIsNone(s.get_task("x")["ai"])
+
+    def test_a_malformed_attachment_is_refused(self):
+        s = self.make()
+        for bad in ({"worker": "vibe"}, {"boss": {"provider": "vibe"}},
+                    {"worker": {"provider": ""}},
+                    {"worker": {"provider": "vibe", "extra": 1}},
+                    {"worker": {"provider": "vibe", "model": ""}},
+                    ["worker"]):
+            with self.assertRaises(ValueError, msg=bad):
+                self.submit(s, ai=bad)

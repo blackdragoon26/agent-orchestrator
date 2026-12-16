@@ -656,6 +656,18 @@ class Runner:
         self.providers = args.providers
         self.adapters = args.adapters
         self.reviews = args.reviews
+        # What this runner can really do: work needs a worker adapter, a review
+        # needs a review adapter (claude has only the second, by design). With
+        # no adapter map at all there is no capability information, so the
+        # registered providers are taken at their word -- as they always were.
+        if self.adapters or self.reviews:
+            self.work_providers = [name for name in self.providers
+                                   if self.adapters.get(name) is not None]
+            self.review_providers = [name for name in self.reviews
+                                     if self.reviews.get(name) is not None]
+        else:
+            self.work_providers = list(self.providers)
+            self.review_providers = list(self.providers)
         self.home = args.home
         self.heartbeat = args.heartbeat
         self.idle = args.idle
@@ -1022,7 +1034,9 @@ class Runner:
             "health": health,
             "tags": list(self.tags),
             "opt_in_tags": list(self.opt_in_tags),
-            "providers": list(self.providers),
+            "providers": list(self.work_providers) + [
+                name for name in self.review_providers
+                if name not in self.work_providers],
             "roles": list(self.roles) if self.roles is not None else list(_PROJECT_ROLES),
         }
         if self.arch is not None:
@@ -1065,12 +1079,15 @@ class Runner:
                 health["mem_available_mb"] = cap["mem_available_mb"]
         return health
 
-    def _available_providers(self):
+    def _available_providers(self, providers=None):
+        """``providers`` (work or review capable, default the registered ones)
+        minus any whose auth check failed."""
+        base = list(self.providers if providers is None else providers)
         if not self.auth_checks:
-            return list(self.providers)
+            return base
         now = self.clock()
         available = []
-        for provider in self.providers:
+        for provider in base:
             argv = self.auth_checks.get(provider)
             if not argv:
                 available.append(provider)
@@ -1097,8 +1114,9 @@ class Runner:
         if self.allowed_remotes is not None:
             self.sync_projects()
 
-        active_providers = self._available_providers()
-        if not active_providers:
+        active_providers = self._available_providers(self.work_providers)
+        review_providers = self._available_providers(self.review_providers)
+        if not active_providers and not review_providers:
             self.post("/v1/runners/health", self._health_payload(False, reason="auth failed"))
             return None, None
 
@@ -1118,6 +1136,12 @@ class Runner:
         if level >= 1:
             payload["projects"] = lease_projects
         if level >= 2:
+            if review_providers != active_providers:
+                # Reviewing can use a provider this machine cannot write with
+                # (claude); the queue places reviews from this second list. It
+                # is only sent when it differs, so an older queue sees the
+                # payload it has always seen.
+                payload["review_providers"] = review_providers
             if self.arch is not None:
                 payload["arch"] = self.arch
             if self.tags:
@@ -1572,6 +1596,10 @@ class Runner:
             adapter = self.adapters[lease["provider"]]
             env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
             env["ORCH_WORK_LIMIT"] = str(_adapter_work_limit(lease["work_limit"]))
+            # The worker role the task was submitted with (provider, model,
+            # effort): the adapter runs on that model, or on its own default
+            # when the task named none.
+            _apply_role_env(env, (lease.get("ai") or {}).get("worker"))
             with open(os.devnull, "rb") as devnull:
                 proc = subprocess.Popen(
                     ["bash", str(adapter), worktree, prompt_path],
@@ -1913,6 +1941,9 @@ class Runner:
             adapter = self.reviews[lease["provider"]]
             env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
             env["ORCH_WORK_LIMIT"] = str(_adapter_work_limit(lease["work_limit"]))
+            # The critic role the task was submitted with: the review adapter
+            # runs on that model and effort (or its own defaults).
+            _apply_role_env(env, (lease.get("ai") or {}).get("critic"))
             if "ORCH_REVIEW_TIMELIMIT" not in env and "ORCH_VIBE_TIMELIMIT" not in env:
                 # The review runs under the same hidden runaway guard as a
                 # worker: ORCH_RUNAWAY_SECONDS (default 1800), never clamped
@@ -2104,6 +2135,26 @@ def _load_token(path):
         return None
 
 
+def _apply_role_env(env, role):
+    """Put one role's model and effort on an adapter's environment.
+
+    ORCH_MODEL / ORCH_EFFORT are what every adapter reads (vibe: --model and
+    --thinking, agy: --model and --effort, claude: --model and --effort), so a
+    task pinned to DeepSeek or to a Claude critic runs on exactly that, through
+    the same plan, with no extra key. A role with no model leaves the adapter's
+    own default in place.
+    """
+    if not isinstance(role, dict):
+        return env
+    model = role.get("model")
+    if isinstance(model, str) and model.strip():
+        env["ORCH_MODEL"] = model.strip()
+    effort = role.get("effort")
+    if isinstance(effort, str) and effort.strip():
+        env["ORCH_EFFORT"] = effort.strip()
+    return env
+
+
 def _load_adapters(providers, roles=("work", "review")):
     """Map each provider to its worker and review adapter paths; a relative
     path resolves against runner.py's folder. A missing worker entry -> None
@@ -2125,7 +2176,26 @@ def _load_adapters(providers, roles=("work", "review")):
     needs_work = "work" in roles
     adapters = {}
     reviews = {}
-    for provider in providers:
+    # A review-only provider (claude: the critic, never a writer) joins the
+    # review list by itself, but only on a machine where its binary really is
+    # installed -- so vivobook reviews with Claude while worker1 and
+    # oracle-main never claim a Claude review they cannot run.
+    wanted = list(providers)
+    if "review" in roles:
+        for name, entry in entries.items():
+            if name in wanted or not isinstance(entry, dict):
+                continue
+            if entry.get("enabled") is False:
+                continue
+            if [role for role in (entry.get("roles") or [])] != ["review"]:
+                continue
+            if not isinstance(entry.get("review"), str) or not entry["review"]:
+                continue
+            binary = entry.get("bin")
+            if isinstance(binary, str) and binary and shutil.which(binary) is None:
+                continue
+            wanted.append(name)
+    for provider in wanted:
         entry = entries.get(provider)
         if entry is None:
             sys.stderr.write("runner: provider %r has no entry in the workers "
@@ -2135,15 +2205,26 @@ def _load_adapters(providers, roles=("work", "review")):
         raw_review = entry.get("review")
         has_worker = isinstance(raw_worker, str) and bool(raw_worker)
         has_review = isinstance(raw_review, str) and bool(raw_review)
-        if needs_work:
-            if not has_worker:
-                sys.stderr.write("runner: provider %r has no worker adapter in "
-                                 "the workers registry\n" % provider)
-                return None
-            adapter = Path(raw_worker)
-            if not adapter.is_absolute():
-                adapter = RUNNER_DIR / adapter
-            adapters[provider] = adapter
+        review_only = [role for role in (entry.get("roles") or [])] == ["review"]
+        if needs_work and not has_worker and not review_only:
+            sys.stderr.write("runner: provider %r has no worker adapter in "
+                             "the workers registry\n" % provider)
+            return None
+        if needs_work and (has_worker or review_only):
+            if has_worker:
+                adapter = Path(raw_worker)
+                if not adapter.is_absolute():
+                    adapter = RUNNER_DIR / adapter
+                adapters[provider] = adapter
+            else:
+                # A review-only provider registered by name in --providers is
+                # still never a writer, whatever the machine has installed.
+                adapters[provider] = None
+                if not has_review:
+                    sys.stderr.write("runner: provider %r has no valid worker or "
+                                     "review adapter in the workers registry\n"
+                                     % provider)
+                    return None
         else:
             if has_worker:
                 adapter = Path(raw_worker)
@@ -2346,7 +2427,9 @@ def main(argv=None):
     if adapters is None:
         return 2
     args.adapters, args.reviews = adapters
-    args.auth_checks = _load_auth_checks(providers)
+    args.auth_checks = _load_auth_checks(
+        sorted(set(providers) | {name for name, path in adapters[1].items()
+                                 if path is not None}))
     projects_path = args.projects
     projects = _load_projects(projects_path, warn_entries=False)
     if projects is None:

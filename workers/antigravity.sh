@@ -3,11 +3,15 @@
 # agy has no --workdir, so cd into the checkout first. --dangerously-skip-permissions
 # lets it edit files non-interactively (the checkout is disposable; the orchestrator
 # captures the patch). It never commits or pushes.
+# ORCH_MODEL / ORCH_EFFORT are the worker role's model and effort level, set by
+# the runner from the task's settings (ORCH_AGY_MODEL / ORCH_AGY_EFFORT and
+# "high" as before).
 set -u
 source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
 WORKDIR="$1"; PROMPTFILE="$2"
 CDPATH= cd -- "$WORKDIR" || exit 3
-EFFORT="${ORCH_AGY_EFFORT:-high}"
+MODEL="${ORCH_MODEL:-${ORCH_AGY_MODEL:-}}"
+EFFORT="${ORCH_EFFORT:-${ORCH_AGY_EFFORT:-high}}"
 # agy has no token flag: its one limit is the shared runaway guard's wall clock
 # (ORCH_RUNAWAY_SECONDS, default 1800 s), an explicit ORCH_AGY_TIMEOUT wins (in
 # the "900", "900s" or "30m" form), and the lease's ORCH_WORK_LIMIT is the
@@ -24,6 +28,6 @@ else
 fi
 TIMEOUT="$(time_limit "$AGY_TIMEOUT")s"
 EXTRA=()
-[ -n "${ORCH_AGY_MODEL:-}" ] && EXTRA+=(--model "$ORCH_AGY_MODEL")
+[ -n "$MODEL" ] && EXTRA+=(--model "$MODEL")
 run_worker agy -p "$(cat "$PROMPTFILE")" --dangerously-skip-permissions \
     --effort "$EFFORT" --print-timeout "$TIMEOUT" "${EXTRA[@]}"

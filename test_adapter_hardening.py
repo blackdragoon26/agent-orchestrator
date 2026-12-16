@@ -180,29 +180,59 @@ class TestAdapterHardening(unittest.TestCase):
                     self.assertIn(flag, argv, msg=f"{adapter}: {argv}")
                     self.assertEqual(argv[argv.index(flag) + 1], expected)
 
-    def test_review_adapter_sources_share_the_outside_paths_story(self):
+    def _render_shared_prompt(self, spec):
+        """The prompt workers/_review_prompt.sh builds for one spec."""
+        import tempfile
+        shared = ROOT / "workers" / "_review_prompt.sh"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        spec_path = Path(tmp.name) / "review_input.json"
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        out = subprocess.run(
+            ["bash", "-c", 'source "$1"; review_prompt "$2"', "_", str(shared),
+             str(spec_path)],
+            capture_output=True, text=True, timeout=60,
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout
+
+    def test_review_adapters_share_one_prompt_builder(self):
         # P1-b at source level: no review adapter declares the touched paths a
-        # prohibition or forbids reading beyond them; all three prompt builders
-        # carry the same outside-paths rule and caller/test read scope, and
-        # the caps are untouched. The stub reviewer has no prompt but keeps the
-        # one-JSON-verdict output contract.
-        for name in ("vibe_review.sh", "codex_review.sh", "antigravity_review.sh"):
+        # prohibition or forbids reading beyond them. The prompt is built once,
+        # in workers/_review_prompt.sh, and the adapters that share it (vibe,
+        # agy, claude) carry no prompt words of their own -- so there is exactly
+        # one outside-paths rule and one caller/test read scope to drift.
+        spec = {"task": "do the thing", "acceptance": "test -f a.txt",
+                "paths": "a.py test_a.py", "base": "0" * 40}
+        rendered = self._render_shared_prompt(spec)
+        for phrase in ("expected to touch these", "not a prohibition",
+                       "must be justified by the task",
+                       "only when it is unrelated to the task",
+                       "callers and tests", "only as far as you need to decide",
+                       "Do not explore the rest of the repo",
+                       '{"verdict":"pass"}', "git diff " + "0" * 40,
+                       "do not try to run tests"):
+            self.assertIn(phrase, rendered, "shared review prompt")
+        for name in ("vibe_review.sh", "antigravity_review.sh", "claude_review.sh"):
             src = (ROOT / "workers" / name).read_text(encoding="utf-8")
+            self.assertIn('_review_prompt.sh"', src, name)
+            self.assertIn('PROMPT="$(review_prompt "$SPEC")"', src, name)
             self.assertNotIn("may only touch these", src, name)
             self.assertNotIn("Read ONLY the diff", src, name)
             self.assertNotIn("Stop reading as soon as you can decide", src, name)
-            self.assertIn("expected to touch these", src, name)
-            self.assertIn("prohibition", src, name)
-            self.assertIn("must be justified by the", src, name)
-            self.assertIn("only when it is unrelated to the task", src, name)
-            self.assertIn("callers and tests", src, name)
-            self.assertIn("only as far as you need to decide", src, name)
-            self.assertIn("Do not explore the rest of the repo", src, name)
             # the one guard replaced the token/time caps: no token cap is left,
             # the guard's wall clock and its explicit overrides are named
             self.assertNotIn("ORCH_REVIEW_MAXTOKENS", src, name)
             self.assertIn("ORCH_REVIEW_TIMELIMIT", src, name)
             self.assertIn("time_limit", src, name)
+        # codex keeps its own copy of the prompt (it is disabled and outside
+        # this change): it must carry the same rules rather than older ones.
+        codex = (ROOT / "workers" / "codex_review.sh").read_text(encoding="utf-8")
+        for phrase in ("expected to touch these", "prohibition",
+                       "must be justified by the",
+                       "only when it is unrelated to the task",
+                       "only as far as you need to decide"):
+            self.assertIn(phrase, codex, "codex_review.sh")
         stub = (ROOT / "workers" / "stub_review.sh").read_text(encoding="utf-8")
         self.assertIn('{"verdict":"pass"}', stub)
         self.assertNotIn("may only touch", stub)

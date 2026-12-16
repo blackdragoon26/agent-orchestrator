@@ -1220,6 +1220,35 @@ def project_repo(projects_path, repo):
     return None
 
 
+def ai_roles(repo):
+    """The worker and critic roles from the cockpit's AI settings, or None.
+
+    The settings file and the package directory that reads it are named by the
+    cockpit (FLEET_AI_SETTINGS / FLEET_AI_MODULE) and never by the session. A
+    session without them, or a settings file that does not validate, submits
+    the task exactly as before: no pins, the queue's own placement.
+    """
+    path = os.environ.get("FLEET_AI_SETTINGS", "").strip()
+    module_dir = os.environ.get("FLEET_AI_MODULE", "").strip()
+    if not path or not module_dir or not os.path.isfile(path):
+        return None
+    try:
+        if module_dir not in sys.path:
+            sys.path.insert(0, module_dir)
+        import fleet_ai_config
+        home = os.path.dirname(os.path.abspath(path))
+        catalog = fleet_ai_config.load_catalog(home)
+        settings = fleet_ai_config.load_settings(home, catalog)
+        return {
+            "worker": fleet_ai_config.resolve_role(settings, "worker",
+                                                   project=repo, catalog=catalog),
+            "critic": fleet_ai_config.resolve_role(settings, "critic",
+                                                   project=repo, catalog=catalog),
+        }
+    except Exception:
+        return None
+
+
 def check_path(repo, raw):
     """One --paths entry: refused when it is absolute, escapes the repo's
     top level (".."), or resolves (through symlinks) outside the repo."""

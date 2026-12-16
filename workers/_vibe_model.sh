@@ -2,9 +2,10 @@
 # run_vibe runs the vibe CLI through run_worker in a subshell (not via the
 # adapter's own exec), so the shell is still alive after vibe exits and can
 # verify from Vibe's own session record that THIS run really used the requested
-# ORCH_VIBE_MODEL. A wrong-model run exits 86 and the orchestrator discards its
-# output. Only meta.json files under logs/session/unified are read; the rest of
-# VIBE_HOME holds credentials and is never touched.
+# model (ORCH_MODEL, the role's setting, else ORCH_VIBE_MODEL). A wrong-model run
+# exits 86 and the orchestrator discards its output. Only meta.json files under
+# logs/session/unified are read; the rest of VIBE_HOME holds credentials and is
+# never touched.
 
 run_vibe() {
     local launched code
@@ -13,8 +14,9 @@ run_vibe() {
         run_worker "$@"
     )
     code=$?
-    if [ -n "${ORCH_VIBE_MODEL:-}" ]; then
-        python3 -I - "$code" "$launched" "$PWD" "${ORCH_VIBE_MODEL}" <<'PY'
+    local want="${ORCH_MODEL:-${ORCH_VIBE_MODEL:-}}"
+    if [ -n "$want" ]; then
+        python3 -I - "$code" "$launched" "$PWD" "$want" <<'PY'
 import json
 import os
 import sys

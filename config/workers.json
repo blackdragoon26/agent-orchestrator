@@ -31,7 +31,11 @@
       "enabled": true,
       "fallback": true,
       "bin": "agy",
-      "auth_check": ["agy", "usage", "--json"],
+      "auth_check": [
+        "agy",
+        "usage",
+        "--json"
+      ],
       "weight": 1.0,
       "worker": "workers/antigravity.sh",
       "review": "workers/antigravity_review.sh",
@@ -39,10 +43,27 @@
         "type": "plan",
         "note": "Google Antigravity (agy, Gemini), headless -p. Signed in."
       }
+    },
+    {
+      "name": "claude",
+      "enabled": true,
+      "roles": [
+        "review"
+      ],
+      "bin": "claude",
+      "auth_check": [
+        "claude",
+        "--version"
+      ],
+      "review": "workers/claude_review.sh",
+      "reset": {
+        "type": "request",
+        "note": "Claude Code, critic only (read-only tools, no worker adapter)."
+      }
     }
   ],
   "claude": {
     "cmd": "claude",
-    "note": "The boss/judge; not a worker."
+    "note": "The critic: registered above, never a worker."
   }
 }

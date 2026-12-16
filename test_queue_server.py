@@ -632,3 +632,73 @@ class RunnerHealthTest(ServerTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AiServerTest(ServerTest):
+    """Task 4c over HTTP: a task carries its worker/critic roles, and a review
+    lease can be served on a provider the runner does not work on."""
+
+    AI = {"worker": {"provider": "codex", "model": "deepseek-x", "effort": "high"},
+          "critic": {"provider": "claude", "model": "sonnet", "effort": "medium"}}
+
+    def candidate(self, ai=None):
+        self.submit(ai=ai if ai is not None else self.AI)
+        code, lease = self.srv.call("POST", "/v1/lease", self.VM,
+                                    {"providers": ["codex"]})
+        self.assertEqual((code, lease["kind"]), (200, "worker"))
+        code, body = self.srv.call("POST",
+                                   "/v1/attempts/%s/result" % lease["attempt_id"],
+                                   self.VM, self.result_body())
+        self.assertEqual(body, {"status": "review_pending"})
+        return lease
+
+    def test_submit_takes_an_attachment_and_returns_it(self):
+        code, _ = self.submit(ai=self.AI)
+        self.assertEqual(code, 201)
+        task = self.task("x")
+        self.assertEqual(task["ai"], self.AI)
+        self.assertEqual(task["fallback_note"], "")
+
+    def test_a_malformed_attachment_is_refused(self):
+        for bad in ({"worker": "vibe"}, {"boss": {"provider": "vibe"}},
+                    {"worker": {"provider": "vibe", "nope": 1}}, ["worker"], "vibe"):
+            code, _ = self.submit(ai=bad)
+            self.assertEqual(code, 400, bad)
+
+    def test_the_lease_carries_the_roles_the_task_was_submitted_with(self):
+        lease = self.candidate()
+        self.assertEqual(lease["ai"]["worker"], self.AI["worker"])
+        self.assertEqual(lease["ai"]["critic"], self.AI["critic"])
+        self.assertEqual(lease["fallback_note"], "")
+        # the review lease then names the pinned critic, which this runner only
+        # offers in its review list
+        code, r = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                {"providers": ["vibe"],
+                                 "review_providers": ["vibe", "claude"]})
+        self.assertEqual((code, r["kind"], r["provider"]), (200, "review", "claude"))
+        self.assertEqual(r["ai"]["critic"], self.AI["critic"])
+
+    def test_a_review_only_runner_leases_reviews_and_never_work(self):
+        self.candidate()
+        code, r = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                {"providers": [],
+                                 "review_providers": ["vibe", "claude"]})
+        self.assertEqual((code, r["provider"]), (200, "claude"))
+
+    def test_an_old_runner_without_the_review_list_still_leases(self):
+        self.candidate()
+        code, r = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                {"providers": ["vibe"]})
+        self.assertEqual((code, r["kind"], r["provider"]), (200, "review", "vibe"))
+
+    def test_a_malformed_review_list_is_refused(self):
+        for bad in ("vibe", [1], {"a": 1}, [""]):
+            code, _ = self.srv.call("POST", "/v1/lease", self.VM,
+                                    {"providers": ["codex"],
+                                     "review_providers": bad})
+            self.assertEqual(code, 400, bad)
+
+    def test_an_empty_provider_pair_is_refused(self):
+        code, _ = self.srv.call("POST", "/v1/lease", self.VM,
+                                {"providers": [], "review_providers": []})
+        self.assertEqual(code, 400)

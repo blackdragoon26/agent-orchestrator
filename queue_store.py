@@ -22,6 +22,13 @@ _VERDICTS = ("pass", "reject", "escalate", "retry")
 _ROLES = ("work", "review")
 _ARCHES = ("amd64", "arm64")
 _ONLINE_WINDOW = 90.0
+# The provider/model a task falls back to when the role's provider is benched,
+# out of quota or served by no online runner. It runs through the operator's
+# existing Vibe plan, so no extra key is ever needed.
+_FALLBACK_PROVIDER = "vibe"
+_FALLBACK_MODEL = "mistral-large-4-0"
+_FALLBACK_EFFORT = "high"
+_AI_ROLES = ("worker", "critic")
 _UNSET = object()
 _TIMEOUT = 30.0
 
@@ -46,7 +53,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     review_retries INTEGER NOT NULL DEFAULT 0,
     writer TEXT,
     require_arch TEXT,
-    require_tags TEXT
+    require_tags TEXT,
+    ai TEXT,
+    fallback_note TEXT
 );
 CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY NOT NULL,
@@ -121,7 +130,8 @@ CREATE INDEX IF NOT EXISTS patches_by_task ON patches(task_id)
 _TASK_FIELDS = """
     id, project, base_sha, task, paths, acceptance, work_limit,
     status, revisions, priority, created, last_feedback, cancel_requested,
-    cancel_confirmed, review_retries, writer, require_arch, require_tags
+    cancel_confirmed, review_retries, writer, require_arch, require_tags,
+    ai, fallback_note
 """
 
 
@@ -285,6 +295,104 @@ def _parse_dict(raw):
     return None
 
 
+def _parse_ai(raw):
+    """A task's stored AI attachment as {"worker"/"critic": triple}, or None."""
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(raw, str):
+        return None
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    clean = {role: entry for role, entry in doc.items()
+             if role in _AI_ROLES and isinstance(entry, dict) and entry.get("provider")}
+    return clean or None
+
+
+def _validate_ai(ai):
+    """Validate one AI attachment: {"worker": {...}, "critic": {...}} or None.
+
+    Each role is a triple of non-empty strings; a role with no provider is
+    dropped (the task then runs wherever the queue places it, as before).
+    """
+    if ai is None:
+        return None
+    if not isinstance(ai, dict):
+        raise ValueError("ai must be an object")
+    unknown = set(ai) - set(_AI_ROLES)
+    if unknown:
+        raise ValueError("unknown keys in ai")
+    clean = {}
+    for role in _AI_ROLES:
+        if role not in ai:
+            continue
+        entry = ai[role]
+        if not isinstance(entry, dict):
+            raise ValueError("ai.%s must be an object" % role)
+        extra = set(entry) - {"provider", "model", "effort"}
+        if extra:
+            raise ValueError("unknown keys in ai.%s" % role)
+        provider = _validate_optional_name(entry.get("provider"),
+                                           "ai.%s.provider" % role)
+        if provider is None:
+            continue
+        item = {"provider": provider}
+        for key in ("model", "effort"):
+            value = entry.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("ai.%s.%s must be a non-empty string" % (role, key))
+            item[key] = value.strip()
+        clean[role] = item
+    return clean or None
+
+
+def _fallback_role():
+    """The triple every role drops back to: Mistral on the Vibe plan."""
+    return {"provider": _FALLBACK_PROVIDER, "model": _FALLBACK_MODEL,
+            "effort": _FALLBACK_EFFORT}
+
+
+def _fallback_line(role, wanted):
+    """One plain-words note: this task runs on Mistral because <provider> is not."""
+    return ("%s provider %s is unavailable (benched, out of quota or served by "
+            "no online runner) - this task runs on Mistral (%s) instead."
+            % (str(role).capitalize(), wanted, _FALLBACK_MODEL))
+
+
+def _role_for(ai, role, provider):
+    """The triple a lease should run ``role`` with, given the placement.
+
+    A provider the runner could not serve is already recorded as a fallback, so
+    the fallback triple is what the runner is told to use for that role. A pin
+    that matches the placement passes through unchanged.
+    """
+    entry = (ai or {}).get(role) or {}
+    if not entry:
+        return {}
+    if entry.get("provider") != provider:
+        return _fallback_role()
+    return dict(entry)
+
+
+def _online_providers(db, now):
+    """Every provider an online runner advertises right now (a plain set)."""
+    names = set()
+    for row in db.execute("SELECT last_seen, providers FROM runners"):
+        last_seen = row["last_seen"]
+        if last_seen is None or (now - float(last_seen)) > _ONLINE_WINDOW:
+            continue
+        names.update(_parse_list(row["providers"]) or ())
+    return names
+
+
 def _parse_list(raw):
     if isinstance(raw, str):
         try:
@@ -347,6 +455,8 @@ def _task_dict(row):
     task["cancel_requested"] = bool(task["cancel_requested"])
     task["cancel_confirmed"] = bool(task["cancel_confirmed"])
     task["require_tags"] = _parse_list(task.get("require_tags"))
+    task["ai"] = _parse_ai(task.get("ai"))
+    task["fallback_note"] = task.get("fallback_note") or ""
     task["attempts"] = []
     return task
 
@@ -566,6 +676,11 @@ class QueueStore:
                     ("require_arch", "TEXT"),
                     ("require_tags", "TEXT"),
                     ("review_retries", "INTEGER NOT NULL DEFAULT 0"),
+                    # Which provider/model/effort the worker and the critic
+                    # run on for this task, and the plain-words note a fallback
+                    # leaves behind.
+                    ("ai", "TEXT"),
+                    ("fallback_note", "TEXT"),
                 ):
                     if col not in task_columns:
                         db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_type}")
@@ -645,7 +760,7 @@ class QueueStore:
 
     def submit(self, project, base_sha, task, paths="", acceptance="", work_limit=1800,
                task_id=None, priority=0, require_known_project=None,
-               writer=None, require_arch=None, require_tags=None):
+               writer=None, require_arch=None, require_tags=None, ai=None):
         if not _matches(_PROJECT, project) or project in (".", ".."):
             raise ValueError("invalid project")
         if not _matches(_SHA, base_sha):
@@ -664,6 +779,8 @@ class QueueStore:
         require_arch = _validate_arch(require_arch, "require_arch")
         require_tags = _validate_name_list(require_tags, "require_tags")
         encoded_tags = None if require_tags is None else json.dumps(require_tags)
+        ai = _validate_ai(ai)
+        encoded_ai = None if ai is None else json.dumps(ai)
         enforce_known = (self._require_known_project if require_known_project is None
                          else bool(require_known_project))
 
@@ -685,12 +802,12 @@ class QueueStore:
                 """
                 INSERT INTO tasks (id, project, base_sha, task, paths, acceptance,
                                    work_limit, priority, created,
-                                   writer, require_arch, require_tags)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   writer, require_arch, require_tags, ai)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (task_id, project, base_sha, task, paths, acceptance,
                  work_limit, priority, self._clock(),
-                 writer, require_arch, encoded_tags),
+                 writer, require_arch, encoded_tags, encoded_ai),
             )
         return task_id
 
@@ -829,7 +946,7 @@ class QueueStore:
                 """
                 SELECT id AS task_id, project, base_sha, task, paths, acceptance,
                        work_limit, revisions, last_feedback,
-                       writer, require_arch, require_tags
+                       writer, require_arch, require_tags, ai
                 FROM tasks AS t
                 WHERE status = 'queued' AND cancel_requested = 0
                   AND NOT EXISTS (
@@ -840,6 +957,7 @@ class QueueStore:
                 """,
                 (runner,),
             )) as cur:
+                online = None
                 for row in cur:
                     if allowed is not None and row["project"] not in allowed:
                         continue
@@ -848,13 +966,35 @@ class QueueStore:
                         effective_arch, effective_tags, effective_opt_in_tags,
                     ):
                         continue
-                    if row["writer"] is not None:
+                    ai = _parse_ai(row["ai"])
+                    wanted = (ai or {}).get("worker", {}).get("provider")
+                    note = None
+                    if wanted is not None:
+                        # The task names the provider its worker runs on. When
+                        # this runner has it, use it; when another online
+                        # runner advertises it, leave the task for that runner;
+                        # otherwise fall back to Mistral and say so in words.
+                        if wanted in available:
+                            provider = wanted
+                        else:
+                            if online is None:
+                                online = _online_providers(db, now)
+                            if wanted in online and not _benched(db, wanted, now):
+                                continue
+                            if _FALLBACK_PROVIDER not in available:
+                                continue
+                            provider = _FALLBACK_PROVIDER
+                            note = _fallback_line("worker", wanted)
+                    elif row["writer"] is not None:
                         if row["writer"] not in available:
                             continue
                         provider = row["writer"]
                     else:
                         provider = available[0]
                     task = row
+                    worker_role = _role_for(ai, "worker", provider)
+                    critic_role = (ai or {}).get("critic") or {}
+                    fallback_note = note
                     break
             if task is None:
                 return None
@@ -872,12 +1012,19 @@ class QueueStore:
                 )
                 if inserted.rowcount:
                     break
+            if fallback_note:
+                # Kept on the task itself: a plain-words record of why this
+                # attempt runs on another provider than the one it asked for.
+                db.execute("UPDATE tasks SET fallback_note = ? WHERE id = ?",
+                           (fallback_note, task["task_id"]))
             db.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task["task_id"],))
             return {
                 "attempt_id": attempt_id,
                 "task_id": task["task_id"],
                 "kind": "worker",
                 "provider": provider,
+                "ai": {"worker": worker_role, "critic": critic_role},
+                "fallback_note": fallback_note or "",
                 "project": task["project"],
                 "base_sha": task["base_sha"],
                 "task": task["task"],
@@ -941,7 +1088,7 @@ class QueueStore:
                 """
                 SELECT t.id AS task_id, t.project, t.base_sha, t.task, t.paths,
                        t.acceptance, t.work_limit, t.revisions, t.last_feedback,
-                       t.require_arch, t.require_tags,
+                       t.require_arch, t.require_tags, t.ai,
                        p.tree_id, p.digest, p.patch, a.provider AS worker_provider,
                        a.runner AS worker_runner
                 FROM tasks AS t
@@ -986,12 +1133,32 @@ class QueueStore:
                 if effective_opt_in_tags and not (set(effective_opt_in_tags) <= task_tags):
                     continue
                 worker_provider = candidate["worker_provider"]
-                reviewer = next(
-                    (name for name in providers
-                     if not _benched(db, name, now)
-                     and (name != worker_provider or name in self._self_review)),
-                    None,
-                )
+                ai = _parse_ai(candidate["ai"])
+                wanted = (ai or {}).get("critic", {}).get("provider")
+                note = None
+
+                def can_review(name):
+                    """One provider may review: not benched here, and never its
+                    own patch (unless self-review is explicitly allowed)."""
+                    return (not _benched(db, name, now)
+                            and (name != worker_provider
+                                 or name in self._self_review))
+
+                reviewer = None
+                if wanted is not None and wanted in providers and can_review(wanted):
+                    reviewer = wanted
+                if reviewer is None and wanted is not None:
+                    # The named critic cannot take it here. Fall back to
+                    # Mistral -- unless the critic is served by another online
+                    # runner, in which case the task waits for that one.
+                    online = _online_providers(db, now)
+                    if wanted in online and not _benched(db, wanted, now):
+                        continue
+                    if _FALLBACK_PROVIDER in providers and can_review(_FALLBACK_PROVIDER):
+                        reviewer = _FALLBACK_PROVIDER
+                        note = _fallback_line("critic", wanted)
+                if reviewer is None:
+                    reviewer = next((name for name in providers if can_review(name)), None)
                 if reviewer is None:
                     continue
                 self_review = 1 if reviewer == worker_provider else 0
@@ -1014,6 +1181,11 @@ class QueueStore:
                     )
                     if inserted.rowcount:
                         break
+                if note:
+                    # The task keeps the plain-words reason, so the operator and
+                    # the next reviewer see why the critic changed.
+                    db.execute("UPDATE tasks SET fallback_note = ? WHERE id = ?",
+                               (note, candidate["task_id"]))
                 db.execute(
                     "UPDATE tasks SET status = 'reviewing' WHERE id = ?", (candidate["task_id"],)
                 )
@@ -1034,6 +1206,9 @@ class QueueStore:
                     "digest": candidate["digest"],
                     "tree_id": candidate["tree_id"],
                     "worker_provider": worker_provider,
+                    "ai": {"worker": (ai or {}).get("worker") or {},
+                           "critic": _role_for(ai, "critic", reviewer)},
+                    "fallback_note": note or "",
                     "self_review": bool(self_review),
                     "arch_mismatch": arch_mismatch,
                     "require_arch": pin_arch if arch_mismatch else None,
