@@ -137,13 +137,35 @@ malformed). The lease then hands the runner the exact role:
   `fallback_note` recorded on the task and the attempt instead of waiting
   forever — and when another online runner does advertise it, the task is left
   for that runner rather than stolen;
-- the same rule places the review on the named critic, and a critic that
-  cannot take it here (benched, or the writer itself without self-review) falls
-  back to Mistral with the note.
+- the same rule places the review on the named critic. A critic pinned to
+  another provider may only be reviewed by that provider or by the Mistral
+  fallback -- never by an unrelated one, whose adapter would be handed another
+  provider's model. A critic that cannot take it here (benched, signed out, or
+  the writer's own provider and model without self-review) falls back to
+  Mistral with the note.
+
+  The self-review rule is about the model, not just the provider: a *different*
+  model on the writer's own provider is an independent reviewer, which is what
+  keeps the shipped `worker=vibe/deepseek-v4-1-flash-1017` +
+  `critic=claude/sonnet` defaults working when Claude is offline -- the review
+  runs on `vibe/mistral-large-4-0` with the note instead of stalling in
+  `review_pending`. A task the operator pinned to the very model that wrote the
+  patch is still reviewed by it (self-review recorded on the attempt) rather
+  than left in the queue for ever. A task that fell back as a worker and again
+  as a critic keeps **both** notes.
 
 Work and review capability are separate lists on the runner (`providers` for
 work, `review_providers` when it differs), so a critic-only provider never
-makes a machine claim work. Each adapter receives the role as `ORCH_MODEL`
-(`--model`) and `ORCH_EFFORT` (`--thinking` for Vibe, `--effort` for agy and
-claude), so a task pinned to DeepSeek runs through the operator's own Vibe
-plan with no separate key.
+makes a machine claim work. `POST /v1/lease` records the runner's **union** of
+both lists, whichever half it ends up leasing from, so an idle work poll never
+erases a review-only provider (claude) from what the machine advertises. Only
+paused and unhealthy runners count as online when the queue decides whether
+another machine will take a task, so a paused or sick runner cannot make the
+queue wait for it.
+
+Each adapter receives the role as `ORCH_MODEL` (`--model`) and `ORCH_EFFORT`
+(`--thinking` for Vibe, `--effort` for agy and claude), so a task pinned to
+DeepSeek runs through the operator's own Vibe plan with no separate key. The
+Gemini models carry their effort in the model name, so `agy` is only handed
+`--effort` for a model that takes one (`workers/_agy_effort.sh`;
+`ORCH_EFFORT_FLAG=0|1` forces it off or on).

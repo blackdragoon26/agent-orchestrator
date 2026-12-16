@@ -702,3 +702,129 @@ class AiServerTest(ServerTest):
         code, _ = self.srv.call("POST", "/v1/lease", self.VM,
                                 {"providers": [], "review_providers": []})
         self.assertEqual(code, 400)
+
+
+class SwappableAIServerTest(ServerTest):
+    """The AI roles over HTTP: an idle poll keeps a review-only provider, and the
+    shipped worker=vibe + critic=claude defaults still get reviewed when Claude
+    cannot take the review."""
+
+    DEFAULT_AI = {"worker": {"provider": "vibe",
+                             "model": "deepseek-v4-1-flash-1017",
+                             "effort": "high"},
+                  "critic": {"provider": "claude", "model": "sonnet",
+                             "effort": "medium"}}
+
+    def setUp(self):
+        # A third runner: the writer, the reviewer and the runner that would
+        # steal the review all have to be different machines.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.SUB = "tok-submit-" + secrets.token_hex(16)
+        self.ACT = "tok-actions-" + secrets.token_hex(16)
+        self.VM = "tok-vm-" + secrets.token_hex(16)
+        self.VIVO = "tok-vivo-" + secrets.token_hex(16)
+        self.EDGE = "tok-edge-" + secrets.token_hex(16)
+        doc = {"submit": [h(self.SUB)], "actions": [h(self.ACT)],
+               "runners": {"vm": h(self.VM), "vivobook": h(self.VIVO),
+                           "edge": h(self.EDGE)}}
+        self.srv = Server(tmp.name, doc, lease_seconds=self.LEASE,
+                          extra=self.EXTRA)
+        self.addCleanup(self.srv.stop)
+        self.srv.wait_listening()
+
+    def runners(self):
+        code, body = self.srv.call("GET", "/v1/runners", self.SUB)
+        self.assertEqual(code, 200)
+        return {entry["runner"]: entry for entry in body}
+
+    def test_idle_polls_keep_the_review_only_provider(self):
+        # vivobook can work on vibe and only review on claude.
+        for _ in range(3):
+            code, _ = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                    {"providers": ["vibe"],
+                                     "review_providers": ["vibe", "claude"]})
+            self.assertEqual(code, 204)
+        self.assertEqual(sorted(self.runners()["vivobook"]["providers"]),
+                         ["claude", "vibe"])
+        # a claude review is pending, written by vm: vm does not steal it.
+        self.submit(ai=self.DEFAULT_AI)
+        code, work = self.srv.call("POST", "/v1/lease", self.VM,
+                                   {"providers": ["vibe"]})
+        self.assertEqual((code, work["provider"]), (200, "vibe"))
+        self.srv.call("POST", f"/v1/attempts/{work['attempt_id']}/result", self.VM,
+                      self.result_body())
+        code, _ = self.srv.call("POST", "/v1/lease", self.VM,
+                                {"providers": ["vibe"]})
+        self.assertEqual(code, 204, "a runner without claude stole a claude review")
+        code, review = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                     {"providers": ["vibe"],
+                                      "review_providers": ["vibe", "claude"]})
+        self.assertEqual((code, review["kind"], review["provider"]),
+                         (200, "review", "claude"))
+        self.assertEqual(review["fallback_note"], "")
+
+    def test_the_shipped_defaults_review_on_mistral_when_claude_is_offline(self):
+        # vivobook's claude check failed, so its review half carries vibe alone.
+        self.submit(ai=self.DEFAULT_AI)
+        code, work = self.srv.call("POST", "/v1/lease", self.VM,
+                                   {"providers": ["vibe"]})
+        self.assertEqual((code, work["provider"]), (200, "vibe"))
+        self.srv.call("POST", f"/v1/attempts/{work['attempt_id']}/result", self.VM,
+                      self.result_body())
+        code, review = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                     {"providers": ["vibe"],
+                                      "review_providers": ["vibe"]})
+        self.assertEqual((code, review["kind"], review["provider"]),
+                         (200, "review", "vibe"))
+        self.assertIn("claude", review["fallback_note"])
+        self.assertIn("Mistral", review["fallback_note"])
+        self.assertEqual(review["ai"]["critic"],
+                         {"provider": "vibe", "model": "mistral-large-4-0",
+                          "effort": "high"})
+        # the task left review_pending instead of stalling there
+        self.assertEqual(self.task("x")["status"], "reviewing")
+        self.assertIn("claude", self.task("x")["fallback_note"])
+
+    def test_an_agy_pin_matches_the_antigravity_runner(self):
+        self.submit(ai={"worker": {"provider": "agy",
+                                   "model": "Gemini 4 Neon (High)",
+                                   "effort": "high"}})
+        code, work = self.srv.call("POST", "/v1/lease", self.VM,
+                                   {"providers": ["antigravity"]})
+        self.assertEqual((code, work["provider"]), (200, "antigravity"))
+        self.assertEqual(work["ai"]["worker"]["provider"], "antigravity")
+
+    def test_a_paused_runner_does_not_hold_a_review(self):
+        self.submit(ai=self.DEFAULT_AI)
+        code, work = self.srv.call("POST", "/v1/lease", self.VM,
+                                   {"providers": ["vibe"]})
+        self.srv.call("POST", f"/v1/attempts/{work['attempt_id']}/result", self.VM,
+                      self.result_body())
+        # vivobook says it is healthy and can review on claude: edge leaves the
+        # review for it instead of falling back.
+        self.srv.call("POST", "/v1/runners/health", self.VIVO,
+                      {"health": {"ok": True}, "providers": ["vibe", "claude"]})
+        self.assertEqual(self.srv.call("POST", "/v1/lease", self.EDGE,
+                                       {"providers": ["vibe"]})[0], 204)
+        self.assertEqual(self.srv.call("POST", "/v1/actions", self.ACT,
+                                       {"action": "pause_runner",
+                                        "runner": "vivobook"})[0], 200)
+        # a paused runner no longer holds the claude review: it falls back
+        code, review = self.srv.call("POST", "/v1/lease", self.EDGE,
+                                     {"providers": ["vibe"]})
+        self.assertEqual((code, review["provider"]), (200, "vibe"))
+        self.assertIn("claude", review["fallback_note"])
+
+    def test_an_unhealthy_runner_does_not_hold_a_review(self):
+        self.submit(ai=self.DEFAULT_AI)
+        code, work = self.srv.call("POST", "/v1/lease", self.VM,
+                                   {"providers": ["vibe"]})
+        self.srv.call("POST", f"/v1/attempts/{work['attempt_id']}/result", self.VM,
+                      self.result_body())
+        self.srv.call("POST", "/v1/runners/health", self.VIVO,
+                      {"health": {"ok": False}, "providers": ["vibe", "claude"]})
+        code, review = self.srv.call("POST", "/v1/lease", self.EDGE,
+                                     {"providers": ["vibe"]})
+        self.assertEqual((code, review["provider"]), (200, "vibe"))
+        self.assertIn("claude", review["fallback_note"])

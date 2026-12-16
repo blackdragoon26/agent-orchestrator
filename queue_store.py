@@ -29,6 +29,11 @@ _FALLBACK_PROVIDER = "vibe"
 _FALLBACK_MODEL = "mistral-large-4-0"
 _FALLBACK_EFFORT = "high"
 _AI_ROLES = ("worker", "critic")
+# An operator (and the agy CLI itself) calls the Antigravity provider "agy",
+# while a runner advertises the registry name ("antigravity"), so every provider
+# name that arrives in a task's AI attachment is folded onto the name runners
+# advertise before it is compared with one.
+_PROVIDER_ALIASES = {"agy": "antigravity"}
 _UNSET = object()
 _TIMEOUT = 30.0
 
@@ -295,6 +300,11 @@ def _parse_dict(raw):
     return None
 
 
+def _canonical_provider(name):
+    """The name runners advertise for one AI provider (``agy`` -> antigravity)."""
+    return _PROVIDER_ALIASES.get(name, name)
+
+
 def _parse_ai(raw):
     """A task's stored AI attachment as {"worker"/"critic": triple}, or None."""
     if isinstance(raw, bytes):
@@ -310,7 +320,8 @@ def _parse_ai(raw):
         return None
     if not isinstance(doc, dict):
         return None
-    clean = {role: entry for role, entry in doc.items()
+    clean = {role: dict(entry, provider=_canonical_provider(entry["provider"]))
+             for role, entry in doc.items()
              if role in _AI_ROLES and isinstance(entry, dict) and entry.get("provider")}
     return clean or None
 
@@ -342,7 +353,7 @@ def _validate_ai(ai):
                                            "ai.%s.provider" % role)
         if provider is None:
             continue
-        item = {"provider": provider}
+        item = {"provider": _canonical_provider(provider)}
         for key in ("model", "effort"):
             value = entry.get(key)
             if value is None:
@@ -367,6 +378,25 @@ def _fallback_line(role, wanted):
             % (str(role).capitalize(), wanted, _FALLBACK_MODEL))
 
 
+def _record_fallback_note(db, task_id, note):
+    """Add one plain-words fallback line to a task, keeping the earlier ones.
+
+    A task whose worker and critic both fell back keeps both notes: the second
+    one is appended instead of replacing the reason the first one recorded. A
+    note already on the task is not repeated.
+    """
+    if not note:
+        return
+    row = db.execute("SELECT fallback_note FROM tasks WHERE id = ?",
+                     (task_id,)).fetchone()
+    previous = (row["fallback_note"] or "").strip() if row is not None else ""
+    if note in previous:
+        return
+    combined = (previous + " " + note) if previous else note
+    db.execute("UPDATE tasks SET fallback_note = ? WHERE id = ?",
+               (combined, task_id))
+
+
 def _role_for(ai, role, provider):
     """The triple a lease should run ``role`` with, given the placement.
 
@@ -377,17 +407,50 @@ def _role_for(ai, role, provider):
     entry = (ai or {}).get(role) or {}
     if not entry:
         return {}
-    if entry.get("provider") != provider:
+    if _canonical_provider(entry.get("provider")) != _canonical_provider(provider):
         return _fallback_role()
     return dict(entry)
 
 
-def _online_providers(db, now):
-    """Every provider an online runner advertises right now (a plain set)."""
+def _critic_target(ai, name):
+    """The model ``name`` would run the critic on, or None when it cannot.
+
+    A task that pinned its critic to another provider may only be reviewed by
+    that provider, or by the fallback provider the pin drops back to -- never
+    by an unrelated one, whose adapter would be handed another provider's model.
+    """
+    entry = (ai or {}).get("critic") or {}
+    if not entry:
+        # No pin: every provider runs its own default critic model.
+        return ""
+    provider = _canonical_provider(entry.get("provider"))
+    if provider == _canonical_provider(name):
+        return entry.get("model") or ""
+    if _canonical_provider(name) == _FALLBACK_PROVIDER:
+        return _FALLBACK_MODEL
+    return None
+
+
+def _online_providers(db, now, exclude=()):
+    """Every provider an online runner advertises right now (a plain set).
+
+    A paused runner is not online, and neither is one whose last health report
+    said it is unhealthy (or is older than the online window): holding a task
+    back for a runner that cannot take it would stall the task instead.
+    ``exclude`` leaves runners out: the one that wrote the patch a review is
+    looking for (it can never review it) and the one asking right now.
+    """
     names = set()
-    for row in db.execute("SELECT last_seen, providers FROM runners"):
+    skip = frozenset(exclude or ())
+    for row in db.execute(
+            "SELECT runner, last_seen, providers, health, health_ts FROM runners "
+            "WHERE runner NOT IN (SELECT runner FROM paused_runners)"):
+        if row["runner"] in skip:
+            continue
         last_seen = row["last_seen"]
         if last_seen is None or (now - float(last_seen)) > _ONLINE_WINDOW:
+            continue
+        if not _runner_health_ok(_parse_dict(row["health"]), row["health_ts"], now):
             continue
         names.update(_parse_list(row["providers"]) or ())
     return names
@@ -880,13 +943,22 @@ class QueueStore:
 
     def _validate_lease_args(self, runner, providers, lease_seconds, projects=None,
                              arch=_UNSET, tags=_UNSET, opt_in_tags=_UNSET,
-                             roles=_UNSET, health=_UNSET):
+                             roles=_UNSET, health=_UNSET, advertise=None):
         _validate_name(runner, "runner")
         if not isinstance(providers, list) or not providers:
             raise ValueError("providers must be a non-empty list")
         providers = tuple(providers)
         for provider in providers:
             _validate_name(provider, "provider")
+        if advertise is not None:
+            # What this runner advertises is the whole union of what it can
+            # work and review on, never just the half this call leases from:
+            # an idle work poll must not erase a review-only provider.
+            if not isinstance(advertise, list) or not advertise:
+                raise ValueError("advertise must be a non-empty list")
+            for provider in advertise:
+                _validate_name(provider, "advertise provider")
+            advertise = tuple(advertise)
         lease_seconds = _finite_number(lease_seconds, "lease_seconds")
         projects = _validate_projects(projects)
         if arch is not _UNSET:
@@ -899,16 +971,17 @@ class QueueStore:
             roles = _validate_roles(roles)
         if health is not _UNSET:
             health = _validate_health(health)
-        return providers, lease_seconds, projects, arch, tags, opt_in_tags, roles, health
+        return (providers, lease_seconds, projects, arch, tags, opt_in_tags,
+                roles, health, advertise)
 
     def lease_work(self, runner, providers, lease_seconds=120, projects=None,
                    arch=_UNSET, tags=_UNSET, opt_in_tags=_UNSET,
-                   roles=_UNSET, health=_UNSET):
+                   roles=_UNSET, health=_UNSET, advertise=None):
         (providers, lease_seconds, projects, arch, tags,
-         opt_in_tags, roles, health) = self._validate_lease_args(
+         opt_in_tags, roles, health, advertise) = self._validate_lease_args(
             runner, providers, lease_seconds, projects,
             arch=arch, tags=tags, opt_in_tags=opt_in_tags,
-            roles=roles, health=health,
+            roles=roles, health=health, advertise=advertise,
         )
 
         self.expire_leases()
@@ -917,7 +990,8 @@ class QueueStore:
             _touch_runner(
                 db, runner, now, projects=projects,
                 arch=arch, tags=tags, opt_in_tags=opt_in_tags,
-                providers=list(providers), roles=roles,
+                providers=list(providers if advertise is None else advertise),
+                roles=roles,
                 health=health, health_ts=(now if health is not _UNSET else _UNSET),
             )
             if db.execute("SELECT 1 FROM paused_runners WHERE runner = ?", (runner,)).fetchone():
@@ -1012,11 +1086,9 @@ class QueueStore:
                 )
                 if inserted.rowcount:
                     break
-            if fallback_note:
-                # Kept on the task itself: a plain-words record of why this
-                # attempt runs on another provider than the one it asked for.
-                db.execute("UPDATE tasks SET fallback_note = ? WHERE id = ?",
-                           (fallback_note, task["task_id"]))
+            # Kept on the task itself: a plain-words record of why this
+            # attempt runs on another provider than the one it asked for.
+            _record_fallback_note(db, task["task_id"], fallback_note)
             db.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task["task_id"],))
             return {
                 "attempt_id": attempt_id,
@@ -1038,7 +1110,7 @@ class QueueStore:
 
     def lease_review(self, runner, providers, lease_seconds=120, projects=None,
                      arch=_UNSET, tags=_UNSET, opt_in_tags=_UNSET,
-                     roles=_UNSET, health=_UNSET):
+                     roles=_UNSET, health=_UNSET, advertise=None):
         """Lease the next reviewable candidate: a task in review_pending whose
         latest stored patch was produced by a worker attempt of a provider
         other than the reviewer (unless the provider is in self_review).
@@ -1052,10 +1124,10 @@ class QueueStore:
         lease (arch_mismatch / require_arch, tags_mismatch / require_tags)
         instead."""
         (providers, lease_seconds, projects, arch, tags,
-         opt_in_tags, roles, health) = self._validate_lease_args(
+         opt_in_tags, roles, health, advertise) = self._validate_lease_args(
             runner, providers, lease_seconds, projects,
             arch=arch, tags=tags, opt_in_tags=opt_in_tags,
-            roles=roles, health=health,
+            roles=roles, health=health, advertise=advertise,
         )
 
         self.expire_leases()
@@ -1064,7 +1136,8 @@ class QueueStore:
             _touch_runner(
                 db, runner, now, projects=projects,
                 arch=arch, tags=tags, opt_in_tags=opt_in_tags,
-                providers=list(providers), roles=roles,
+                providers=list(providers if advertise is None else advertise),
+                roles=roles,
                 health=health, health_ts=(now if health is not _UNSET else _UNSET),
             )
             if db.execute("SELECT 1 FROM paused_runners WHERE runner = ?", (runner,)).fetchone():
@@ -1134,15 +1207,30 @@ class QueueStore:
                     continue
                 worker_provider = candidate["worker_provider"]
                 ai = _parse_ai(candidate["ai"])
+                worker_model = ((ai or {}).get("worker") or {}).get("model") or ""
                 wanted = (ai or {}).get("critic", {}).get("provider")
                 note = None
 
                 def can_review(name):
-                    """One provider may review: not benched here, and never its
-                    own patch (unless self-review is explicitly allowed)."""
-                    return (not _benched(db, name, now)
-                            and (name != worker_provider
-                                 or name in self._self_review))
+                    """One provider may review: not benched here, serves the
+                    critic role this task pinned, and is never the model that
+                    wrote the patch.
+
+                    A second model on the writer's own provider is an
+                    independent reviewer, which is what keeps the shipped
+                    worker=vibe/deepseek + critic=claude defaults alive when
+                    Claude is offline (Mistral reviews on
+                    vibe/mistral-large-4-0). Self-review stays off unless the
+                    provider is configured for it.
+                    """
+                    if _benched(db, name, now):
+                        return False
+                    model = _critic_target(ai, name)
+                    if model is None:
+                        return False
+                    if name != worker_provider or name in self._self_review:
+                        return True
+                    return bool(model) and model != worker_model
 
                 reviewer = None
                 if wanted is not None and wanted in providers and can_review(wanted):
@@ -1151,16 +1239,29 @@ class QueueStore:
                     # The named critic cannot take it here. Fall back to
                     # Mistral -- unless the critic is served by another online
                     # runner, in which case the task waits for that one.
-                    online = _online_providers(db, now)
+                    # The runner that wrote the patch can never review it and
+                    # this one is asking right now, so neither of them counts
+                    # as the runner that keeps the task waiting.
+                    online = _online_providers(db, now, exclude=(writer, runner))
                     if wanted in online and not _benched(db, wanted, now):
                         continue
                     if _FALLBACK_PROVIDER in providers and can_review(_FALLBACK_PROVIDER):
                         reviewer = _FALLBACK_PROVIDER
-                        note = _fallback_line("critic", wanted)
                 if reviewer is None:
                     reviewer = next((name for name in providers if can_review(name)), None)
+                if reviewer is None and wanted is not None:
+                    # An operator who pinned the critic to the very model that
+                    # wrote the patch asked for that review: honour it instead
+                    # of leaving the task in review_pending for ever. The
+                    # attempt records self_review, so the overlap is visible.
+                    reviewer = next(
+                        (name for name in providers
+                         if _critic_target(ai, name) is not None
+                         and not _benched(db, name, now)), None)
                 if reviewer is None:
                     continue
+                if wanted is not None and reviewer != wanted:
+                    note = _fallback_line("critic", wanted)
                 self_review = 1 if reviewer == worker_provider else 0
                 lease_expires = _finite_number(now + lease_seconds, "lease expiry")
                 while True:
@@ -1181,11 +1282,9 @@ class QueueStore:
                     )
                     if inserted.rowcount:
                         break
-                if note:
-                    # The task keeps the plain-words reason, so the operator and
-                    # the next reviewer see why the critic changed.
-                    db.execute("UPDATE tasks SET fallback_note = ? WHERE id = ?",
-                               (note, candidate["task_id"]))
+                # The task keeps the plain-words reason, so the operator and
+                # the next reviewer see why the critic changed.
+                _record_fallback_note(db, candidate["task_id"], note)
                 db.execute(
                     "UPDATE tasks SET status = 'reviewing' WHERE id = ?", (candidate["task_id"],)
                 )

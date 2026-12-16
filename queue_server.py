@@ -636,15 +636,21 @@ def lease(handler, body, runner, groups):
     if not work_providers and not review_providers:
         handler._reply(400, {"error": "providers must be a non-empty list"})
         return
+    # What this runner advertises is the union of both halves, whichever half
+    # this call ends up leasing from: an idle work poll must never erase a
+    # provider the runner can only review on (claude) from the online set.
+    advertise = list(work_providers) + [name for name in review_providers
+                                        if name not in work_providers]
     lease_dict = None
     if review_providers:
         lease_dict = store.lease_review(runner, review_providers,
                                         lease_seconds=lease_seconds,
-                                        projects=projects, **meta)
+                                        projects=projects, advertise=advertise,
+                                        **meta)
     if lease_dict is None and work_providers:
         lease_dict = store.lease_work(runner, work_providers,
                                       lease_seconds=lease_seconds, projects=projects,
-                                      **meta)
+                                      advertise=advertise, **meta)
     if lease_dict is None:
         handler._reply(204)
     else:

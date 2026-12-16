@@ -1196,3 +1196,225 @@ class AiRoutingTest(unittest.TestCase):
                     ["worker"]):
             with self.assertRaises(ValueError, msg=bad):
                 self.submit(s, ai=bad)
+
+
+class DefaultCriticFallbackTest(unittest.TestCase):
+    """The review lease on the shipped defaults.
+
+    worker=vibe/deepseek-v4-1-flash-1017 writes the patch and
+    critic=claude/sonnet reviews it. When Claude is offline, benched or out of
+    quota, the review must run on Mistral (vibe/mistral-large-4-0) with a
+    plain-words note -- never sit in review_pending for ever and never be handed
+    to an unrelated provider whose adapter would get another provider's model.
+    """
+
+    WORKER = {"provider": "vibe", "model": "deepseek-v4-1-flash-1017",
+              "effort": "high"}
+    CRITIC = {"provider": "claude", "model": "sonnet", "effort": "medium"}
+
+    def make(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.clock = Clock()
+        self.path = str(Path(tmp.name) / "queue.db")
+        return QueueStore(self.path, clock=self.clock)
+
+    def candidate(self, s, ai):
+        """A task written on vibe, waiting for its review."""
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="x",
+                 acceptance="true", ai=ai)
+        work = s.lease_work("vm", ["vibe"])
+        self.assertEqual(work["provider"], "vibe")
+        self.assertEqual(s.complete_work(work["attempt_id"], "vm", 0, PATCH, TREE),
+                         "review_pending")
+        return work
+
+    def test_mistral_reviews_when_claude_is_offline_on_the_shipped_defaults(self):
+        s = self.make()
+        self.candidate(s, {"worker": dict(self.WORKER), "critic": dict(self.CRITIC)})
+        # vivobook can only review on vibe: its claude check failed, so that half
+        # of the payload carries vibe alone.
+        review = s.lease_review("vivo", ["vibe"])
+        self.assertIsNotNone(review, "the shipped defaults deadlocked in review_pending")
+        self.assertEqual(review["provider"], "vibe")
+        self.assertIn("claude", review["fallback_note"])
+        self.assertIn("Mistral", review["fallback_note"])
+        self.assertEqual(review["ai"]["critic"],
+                         {"provider": "vibe", "model": "mistral-large-4-0",
+                          "effort": "high"})
+        self.assertEqual(review["worker_provider"], "vibe")
+        self.assertEqual(s.get_task("x")["status"], "reviewing")
+
+    def test_mistral_reviews_when_claude_is_benched(self):
+        s = self.make()
+        self.candidate(s, {"worker": dict(self.WORKER), "critic": dict(self.CRITIC)})
+        s.submit(project="sandbox", base_sha=SHA, task="victim", task_id="victim",
+                 acceptance="true")
+        victim = s.lease_work("vm", ["claude"])
+        s.report_limit(victim["attempt_id"], "vm", self.clock.t + 3600)
+        s.cancel("victim")
+        review = s.lease_review("vivo", ["vibe", "claude"])
+        self.assertEqual(review["provider"], "vibe")
+        self.assertIn("claude", review["fallback_note"])
+
+    def test_a_second_vibe_model_reviews_a_vibe_patch(self):
+        # worker and critic both on vibe, on different models: no deadlock.
+        s = self.make()
+        self.candidate(s, {"worker": dict(self.WORKER),
+                           "critic": {"provider": "vibe",
+                                      "model": "mistral-large-4-0",
+                                      "effort": "medium"}})
+        review = s.lease_review("vivo", ["vibe"])
+        self.assertIsNotNone(review)
+        self.assertEqual(review["provider"], "vibe")
+        self.assertEqual(review["fallback_note"], "")
+        self.assertEqual(review["ai"]["critic"],
+                         {"provider": "vibe", "model": "mistral-large-4-0",
+                          "effort": "medium"})
+
+    def test_an_unrelated_provider_never_reviews_a_pinned_critic(self):
+        # codex has no business reviewing a task whose critic is claude: its
+        # adapter would be handed ORCH_MODEL=mistral-large-4-0 and fail.
+        s = self.make()
+        self.candidate(s, {"worker": dict(self.WORKER), "critic": dict(self.CRITIC)})
+        self.assertIsNone(s.lease_review("other", ["codex"]))
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
+        self.assertEqual(s.get_task("x")["fallback_note"], "")
+
+    def test_the_same_model_reviewing_its_own_patch_still_happens_rather_than_stalling(self):
+        # An operator who pinned the critic to the very model that wrote the
+        # patch asked for it: honour the pin and record the overlap.
+        s = self.make()
+        same = {"provider": "vibe", "model": "mistral-large-4-0", "effort": "high"}
+        self.candidate(s, {"worker": dict(same), "critic": dict(same)})
+        review = s.lease_review("vivo", ["vibe"])
+        self.assertIsNotNone(review)
+        self.assertIs(review["self_review"], True)
+
+
+class ProviderAliasTest(unittest.TestCase):
+    """A task pinned to ``agy`` matches the runner advertising ``antigravity``."""
+
+    def make(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.clock = Clock()
+        return QueueStore(str(Path(tmp.name) / "queue.db"), clock=self.clock)
+
+    def test_an_agy_pin_leases_on_the_antigravity_runner(self):
+        s = self.make()
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="x",
+                 acceptance="true",
+                 ai={"worker": {"provider": "agy", "model": "Gemini 4 Neon (High)",
+                                "effort": "high"}})
+        lease = s.lease_work("gpu", ["antigravity"])
+        self.assertIsNotNone(lease, "an agy pin never matched an antigravity runner")
+        self.assertEqual(lease["provider"], "antigravity")
+        self.assertEqual(lease["ai"]["worker"]["provider"], "antigravity")
+        self.assertEqual(lease["ai"]["worker"]["model"], "Gemini 4 Neon (High)")
+        self.assertEqual(lease["fallback_note"], "")
+
+    def test_an_agy_pin_is_stored_in_the_canonical_form(self):
+        s = self.make()
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="x",
+                 acceptance="true",
+                 ai={"critic": {"provider": "agy", "model": "Gemini 4 Neon (High)"}})
+        self.assertEqual(s.get_task("x")["ai"]["critic"]["provider"], "antigravity")
+
+
+class LeaseAdvertisementTest(unittest.TestCase):
+    """An idle work poll must not erase a review-only provider."""
+
+    def make(self, **kw):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.clock = Clock()
+        self.path = str(Path(tmp.name) / "queue.db")
+        return QueueStore(self.path, clock=self.clock, **kw)
+
+    def claude_candidate(self, s):
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="x",
+                 acceptance="true",
+                 ai={"worker": {"provider": "codex", "model": "gpt"},
+                     "critic": {"provider": "claude", "model": "sonnet"}})
+        work = s.lease_work("vm", ["codex"])
+        s.complete_work(work["attempt_id"], "vm", 0, PATCH, TREE)
+
+    def test_an_idle_work_poll_keeps_the_review_only_provider(self):
+        s = self.make()
+        self.claude_candidate(s)
+        # vivobook idles on work: no work is pending, and the only providers it
+        # advertises are vibe (work) and claude (review only).
+        for _ in range(3):
+            self.assertIsNone(s.lease_work("vivo", ["vibe"],
+                                           advertise=["vibe", "claude"]))
+        # It is still the online reviewer of claude, so nobody else steals it.
+        self.assertIsNone(s.lease_review("other", ["vibe"]))
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
+        # and it takes the review itself.
+        self.assertEqual(s.lease_review("vivo", ["claude"])["provider"], "claude")
+
+    def test_a_work_only_poll_without_advertise_still_erases_it(self):
+        # The old behaviour, kept as the documented default of the call itself:
+        # callers that know better pass advertise=.
+        s = self.make()
+        self.claude_candidate(s)
+        self.assertIsNone(s.lease_work("vivo", ["vibe"]))
+        review = s.lease_review("other", ["vibe"])
+        self.assertEqual(review["provider"], "vibe")
+        self.assertIn("claude", review["fallback_note"])
+
+    def test_a_paused_runner_is_not_online(self):
+        s = self.make()
+        self.claude_candidate(s)
+        s.report_health("paused-one", {"ok": True}, providers=["claude"])
+        s.pause_runner("paused-one")
+        # The task is not held back for a runner that is paused.
+        review = s.lease_review("vivo", ["vibe"])
+        self.assertEqual(review["provider"], "vibe")
+        self.assertIn("claude", review["fallback_note"])
+
+    def test_an_unhealthy_runner_is_not_online(self):
+        s = self.make()
+        self.claude_candidate(s)
+        s.report_health("sick-one", {"ok": False}, providers=["claude"])
+        review = s.lease_review("vivo", ["vibe"])
+        self.assertEqual(review["provider"], "vibe")
+        self.assertIn("claude", review["fallback_note"])
+
+    def test_a_healthy_online_runner_keeps_its_pinned_review(self):
+        s = self.make()
+        self.claude_candidate(s)
+        s.report_health("claude-box", {"ok": True}, providers=["claude"])
+        self.assertIsNone(s.lease_review("vivo", ["vibe"]))
+
+
+class FallbackNoteTest(unittest.TestCase):
+    """A worker fallback and a critic fallback both stay on the task."""
+
+    def test_both_fallbacks_are_recorded(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        clock = Clock()
+        s = QueueStore(str(Path(tmp.name) / "queue.db"), clock=clock)
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="x",
+                 acceptance="true",
+                 ai={"worker": {"provider": "antigravity",
+                                "model": "Gemini 4 Neon (High)"},
+                     "critic": {"provider": "claude", "model": "sonnet"}})
+        # bench antigravity so the worker falls back to Mistral
+        s.submit(project="sandbox", base_sha=SHA, task="victim", task_id="victim",
+                 acceptance="true")
+        victim = s.lease_work("vm", ["antigravity"])
+        s.report_limit(victim["attempt_id"], "vm", clock.t + 3600)
+        s.cancel("victim")
+        work = s.lease_work("vm", ["vibe"])
+        self.assertEqual(work["provider"], "vibe")
+        self.assertIn("Worker", work["fallback_note"])
+        s.complete_work(work["attempt_id"], "vm", 0, PATCH, TREE)
+        review = s.lease_review("vivo", ["vibe"])
+        self.assertEqual(review["provider"], "vibe")
+        self.assertIn("Critic", review["fallback_note"])
+        note = s.get_task("x")["fallback_note"]
+        self.assertIn("Worker", note)
+        self.assertIn("Critic", note)
