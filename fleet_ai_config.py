@@ -544,13 +544,16 @@ def quota_text(value):
     """A provider's real remaining quota as display text, or None.
 
     Only two answer shapes count as a real figure: a non-empty string (the
-    provider's own words, shown verbatim) and a fraction ``0..1`` (rendered as a
-    whole percentage). Everything else -- None, a bool, a non-number, NaN/inf, a
+    provider's own words, shown verbatim apart from control characters and
+    interior newlines, which are collapsed so one figure can never push the
+    usage strip onto a second line) and a fraction ``0..1`` (rendered as a whole
+    percentage). Everything else -- None, a bool, a non-number, NaN/inf, a
     number outside ``0..1``, a negative -- is None, which the strip renders as
     "not available". A figure is never derived, rounded up or guessed here.
     """
     if isinstance(value, str):
-        return value.strip() or None
+        text = "".join(char if char.isprintable() else " " for char in value)
+        return " ".join(text.split()) or None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if value != value or value in (float("inf"), float("-inf")):

@@ -2897,23 +2897,162 @@ class TestConversationUsage(unittest.TestCase):
         usage, _doc = self._usage(base, conv["id"])
         self.assertEqual(usage["quotas"], {"agy": None, "vibe": None, "claude": None})
 
+    def test_a_slow_probe_is_stamped_when_it_returns(self):
+        # A probe slower than the cache window must not age its own answer out
+        # the moment it lands: the stamp is the clock read after the probe.
+        clock = _FakeClock()
+        calls = []
+
+        def probe(provider):
+            calls.append(provider)
+            clock.advance(100.0)   # a provider CLI that takes 100 "seconds"
+            return "68%" if provider == "agy" else None
+
+        base, store, state = self._server(quota_provider=probe)
+        state.quota_clock = clock
+        state.quota_cache_seconds = 30.0
+        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        usage, _doc = self._usage(base, conv["id"])
+        self.assertEqual(usage["quotas"], {"agy": "68%", "vibe": None,
+                                           "claude": None})
+        self.assertEqual(calls, ["agy", "vibe", "claude"])
+        # the probe took longer than the window, yet its answer is fresh
+        usage, _doc = self._usage(base, conv["id"])
+        self.assertEqual(usage["quotas"]["agy"], "68%")
+        self.assertEqual(calls, ["agy", "vibe", "claude"])
+        # and once the window really passes, the cache is dropped
+        clock.advance(31.0)
+        self._usage(base, conv["id"])
+        self.assertEqual(len(calls), 6)
+
+    def _live_server(self, name="send"):
+        """A real cockpit subprocess (stub vibe) for tests that need the HTTP
+        paths themselves: ``(server, base)`` is returned via ``server``."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        srv = Cockpit(Path(tmp.name) / name)
+        self.addCleanup(srv.stop)
+        srv.wait_listening()
+        srv.set_stub_mode("ok")
+        return srv
+
     def test_the_send_answer_carries_the_same_usage(self):
-        # The synchronous POST reply carries the usage object too, so a client
-        # that never re-reads the conversation still paints real figures.
-        base, store, state = self._server()
-        conv = store.create_conversation("p", "sess-1",
-                                         model="Gemini 4 Neon (High)",
-                                         provider="antigravity")
-        store.append_message(conv["id"], "assistant", "yo",
-                             usage={"input_tokens": 4000, "output_tokens": 100,
-                                    "total_tokens": 4100})
-        store.add_usage(conv["id"], 4100)
-        entry = state.store.get_conversation(conv["id"])
-        usage = cockpit_server.conversation_usage(
-            state, entry, state.store.read_messages(conv["id"]))
-        self.assertEqual(usage["total_tokens"], 4100)
-        self.assertEqual(usage["context_tokens"], 4000)
+        # The POST's own answer carries the usage object, so a client that never
+        # re-reads the conversation still paints real figures. Both shapes are
+        # exercised here over real HTTP: the synchronous 200 and the async 202.
+        srv = self._live_server()
+        status, doc = srv.call("POST", "/v1/conversations", token=srv.chat,
+                               body={"project": "seeded", "message": None})
+        self.assertEqual(status, 201, doc)
+        conv_id = doc["conversation"]["id"]
+        # -- the synchronous answer: the finished turn's figures, from the reply
+        status, doc = srv.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                               token=srv.chat, body={"text": "sync please"})
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc["message"]["usage"],
+                         {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})
+        usage = doc["usage"]
+        self.assertEqual(set(usage), {"total_tokens", "session_tokens",
+                                      "context_tokens", "context_window",
+                                      "provider", "model", "quotas"})
+        self.assertEqual(usage["total_tokens"], 15)
+        self.assertEqual(usage["session_tokens"], 15)
+        # the current session's own latest input, not the transcript's sum
+        self.assertEqual(usage["context_tokens"], 10)
         self.assertEqual(usage["context_window"], 1048576)
+        self.assertEqual((usage["provider"], usage["model"]),
+                         ("vibe", "mistral-large-4-0"))
+        # -- the async 202 answer: accepted straight away, usage included. Its
+        # context is the current session's latest input (10), never the
+        # conversation's cumulative spend -- which is what an answer built
+        # without the transcript would report.
+        status, doc = srv.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                               token=srv.chat,
+                               body={"text": "async please", "async": True})
+        self.assertEqual(status, 202, doc)
+        self.assertTrue(doc["pending"])
+        usage = doc["usage"]
+        self.assertEqual(usage["total_tokens"], 15)   # this turn has not landed
+        self.assertEqual(usage["context_tokens"], 10)
+        self.assertEqual(usage["context_window"], 1048576)
+        # the turn really ran: the next read counts it
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            status, got = srv.call("GET", "/v1/conversations/" + conv_id,
+                                   token=srv.chat)
+            self.assertEqual(status, 200, got)
+            if got["usage"]["total_tokens"] == 30:
+                break
+            time.sleep(0.05)
+        self.assertEqual(got["usage"]["total_tokens"], 30)
+        self.assertEqual(got["usage"]["context_tokens"], 10)
+
+    def test_a_non_vibe_conversation_never_reads_the_hosts_vibe_session_files(self):
+        # agy's and claude's turns leave no vibe session files. Reading one for
+        # such a conversation would report a different session's context.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name) / "vibe"
+        session = home / "logs" / "session" / "unified" / "sess-1"
+        session.mkdir(parents=True)
+        (session / "meta.json").write_text(json.dumps({"context_tokens": 123456}))
+        base, store, state = self._server(boss="vibe", vibe_home=str(home))
+        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        usage = cockpit_server.conversation_usage(
+            state, conv, store.read_messages(conv["id"]),
+            {"provider": "antigravity", "model": "Gemini 4 Neon (High)",
+             "effort": "high"})
+        # the agy conversation's own turn answers, not the vibe session's file
+        self.assertEqual(usage["context_tokens"], 50000)
+        # the same session id on a vibe conversation does read it
+        vibe_conv = self._turn(store, "vibe", "mistral-medium-latest")
+        usage = cockpit_server.conversation_usage(
+            state, vibe_conv, store.read_messages(vibe_conv["id"]),
+            {"provider": "vibe", "model": "mistral-medium-latest", "effort": "high"})
+        self.assertEqual(usage["context_tokens"], 123456)
+
+    def test_the_breakdown_answers_without_a_meta_file_and_ignores_metadata(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name) / "vibe"
+        session = home / "logs" / "session" / "unified" / "sess-1"
+        session.mkdir(parents=True)
+        # no meta.json at all, and a breakdown whose metadata keys are not
+        # buckets: only the real parts of the prompt may be summed
+        (session / "context-breakdown.json").write_text(json.dumps({
+            "system": 2000, "tools": 1000, "skills": 500,
+            "conversation": 7000, "total": 99999, "limit": 200000,
+            "timestamp": 1700000000,
+        }))
+        base, store, _state = self._server(boss="vibe", vibe_home=str(home))
+        conv = self._turn(store, "vibe", "mistral-medium-latest")
+        usage, _doc = self._usage(base, conv["id"])
+        self.assertEqual(usage["context_tokens"], 10500)
+
+    def test_a_record_without_a_total_falls_back_to_the_transcripts_usage(self):
+        base, store, state = self._server()
+        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        entry = store.get_conversation(conv["id"])
+        entry = dict(entry, total_tokens=0)
+        usage = cockpit_server.conversation_usage(
+            state, entry, store.read_messages(conv["id"]))
+        self.assertEqual(usage["total_tokens"], 50100)
+        # an empty transcript and a zero record stay honest: 0, never a guess
+        self.assertEqual(cockpit_server.conversation_usage(state, entry, [])["total_tokens"], 0)
+
+    def test_a_mid_session_notice_is_not_a_fresh_session_boundary(self):
+        base, store, _state = self._server()
+        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        store.append_message(conv["id"], "system",
+                             "provider agy is unavailable - switched to Mistral")
+        store.append_message(conv["id"], "assistant", "carried on",
+                             usage={"input_tokens": 7000, "output_tokens": 20,
+                                    "total_tokens": 7020})
+        store.add_usage(conv["id"], 7020)
+        usage, _doc = self._usage(base, conv["id"])
+        # the session's own latest turn still answers
+        self.assertEqual(usage["context_tokens"], 7000)
+        self.assertEqual(usage["session_tokens"], 57120)
 
 
 class TestConversationTasksAndPin(unittest.TestCase):

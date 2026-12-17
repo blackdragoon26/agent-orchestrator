@@ -309,6 +309,15 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual(ai.quota_text(1), "100%")
         self.assertEqual(ai.quota_text(1.0), "100%")
 
+    def test_quota_text_never_carries_a_newline_or_a_control_character(self):
+        # The strip is one line: a probe that answers with a newline, a tab or
+        # an escape sequence must not push it onto a second line.
+        self.assertEqual(ai.quota_text("68%\nleft"), "68% left")
+        self.assertEqual(ai.quota_text("12\trequests\n\nleft"), "12 requests left")
+        self.assertEqual(ai.quota_text("68%\r\nleft"), "68% left")
+        self.assertEqual(ai.quota_text("68% \x1b[31mleft\x1b[0m"), "68% [31mleft [0m")
+        self.assertEqual(ai.quota_text("\n\t "), None)
+
     def test_short_provider_names(self):
         self.assertEqual(ai.short_provider("antigravity"), "agy")
         self.assertEqual(ai.short_provider("agy"), "agy")

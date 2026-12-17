@@ -684,14 +684,51 @@ class TestUsageStrip(unittest.TestCase):
                          " \u00b7 claude 12 left")
         self.assertEqual(segments[1], "quota: vibe not available +2 more")
         self.assertEqual(segments[2], "quota: vibe not available")
-        self.assertEqual(segments[-1], "quota: n/a")
+        # a provider that really reports a figure keeps a segment of its own,
+        # so a narrow terminal shortens it instead of denying it exists
+        self.assertIn("quota: agy 68%", segments)
+        self.assertIn("quota: claude 12 left", segments)
+        self.assertNotIn("quota: not available", segments)
+        self.assertNotIn("quota: n/a", segments)
         # every provider unavailable: the compact form says so instead of
         # pretending the active one has a figure
         segments = model.quota_segments({"agy": None, "vibe": None}, "vibe")
         self.assertEqual(segments[1], "quota: vibe not available +1 not available")
+        self.assertEqual(segments[-1], "quota: n/a")
         # no quotas at all (an older server): "not available", never a zero
         self.assertEqual(model.quota_segments({}, "agy"),
                          ["quota: not available", "quota: n/a"])
+
+    def test_quota_segments_match_an_antigravity_key_to_the_active_agy(self):
+        # the server may key its map by the long provider name
+        self.assertEqual(
+            model.quota_segments({"antigravity": "68%", "vibe": None}, "agy")[0],
+            "quota: agy 68% \u00b7 vibe not available",
+        )
+        self.assertEqual(
+            model.quota_segments({"antigravity": "68%"}, "agy")[0],
+            "quota: agy 68%",
+        )
+
+    def test_a_narrow_strip_shortens_a_real_quota_instead_of_denying_it(self):
+        # 60x24 is the narrowest terminal the screen is tested at (58 cells).
+        # A real "68% left" must still reach the line: falling through to
+        # "not available" would contradict the server.
+        quotas = {"agy": "68% left", "vibe": None, "claude": None}
+        line = model.usage_strip(28400, 1000, 1048576, quotas, "agy",
+                                 line_width=58)
+        self.assertLessEqual(len(line), 58, line)
+        self.assertIn("68%", line)
+        self.assertNotIn("not available", line)
+        self.assertNotIn("n/a", line)
+        # a long real figure is clipped, never swapped for "not available"
+        quotas = {"agy": None, "vibe": "12 requests left", "claude": None}
+        line = model.usage_strip(28400, 1000, 1048576, quotas, "vibe",
+                                 line_width=58)
+        self.assertLessEqual(len(line), 58, line)
+        self.assertIn("quota: ", line)
+        self.assertNotIn("not available", line)
+        self.assertTrue("12" in line or "requests" in line, line)
 
     def test_quota_cell_renders_a_fraction_as_a_percentage(self):
         self.assertEqual(model.quota_cell("agy", 0.68), "agy 68%")
@@ -750,6 +787,22 @@ class TestUsageStrip(unittest.TestCase):
         self.assertEqual(model.current_session_messages(messages[:2], generation=1), [])
         self.assertEqual(len(model.current_session_messages(messages[:2])), 2)
 
+    def test_a_mid_session_system_notice_is_not_a_session_boundary(self):
+        # A fallback notice ("agy is out of quota, switched to Mistral") is a
+        # system row inside the current session. Cutting there would throw the
+        # session's own turns away and report no context at all.
+        messages = [
+            {"role": "assistant", "text": "old", "usage": {"input_tokens": 40000}},
+            {"role": "system", "text": "started a fresh session"},
+            {"role": "assistant", "text": "new", "usage": {"input_tokens": 900}},
+            {"role": "system", "text": "provider agy is unavailable - switched"},
+            {"role": "assistant", "text": "again", "usage": {"input_tokens": 950}},
+        ]
+        self.assertEqual([m["text"] for m in model.current_session_messages(messages)],
+                         ["new", "provider agy is unavailable - switched", "again"])
+        self.assertEqual(model.latest_input_tokens(messages), 950)
+        self.assertEqual(model.session_context_tokens({}, messages), 950)
+
     def test_latest_input_tokens_is_the_current_session_only(self):
         messages = [
             {"role": "assistant", "text": "old", "usage": {"input_tokens": 90000}},
@@ -779,12 +832,23 @@ class TestUsageStrip(unittest.TestCase):
             self.assertEqual(
                 model.session_context_tokens({"id": "c2", "session_tokens": 4000},
                                              [], vibe_home=tmp), 4000)
-            # neither: the vibe session meta of this host, when it has one
-            session = Path(tmp, "logs", "session", "unified", "c3")
+            # neither: the vibe session meta of the conversation's own session
+            # id, when this host has one. The files are keyed by SESSION id, not
+            # by conversation id.
+            session = Path(tmp, "logs", "session", "unified", "sess-9")
             session.mkdir(parents=True)
             (session / "meta.json").write_text(json.dumps({"context_tokens": 12345}))
             self.assertEqual(
-                model.session_context_tokens({"id": "c3"}, [], vibe_home=tmp), 12345)
+                model.session_context_tokens({"id": "c3", "session_id": "sess-9"},
+                                             [], vibe_home=tmp), 12345)
+            # a record with no session id never reads a file named by its id
+            self.assertIsNone(
+                model.session_context_tokens({"id": "sess-9"}, [], vibe_home=tmp))
+            # after a rollover those files describe a session that is gone
+            self.assertIsNone(
+                model.session_context_tokens({"id": "c3", "session_id": "sess-9",
+                                              "session_generation": 1},
+                                             [], vibe_home=tmp))
             # nothing real anywhere: unknown, never the total
             self.assertIsNone(model.session_context_tokens({"id": "c4",
                                                              "total_tokens": 999000},

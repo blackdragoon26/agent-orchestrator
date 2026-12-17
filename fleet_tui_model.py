@@ -1150,26 +1150,36 @@ def quota_segments(quotas, active_provider=None, ascii_only=False):
       claude not available``) for a wide terminal;
     - the active provider's own cell plus a count of the rest, for a narrow
       one (``agy 68% +2 not available``), when that still says something;
-    - the active provider's cell alone, or nothing-but-the-truth
-      ``not available`` when no provider exposes a figure;
-    - ``n/a`` as the last resort, so even a 40-column storm keeps one line.
+    - the active provider's cell alone;
+    - then every provider that DOES expose a figure, on its own
+      (``quota: vibe 12 requests left``), so a narrow terminal shortens a real
+      figure instead of losing it;
+    - ``not available`` and ``n/a`` only when no provider exposes any figure
+      at all: a terminal must never be told quota is unavailable while the
+      server really reports one.
 
     ``quotas`` is the server's ``{provider: text|None}`` map; a value that is
-    not a figure counts as no figure.
+    not a figure counts as no figure. Keys are normalized through
+    ``short_provider_name()``, so an ``antigravity`` key matches
+    ``active_provider='agy'``.
     """
     quotas = quotas if isinstance(quotas, dict) else {}
     sep = " | " if ascii_only else " \u00b7 "
-    cells = [(str(name), quota_cell(name, value)) for name, value in quotas.items()]
-    active = str(active_provider or "").strip()
-    active = short_provider_name(active)
+    values = {}
+    for name, value in quotas.items():
+        short = short_provider_name(name)
+        if short and short not in values:
+            values[short] = value
+    cells = [(name, quota_cell(name, value)) for name, value in values.items()]
+    active = short_provider_name(active_provider)
     ordered = sorted(cells, key=lambda cell: 0 if cell[0] == active else 1)
     segments = []
     if cells:
         segments.append("quota: %s" % sep.join(cell for _name, cell in cells))
     if active and len(cells) > 1:
         own = next((cell for name, cell in cells if name == active), None)
-        rest = [name for name in quotas if name != active]
-        missing = [name for name in rest if not _number_or_text(quotas.get(name))]
+        rest = [name for name in values if name != active]
+        missing = [name for name in rest if not _number_or_text(values.get(name))]
         if own is not None and len(missing) == len(rest):
             segments.append("quota: %s +%d %s"
                             % (own, len(rest), QUOTA_UNAVAILABLE))
@@ -1177,8 +1187,12 @@ def quota_segments(quotas, active_provider=None, ascii_only=False):
             segments.append("quota: %s +%d more" % (own, len(rest)))
     if ordered:
         segments.append("quota: %s" % ordered[0][1])
-    segments.append("quota: %s" % QUOTA_UNAVAILABLE)
-    segments.append("quota: n/a")
+    real = [cell for name, cell in ordered if _number_or_text(values.get(name))]
+    for cell in real:
+        segments.append("quota: %s" % cell)
+    if not real:
+        segments.append("quota: %s" % QUOTA_UNAVAILABLE)
+        segments.append("quota: n/a")
     unique = []
     for segment in segments:
         if segment not in unique:
@@ -1210,6 +1224,25 @@ def usage_head(tokens_used=None, context_tokens=None, context_window=None,
         render_bar(context_tokens, context_window, width, ascii_only), pct)
 
 
+def _real_quota_cell(quotas, active_provider=None):
+    """The shortest honest real quota cell of the map, or ``None``.
+
+    The active provider's own figure first, then the first provider that
+    exposes one. Only a provider that really reports a figure can answer.
+    """
+    quotas = quotas if isinstance(quotas, dict) else {}
+    active = short_provider_name(active_provider)
+    candidates = []
+    for name, value in quotas.items():
+        short = short_provider_name(name)
+        if _number_or_text(value):
+            candidates.append((0 if short == active else 1, quota_cell(short, value)))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+
+
 def usage_strip(tokens_used=None, context_tokens=None, context_window=None,
                 quotas=None, active_provider=None, width=USAGE_BAR_WIDTH,
                 ascii_only=False, line_width=0):
@@ -1224,23 +1257,40 @@ def usage_strip(tokens_used=None, context_tokens=None, context_window=None,
 
     ``line_width`` is the number of cells the strip may occupy (0 means no
     limit): the quota segment degrades from every provider to the active one
-    plus a count, to the active one alone, to ``n/a``, so the line never wraps
-    on an ``80x24``, a ``100x30``, a ``140x44`` or a narrow Termux terminal.
+    plus a count, to the active one alone, to any provider that really reports
+    a figure -- clipped to the room left, so a narrow terminal shows a shorter
+    real figure rather than claiming quota is unavailable. Only when no
+    provider has a figure does the segment say ``not available`` / ``n/a``, so
+    the line never wraps on an ``80x24``, a ``100x30``, a ``140x44`` or a
+    narrow Termux terminal.
     """
     head = usage_head(tokens_used, context_tokens, context_window, width,
                       ascii_only)
     segments = quota_segments(quotas, active_provider, ascii_only)
     line = "%s  %s" % (head, segments[0])
     if line_width and line_width > 0 and len(line) > line_width:
+        fitted = None
         for segment in segments:
             candidate = "%s  %s" % (head, segment)
             if len(candidate) <= line_width:
-                line = candidate
+                fitted = candidate
                 break
+        if fitted is not None:
+            line = fitted
         else:
-            # Not even the shortest segment fits beside the head: the head is
-            # the figure a human reads first, so it keeps the line.
-            line = head
+            # Not even the shortest variant fits beside the head. A real
+            # figure is still worth more than a false "not available": clip
+            # it to the room the head leaves, and keep the head alone when
+            # there is no real figure or no room for one.
+            cell = _real_quota_cell(quotas, active_provider)
+            room = line_width - len(head) - 2
+            text = "quota: %s" % cell if cell else ""
+            if text and room >= len("quota: ") + 3:
+                line = "%s  %s" % (head, text[:room])
+            else:
+                # The head is the figure a human reads first, so it keeps the
+                # line when nothing else fits.
+                line = head
     return line
 
 
@@ -1304,21 +1354,38 @@ def _read_json(path):
         return None
 
 
+#: How every fresh-session row the chat engine writes begins -- a rollover, or
+#: a switch of provider/model/effort. Any other ``system`` row (a mid-session
+#: fallback notice, say) is a note inside the current session, not a boundary.
+FRESH_SESSION_PREFIX = "started a fresh session"
+
+
+def _fresh_session_row(message):
+    """True when one message is the chat engine's fresh-session marker."""
+    if not isinstance(message, dict) or message.get("role") != "system":
+        return False
+    text = str(message.get("text") or "").strip().casefold()
+    return text.startswith(FRESH_SESSION_PREFIX)
+
+
 def current_session_messages(messages=None, generation=0):
     """The messages of the session that is current now.
 
-    The chat engine writes one ``system`` row when it starts a fresh session (a
-    rollover, or a switch of provider/model/effort), so only the messages after
-    the last one describe the context the model is holding now. A transcript
-    with no such row is the conversation's first session -- unless ``generation``
-    says a rollover happened, in which case no row can be trusted to belong to
-    the current session and none is used.
+    The chat engine writes one ``system`` row beginning "started a fresh
+    session" when it starts a fresh session (a rollover, or a switch of
+    provider/model/effort), so only the messages after the last such row
+    describe the context the model is holding now. A ``system`` row that is
+    some other note -- a mid-session fallback notice, say -- is not a
+    boundary: cutting there would throw away the current session's own turns.
+    A transcript with no marker row is the conversation's first session --
+    unless ``generation`` says a rollover happened, in which case no row can be
+    trusted to belong to the current session and none is used.
     """
     messages = list(messages or [])
     start = 0
     marked = False
     for index, message in enumerate(messages):
-        if isinstance(message, dict) and message.get("role") == "system":
+        if _fresh_session_row(message):
             start = index + 1
             marked = True
     if not marked and _number(generation) and _number(generation) > 0:
@@ -1346,8 +1413,11 @@ def session_context_tokens(conversation=None, messages=None, vibe_home=None):
     Real sources only, never the conversation's cumulative spend: the newest
     turn of the session that is current (its ``input_tokens``), else that
     session's own ``session_tokens`` (a rollover resets it), else the vibe
-    session ``meta.json`` for this conversation id when the host has it.
-    ``None`` when no figure exists -- which the bar paints as ``?``.
+    session ``meta.json`` of this conversation's current session id when the
+    host has it. The session files are keyed by *session* id, and after a
+    rollover they describe a session that is gone, so they answer only the
+    conversation's first session (``session_generation`` 0). ``None`` when no
+    figure exists -- which the bar paints as ``?``.
     """
     conversation = conversation if isinstance(conversation, dict) else {}
     generation = _number(conversation.get("session_generation")) or 0
@@ -1357,10 +1427,11 @@ def session_context_tokens(conversation=None, messages=None, vibe_home=None):
     session_tokens = _number(conversation.get("session_tokens"))
     if session_tokens is not None and session_tokens > 0:
         return int(session_tokens)
-    meta_tokens = read_vibe_session_tokens(str(conversation.get("id") or ""),
-                                           vibe_home=vibe_home)
-    if meta_tokens is not None:
-        return meta_tokens
+    session_id = str(conversation.get("session_id") or "")
+    if session_id and generation <= 0:
+        meta_tokens = read_vibe_session_tokens(session_id, vibe_home=vibe_home)
+        if meta_tokens is not None:
+            return meta_tokens
     return None
 
 

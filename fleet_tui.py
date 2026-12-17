@@ -3382,8 +3382,11 @@ class ChatScreen(Screen):
 
         The server's ``usage`` object answers first, so a Mac or Termux client
         with no ``$VIBE_HOME`` of its own is exactly as accurate as the cockpit
-        host. Every field then falls back through the sources this client does
-        have -- the injected test overrides, the conversation record, the
+        host. A key the server sends is authoritative even when its value is
+        ``null`` -- a rollover's fresh ``context_tokens`` or an unknown model's
+        ``context_window`` must not be replaced by a stale local figure. Only a
+        key the server does not send falls back through the sources this client
+        does have -- the injected test overrides, the conversation record, the
         loaded transcript, the vibe session files -- and finally to ``None``,
         which the strip paints as ``?`` / "not available". Nothing is estimated.
         """
@@ -3393,18 +3396,20 @@ class ChatScreen(Screen):
         provider = (str(payload.get("provider") or "")
                     or str((conv.get("ai") or {}).get("provider") or "")
                     or str(conv.get("provider") or ""))
-        tokens = _positive_int(payload.get("total_tokens"))
-        if tokens is None:
+        if "total_tokens" in payload:
+            tokens = _positive_int(payload.get("total_tokens"))
+        else:
             tokens = _positive_int(override.get("total_tokens"))
-        if tokens is None:
-            tokens = self._usage_tokens(conv)
-        context_tokens = _positive_int(payload.get("context_tokens"))
-        if context_tokens is None:
+            if tokens is None:
+                tokens = self._usage_tokens(conv)
+        if "context_tokens" in payload:
+            context_tokens = _positive_int(payload.get("context_tokens"))
+        else:
             context_tokens = _positive_int(override.get("context_tokens"))
-        if context_tokens is None:
-            context_tokens = fleet_tui_model.session_context_tokens(
-                conv, self._messages, vibe_home=self._vibe_home
-            )
+            if context_tokens is None:
+                context_tokens = fleet_tui_model.session_context_tokens(
+                    conv, self._messages, vibe_home=self._vibe_home
+                )
         window = self._usage_context_window(conv, payload, override)
         quotas = payload.get("quotas")
         if not isinstance(quotas, dict) or not quotas:
@@ -3433,14 +3438,20 @@ class ChatScreen(Screen):
         """The context window of the conversation's model.
 
         The server's ``usage.context_window`` (the catalog's real figure for the
-        active provider/model) first, then the injected override, then the
-        record's own field, then the vibe model catalog cache under $VIBE_HOME
-        for the conversation's model. ``None`` when it is genuinely unknown.
+        active provider/model) first, and authoritative even when it is
+        ``null``: an unknown model's window is unknown here too, never a figure
+        read from this host's own catalog cache. Only when the server sends no
+        such key does it fall back to the injected override, the record's own
+        field, then the vibe model catalog cache under $VIBE_HOME for the
+        conversation's model. ``None`` when it is genuinely unknown.
         """
-        for source in (payload or {}, override or {}):
-            value = _positive_int(source.get("context_window"))
-            if value is not None:
-                return value
+        payload = payload if isinstance(payload, dict) else {}
+        if "context_window" in payload:
+            return _positive_int(payload.get("context_window"))
+        override = override if isinstance(override, dict) else {}
+        value = _positive_int(override.get("context_window"))
+        if value is not None:
+            return value
         if self._context_window_override is not None:
             value = _positive_int(self._context_window_override)
             if value is not None:
@@ -4018,6 +4029,14 @@ class ChatScreen(Screen):
         if conversation:
             self.conversation = dict(conversation)
             self._render_header()
+        turn = result.get("turn")
+        message = {} if isinstance(turn, dict) else dict(result.get("message") or {})
+        if message:
+            # The reply's own usage dict is part of this conversation's record.
+            # An older server sends no top-level "usage" at all, so appending it
+            # BEFORE the strip is repainted is what lets this completed turn's
+            # figures reach #chat-usage.
+            self._messages.append(message)
         # The answered turn's usage, straight from the server's own figures: the
         # strip is repainted once, whichever shape the answer took.
         usage = self._payload_usage(result)
@@ -4029,14 +4048,10 @@ class ChatScreen(Screen):
             self.query_one("#chat-input", ChatTextArea).text = ""
         except Exception:
             pass
-        turn = result.get("turn")
         if isinstance(turn, dict):
             self._attach_turn(turn, thinking)
             return
-        message = dict(result.get("message") or {})
         if message:
-            # The reply's own usage dict is part of this conversation's record.
-            self._messages.append(message)
             # A synchronous server answered with the finished message: the
             # transient "thinking..." row becomes the message block (with its
             # own copy button).
