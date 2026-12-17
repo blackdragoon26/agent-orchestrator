@@ -6488,7 +6488,13 @@ class TestP2TuiBatch(unittest.TestCase):
                     )
                     self.assertGreater(client.calls_made(), calls_before)
                     self.assertIn("t-new", rows_on_screen())
-                    self.assertTrue(marks, "the background apply painted no rows")
+                    # The row is queryable as soon as its mount completes, a
+                    # turn or two before _sync_task_rows returns and records
+                    # the paint, so wait for the mark instead of sampling it.
+                    self.assertTrue(
+                        await _wait_until(pilot, lambda: bool(marks)),
+                        "the background apply painted no rows",
+                    )
                     # the rows paint first: let the same apply paint the
                     # footer before the widgets are compared
                     self.assertTrue(
