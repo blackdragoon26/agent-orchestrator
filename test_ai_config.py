@@ -37,6 +37,43 @@ class CatalogTest(unittest.TestCase):
                           "effort": "medium"})
         self.assertEqual(settings["projects"], {})
 
+    def test_every_built_in_model_records_its_real_context_window(self):
+        """The usage strip divides the session's context by this figure, so a
+        missing one would leave the bar at ``?`` for a model we do know."""
+        catalog = ai.load_catalog()
+        expected = {
+            "antigravity": {"Gemini 4 Neon (High)": 1048576,
+                            "Gemini 4 Neon (XHigh)": 1048576,
+                            "Gemini 4 Carbon (High)": 1048576,
+                            "Gemini 4 Hydrogen (High)": 1048576,
+                            "Orchestrator (Neon)": 1048576},
+            "vibe": {"deepseek-v4-1-flash-1017": 1048576,
+                     "mistral-large-4-0": 1048576,
+                     "mistral-medium-latest": 262144,
+                     "zai-glm-5-3": 1048576,
+                     "zai-glm-5-3-flash": 1048576},
+            "claude": {"sonnet": 200000, "haiku": 200000, "opus": 200000},
+        }
+        for provider, models in expected.items():
+            with self.subTest(provider=provider):
+                for model, window in models.items():
+                    self.assertEqual(ai.context_window(catalog, provider, model),
+                                     window, model)
+                # every built-in model has one: no gaps to render as "?"
+                for model in catalog[provider]["models"]:
+                    self.assertGreater(ai.context_window(catalog, provider, model),
+                                       0, model)
+
+    def test_context_window_follows_the_short_provider_name(self):
+        catalog = ai.load_catalog()
+        self.assertEqual(ai.context_window(catalog, "agy", "Gemini 4 Neon (High)"),
+                         1048576)
+        self.assertEqual(ai.context_window(catalog, "antigravity",
+                                           "Gemini 4 Neon (High)"), 1048576)
+        # unknown provider/model: zero, which the server reports as null
+        self.assertEqual(ai.context_window(catalog, "vibe", "nope"), 0)
+        self.assertEqual(ai.context_window(catalog, "nope", "nope"), 0)
+
     def test_mistral_can_serve_every_role_and_is_the_fallback(self):
         catalog = ai.load_catalog()
         for role in ai.ROLES:
@@ -232,6 +269,51 @@ class SettingsTest(unittest.TestCase):
         self.assertTrue(note.endswith("reply."))
         self.assertTrue(ai.fallback_note("worker", "claude", "mistral-large-4-0")
                         .endswith("worker."))
+
+
+class QuotaTest(unittest.TestCase):
+    """The honest per-provider quota map of the usage strip: a figure only when
+    a real source exposes one, "not available" (None) otherwise."""
+
+    def test_no_probe_reports_not_available_for_every_provider(self):
+        self.assertEqual(ai.provider_quotas(),
+                         {"agy": None, "vibe": None, "claude": None})
+        self.assertEqual(list(ai.provider_quotas()), list(ai.QUOTA_PROVIDERS))
+
+    def test_a_probe_reports_exactly_what_it_exposes(self):
+        def probe(provider):
+            return {"agy": "68% left", "vibe": 0.42}.get(provider)
+
+        self.assertEqual(ai.provider_quotas(probe),
+                         {"agy": "68% left", "vibe": "42%", "claude": None})
+        # a provider the probe does not answer for stays "not available"
+        self.assertEqual(ai.provider_quotas(probe, ("claude",)),
+                         {"claude": None})
+
+    def test_a_probe_that_raises_or_answers_junk_is_not_available(self):
+        def raising(provider):
+            raise RuntimeError("the CLI has no quota command")
+
+        self.assertEqual(ai.provider_quotas(raising),
+                         {"agy": None, "vibe": None, "claude": None})
+        for junk in (None, "", "   ", True, False, 5, -1, 2.5, float("nan"),
+                     float("inf"), [0.5], {"left": 3}):
+            with self.subTest(junk=junk):
+                self.assertEqual(ai.quota_text(junk), None)
+
+    def test_quota_text_keeps_a_real_string_verbatim(self):
+        self.assertEqual(ai.quota_text("68% left"), "68% left")
+        self.assertEqual(ai.quota_text("  12 requests  "), "12 requests")
+        self.assertEqual(ai.quota_text(0.68), "68%")
+        self.assertEqual(ai.quota_text(0), "0%")
+        self.assertEqual(ai.quota_text(1), "100%")
+        self.assertEqual(ai.quota_text(1.0), "100%")
+
+    def test_short_provider_names(self):
+        self.assertEqual(ai.short_provider("antigravity"), "agy")
+        self.assertEqual(ai.short_provider("agy"), "agy")
+        self.assertEqual(ai.short_provider("vibe"), "vibe")
+        self.assertEqual(ai.short_provider("claude"), "claude")
 
 
 if __name__ == "__main__":

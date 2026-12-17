@@ -77,8 +77,8 @@ provider that cannot serve the turn (the message never leaks a secret).
 | POST | `/v1/projects` | `{"name", "url": str\|null}` | `{"project": {...}}` 201 (200 when the same name+url exists) |
 | GET | `/v1/conversations?project=NAME` | — | `{"conversations": [...]}` — the pinned one first, also under a project filter |
 | POST | `/v1/conversations` | `{"project", "message": str\|null, "pinned": bool}` | `{"conversation", "reply": message\|null}` 201 |
-| GET | `/v1/conversations/{id}` | — | `{"conversation", "messages": [...], "tasks": [{"id", "status"}], "turn": turn\|null}` |
-| POST | `/v1/conversations/{id}/messages` | `{"text", "async": bool}` (or `?async=1`) | `{"message", "conversation"}` 200; with `async` → `{"pending": true, "turn", "conversation"}` 202; 409 `{"error": "busy", "turn": turn\|null}` while a turn is held |
+| GET | `/v1/conversations/{id}` | — | `{"conversation", "messages": [...], "tasks": [{"id", "status"}], "turn": turn\|null, "usage": usage}` |
+| POST | `/v1/conversations/{id}/messages` | `{"text", "async": bool}` (or `?async=1`) | `{"message", "conversation", "usage"}` 200; with `async` → `{"pending": true, "turn", "conversation", "usage"}` 202; 409 `{"error": "busy", "turn": turn\|null}` while a turn is held |
 | POST | `/v1/tasks/{id}/action` | `{"action", "note": str\|null}` | `{"pending", "expires_in", "summary"}` 201 |
 | POST | `/v1/tasks/{id}/confirm` | `{"pending"}` | `{"ok", "action", "task_id", "result"}` 200; 409 on any mismatch |
 | POST | `/v1/tasks/{id}/abort` | `{"pending"}` | `{"ok": true}` 200; 409 on unknown/expired/used |
@@ -102,9 +102,27 @@ message      {role: "user"|"assistant"|"system", text, ts, stopped: bool,
               usage: {input_tokens, output_tokens, total_tokens}|null}
 turn         {thinking: true, step: int, started_at: float, updated: float,
               phase: "model"|"tool"} | null      (null = the conversation is idle)
+usage        {total_tokens: int, session_tokens: int,
+              context_tokens: int|null, context_window: int|null,
+              provider: str, model: str,
+              quotas: {agy: str|null, vibe: str|null, claude: str|null}}
 task entry   {id, status}   (from GET /v1/conversations/{id}; "unknown" when the
                              queue cannot answer, skipped when it answers 404)
 ```
+
+`usage` is what the TUI's `#chat-usage` strip paints, and every field is a real
+figure or `null` -- never an estimate. `total_tokens` is the conversation's
+spend across every session and provider (a rollover never resets it);
+`session_tokens` is the session that is current now, and `context_tokens` /
+`context_window` are the real numbers the context bar divides: the current
+session's own context (the vibe session's `meta.json` on this host, else the
+newest turn's `input_tokens`, else `session_tokens`) over the active model's
+`context_window` from `fleet_ai_config.py`'s catalog (agy, vibe and claude).
+A rolled-over session's spend is never used for the bar. `quotas` carries a
+provider's exact remaining plan/quota only when a real source exposes one (an
+injectable probe on the server); otherwise it is `null`, which the client
+renders as `not available`. The object is resolved server-side, so a client
+with no `$VIBE_HOME` of its own (a Mac, Termux) is exactly as accurate.
 
 `created`, `last_activity`, `ts` are epoch seconds (UTC). Entries written by
 older versions lack `pinned`/`tasks` and read as `false`/`[]`. Unknown body

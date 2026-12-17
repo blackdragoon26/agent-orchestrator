@@ -33,6 +33,7 @@ ROOT = Path(os.getcwd())
 sys.path.insert(0, str(ROOT))
 
 import cockpit_server
+import fleet_ai_config
 from fleet_cockpit_pending import PendingStore, is_pending_id
 from fleet_cockpit_store import CockpitStore, CorruptState, UnknownProject
 
@@ -2673,6 +2674,246 @@ for i in range(count):
             fh.write("h-0\n")
     time.sleep(0.0004)
 '''
+
+
+class TestConversationUsage(unittest.TestCase):
+    """``GET /v1/conversations/{id}`` answers an honest ``usage`` object.
+
+    It carries the conversation's cumulative spend, the *current* session's real
+    context, the active model's real context window from the config catalog (so
+    ``agy``, ``vibe`` and ``claude`` all work) and the per-provider remaining
+    quota -- None for each provider that exposes no figure, and the exact
+    figure when an injected probe really exposes one. A rollover keeps the total
+    and resets the session's numbers, and nothing is ever guessed: no local
+    session files, no catalog entry or no probe means None, not a number.
+    """
+
+    #: The boss model each provider's context-window test pins. Claude models
+    #: may only serve the critic role, so claude's window is checked through
+    #: ``conversation_usage`` directly (see the test below).
+    BOSS = {
+        "antigravity": ("Gemini 4 Neon (High)", 1048576),
+        "vibe": ("mistral-medium-latest", 262144),
+    }
+
+    def _server(self, boss="antigravity", quota_provider=None, vibe_home=None):
+        """An in-process cockpit with a real store, a temp vibe home and (opt.)
+        an injected quota probe. Returns ``(base, store, state)``."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        store = CockpitStore(root / "home")
+        home = str(root / "vibe") if vibe_home is None else vibe_home
+        state = cockpit_server.CockpitState(
+            store=store, vibe=None, projects_root=str(root / "projects"),
+            turns_dir=str(root / "turns"), ai_home=str(root / "home"),
+            vibe_home=home, quota_provider=quota_provider)
+        if boss:
+            settings = fleet_ai_config.default_settings()
+            model = self.BOSS[boss][0]
+            settings["defaults"]["boss"] = {"provider": boss, "model": model,
+                                            "effort": "high"}
+            state.save_ai_settings(settings)
+        entries = [(h("tok-chat"), "chat")]
+        srv = cockpit_server.CockpitHTTPServer(("127.0.0.1", 0),
+                                               cockpit_server.Handler,
+                                               state, entries, 30.0, 60.0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return "http://127.0.0.1:%d" % srv.server_address[1], store, state
+
+    @staticmethod
+    def _turn(store, provider, model, session_id="sess-1", tokens=50100,
+              input_tokens=50000):
+        """A conversation that ran one turn with a real usage dict."""
+        conv = store.create_conversation("p", session_id, model=model,
+                                         provider=provider)
+        store.append_message(conv["id"], "user", "hi")
+        store.append_message(conv["id"], "assistant", "yo",
+                             usage={"input_tokens": input_tokens,
+                                    "output_tokens": tokens - input_tokens,
+                                    "total_tokens": tokens})
+        store.add_usage(conv["id"], tokens)
+        return store.get_conversation(conv["id"])
+
+    def _usage(self, base, conversation_id):
+        status, doc = http_call(base, "GET", "/v1/conversations/" + conversation_id,
+                                token="tok-chat")
+        self.assertEqual(status, 200, doc)
+        self.assertIn("usage", doc)
+        return doc["usage"], doc
+
+    def test_the_usage_object_has_exactly_the_documented_shape(self):
+        base, store, _state = self._server()
+        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        usage, _doc = self._usage(base, conv["id"])
+        self.assertEqual(set(usage), {"total_tokens", "session_tokens",
+                                      "context_tokens", "context_window",
+                                      "provider", "model", "quotas"})
+        self.assertEqual(usage["total_tokens"], 50100)
+        self.assertEqual(usage["session_tokens"], 50100)
+        self.assertEqual(usage["context_tokens"], 50000)
+        self.assertEqual(usage["context_window"], 1048576)
+        self.assertEqual(usage["provider"], "antigravity")
+        self.assertEqual(usage["model"], "Gemini 4 Neon (High)")
+        # none of the three CLIs exposes a remaining figure: every provider is
+        # honestly None (the client renders "not available"), never a guess
+        self.assertEqual(usage["quotas"], {"agy": None, "vibe": None,
+                                           "claude": None})
+
+    def test_every_provider_reports_its_real_context_window(self):
+        for provider, (model, window) in self.BOSS.items():
+            with self.subTest(provider=provider):
+                base, store, _state = self._server(boss=provider)
+                conv = self._turn(store, provider, model)
+                usage, _doc = self._usage(base, conv["id"])
+                self.assertEqual(usage["context_window"], window)
+                self.assertEqual(usage["provider"], provider)
+                self.assertEqual(usage["model"], model)
+
+    def test_claude_reports_its_real_window_too(self):
+        # Claude serves the critic role only, so no boss role can pin it; the
+        # usage object resolves whatever triple it is given against the same
+        # catalog, and 200000 is the real window of sonnet.
+        base, store, state = self._server(boss="vibe")
+        conv = self._turn(store, "claude", "sonnet")
+        usage = cockpit_server.conversation_usage(
+            state, conv, store.read_messages(conv["id"]),
+            {"provider": "claude", "model": "sonnet", "effort": "medium"})
+        self.assertEqual(usage["provider"], "claude")
+        self.assertEqual(usage["model"], "sonnet")
+        self.assertEqual(usage["context_window"], 200000)
+        self.assertEqual(usage["context_tokens"], 50000)
+
+    def test_an_unknown_model_window_is_null_not_a_guess(self):
+        base, store, state = self._server(boss="vibe")
+        conv = self._turn(store, "vibe", "not-a-catalog-model")
+        usage = cockpit_server.conversation_usage(
+            state, conv, store.read_messages(conv["id"]),
+            {"provider": "vibe", "model": "not-a-catalog-model", "effort": "high"})
+        self.assertIsNone(usage["context_window"])
+        # the rest of the object stays honest: real spend, real context
+        self.assertEqual(usage["total_tokens"], 50100)
+        self.assertEqual(usage["context_tokens"], 50000)
+
+    def test_a_rollover_keeps_the_total_and_resets_the_session(self):
+        base, store, _state = self._server()
+        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        usage, _doc = self._usage(base, conv["id"])
+        self.assertEqual((usage["total_tokens"], usage["session_tokens"],
+                          usage["context_tokens"]), (50100, 50100, 50000))
+        # the engine starts a fresh session, notes it in the transcript, and
+        # answers again in the new one
+        store.rollover_session(conv["id"], "sess-2")
+        store.append_message(conv["id"], "system", "started a fresh session")
+        store.append_message(conv["id"], "assistant", "fresh",
+                             usage={"input_tokens": 9000, "output_tokens": 20,
+                                    "total_tokens": 9020})
+        store.add_usage(conv["id"], 9020)
+        usage, _doc = self._usage(base, conv["id"])
+        self.assertEqual(usage["total_tokens"], 59120)   # cumulative, never reset
+        self.assertEqual(usage["session_tokens"], 9020)  # the fresh session only
+        self.assertEqual(usage["context_tokens"], 9000)  # not the old 50000
+
+    def test_a_rollover_without_a_marker_row_reports_no_context_at_all(self):
+        # A conversation whose generation says it rolled over but whose
+        # transcript carries no fresh-session row: which rows are the current
+        # session is unknowable, so the old session's input tokens must not be
+        # served as the current context fullness.
+        base, store, _state = self._server()
+        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        store.rollover_session(conv["id"], "sess-2")
+        usage, _doc = self._usage(base, conv["id"])
+        self.assertEqual(usage["total_tokens"], 50100)
+        self.assertEqual(usage["session_tokens"], 0)
+        self.assertIsNone(usage["context_tokens"])
+
+    def test_the_vibe_session_files_on_this_host_answer_the_context(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name) / "vibe"
+        session = home / "logs" / "session" / "unified" / "sess-1"
+        session.mkdir(parents=True)
+        (session / "meta.json").write_text(json.dumps({
+            "session_id": "sess-1",
+            "context_tokens": 123456,
+            "config": {"active_model": "mistral-medium-latest"},
+        }))
+        base, store, _state = self._server(boss="vibe", vibe_home=str(home))
+        conv = self._turn(store, "vibe", "mistral-medium-latest")
+        usage, _doc = self._usage(base, conv["id"])
+        # the session's own figure wins over the transcript's input tokens
+        self.assertEqual(usage["context_tokens"], 123456)
+        self.assertEqual(usage["context_window"], 262144)
+
+    def test_the_context_breakdown_answers_when_meta_has_no_figure(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name) / "vibe"
+        session = home / "logs" / "session" / "unified" / "sess-1"
+        session.mkdir(parents=True)
+        (session / "meta.json").write_text(json.dumps({"session_id": "sess-1"}))
+        (session / "context-breakdown.json").write_text(json.dumps({
+            "system": 2000, "tools": 1000, "skills": 0, "conversation": 7000,
+        }))
+        base, store, _state = self._server(boss="vibe", vibe_home=str(home))
+        conv = self._turn(store, "vibe", "mistral-medium-latest")
+        usage, _doc = self._usage(base, conv["id"])
+        self.assertEqual(usage["context_tokens"], 10000)
+
+    def test_an_injected_probe_exposes_a_real_figure_and_is_cached(self):
+        calls = []
+
+        def probe(provider):
+            calls.append(provider)
+            return {"agy": 0.68, "vibe": "12 requests left"}.get(provider)
+
+        base, store, state = self._server(quota_provider=probe)
+        state.quota_cache_seconds = 60.0
+        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        usage, _doc = self._usage(base, conv["id"])
+        self.assertEqual(usage["quotas"], {"agy": "68%", "vibe": "12 requests left",
+                                           "claude": None})
+        self.assertEqual(calls, ["agy", "vibe", "claude"])
+        # the strip repaints on every load and turn: a second read inside the
+        # cache window must not run the probe again
+        usage, _doc = self._usage(base, conv["id"])
+        self.assertEqual(usage["quotas"]["agy"], "68%")
+        self.assertEqual(calls, ["agy", "vibe", "claude"])
+        # once the window has passed, the probe is asked again
+        state.quota_clock = lambda: 10 ** 9
+        self._usage(base, conv["id"])
+        self.assertEqual(len(calls), 6)
+
+    def test_a_probe_that_raises_or_answers_junk_is_not_available(self):
+        def probe(provider):
+            if provider == "agy":
+                raise RuntimeError("no such command")
+            return 5  # not a quota: out of the 0..1 fraction range
+
+        base, store, _state = self._server(quota_provider=probe)
+        conv = self._turn(store, "vibe", "mistral-medium-latest")
+        usage, _doc = self._usage(base, conv["id"])
+        self.assertEqual(usage["quotas"], {"agy": None, "vibe": None, "claude": None})
+
+    def test_the_send_answer_carries_the_same_usage(self):
+        # The synchronous POST reply carries the usage object too, so a client
+        # that never re-reads the conversation still paints real figures.
+        base, store, state = self._server()
+        conv = store.create_conversation("p", "sess-1",
+                                         model="Gemini 4 Neon (High)",
+                                         provider="antigravity")
+        store.append_message(conv["id"], "assistant", "yo",
+                             usage={"input_tokens": 4000, "output_tokens": 100,
+                                    "total_tokens": 4100})
+        store.add_usage(conv["id"], 4100)
+        entry = state.store.get_conversation(conv["id"])
+        usage = cockpit_server.conversation_usage(
+            state, entry, state.store.read_messages(conv["id"]))
+        self.assertEqual(usage["total_tokens"], 4100)
+        self.assertEqual(usage["context_tokens"], 4000)
+        self.assertEqual(usage["context_window"], 1048576)
 
 
 class TestConversationTasksAndPin(unittest.TestCase):

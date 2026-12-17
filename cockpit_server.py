@@ -119,6 +119,16 @@ TASKS_SHOWN_MAX = 5
 QUEUE_AGENT_TIMEOUT = 3.0
 AGENT_LOG_TAIL_LINES = 200
 AGENT_LOG_LINE_CHARS = 400
+# How long one per-provider quota answer is reused. The usage strip is
+# repainted on every conversation load, every finished turn and every settings
+# change, so a probe (a provider CLI, say) must never run once per poll; 30 s is
+# short enough that "remaining" never lies about a plan that just moved.
+QUOTA_CACHE_SECONDS = 30.0
+# Where the vibe CLI writes a session's own files, relative to its home: the
+# session's meta.json and context-breakdown.json are the honest sources of its
+# real context size (see vibe_session_context_tokens).
+VIBE_SESSION_ROOTS = ("logs/session/unified", "logs/session/active",
+                      "logs/session")
 _GIT_REPO_OVERRIDE_VARS = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -1944,7 +1954,7 @@ class CockpitState:
                  queue_actions_token=None, queue_actions=None, pending=None,
                  chat=None, active_turns=None, chat_config=None, confirms=None,
                  admins=None, admin_executor=None, ai_home=None, runners=None,
-                 fallback_role=None):
+                 fallback_role=None, vibe_home=None, quota_provider=None):
         self.store = store
         self.vibe = vibe
         self.projects_root = projects_root
@@ -1996,6 +2006,24 @@ class CockpitState:
         self.confirms = confirms if confirms is not None else ConfirmBoard()
         self.admins = admins if admins is not None else AdminTokens()
         self.admin_executor = admin_executor
+        # Where the usage strip reads the current session's real context from:
+        # the vibe home this server runs its turns in. "" reads no session
+        # files, and the strip then falls back to the conversation's own record.
+        self.vibe_home = (os.path.abspath(os.path.expanduser(str(vibe_home)))
+                          if vibe_home else "")
+        # The injectable, honest quota source for the per-provider quota cells:
+        # a callable taking one short provider name and returning its real
+        # remaining plan/quota (a string or a fraction 0..1) or None. None --
+        # the default -- reports "not available" for every provider, because
+        # none of the three CLIs exposes a remaining figure (asking a model
+        # instead would cost a request and would be a guess).
+        self.quota_provider = quota_provider
+        self.quota_cache_seconds = QUOTA_CACHE_SECONDS
+        self.quota_clock = time.monotonic
+        self._quota_guard = threading.Lock()
+        self._quota_cache = None
+        self._quota_probe = None
+        self._quota_stamp = 0.0
 
     def chat_engine(self):
         """The conversation turn engine, built once from this state."""
@@ -2042,6 +2070,30 @@ class CockpitState:
         return factory(str(role.get("provider") or ""),
                        str(role.get("model") or ""),
                        str(role.get("effort") or ""))
+
+    def provider_quotas(self):
+        """The remaining plan/quota of each provider, from a real source only.
+
+        ``quota_provider`` is the injectable probe and the only way a figure can
+        appear (see ``CockpitState.__init__``); with none injected every
+        provider answers None, which the strip shows as "not available". One
+        answer is reused for ``quota_cache_seconds``, so a chat that repaints
+        the strip on every poll never runs a probe -- or a provider CLI -- once
+        per request, and the ``GET /v1/conversations/{id}`` path never stalls.
+        """
+        probe = self.quota_provider
+        if probe is None:
+            return fleet_ai_config.provider_quotas()
+        now = self.quota_clock()
+        with self._quota_guard:
+            fresh = (self._quota_cache is not None
+                     and self._quota_probe is probe
+                     and now - self._quota_stamp < float(self.quota_cache_seconds))
+            if not fresh:
+                self._quota_cache = fleet_ai_config.provider_quotas(probe)
+                self._quota_probe = probe
+                self._quota_stamp = now
+            return dict(self._quota_cache)
 
     def settings_view(self):
         """GET /v1/settings/ai: the catalog, both scopes and every effective
@@ -2201,6 +2253,178 @@ def active_ai(state, conversation):
 def default_model(state):
     """The model alias this server pins on every new session ("" if unknown)."""
     return str(getattr(getattr(state, "vibe", None), "model", "") or "")
+
+
+def _read_json_document(path):
+    """One JSON document, None on any error (missing, unreadable, malformed)."""
+    try:
+        with open(str(path), "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def vibe_home_of(state):
+    """The vibe home this server can read a session's own files from (empty: none).
+
+    The state's own setting wins, then the runner it holds: that runner is what
+    points every turn's ``VIBE_HOME`` at a directory, and its sessions are the
+    ones this server's conversations run in. A state that knows of no vibe home
+    reads no session files at all, so the usage strip falls back to the
+    conversation's own record rather than to a guess.
+    """
+    home = getattr(state, "vibe_home", "")
+    if not home:
+        home = getattr(getattr(state, "vibe", None), "vibe_home", "")
+    if not home:
+        return ""
+    return os.path.abspath(os.path.expanduser(str(home)))
+
+
+def vibe_session_context_tokens(session_id, vibe_home):
+    """The real context size of one vibe session, from its own files.
+
+    ``meta.json``'s ``context_tokens`` is the figure the CLI itself reports for
+    the session's context (it equals the last turn's input tokens);
+    ``context-breakdown.json`` -- the parts the prompt the session holds is made
+    of -- answers only for a session whose meta carries no such figure. Returns
+    None when that session is not on this host: a figure that is not here is
+    never estimated.
+    """
+    cid = str(session_id or "").strip()
+    if not cid or not vibe_home or "/" in cid or "\\" in cid or cid in (".", ".."):
+        return None
+    for root in VIBE_SESSION_ROOTS:
+        folder = os.path.join(vibe_home, root, cid)
+        meta = _read_json_document(os.path.join(folder, "meta.json"))
+        if not isinstance(meta, dict):
+            continue
+        value = _token_total(meta.get("context_tokens"))
+        if value > 0:
+            return value
+        breakdown = _read_json_document(os.path.join(folder, "context-breakdown.json"))
+        if isinstance(breakdown, dict):
+            total = sum(_token_total(part) for part in breakdown.values())
+            if total > 0:
+                return total
+    return None
+
+
+def current_session_messages(messages=None, generation=0):
+    """The messages of the session that is current now.
+
+    The chat engine writes one ``system`` row when it starts a fresh session (a
+    rollover, or a switch of provider/model/effort), so only the messages after
+    the last one can describe the context the model is holding now. A
+    transcript with no such row is the conversation's first session -- unless
+    ``generation`` says a rollover has happened, in which case which rows
+    belong to the current session is unknowable and none of them is used (an
+    old session's input tokens would overstate the bar).
+    """
+    messages = list(messages or [])
+    start = 0
+    marked = False
+    for index, message in enumerate(messages):
+        if isinstance(message, dict) and message.get("role") == "system":
+            start = index + 1
+            marked = True
+    if not marked and _token_total(generation) > 0:
+        return []
+    return messages[start:]
+
+
+def latest_input_tokens(messages=None, generation=0):
+    """``input_tokens`` of the newest turn of the current session, or None."""
+    for message in reversed(current_session_messages(messages, generation)):
+        if not isinstance(message, dict):
+            continue
+        usage = message.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        value = _token_total(usage.get("input_tokens"))
+        if value > 0:
+            return value
+    return None
+
+
+def conversation_context_tokens(state, conversation, messages=None):
+    """How full the model's window is, in the current session's real tokens.
+
+    Only the session that is current counts: the vibe session's own files on
+    this host first (its real context size), else the newest turn's reported
+    input tokens, else the session's own spend (``session_tokens``, which a
+    rollover resets). The conversation's ``total_tokens`` is deliberately never
+    used here -- those tokens mostly belong to sessions that are gone. None when
+    no real figure exists, which the strip paints as ``?``.
+    """
+    conversation = conversation if isinstance(conversation, dict) else {}
+    session_id = str(conversation.get("session_id") or "")
+    value = vibe_session_context_tokens(session_id, vibe_home_of(state))
+    if value is not None:
+        return value
+    value = latest_input_tokens(messages,
+                                _token_total(conversation.get("session_generation")))
+    if value is not None:
+        return value
+    session_tokens = _token_total(conversation.get("session_tokens"))
+    return session_tokens if session_tokens > 0 else None
+
+
+def context_window_for(state, provider, model):
+    """The model's real context window from the catalog, or None when unknown."""
+    provider = str(provider or "")
+    model = str(model or "")
+    if not provider or not model:
+        return None
+    try:
+        catalog = state.ai_catalog()
+    except Exception:
+        catalog = fleet_ai_config.load_catalog()
+    window = fleet_ai_config.context_window(catalog, provider, model)
+    return window if window > 0 else None
+
+
+def provider_quotas_of(state):
+    """The honest per-provider quota map of one state (None unless exposed)."""
+    getter = getattr(state, "provider_quotas", None)
+    if callable(getter):
+        try:
+            quotas = getter()
+        except Exception:
+            quotas = None
+        if isinstance(quotas, dict):
+            return quotas
+    return fleet_ai_config.provider_quotas()
+
+
+def conversation_usage(state, conversation, messages=None, ai=None):
+    """The usage strip's whole server-side answer for one conversation.
+
+    ``total_tokens`` is the conversation's spend across every session and
+    provider -- a rollover never resets it -- while ``session_tokens`` is the
+    session that is current now, and ``context_tokens``/``context_window`` are
+    the real numbers the bar divides (None when they are genuinely unknown, so
+    the strip paints ``?`` rather than a made-up percentage). ``quotas`` carries
+    a provider's exact remaining figure only when a real source exposes one:
+    None means "not available", which is the client's word, never a guess made
+    here.
+    """
+    conversation = conversation if isinstance(conversation, dict) else {}
+    messages = messages if isinstance(messages, list) else []
+    if ai is None:
+        ai = active_ai(state, conversation)
+    ai = ai if isinstance(ai, dict) else {}
+    provider = str(ai.get("provider") or conversation.get("provider") or "")
+    model = str(ai.get("model") or conversation.get("model") or "")
+    return {
+        "total_tokens": _token_total(conversation.get("total_tokens")),
+        "session_tokens": _token_total(conversation.get("session_tokens")),
+        "context_tokens": conversation_context_tokens(state, conversation, messages),
+        "context_window": context_window_for(state, provider, model),
+        "provider": provider,
+        "model": model,
+        "quotas": provider_quotas_of(state),
+    }
 
 
 def boss_role(state, project=None):
@@ -2666,7 +2890,8 @@ def post_message(handler, body, role, groups):
         handler._reply(202, {"pending": True, "turn": turn,
                              "conversation": conversation_view(
                                  conversation, default_model(state),
-                                 active_ai(state, conversation))})
+                                 active_ai(state, conversation)),
+                             "usage": conversation_usage(state, conversation)})
         return
     lock = state.conversation_lock(conversation_id)
     if not lock.acquire(blocking=False):
@@ -2676,10 +2901,19 @@ def post_message(handler, body, role, groups):
         conversation = state.store.get_conversation(conversation_id)
         message = run_turn(state, conversation, text)
         updated = state.store.get_conversation(conversation_id)
+        try:
+            messages = state.store.read_messages(conversation_id)
+        except Exception:
+            # A transcript that cannot be read is the GET path's business: the
+            # answer just went through, so usage falls back to the record.
+            messages = []
     finally:
         lock.release()
     handler._reply(200, {"message": message, "conversation": conversation_view(
-        updated, default_model(state), active_ai(state, updated))})
+        updated, default_model(state), active_ai(state, updated)),
+        # The answered turn's own usage, so a client that never re-reads the
+        # conversation still paints the strip from the server's figures.
+        "usage": conversation_usage(state, updated, messages)})
 
 
 @route("GET", "/v1/conversations/{id}", r"/v1/conversations/([^/]+)", {"chat", "actions"})
@@ -2696,10 +2930,17 @@ def get_conversation(handler, body, role, groups):
     # One queue read per recorded task serves both the task line and the
     # agents panel below.
     docs = conversation_task_docs(state, conversation)
+    ai = active_ai(state, conversation)
     handler._reply(200, {"conversation": conversation_view(
-                             conversation, default_model(state),
-                             active_ai(state, conversation)),
+                             conversation, default_model(state), ai),
                          "messages": messages,
+                         # The usage strip's numbers, resolved here so a remote
+                         # client (Mac, Termux) needs no $VIBE_HOME of its own:
+                         # the conversation's spend, the current session's real
+                         # context against the active model's real window, and
+                         # each provider's remaining quota when one exists.
+                         "usage": conversation_usage(state, conversation,
+                                                     messages, ai),
                          "tasks": conversation_tasks(state, conversation,
                                                      docs=docs),
                          # Who is working on this conversation right now: its
@@ -3716,7 +3957,10 @@ def main(argv=None):
                                                waits=confirm_waits),
                          admins=admin_tokens, admin_executor=admin_executor,
                          ai_home=ai_home, runners=runners,
-                         fallback_role=fleet_ai_config.FALLBACK)
+                         fallback_role=fleet_ai_config.FALLBACK,
+                         # The vibe home every turn runs with: where the usage
+                         # strip reads the current session's real context from.
+                         vibe_home=vibe_home)
     live_state["state"] = state
     # Built from the state, so a turn resolves the boss role and picks its
     # runner per message (and falls back to Mistral when it must).

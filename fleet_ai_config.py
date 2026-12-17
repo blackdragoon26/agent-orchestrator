@@ -13,6 +13,11 @@ overlay, which merges over the built-in one). Nothing else knows the names.
 Mistral through the Vibe CLI (``mistral-large-4-0``) can serve every role and is
 the fallback when a provider is down, out of quota or missing.
 
+Each model entry also records its real ``context_window``, which the chat usage
+strip divides the current session's context by, and ``provider_quotas`` reports
+a remaining plan/quota per provider -- a figure only when a real source exposes
+one, never a guess.
+
 Stdlib only.
 """
 
@@ -32,6 +37,10 @@ FALLBACK = {"provider": "vibe", "model": "mistral-large-4-0", "effort": "high"}
 # provider by hand call it "agy". One canonical form here, so a task pinned to
 # "agy" matches the runner that advertises "antigravity" and the reverse.
 PROVIDER_ALIASES = {"agy": "antigravity"}
+
+# The providers the chat usage strip reports a remaining quota for, in the
+# order it shows them: the short names the CLIs and the operator use.
+QUOTA_PROVIDERS = ("agy", "vibe", "claude")
 
 # One entry per provider; one entry per model inside it. ``efforts`` lists what
 # the model may be asked for (a single value means it is fixed, as the Gemini
@@ -155,6 +164,15 @@ class SettingsError(ValueError):
 def canonical_provider(name):
     """The name runners advertise for one provider (``agy`` -> ``antigravity``)."""
     return PROVIDER_ALIASES.get(name, name)
+
+
+def short_provider(name):
+    """The name the CLI and the operator use (``antigravity`` -> ``agy``)."""
+    canonical = canonical_provider(str(name or ""))
+    for short, full in PROVIDER_ALIASES.items():
+        if full == canonical:
+            return short
+    return canonical
 
 
 def default_settings():
@@ -520,3 +538,51 @@ def fallback_note(role, failed_provider, fallback_model):
             "Mistral (%s) for this %s."
             % (str(role).capitalize(), failed_provider, fallback_model,
                "reply" if role == "boss" else role))
+
+
+def quota_text(value):
+    """A provider's real remaining quota as display text, or None.
+
+    Only two answer shapes count as a real figure: a non-empty string (the
+    provider's own words, shown verbatim) and a fraction ``0..1`` (rendered as a
+    whole percentage). Everything else -- None, a bool, a non-number, NaN/inf, a
+    number outside ``0..1``, a negative -- is None, which the strip renders as
+    "not available". A figure is never derived, rounded up or guessed here.
+    """
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    if value < 0 or value > 1:
+        return None
+    return "%d%%" % int(round(100.0 * value))
+
+
+def provider_quotas(probe=None, providers=None):
+    """The remaining plan/quota of each provider, from a real source only.
+
+    ``probe`` is the injectable source and the only way a figure can appear: a
+    callable taking one short provider name (``"agy"``, ``"vibe"``, ``"claude"``)
+    and returning that provider's real remaining quota -- a string, shown
+    verbatim, or a fraction ``0..1`` -- or None when the provider exposes no such
+    figure. The default is no probe at all, because none of the three CLIs has a
+    quota command: asking a model instead would cost a billable request and the
+    answer would still be a guess. A probe that raises, or that answers
+    something which is not a figure, counts as "not available".
+
+    Returns ``{short provider name: text or None}`` for every provider in
+    ``QUOTA_PROVIDERS`` (or in ``providers``), in that order.
+    """
+    quotas = {}
+    for name in providers or QUOTA_PROVIDERS:
+        short = short_provider(name)
+        value = None
+        if probe is not None:
+            try:
+                value = probe(short)
+            except Exception:
+                value = None
+        quotas[short] = quota_text(value)
+    return quotas

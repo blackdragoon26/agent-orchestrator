@@ -235,6 +235,24 @@ def _clean(text):
     return _CONTROL_CHARS.sub("", str(text))
 
 
+def _positive_int(value):
+    """``value`` as a positive ``int``, or ``None`` when it is not one.
+
+    A token count, a context window or a session spend is either a real
+    positive number or unknown: ``0``, a bool, a float NaN or a string of
+    nonsense are all "unknown" here, never a figure.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")) or number <= 0:
+        return None
+    return int(number)
+
+
 def _truncate(text, width, ascii_only=False):
     """Clip ``text`` to ``width`` cells, ending with an ellipsis when clipped."""
     text = str(text)
@@ -3095,8 +3113,8 @@ class ChatScreen(Screen):
     #: the contract of the cockpit API; tests set ``_poll_delay`` to 0.
     POLL_INTERVAL = 1.0
 
-    def __init__(self, conversation=None, plan_source=None, usage=None,
-                 context_window=None, vibe_home=None, agent_clock=None,
+    def __init__(self, conversation=None, usage=None, context_window=None,
+                 quotas=None, vibe_home=None, agent_clock=None,
                  agent_fade_seconds=None, **kwargs):
         super().__init__(**kwargs)
         self.conversation = dict(conversation or {})
@@ -3115,16 +3133,18 @@ class ChatScreen(Screen):
         # The chat's own one-line status (copy confirmations, clipboard
         # errors): the app's status bar is behind this full-screen screen.
         self._chat_status_text = ""
-        # The thin usage strip under the header.  Every figure comes from a
-        # real source only: ``usage``/``context_window`` are injectable
-        # overrides (tests), ``plan_source`` is an injectable callable
-        # returning the fraction of the monthly plan left (float 0..1 or
-        # None); the default None renders the literal "plan: not available".
-        # ``vibe_home`` overrides $VIBE_HOME for the session/model-cache reads.
-        self.plan_source = plan_source
-        self._usage_override = usage
+        # The thin usage strip under the header. Every figure comes from a real
+        # source only: the server's ``usage`` object (authoritative, so a remote
+        # client needs no $VIBE_HOME of its own), then the conversation record,
+        # then the transcript, then the vibe session files on this host.
+        # ``usage``/``context_window``/``quotas`` are injectable overrides for
+        # tests, and ``vibe_home`` overrides $VIBE_HOME for the local reads.
+        self._usage_override = usage if isinstance(usage, dict) else None
         self._context_window_override = context_window
+        self._quotas_override = quotas if isinstance(quotas, dict) else None
         self._vibe_home = vibe_home
+        # The last ``usage`` object the server answered with ({} until one lands).
+        self._usage_data = {}
         # The boss conversation's pending plain-words card: the id the server
         # knows, the widget it is painted in, and the (id, summary) signature
         # that keeps a re-render from stacking a second copy.
@@ -3133,9 +3153,6 @@ class ChatScreen(Screen):
         self._confirm_signature = None
         self._confirm_inflight = False
         self._messages = []
-        self._plan_left = None
-        self._plan_fetched = False
-        self._plan_fetching = False
         # The live agents panel: the agents of the last answer, the signature
         # of what is painted (so an unchanged panel is never remounted), the
         # fade window and the clock that measures it (both injectable for
@@ -3271,34 +3288,128 @@ class ChatScreen(Screen):
             pass
 
     def _render_usage(self) -> None:
-        """Re-render the thin usage strip under the header (mount, resize and
-        conversation reload -- never a timer).  Pure rendering: it reads the
-        already-resolved ``self._plan_left`` and only kicks off the plan fetch
-        when a source is injected and none is in flight."""
+        """Re-render the thin usage strip under the header.
+
+        Called when the conversation loads, when a turn completes, when the
+        screen resizes and when the boss role changes -- never on a timer, so
+        the screen's idle CPU and its latency are unchanged. Pure rendering: it
+        reads what is already in hand and never fetches anything.
+        """
         try:
             ascii_only = bool(getattr(self.app, "ascii_only", False))
         except Exception:
             ascii_only = False
-        conv = self.conversation or {}
-        tokens = self._usage_tokens(conv)
-        window = self._usage_context_window(conv)
-        line = fleet_tui_model.usage_strip(
-            tokens_used=tokens,
-            context_window=window,
-            plan_left=self._plan_left,
-            ascii_only=ascii_only,
-        )
         try:
             width = int(self.size.width) - 2
         except Exception:
             width = 0
+        tokens, context_tokens, window, quotas, provider = self._usage_figures()
+        line = fleet_tui_model.usage_strip(
+            tokens_used=tokens,
+            context_tokens=context_tokens,
+            context_window=window,
+            quotas=quotas,
+            active_provider=provider,
+            ascii_only=ascii_only,
+            line_width=width,
+        )
         try:
             self.query_one("#chat-usage", Static).update(
                 Text(_truncate(_clean(line), width, ascii_only))
             )
         except Exception:
             pass
-        self._maybe_fetch_plan()
+
+    def usage_changed(self) -> None:
+        """The boss role changed under an open chat: repaint, then re-read.
+
+        The context window belongs to the model, so a switch of provider, model
+        or effort has to come from the server (it resolves the role) rather
+        than from the payload already in hand. Called by the app after a
+        settings save; the reader runs off the UI thread like every other call.
+        """
+        self._render_usage()
+        if not self.conversation_id:
+            return
+        try:
+            client = self.app.cockpit()
+        except Exception:
+            client = None
+        if client is not None:
+            _spawn(self, self._refresh_usage())
+
+    async def _refresh_usage(self) -> None:
+        """Re-read this conversation's usage object from the server.
+
+        Only the header and the strip are repainted (the transcript is already
+        on screen), so a settings change costs one request and no flicker. A
+        failed call keeps what is shown: a strip that cannot be refreshed says
+        nothing new rather than something untrue.
+        """
+        try:
+            client = self.app.cockpit()
+        except Exception:
+            client = None
+        if client is None or not self.conversation_id:
+            return
+        try:
+            data = await asyncio.to_thread(
+                client.get_conversation, self.conversation_id
+            )
+        except Exception:
+            return
+        if not self.is_mounted:
+            return
+        data = data if isinstance(data, dict) else {}
+        conversation = data.get("conversation")
+        if isinstance(conversation, dict) and conversation:
+            self.conversation = dict(conversation)
+            self._render_header()
+        self._usage_data = self._payload_usage(data)
+        self._render_usage()
+
+    @staticmethod
+    def _payload_usage(data):
+        """The ``usage`` object of one conversation answer ({} when absent).
+
+        An older server sends none, which is what the fallbacks below are for.
+        """
+        usage = (data or {}).get("usage")
+        return dict(usage) if isinstance(usage, dict) else {}
+
+    def _usage_figures(self):
+        """``(tokens, context_tokens, window, quotas, provider)``, all real.
+
+        The server's ``usage`` object answers first, so a Mac or Termux client
+        with no ``$VIBE_HOME`` of its own is exactly as accurate as the cockpit
+        host. Every field then falls back through the sources this client does
+        have -- the injected test overrides, the conversation record, the
+        loaded transcript, the vibe session files -- and finally to ``None``,
+        which the strip paints as ``?`` / "not available". Nothing is estimated.
+        """
+        payload = self._usage_data if isinstance(self._usage_data, dict) else {}
+        override = self._usage_override or {}
+        conv = self.conversation or {}
+        provider = (str(payload.get("provider") or "")
+                    or str((conv.get("ai") or {}).get("provider") or "")
+                    or str(conv.get("provider") or ""))
+        tokens = _positive_int(payload.get("total_tokens"))
+        if tokens is None:
+            tokens = _positive_int(override.get("total_tokens"))
+        if tokens is None:
+            tokens = self._usage_tokens(conv)
+        context_tokens = _positive_int(payload.get("context_tokens"))
+        if context_tokens is None:
+            context_tokens = _positive_int(override.get("context_tokens"))
+        if context_tokens is None:
+            context_tokens = fleet_tui_model.session_context_tokens(
+                conv, self._messages, vibe_home=self._vibe_home
+            )
+        window = self._usage_context_window(conv, payload, override)
+        quotas = payload.get("quotas")
+        if not isinstance(quotas, dict) or not quotas:
+            quotas = self._quotas_override or {}
+        return tokens, context_tokens, window, quotas, provider
 
     def _usage_tokens(self, conv):
         """Tokens used in THIS conversation, real sources only: the injected
@@ -3308,8 +3419,7 @@ class ChatScreen(Screen):
         when nothing real exists (rendered as ``tokens: ?``)."""
         override = self._usage_override
         if override is not None:
-            probe = {"usage": override} if isinstance(override, dict) else {"tokens_used": override}
-            tokens = fleet_tui_model.conversation_tokens(probe, None)
+            tokens = fleet_tui_model.conversation_tokens({"usage": override}, None)
             if tokens is not None:
                 return tokens
         tokens = fleet_tui_model.conversation_tokens(conv, self._messages)
@@ -3319,27 +3429,26 @@ class ChatScreen(Screen):
             self.conversation_id, vibe_home=self._vibe_home
         )
 
-    def _usage_context_window(self, conv):
-        """The context window of the conversation's model: the injected
-        override, else the conversation record's own field, else the model
-        catalog cache under $VIBE_HOME for the conversation's model (itself
-        from the record or the vibe session meta).  ``None`` when unknown."""
+    def _usage_context_window(self, conv, payload=None, override=None):
+        """The context window of the conversation's model.
+
+        The server's ``usage.context_window`` (the catalog's real figure for the
+        active provider/model) first, then the injected override, then the
+        record's own field, then the vibe model catalog cache under $VIBE_HOME
+        for the conversation's model. ``None`` when it is genuinely unknown.
+        """
+        for source in (payload or {}, override or {}):
+            value = _positive_int(source.get("context_window"))
+            if value is not None:
+                return value
         if self._context_window_override is not None:
-            try:
-                value = int(self._context_window_override)
-            except (TypeError, ValueError):
-                value = None
-            if value is not None and value > 0:
+            value = _positive_int(self._context_window_override)
+            if value is not None:
                 return value
         for key in ("context_window", "context_length", "max_context_length"):
-            value = conv.get(key)
+            value = _positive_int(conv.get(key))
             if value is not None:
-                try:
-                    value = int(value)
-                except (TypeError, ValueError):
-                    continue
-                if value > 0:
-                    return value
+                return value
         model = conv.get("model") or conv.get("model_name")
         if not model:
             model = fleet_tui_model.read_vibe_session_model(
@@ -3350,36 +3459,6 @@ class ChatScreen(Screen):
                 model, vibe_home=self._vibe_home
             )
         return None
-
-    def _maybe_fetch_plan(self) -> None:
-        """Start the one-shot plan fetch when a source is injected and no fetch
-        has run yet (the UI thread never blocks on it)."""
-        source = self.plan_source
-        if source is None or self._plan_fetched or self._plan_fetching:
-            return
-        self._plan_fetching = True
-        _spawn(self, self._fetch_plan(source))
-
-    async def _fetch_plan(self, source) -> None:
-        """Fetch the monthly plan remainder through the same async pattern as
-        the other cockpit calls (``asyncio.to_thread`` + ``_spawn``); any
-        failure or non-numeric answer means "unknown", never a guess."""
-        try:
-            value = await asyncio.to_thread(source)
-        except Exception:
-            value = None
-        finally:
-            self._plan_fetching = False
-        self._plan_fetched = True
-        try:
-            frac = float(value)
-        except (TypeError, ValueError):
-            frac = None
-        if frac is not None and frac == frac and abs(frac) != float("inf"):
-            self._plan_left = max(0.0, min(1.0, frac))
-        else:
-            self._plan_left = None
-        self._render_usage()
 
     @staticmethod
     def _message_style(message):
@@ -3640,13 +3719,18 @@ class ChatScreen(Screen):
         data = data or {}
         messages = data.get("messages") or []
         self._messages = [dict(m) for m in messages if isinstance(m, dict)]
+        # The server's own usage object answers the strip; an older server
+        # sends none and the strip falls back to what is on this host.
+        self._usage_data = self._payload_usage(data)
         conversation = dict(data.get("conversation") or {})
         if conversation:
             self.conversation = conversation
             if not self.conversation_id:
                 self.conversation_id = str(conversation.get("id") or "")
             self._render_header()
-            self._render_usage()
+        # Painted whether or not the answer carried a record: a turn's usage is
+        # in ``data["usage"]`` alone on the send path.
+        self._render_usage()
         for message in messages:
             self._append_message(message)
         tasks = data.get("tasks") or []
@@ -3934,6 +4018,12 @@ class ChatScreen(Screen):
         if conversation:
             self.conversation = dict(conversation)
             self._render_header()
+        # The answered turn's usage, straight from the server's own figures: the
+        # strip is repainted once, whichever shape the answer took.
+        usage = self._payload_usage(result)
+        if usage:
+            self._usage_data = usage
+        self._render_usage()
         self._finish_send()
         try:
             self.query_one("#chat-input", ChatTextArea).text = ""
@@ -3947,7 +4037,6 @@ class ChatScreen(Screen):
         if message:
             # The reply's own usage dict is part of this conversation's record.
             self._messages.append(message)
-            self._render_usage()
             # A synchronous server answered with the finished message: the
             # transient "thinking..." row becomes the message block (with its
             # own copy button).
@@ -4928,6 +5017,11 @@ class SettingsScreen(Screen):
         self._status = ("project reset to the global defaults" if reset
                         else SETTINGS_SAVED)
         self._repaint()
+        # A saved role changes which model answers the chat, so the usage strip
+        # of any open chat is repainted (and re-read) against the new one.
+        notify = getattr(self.app, "boss_settings_changed", None)
+        if callable(notify):
+            notify()
 
     # ------------------------------------------------------------------
     # The catalog (one source: the server's answer)
@@ -5312,7 +5406,6 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         cockpit_token_file=None,
         splash=False,
         splash_seconds=2.0,
-        plan_source=None,
     ):
         super().__init__()
         self.client = client
@@ -5433,10 +5526,6 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._cockpit_client_ready = cockpit_client is not None
         self._cockpit_url = str(cockpit_url or "")
         self._cockpit_token_file = cockpit_token_file
-        # Injectable monthly-plan source for the chat usage strip (a callable
-        # returning the fraction left, or None); default None -> the strip
-        # renders "plan: not available" and never touches the network.
-        self.plan_source = plan_source
         # The two-press pending (c/r/e on a task, P/U on a machine):
         # {"kind": "task"|"machine", "key", "task_id"/"runner", "action",
         # "pending", "summary", "armed_at"} or None. Armed by a prepare
@@ -5726,9 +5815,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
 
     def open_chat(self, conversation) -> None:
         """Push the chat screen for one conversation."""
-        self.push_screen(ChatScreen(
-            conversation=conversation, plan_source=self.plan_source
-        ))
+        self.push_screen(ChatScreen(conversation=conversation))
 
     def _map_state(self):
         """The map picture's data, from the raw payloads already in hand.
@@ -5800,6 +5887,19 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             self._set_status("project %s created" % name)
         else:
             self._set_status("project created")
+
+    def boss_settings_changed(self) -> None:
+        """The provider/model/effort behind the chat may have changed.
+
+        Called by ``SettingsScreen`` after a save lands, so an open chat repaints
+        its usage strip against the model that now answers it (the context
+        window is the model's, not the old one's). Nothing is fetched while no
+        chat is open, and no timer is involved: the screen re-reads once, on
+        this event.
+        """
+        for screen in list(getattr(self, "screen_stack", ()) or ()):
+            if isinstance(screen, ChatScreen):
+                screen.usage_changed()
 
     # ------------------------------------------------------------------
     # Timers

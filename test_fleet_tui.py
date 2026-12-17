@@ -2763,6 +2763,9 @@ class _FakeCockpit:
         ]
         self.machine_pendings = {}
         self._next_machine_pending = 0
+        # The usage object each conversation's answer carries (the server's
+        # honest spending/context/quota figures), by conversation id.
+        self.usages = {}
         # The boss conversation's pending plain-words cards, by conversation.
         self.confirms = {}
         self._next_confirm = 0
@@ -2795,6 +2798,11 @@ class _FakeCockpit:
         self.conversations[cid] = dict(conversation)
         self.messages[cid] = [dict(m) for m in (messages or [])]
         self.tasks[cid] = list(tasks or [])
+
+    def set_usage(self, conversation_id, usage):
+        """The usage object this conversation's answer carries (as the server
+        builds it: spent tokens, the current session's context, quotas)."""
+        self.usages[str(conversation_id)] = dict(usage or {})
 
     def health(self):
         self._record("health", ())
@@ -2987,6 +2995,7 @@ class _FakeCockpit:
             "agents": [dict(a) for a in self.agents.get(cid, [])],
             "turn": self.turn_view(cid),
             "confirm": self.confirm_view(cid),
+            "usage": dict(self.usages.get(cid) or {}),
         }
 
     # -- the live agents panel ---------------------------------------------
@@ -3075,7 +3084,8 @@ class _FakeCockpit:
         conv["last_activity"] = self.now
         self.conversations[cid] = conv
         self.turns.pop(cid, None)
-        return {"message": dict(reply), "conversation": conv}
+        return {"message": dict(reply), "conversation": conv,
+                "usage": dict(self.usages.get(cid) or {})}
 
     # -- task actions (prepare / confirm / abort / log) -----------------------
 
@@ -4274,10 +4284,29 @@ class TestFleetTuiCockpit(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TestFleetTuiChatUsage(unittest.TestCase):
-    """The thin usage strip under the chat header: ``#chat-usage`` sits
-    directly under ``#chat-header``, shows the conversation's tokens plus the
-    context-window percentage from real sources only, and renders the exact
-    ``plan: not available`` text when no plan source is injected."""
+    """The usage strip under the chat header: ``#chat-usage``.
+
+    It sits directly under ``#chat-header`` and above ``#chat-agents`` and the
+    transcript, and it shows three things, each from a real source only: the
+    conversation's own token spend, how full the active model's window is (the
+    current session's real context as a bar and a percentage), and each
+    provider's remaining quota -- "not available" for a provider that exposes
+    none. The server's ``usage`` object answers all three first, so a remote
+    client with no ``$VIBE_HOME`` of its own is exactly as accurate as the
+    cockpit host; ``?`` appears only when a figure is genuinely unknown. The
+    strip never uses a timer.
+    """
+
+    #: A server answer for one conversation, as the cockpit builds it.
+    USAGE = {
+        "total_tokens": 28400,
+        "session_tokens": 9000,
+        "context_tokens": 9000,
+        "context_window": 262144,
+        "provider": "vibe",
+        "model": "mistral-medium-latest",
+        "quotas": {"agy": None, "vibe": None, "claude": None},
+    }
 
     @staticmethod
     def _app(cockpit, ascii_only=False, **kwargs):
@@ -4291,63 +4320,135 @@ class TestFleetTuiChatUsage(unittest.TestCase):
             **kwargs,
         )
 
-    def _usage_strip_text(self, app):
+    @staticmethod
+    def _usage_strip_text(app):
         return _widget_plain(app.screen.query_one("#chat-usage"))
 
-    def test_strip_sits_under_header_shows_tokens_ctx_and_plan_fallback(self):
+    def _cockpit(self, usage=None, conversation=None, messages=None):
+        cockpit = _FakeCockpit(now=2000.0)
+        conv = conversation or _cockpit_conversation("c1", "alpha", "chat one", 30.0)
+        cockpit.add_conversation(conv, messages=messages or [])
+        cockpit.set_usage(conv["id"], usage if usage is not None else self.USAGE)
+        return cockpit, conv
+
+    def test_strip_sits_under_the_header_and_paints_the_servers_figures(self):
         async def _run():
             tmp = tempfile.mkdtemp()
-            cockpit = _FakeCockpit(now=2000.0)
-            conv = _cockpit_conversation("c1", "alpha", "chat one", 30.0)
-            cockpit.add_conversation(conv, messages=[])
+            cockpit, conv = self._cockpit()
             app = self._app(cockpit)
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
-                screen = fleet_tui.ChatScreen(
-                    conversation=conv,
-                    usage={"input_tokens": 10000, "output_tokens": 2400,
-                           "total_tokens": 12400},
-                    context_window=200000,
-                    vibe_home=tmp,
-                )
+                screen = fleet_tui.ChatScreen(conversation=conv, vibe_home=tmp)
                 app.push_screen(screen)
-                self.assertTrue(
-                    await _until(
-                        pilot,
-                        lambda: app.screen is screen
-                        and app.screen.query_one("#chat-usage") is not None,
-                    )
-                )
-                await pilot.pause(0.2)
-                # the strip is a direct child of the screen, directly under
-                # #chat-header and above #chat-log
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: app.screen is screen
+                    and "tokens: 28.4k" in self._usage_strip_text(app)))
+                # directly under the header, above the agents panel and the log
                 ids = [getattr(w, "id", None) for w in app.screen.children]
                 self.assertIn("chat-usage", ids)
                 self.assertLess(ids.index("chat-header"), ids.index("chat-usage"))
+                self.assertLess(ids.index("chat-usage"), ids.index("chat-agents"))
                 self.assertLess(ids.index("chat-usage"), ids.index("chat-log"))
-                # height 1 (one thin line), muted, no animation
-                height = app.screen.query_one("#chat-usage").styles.height
-                self.assertIsNotNone(height)
-                self.assertEqual(int(height.value), 1)
-                # conversation tokens + context percentage from the injected
-                # real usage/window, plan fallback because no source is given
+                # one thin muted line, no animation, no timer
+                usage = app.screen.query_one("#chat-usage")
+                self.assertEqual(int(usage.styles.height.value), 1)
+                self.assertIsNone(screen._poll_timer)
                 strip = self._usage_strip_text(app)
-                self.assertIn("tokens: 12.4k", strip)
+                # 28400 tokens; 9000 of 262144 is 3%; every provider of the
+                # server's quota map is named and honest about having no figure
+                self.assertIn("tokens: 28.4k", strip)
                 self.assertIn("ctx [", strip)
-                self.assertIn("6%", strip)
-                self.assertIn("plan: not available", strip)
-                self.assertNotIn("left", strip)
+                self.assertIn("3%", strip)
+                self.assertIn("quota: agy not available", strip)
+                self.assertIn("vibe not available", strip)
+                self.assertIn("claude not available", strip)
+                self.assertNotIn("?", strip)
 
         asyncio.run(_run())
 
-    def test_strip_uses_cockpit_served_message_usage_and_ascii_bars(self):
+    def test_a_remote_client_without_a_vibe_home_is_exactly_as_accurate(self):
+        async def _run():
+            # The Mac / Termux case: no session files, no model catalog cache,
+            # nothing but the server's answer. The record carries no model, no
+            # window and no context either.
+            tmp = tempfile.mkdtemp()
+            conversation = _cockpit_conversation("c8", "alpha", "remote", 30.0,
+                                                 total_tokens=0, model="")
+            usage = dict(self.USAGE, quotas={"agy": "68%", "vibe": None,
+                                             "claude": None})
+            cockpit, conv = self._cockpit(usage=usage, conversation=conversation)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = fleet_tui.ChatScreen(conversation=conv, context_window=None,
+                                              vibe_home=tmp)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: app.screen is screen
+                    and "tokens: 28.4k" in self._usage_strip_text(app)))
+                strip = self._usage_strip_text(app)
+                self.assertIn("tokens: 28.4k", strip)
+                self.assertIn("ctx [", strip)
+                self.assertIn("3%", strip)
+                # the one provider that exposes a figure shows exactly it
+                self.assertIn("agy 68%", strip)
+                self.assertIn("vibe not available", strip)
+                self.assertNotIn("plan:", strip)
+                self.assertNotIn("?%", strip)
+
+        asyncio.run(_run())
+
+    def test_a_rolled_over_session_resets_the_bar_and_keeps_the_total(self):
         async def _run():
             tmp = tempfile.mkdtemp()
+            usage = {
+                "total_tokens": 59120,      # every session of the conversation
+                "session_tokens": 9020,     # the fresh one only
+                "context_tokens": 9000,     # the fresh one's real context
+                "context_window": 200000,
+                "provider": "claude",
+                "model": "sonnet",
+                "quotas": {"agy": None, "vibe": None, "claude": None},
+            }
+            # the transcript still holds the old session's big usage dict
+            messages = [
+                {"role": "assistant", "text": "old", "ts": 1990.0, "stopped": None,
+                 "usage": {"input_tokens": 150000, "output_tokens": 100,
+                           "total_tokens": 150100}},
+                {"role": "system", "text": "started a fresh session",
+                 "ts": 1995.0, "stopped": None, "usage": None},
+            ]
+            cockpit, conv = self._cockpit(usage=usage, messages=messages)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = fleet_tui.ChatScreen(conversation=conv, vibe_home=tmp)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: app.screen is screen
+                    and "tokens: 59.1k" in self._usage_strip_text(app)))
+                strip = self._usage_strip_text(app)
+                # cumulative spend keeps growing, the bar does not: 9000 of
+                # 200000 is 4%, never the rolled-over session's 75%
+                self.assertIn("tokens: 59.1k", strip)
+                self.assertIn("ctx [", strip)
+                self.assertIn("4%", strip)
+                self.assertNotIn("75%", strip)
+
+        asyncio.run(_run())
+
+    def test_an_older_server_falls_back_to_real_local_figures(self):
+        async def _run():
+            # No usage object at all: the strip composes from the injected real
+            # figures (the transcript's usage dicts work the same way).
+            tmp = tempfile.mkdtemp()
             cockpit = _FakeCockpit(now=2000.0)
-            conv = _cockpit_conversation("c9", "alpha", "chat nine", 30.0, message_count=2)
+            conv = _cockpit_conversation("c3", "beta", "chat three", 30.0)
             cockpit.add_conversation(conv, messages=[
-                {"role": "you", "text": "hi", "ts": 1999.0, "stopped": None, "usage": None},
-                {"role": "assistant", "text": "hello", "ts": 1999.5, "stopped": None,
+                {"role": "assistant", "text": "hi", "ts": 1999.0, "stopped": None,
                  "usage": {"input_tokens": 8000, "output_tokens": 4000,
                            "total_tokens": 12000}},
             ])
@@ -4355,58 +4456,22 @@ class TestFleetTuiChatUsage(unittest.TestCase):
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
                 screen = fleet_tui.ChatScreen(
-                    conversation=conv, context_window=100000, vibe_home=tmp
+                    conversation=conv, vibe_home=tmp,
+                    usage={"total_tokens": 12400, "context_tokens": 12000},
+                    context_window=200000,
                 )
                 app.push_screen(screen)
-                self.assertTrue(
-                    await _until(
-                        pilot,
-                        lambda: app.screen is screen
-                        and "tokens: 12.0k" in self._usage_strip_text(app),
-                    )
-                )
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: app.screen is screen
+                    and "tokens: 12.4k" in self._usage_strip_text(app)))
                 await pilot.pause(0.2)
                 strip = self._usage_strip_text(app)
-                # summed from the usage dicts the cockpit serves on the messages
-                self.assertIn("tokens: 12.0k", strip)
-                # 12000 / 100000 -> 12%, ascii bar (one filled cell of ten)
-                self.assertIn("ctx [#---------] 12%", strip)
-                self.assertIn("plan: not available", strip)
-                self.assertTrue(strip.isascii())
-
-        asyncio.run(_run())
-
-    def test_strip_fetches_plan_from_an_injected_source(self):
-        async def _run():
-            tmp = tempfile.mkdtemp()
-            cockpit = _FakeCockpit(now=2000.0)
-            conv = _cockpit_conversation("c2", "beta", "chat two", 30.0)
-            cockpit.add_conversation(conv, messages=[])
-            app = self._app(cockpit)
-            async with app.run_test(size=(140, 44)) as pilot:
-                await pilot.pause(0.1)
-                screen = fleet_tui.ChatScreen(
-                    conversation=conv,
-                    usage={"total_tokens": 12400},
-                    context_window=200000,
-                    plan_source=lambda: 0.3,
-                    vibe_home=tmp,
-                )
-                app.push_screen(screen)
-                self.assertTrue(
-                    await _until(
-                        pilot,
-                        lambda: app.screen is screen
-                        and "30% left" in self._usage_strip_text(app),
-                    )
-                )
-                strip = self._usage_strip_text(app)
                 self.assertIn("tokens: 12.4k", strip)
-                self.assertIn("ctx [", strip)
-                self.assertIn("6%", strip)
-                self.assertIn("plan [", strip)
-                self.assertIn("30% left", strip)
-                self.assertNotIn("plan: not available", strip)
+                # 12000 / 200000 -> 6%, ascii bar (one filled cell of ten)
+                self.assertIn("ctx [#---------] 6%", strip)
+                self.assertIn("quota: not available", strip)
+                self.assertTrue(strip.isascii())
 
         asyncio.run(_run())
 
@@ -4414,7 +4479,8 @@ class TestFleetTuiChatUsage(unittest.TestCase):
         async def _run():
             tmp = tempfile.mkdtemp()
             cockpit = _FakeCockpit(now=2000.0)
-            conv = _cockpit_conversation("c3", "beta", "chat three", 30.0)
+            conv = _cockpit_conversation("c4", "beta", "chat four", 30.0,
+                                         total_tokens=0, model="")
             cockpit.add_conversation(conv, messages=[
                 {"role": "assistant", "text": "hi", "ts": 1999.0, "stopped": None,
                  "usage": None},
@@ -4424,18 +4490,82 @@ class TestFleetTuiChatUsage(unittest.TestCase):
                 await pilot.pause(0.1)
                 screen = fleet_tui.ChatScreen(conversation=conv, vibe_home=tmp)
                 app.push_screen(screen)
-                self.assertTrue(
-                    await _until(
-                        pilot, lambda: app.screen is screen and bool(self._usage_strip_text(app))
-                    )
-                )
+                self.assertTrue(await _until(
+                    pilot, lambda: app.screen is screen
+                    and bool(self._usage_strip_text(app))))
                 await pilot.pause(0.2)
                 strip = self._usage_strip_text(app)
-                # no real token figure anywhere -> unknown, never invented
                 self.assertIn("tokens: ?", strip)
-                # no model known -> the bar renders unknown, not 0%
                 self.assertIn("ctx [??????????] ?%", strip)
-                self.assertIn("plan: not available", strip)
+                self.assertIn("not available", strip)
+
+        asyncio.run(_run())
+
+    def test_the_strip_fits_one_line_at_every_tested_terminal_width(self):
+        cases = ((60, 24), (80, 24), (100, 30), (140, 44))
+        for cols, rows in cases:
+            with self.subTest(size="%dx%d" % (cols, rows)):
+                async def _run(cols=cols, rows=rows):
+                    tmp = tempfile.mkdtemp()
+                    cockpit, conv = self._cockpit()
+                    app = self._app(cockpit)
+                    async with app.run_test(size=(cols, rows)) as pilot:
+                        await pilot.pause(0.1)
+                        screen = fleet_tui.ChatScreen(conversation=conv,
+                                                      vibe_home=tmp)
+                        app.push_screen(screen)
+                        self.assertTrue(await _until(
+                            pilot,
+                            lambda: app.screen is screen
+                            and "tokens: 28.4k" in self._usage_strip_text(app)))
+                        strip = self._usage_strip_text(app)
+                        # one line, inside the screen's own width (two cells of
+                        # padding), with the header and the agents panel intact
+                        self.assertNotIn("\n", strip)
+                        self.assertLessEqual(len(strip), cols - 2)
+                        self.assertIn("tokens: 28.4k", strip)
+                        self.assertIn("ctx [", strip)
+                        self.assertIn("quota: ", strip)
+                        ids = [getattr(w, "id", None) for w in app.screen.children]
+                        self.assertIn("chat-header", ids)
+                        self.assertIn("chat-agents", ids)
+                        self.assertIn("chat-log", ids)
+                        self.assertEqual(
+                            int(app.screen.query_one("#chat-usage").styles.height.value), 1)
+
+                asyncio.run(_run())
+
+    def test_a_boss_role_change_repaints_the_strip_from_the_server(self):
+        async def _run():
+            tmp = tempfile.mkdtemp()
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = fleet_tui.ChatScreen(conversation=conv, vibe_home=tmp)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: app.screen is screen
+                    and "3%" in self._usage_strip_text(app)))
+                before = len(cockpit.calls_of("get_conversation"))
+                # SettingsScreen saved a new boss role: the chat re-reads once,
+                # so the bar follows the model that now answers (a 1M window)
+                cockpit.set_usage(conv["id"], dict(self.USAGE, provider="agy",
+                                                   model="Gemini 4 Neon (High)",
+                                                   context_window=1048576))
+                app.boss_settings_changed()
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: "0%" in self._usage_strip_text(app)
+                    or "1%" in self._usage_strip_text(app)))
+                strip = self._usage_strip_text(app)
+                # 9000 / 1048576 rounds to 1%, the old window's 3% is gone
+                self.assertIn("1%", strip)
+                self.assertNotIn("3%", strip)
+                self.assertGreater(len(cockpit.calls_of("get_conversation")), before)
+                # one extra read, not a timer: no poll was started
+                self.assertIsNone(screen._poll_timer)
 
         asyncio.run(_run())
 

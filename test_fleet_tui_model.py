@@ -547,15 +547,20 @@ class TestAppliedLedger(unittest.TestCase):
 
 class TestUsageStrip(unittest.TestCase):
     """The chat usage strip helpers: bar width math, percentage rounding and
-    clamping, ASCII vs unicode bars, the exact ``plan: not available``
-    fallback, and the real-source readers (cockpit usage fields, vibe session
-    files, model catalog cache).  Pure: no network, no real vibe home."""
+    clamping, ASCII vs unicode bars, the exact "not available" quota wording,
+    the width-aware composition and the real-source readers (cockpit usage
+    fields, current-session context, vibe session files, model catalog cache).
+    Pure: no network, no real vibe home."""
 
-    def test_plan_unavailable_is_the_exact_literal(self):
-        self.assertEqual(model.PLAN_UNAVAILABLE, "plan: not available")
-        self.assertEqual(model.plan_segment(None), "plan: not available")
-        self.assertEqual(model.plan_segment("not-a-number"), "plan: not available")
-        self.assertIn("plan: not available", model.usage_strip(1, 100, None))
+    def test_quota_unavailable_is_the_exact_literal(self):
+        self.assertEqual(model.QUOTA_UNAVAILABLE, "not available")
+        self.assertEqual(model.quota_cell("vibe", None), "vibe not available")
+        self.assertEqual(model.quota_cell("vibe", ""), "vibe not available")
+        self.assertEqual(model.quota_cell("vibe", "not-a-number"), "vibe not-a-number")
+        self.assertEqual(
+            model.quota_segments({"agy": None, "vibe": None})[-1], "quota: n/a"
+        )
+        self.assertIn("not available", model.usage_strip(1, 1, 100, {"agy": None}))
 
     def test_bar_width_is_fixed_and_filled_cells_follow_the_fraction(self):
         self.assertEqual(model.render_bar(42, 100, width=10), "\u2588" * 4 + "\u2591" * 6)
@@ -585,7 +590,8 @@ class TestUsageStrip(unittest.TestCase):
             model.render_bar(5, 10, width=10, ascii_only=True), "#" * 5 + "-" * 5
         )
         self.assertEqual(model.render_bar(10, None, width=4, ascii_only=True), "?" * 4)
-        strip = model.usage_strip(12400, 200000, 0.3, ascii_only=True)
+        strip = model.usage_strip(12400, 12400, 200000, {"agy": None},
+                                  "agy", ascii_only=True)
         self.assertTrue(strip.isascii())
         self.assertNotIn("\u2588", strip)
         self.assertNotIn("\u2591", strip)
@@ -613,33 +619,94 @@ class TestUsageStrip(unittest.TestCase):
         self.assertEqual(model.format_tokens("nope"), "?")
         self.assertEqual(model.format_tokens(-3), "?")
 
-    def test_usage_strip_composes_tokens_ctx_bar_and_plan(self):
-        strip = model.usage_strip(12400, 200000, 0.3)
+    def test_usage_strip_composes_tokens_ctx_bar_and_quotas(self):
+        strip = model.usage_strip(12400, 12400, 200000,
+                                  {"agy": None, "vibe": None, "claude": None})
         self.assertEqual(
             strip,
             "tokens: 12.4k  ctx [\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591] 6%"
-            "  plan [\u2588\u2588\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591] 30% left",
+            "  quota: agy not available \u00b7 vibe not available"
+            " \u00b7 claude not available",
         )
 
     def test_usage_strip_ascii_variant(self):
-        strip = model.usage_strip(12400, 200000, 0.3, ascii_only=True)
+        strip = model.usage_strip(12400, 12400, 200000, {"agy": None}, "agy",
+                                  ascii_only=True)
         self.assertEqual(
-            strip, "tokens: 12.4k  ctx [#---------] 6%  plan [###-------] 30% left"
+            strip, "tokens: 12.4k  ctx [#---------] 6%  quota: agy not available"
         )
+        self.assertTrue(strip.isascii())
 
     def test_usage_strip_unknown_window_keeps_tokens_and_marks_bar_unknown(self):
         strip = model.usage_strip(12400, None, None)
+        self.assertEqual(strip,
+                         "tokens: 12.4k  ctx [??????????] ?%  quota: not available")
+
+    def test_usage_strip_known_window_without_a_context_figure_is_still_unknown(self):
+        # the window is known but the current session's usage is not: "?%" is
+        # the honest answer -- neither 0% nor 100% would be true
         self.assertEqual(
-            strip, "tokens: 12.4k  ctx [??????????] ?%  plan: not available"
+            model.usage_strip(12400, None, 1048576, {"agy": None}),
+            "tokens: 12.4k  ctx [??????????] ?%  quota: agy not available",
         )
 
-    def test_plan_segment_with_a_real_source(self):
-        self.assertEqual(model.plan_segment(0.3), "plan [\u2588\u2588\u2588" + "\u2591" * 7 + "] 30% left")
-        self.assertEqual(model.plan_segment(0.0), "plan [" + "\u2591" * 10 + "] 0% left")
-        self.assertEqual(model.plan_segment(1.0), "plan [" + "\u2588" * 10 + "] 100% left")
-        # clamped, never above 100% or below 0%
-        self.assertEqual(model.plan_segment(2.5), "plan [" + "\u2588" * 10 + "] 100% left")
-        self.assertEqual(model.plan_segment(-1), "plan [" + "\u2591" * 10 + "] 0% left")
+    def test_usage_strip_clamps_an_overfull_context_to_100(self):
+        self.assertIn("ctx [" + "\u2588" * 10 + "] 100%",
+                      model.usage_strip(10, 5000000, 1000000, {"agy": None}))
+
+    def test_usage_strip_fits_each_tested_terminal_width_on_one_line(self):
+        quotas = {"agy": "68%", "vibe": None, "claude": None}
+        for line_width in (58, 78, 98, 138):
+            with self.subTest(line_width=line_width):
+                for tokens, context, window in ((28400, 1000, 1048576),
+                                                (None, None, None),
+                                                (28400000, 199999, 200000)):
+                    line = model.usage_strip(tokens, context, window, quotas,
+                                             "agy", line_width=line_width)
+                    self.assertLessEqual(len(line), line_width, line)
+                    self.assertIn("tokens: ", line)
+                    self.assertIn("ctx [", line)
+                    self.assertIn("quota: ", line)
+                    self.assertNotIn("\n", line)
+
+    def test_usage_strip_keeps_the_active_provider_when_a_provider_exposes_one(self):
+        quotas = {"agy": "68%", "vibe": None, "claude": None}
+        narrow = model.usage_strip(28400, 1000, 1048576, quotas, "agy",
+                                   line_width=58)
+        self.assertEqual(narrow, "tokens: 28.4k  ctx [\u2591\u2591\u2591\u2591\u2591"
+                                 "\u2591\u2591\u2591\u2591\u2591] 0%  quota: agy 68%")
+
+    def test_quota_segments_degrade_from_every_provider_to_one_word(self):
+        segments = model.quota_segments({"agy": "68%", "vibe": None,
+                                         "claude": "12 left"}, "vibe")
+        self.assertEqual(segments[0],
+                         "quota: agy 68% \u00b7 vibe not available"
+                         " \u00b7 claude 12 left")
+        self.assertEqual(segments[1], "quota: vibe not available +2 more")
+        self.assertEqual(segments[2], "quota: vibe not available")
+        self.assertEqual(segments[-1], "quota: n/a")
+        # every provider unavailable: the compact form says so instead of
+        # pretending the active one has a figure
+        segments = model.quota_segments({"agy": None, "vibe": None}, "vibe")
+        self.assertEqual(segments[1], "quota: vibe not available +1 not available")
+        # no quotas at all (an older server): "not available", never a zero
+        self.assertEqual(model.quota_segments({}, "agy"),
+                         ["quota: not available", "quota: n/a"])
+
+    def test_quota_cell_renders_a_fraction_as_a_percentage(self):
+        self.assertEqual(model.quota_cell("agy", 0.68), "agy 68%")
+        self.assertEqual(model.quota_cell("agy", 1), "agy 100%")
+        self.assertEqual(model.quota_cell("agy", 0), "agy 0%")
+        # not a figure: out of range, a bool, a NaN
+        self.assertEqual(model.quota_cell("agy", 5), "agy not available")
+        self.assertEqual(model.quota_cell("agy", True), "agy not available")
+        self.assertEqual(model.quota_cell("agy", float("nan")), "agy not available")
+
+    def test_short_provider_name(self):
+        self.assertEqual(model.short_provider_name("antigravity"), "agy")
+        self.assertEqual(model.short_provider_name("agy"), "agy")
+        self.assertEqual(model.short_provider_name("claude"), "claude")
+        self.assertEqual(model.short_provider_name(None), "")
 
     def test_conversation_tokens_sums_the_message_usage_dicts(self):
         messages = [
@@ -667,6 +734,61 @@ class TestUsageStrip(unittest.TestCase):
             model.conversation_tokens({"total_tokens": 0}, [{"usage": {"total_tokens": 5}}]), 5
         )
         self.assertIsNone(model.conversation_tokens({"total_tokens": 0}, []))
+
+    def test_current_session_messages_starts_after_the_last_marker(self):
+        messages = [
+            {"role": "user", "text": "one"},
+            {"role": "assistant", "text": "a", "usage": {"input_tokens": 900}},
+            {"role": "system", "text": "started a fresh session"},
+            {"role": "user", "text": "two"},
+            {"role": "assistant", "text": "b", "usage": {"input_tokens": 50}},
+        ]
+        self.assertEqual([m["text"] for m in model.current_session_messages(messages)],
+                         ["two", "b"])
+        # a rollover that left no marker row we can see: which rows are the
+        # current session is unknowable, so none of them is used
+        self.assertEqual(model.current_session_messages(messages[:2], generation=1), [])
+        self.assertEqual(len(model.current_session_messages(messages[:2])), 2)
+
+    def test_latest_input_tokens_is_the_current_session_only(self):
+        messages = [
+            {"role": "assistant", "text": "old", "usage": {"input_tokens": 90000}},
+            {"role": "system", "text": "started a fresh session"},
+            {"role": "assistant", "text": "new", "usage": {"input_tokens": 700}},
+        ]
+        self.assertEqual(model.latest_input_tokens(messages), 700)
+        # the rolled-over session's 90000 is never the answer, and a tail with
+        # no marker row of its own says nothing after a rollover
+        self.assertIsNone(model.latest_input_tokens(messages[2:], generation=1))
+        self.assertEqual(model.latest_input_tokens(messages, generation=1), 700)
+        self.assertIsNone(model.latest_input_tokens(messages[:1], generation=1))
+        self.assertIsNone(model.latest_input_tokens([{"role": "assistant", "usage": None}]))
+        self.assertIsNone(model.latest_input_tokens(None))
+
+    def test_session_context_tokens_uses_the_current_session_never_the_total(self):
+        messages = [
+            {"role": "assistant", "text": "old", "usage": {"input_tokens": 90000}},
+            {"role": "system", "text": "started a fresh session"},
+            {"role": "assistant", "text": "new", "usage": {"input_tokens": 700}},
+        ]
+        conv = {"id": "c1", "total_tokens": 999000, "session_tokens": 700}
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(model.session_context_tokens(conv, messages, vibe_home=tmp),
+                             700)
+            # no turn of the current session yet: its own spend answers
+            self.assertEqual(
+                model.session_context_tokens({"id": "c2", "session_tokens": 4000},
+                                             [], vibe_home=tmp), 4000)
+            # neither: the vibe session meta of this host, when it has one
+            session = Path(tmp, "logs", "session", "unified", "c3")
+            session.mkdir(parents=True)
+            (session / "meta.json").write_text(json.dumps({"context_tokens": 12345}))
+            self.assertEqual(
+                model.session_context_tokens({"id": "c3"}, [], vibe_home=tmp), 12345)
+            # nothing real anywhere: unknown, never the total
+            self.assertIsNone(model.session_context_tokens({"id": "c4",
+                                                             "total_tokens": 999000},
+                                                            [], vibe_home=tmp))
 
     def test_read_model_context_window_from_the_catalog_cache(self):
         with tempfile.TemporaryDirectory() as tmp:

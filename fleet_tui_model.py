@@ -1021,23 +1021,28 @@ def _arrow(task, agent_ids=None):
 #
 # Every figure shown here comes from a real source; nothing is estimated:
 #
-# - tokens used in the conversation: the usage dicts the cockpit stores on
-#   each assistant turn of the conversation record (``GET
-#   /v1/conversations/{id}``), else the vibe session files under ``$VIBE_HOME``
-#   (``logs/session/unified/<id>/meta.json`` -> ``context_tokens``);
-# - the context window: the conversation's model looked up in the vibe model
-#   catalog cache under ``$VIBE_HOME`` (``model_catalog_cache.json`` ->
-#   ``max_context_length``);
-# - the monthly plan usage: neither the ``vibe`` CLI (its only subcommands
-#   are ``mcp``/``config``/``update``) nor the Mistral API (no documented
-#   quota/usage endpoint; ``/v1/admin/*`` rejects the configured key)
-#   exposes this month's remaining plan quota, so with no callable source the
-#   strip renders the literal ``PLAN_UNAVAILABLE`` text.
+# - tokens used in the conversation: the ``usage`` object the cockpit serves on
+#   ``GET /v1/conversations/{id}`` (its cumulative ``total_tokens``), else the
+#   conversation record's own figure, else the per-message usage dicts of the
+#   transcript, else the vibe session files under ``$VIBE_HOME``;
+# - the context bar: the current session's real context size divided by the
+#   active model's real ``context_window`` from ``fleet_ai_config.py``'s
+#   catalog (``agy``, ``vibe`` and ``claude`` models alike). A rolled-over
+#   session's spend never counts here -- the bar would overstate a window the
+#   model is not holding;
+# - the per-provider remaining quota: exactly the string the server's honest
+#   ``quotas`` map carries, and ``QUOTA_UNAVAILABLE`` for a provider that
+#   exposes no figure (none of the three CLIs does).
+#
+# A remote client (Mac, Termux) therefore needs no ``$VIBE_HOME`` of its own:
+# the server's payload answers all three, and the local reads below are the
+# graceful fallback for an older server.
 
-# Rendered verbatim when no real plan/quota source exists (never a guess).
-PLAN_UNAVAILABLE = "plan: not available"
+# Rendered verbatim for a provider whose remaining plan/quota no real source
+# exposes (never a guess, never a zero).
+QUOTA_UNAVAILABLE = "not available"
 
-# Fixed width (cells) of the ctx/plan bars.
+# Fixed width (cells) of the ctx bar.
 USAGE_BAR_WIDTH = 10
 
 # Bar glyphs: unicode filled/empty, ASCII filled/empty, and the unknown
@@ -1052,11 +1057,10 @@ _BAR_UNKNOWN = "?"
 def render_bar(used, total, width=USAGE_BAR_WIDTH, ascii_only=False):
     """One fixed-width bar: ``filled`` cells then ``empty`` cells.
 
-    ``used``/``total`` are the fraction's numerator/denominator (for the
-    plan bar: the remaining fraction over 1.0).  The bar always has exactly
-    ``width`` cells: ``filled = round(used/total * width)`` clamped to
-    ``0..width``.  When ``total`` is unknown (``None`` or <= 0) or ``used``
-    is ``None`` the bar renders as all-unknown (``?``) cells instead of
+    ``used``/``total`` are the fraction's numerator/denominator.  The bar
+    always has exactly ``width`` cells: ``filled = round(used/total * width)``
+    clamped to ``0..width``.  When ``total`` is unknown (``None`` or <= 0) or
+    ``used`` is ``None`` the bar renders as all-unknown (``?``) cells instead of
     guessing.  ASCII mode uses ``#``/``-``.
     """
     try:
@@ -1110,46 +1114,135 @@ def format_tokens(value):
     return "%.1fM" % (count / 1000000.0)
 
 
-def plan_segment(plan_left, width=USAGE_BAR_WIDTH, ascii_only=False):
-    """The plan segment of the usage strip.
+def quota_cell(provider, value):
+    """One provider's quota cell: ``agy 68%`` or ``vibe not available``.
 
-    ``plan_left`` is the fraction of the monthly plan remaining (0..1) from a
-    real source, or ``None`` when no source exists.  With a source it renders
-    ``plan [bar] NN% left`` (bar and percentage both from ``plan_left``,
-    clamped); without one it renders exactly ``PLAN_UNAVAILABLE``.
+    ``value`` is the exact remaining figure the server's map carries (a string,
+    or a fraction 0..1 rendered as a percentage) and ``QUOTA_UNAVAILABLE`` when
+    it carries none.
     """
-    left = _number(plan_left)
-    if left is None:
-        return PLAN_UNAVAILABLE
-    if left < 0.0:
-        left = 0.0
-    elif left > 1.0:
-        left = 1.0
-    bar = render_bar(left, 1.0, width, ascii_only)
-    pct = percent(left, 1.0)
-    return "plan [%s] %d%% left" % (bar, 0 if pct is None else pct)
+    name = str(provider or "").strip()
+    text = _number_or_text(value)
+    return "%s %s" % (name, text if text else QUOTA_UNAVAILABLE)
 
 
-def usage_strip(tokens_used=None, context_window=None, plan_left=None,
-                width=USAGE_BAR_WIDTH, ascii_only=False):
+def _number_or_text(value):
+    """``value`` as display text when it is a real figure, else ``None``.
+
+    A non-empty string is shown verbatim; a fraction ``0..1`` becomes a whole
+    percentage. Anything else (None, a bool, a non-number, NaN/inf, a number
+    outside ``0..1``) is no figure at all.
+    """
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, bool):
+        return None
+    number = _number(value)
+    if number is None or number < 0.0 or number > 1.0:
+        return None
+    return "%d%%" % int(round(100.0 * number))
+
+
+def quota_segments(quotas, active_provider=None, ascii_only=False):
+    """The quota segment candidates of the strip, most detailed first.
+
+    - every provider, in the server's order (``agy 68% | vibe not available |
+      claude not available``) for a wide terminal;
+    - the active provider's own cell plus a count of the rest, for a narrow
+      one (``agy 68% +2 not available``), when that still says something;
+    - the active provider's cell alone, or nothing-but-the-truth
+      ``not available`` when no provider exposes a figure;
+    - ``n/a`` as the last resort, so even a 40-column storm keeps one line.
+
+    ``quotas`` is the server's ``{provider: text|None}`` map; a value that is
+    not a figure counts as no figure.
+    """
+    quotas = quotas if isinstance(quotas, dict) else {}
+    sep = " | " if ascii_only else " \u00b7 "
+    cells = [(str(name), quota_cell(name, value)) for name, value in quotas.items()]
+    active = str(active_provider or "").strip()
+    active = short_provider_name(active)
+    ordered = sorted(cells, key=lambda cell: 0 if cell[0] == active else 1)
+    segments = []
+    if cells:
+        segments.append("quota: %s" % sep.join(cell for _name, cell in cells))
+    if active and len(cells) > 1:
+        own = next((cell for name, cell in cells if name == active), None)
+        rest = [name for name in quotas if name != active]
+        missing = [name for name in rest if not _number_or_text(quotas.get(name))]
+        if own is not None and len(missing) == len(rest):
+            segments.append("quota: %s +%d %s"
+                            % (own, len(rest), QUOTA_UNAVAILABLE))
+        elif own is not None:
+            segments.append("quota: %s +%d more" % (own, len(rest)))
+    if ordered:
+        segments.append("quota: %s" % ordered[0][1])
+    segments.append("quota: %s" % QUOTA_UNAVAILABLE)
+    segments.append("quota: n/a")
+    unique = []
+    for segment in segments:
+        if segment not in unique:
+            unique.append(segment)
+    return unique
+
+
+def short_provider_name(name):
+    """The short name of one provider (``antigravity`` -> ``agy``)."""
+    name = str(name or "").strip()
+    return "agy" if name == "antigravity" else name
+
+
+def usage_head(tokens_used=None, context_tokens=None, context_window=None,
+               width=USAGE_BAR_WIDTH, ascii_only=False):
+    """The fixed left of the strip: ``tokens: 28.4k  ctx [███░░░░░░] 38%``.
+
+    ``tokens:`` is the conversation's own spend (cumulative, across sessions).
+    The bar divides the *current session's* context by the active model's real
+    window, both from real sources; when either is unknown the bar is all
+    ``?`` with ``?%`` -- a made-up ``0%`` or ``100%`` would be a lie.
+    """
+    pct = percent(context_tokens, context_window)
+    if pct is None:
+        bar = render_bar(None, None, width, ascii_only)
+        return "tokens: %s  ctx [%s] ?%%" % (format_tokens(tokens_used), bar)
+    return "tokens: %s  ctx [%s] %d%%" % (
+        format_tokens(tokens_used),
+        render_bar(context_tokens, context_window, width, ascii_only), pct)
+
+
+def usage_strip(tokens_used=None, context_tokens=None, context_window=None,
+                quotas=None, active_provider=None, width=USAGE_BAR_WIDTH,
+                ascii_only=False, line_width=0):
     """The whole usage strip, left to right:
 
-    ``tokens: 12.4k  ctx [██████░░░░] 42%  plan [████░░░░░░] 30% left``
+    ``tokens: 28.4k  ctx [███░░░░░░] 38%  quota: agy 68% | vibe not available``
 
-    - ``tokens:`` the conversation's token count (``?`` when no real source);
-    - ``ctx``: the context-window bar + whole-number percentage, ``?%`` with an
-      all-unknown bar when the model's context size is unknown;
-    - the plan segment (see ``plan_segment``).
+    - ``tokens:`` the conversation's spend (``?`` when no real source);
+    - ``ctx``: the current session's real context over the active model's real
+      window, as a bar and a whole-number percentage (``?%`` when unknown);
+    - the per-provider quota segment, the most detailed variant that fits.
+
+    ``line_width`` is the number of cells the strip may occupy (0 means no
+    limit): the quota segment degrades from every provider to the active one
+    plus a count, to the active one alone, to ``n/a``, so the line never wraps
+    on an ``80x24``, a ``100x30``, a ``140x44`` or a narrow Termux terminal.
     """
-    parts = ["tokens: %s" % format_tokens(tokens_used)]
-    pct = percent(tokens_used, context_window)
-    if pct is None:
-        parts.append("ctx [%s] ?%%" % render_bar(None, None, width, ascii_only))
-    else:
-        parts.append("ctx [%s] %d%%" % (
-            render_bar(tokens_used, context_window, width, ascii_only), pct))
-    parts.append(plan_segment(plan_left, width, ascii_only))
-    return "  ".join(parts)
+    head = usage_head(tokens_used, context_tokens, context_window, width,
+                      ascii_only)
+    segments = quota_segments(quotas, active_provider, ascii_only)
+    line = "%s  %s" % (head, segments[0])
+    if line_width and line_width > 0 and len(line) > line_width:
+        for segment in segments:
+            candidate = "%s  %s" % (head, segment)
+            if len(candidate) <= line_width:
+                line = candidate
+                break
+        else:
+            # Not even the shortest segment fits beside the head: the head is
+            # the figure a human reads first, so it keeps the line.
+            line = head
+    return line
+
 
 
 def _tokens_in_usage(usage):
@@ -1209,6 +1302,66 @@ def _read_json(path):
             return json.load(handle)
     except (OSError, UnicodeDecodeError, ValueError):
         return None
+
+
+def current_session_messages(messages=None, generation=0):
+    """The messages of the session that is current now.
+
+    The chat engine writes one ``system`` row when it starts a fresh session (a
+    rollover, or a switch of provider/model/effort), so only the messages after
+    the last one describe the context the model is holding now. A transcript
+    with no such row is the conversation's first session -- unless ``generation``
+    says a rollover happened, in which case no row can be trusted to belong to
+    the current session and none is used.
+    """
+    messages = list(messages or [])
+    start = 0
+    marked = False
+    for index, message in enumerate(messages):
+        if isinstance(message, dict) and message.get("role") == "system":
+            start = index + 1
+            marked = True
+    if not marked and _number(generation) and _number(generation) > 0:
+        return []
+    return messages[start:]
+
+
+def latest_input_tokens(messages=None, generation=0):
+    """``input_tokens`` of the newest turn of the current session, or ``None``."""
+    for message in reversed(current_session_messages(messages, generation)):
+        if not isinstance(message, dict):
+            continue
+        usage = message.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        value = _number(usage.get("input_tokens"))
+        if value is not None and value > 0:
+            return int(value)
+    return None
+
+
+def session_context_tokens(conversation=None, messages=None, vibe_home=None):
+    """The current session's real context size: how full the window is now.
+
+    Real sources only, never the conversation's cumulative spend: the newest
+    turn of the session that is current (its ``input_tokens``), else that
+    session's own ``session_tokens`` (a rollover resets it), else the vibe
+    session ``meta.json`` for this conversation id when the host has it.
+    ``None`` when no figure exists -- which the bar paints as ``?``.
+    """
+    conversation = conversation if isinstance(conversation, dict) else {}
+    generation = _number(conversation.get("session_generation")) or 0
+    value = latest_input_tokens(messages, generation)
+    if value is not None:
+        return value
+    session_tokens = _number(conversation.get("session_tokens"))
+    if session_tokens is not None and session_tokens > 0:
+        return int(session_tokens)
+    meta_tokens = read_vibe_session_tokens(str(conversation.get("id") or ""),
+                                           vibe_home=vibe_home)
+    if meta_tokens is not None:
+        return meta_tokens
+    return None
 
 
 def vibe_homes(vibe_home=None):
