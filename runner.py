@@ -1099,9 +1099,15 @@ class Runner:
         return health
 
     def _available_providers(self, providers=None):
-        """``providers`` (work or review capable, default the registered ones)
-        minus any whose auth check failed."""
-        base = list(self.providers if providers is None else providers)
+        """``providers`` (work or review capable, default everything this
+        runner advertises, review-only providers included) minus any whose auth
+        check failed."""
+        if providers is None:
+            base = list(self.work_providers) + [
+                name for name in self.review_providers
+                if name not in self.work_providers]
+        else:
+            base = list(providers)
         if not self.auth_checks:
             return base
         now = self.clock()
@@ -1286,7 +1292,11 @@ class Runner:
                 and 1 <= work_limit <= 86400):
             return False
         provider = lease.get("provider", _MISSING)
-        if not (isinstance(provider, str) and provider in self.providers):
+        # The provider must be one this runner can really serve for this kind
+        # of lease: a review needs a review adapter (claude is a critic only)
+        # and work needs a worker adapter, whatever --providers named.
+        capable = self.review_providers if kind == "review" else self.work_providers
+        if not (isinstance(provider, str) and provider in capable):
             return False
         for key in ("task", "paths", "acceptance"):
             if not isinstance(lease.get(key, _MISSING), str):

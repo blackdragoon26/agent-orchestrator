@@ -103,6 +103,81 @@ class TestReviewerIsNeverTheWritingRunner(unittest.TestCase):
             self.assertEqual(rev["task_id"], "t1")
 
 
+class ReviewOnlyProviderLeaseTest(unittest.TestCase):
+    """A runner that advertises a review-only provider (claude) takes the
+    claude review lease it advertised, and a runner that already failed to place
+    that task never keeps the others waiting for a critic it cannot run."""
+
+    AI = {"worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017"},
+          "critic": {"provider": "claude", "model": "sonnet"}}
+
+    def _store(self, tmp):
+        return QueueStore(os.path.join(tmp, "queue.db"))
+
+    def _review_pending(self, store):
+        """A task written on vibe, waiting for its claude review."""
+        store.submit("demo", SHA, "task", task_id="t1", ai=dict(self.AI))
+        w = store.lease_work("writer-box", ["vibe"])
+        self.assertEqual(w["provider"], "vibe")
+        status = store.complete_work(w["attempt_id"], "writer-box", 0,
+                                     patch=PATCH1, tree_id=TREE1)
+        self.assertEqual(status, "review_pending")
+
+    def test_the_review_only_provider_takes_its_own_review_lease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            self._review_pending(store)
+            rev = store.lease_review("claude-box", ["vibe", "claude"])
+            self.assertIsNotNone(rev)
+            self.assertEqual((rev["kind"], rev["provider"]), ("review", "claude"))
+            self.assertEqual(rev["fallback_note"], "")
+
+    def test_a_review_only_provider_is_never_a_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            store.submit("demo", SHA, "task", task_id="t1",
+                         ai={"worker": {"provider": "claude", "model": "sonnet"}})
+            # a runner that can only review on claude does not work on it: the
+            # task runs on the fallback provider with the plain-words note.
+            lease = store.lease_work("claude-box", ["vibe"])
+            self.assertIsNotNone(lease)
+            self.assertEqual(lease["provider"], "vibe")
+            self.assertIn("claude", lease["fallback_note"])
+
+    def test_a_placement_failed_runner_does_not_block_the_mistral_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            self._review_pending(store)
+            # the only online reviewer of claude takes the review and cannot
+            # place it: it will never see this task again, so mistral reviews it.
+            first = store.lease_review("claude-box", ["claude"])
+            self.assertEqual(first["provider"], "claude")
+            store.report_placement_failure(first["attempt_id"], "claude-box",
+                                           "claude is not signed in")
+            self.assertEqual(store.get_task("t1")["status"], "review_pending")
+            rev = store.lease_review("vivo", ["vibe"])
+            self.assertIsNotNone(rev, "the review deadlocked in review_pending")
+            self.assertEqual(rev["provider"], "vibe")
+            self.assertIn("claude", rev["fallback_note"])
+            self.assertIn("Mistral", rev["fallback_note"])
+
+    def test_a_placement_failed_runner_does_not_block_the_mistral_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._store(tmp)
+            store.submit("demo", SHA, "task", task_id="t1",
+                         ai={"worker": {"provider": "antigravity",
+                                        "model": "Gemini 4 Neon (High)"}})
+            first = store.lease_work("gpu", ["antigravity"])
+            self.assertEqual(first["provider"], "antigravity")
+            store.report_placement_failure(first["attempt_id"], "gpu",
+                                           "base commit missing")
+            lease = store.lease_work("vivo", ["vibe"])
+            self.assertIsNotNone(lease, "the task stayed queued for a dead runner")
+            self.assertEqual(lease["provider"], "vibe")
+            self.assertIn("antigravity", lease["fallback_note"])
+            self.assertIn("Mistral", lease["fallback_note"])
+
+
 class ReviewAdapterScriptTest(unittest.TestCase):
     """The review adapters (workers/*_review.sh) are bounded in what they read,
     not in tokens: the prompt names the touched paths and forbids repo-wide

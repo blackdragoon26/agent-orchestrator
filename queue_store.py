@@ -431,7 +431,7 @@ def _critic_target(ai, name):
     return None
 
 
-def _online_providers(db, now, exclude=()):
+def _online_providers(db, now, exclude=(), task_id=None, role=None, policy=None):
     """Every provider an online runner advertises right now (a plain set).
 
     A paused runner is not online, and neither is one whose last health report
@@ -439,12 +439,26 @@ def _online_providers(db, now, exclude=()):
     back for a runner that cannot take it would stall the task instead.
     ``exclude`` leaves runners out: the one that wrote the patch a review is
     looking for (it can never review it) and the one asking right now.
+
+    ``task_id`` leaves out every runner that already recorded a placement
+    failure for that task: it will never be offered the task again
+    (``lease_work`` / ``lease_review`` skip those runners outright), so waiting
+    for it would stall the task instead of falling back to Mistral.
+    ``role`` leaves out runners whose effective roles (their own roles, narrowed
+    by ``policy``) do not include it -- a runner registered for work alone never
+    reviews, whatever it advertises. A runner that advertises no roles at all
+    serves both, as everywhere else.
     """
     names = set()
     skip = frozenset(exclude or ())
-    for row in db.execute(
-            "SELECT runner, last_seen, providers, health, health_ts FROM runners "
-            "WHERE runner NOT IN (SELECT runner FROM paused_runners)"):
+    sql = ("SELECT runner, last_seen, providers, roles, health, health_ts "
+           "FROM runners WHERE runner NOT IN (SELECT runner FROM paused_runners)")
+    params = ()
+    if task_id is not None:
+        sql += (" AND runner NOT IN (SELECT runner FROM placement_failures"
+                " WHERE task_id = ?)")
+        params = (task_id,)
+    for row in db.execute(sql, params):
         if row["runner"] in skip:
             continue
         last_seen = row["last_seen"]
@@ -452,8 +466,22 @@ def _online_providers(db, now, exclude=()):
             continue
         if not _runner_health_ok(_parse_dict(row["health"]), row["health_ts"], now):
             continue
+        if role is not None and not _serves_role(row["runner"], row["roles"],
+                                                 role, policy):
+            continue
         names.update(_parse_list(row["providers"]) or ())
     return names
+
+
+def _serves_role(runner, raw_roles, role, policy=None):
+    """True when `runner` advertises `role`: its own roles (both when it named
+    none), narrowed by the runner policy exactly as a lease applies it."""
+    roles = _parse_list(raw_roles) or list(_ROLES)
+    narrowed = ((policy or {}).get(runner) or {}).get("roles")
+    if narrowed:
+        allowed = set(narrowed)
+        roles = [name for name in roles if name in allowed]
+    return role in roles
 
 
 def _parse_list(raw):
@@ -1031,7 +1059,6 @@ class QueueStore:
                 """,
                 (runner,),
             )) as cur:
-                online = None
                 for row in cur:
                     if allowed is not None and row["project"] not in allowed:
                         continue
@@ -1051,8 +1078,14 @@ class QueueStore:
                         if wanted in available:
                             provider = wanted
                         else:
-                            if online is None:
-                                online = _online_providers(db, now)
+                            # Neither a runner that already failed to place
+                            # this task (it is never offered the task again)
+                            # nor this one asking right now keeps the task
+                            # waiting: only a runner that can really write it.
+                            online = _online_providers(
+                                db, now, exclude=(runner,),
+                                task_id=row["task_id"], role="work",
+                                policy=self._runner_policy)
                             if wanted in online and not _benched(db, wanted, now):
                                 continue
                             if _FALLBACK_PROVIDER not in available:
@@ -1239,10 +1272,14 @@ class QueueStore:
                     # The named critic cannot take it here. Fall back to
                     # Mistral -- unless the critic is served by another online
                     # runner, in which case the task waits for that one.
-                    # The runner that wrote the patch can never review it and
-                    # this one is asking right now, so neither of them counts
-                    # as the runner that keeps the task waiting.
-                    online = _online_providers(db, now, exclude=(writer, runner))
+                    # The runner that wrote the patch can never review it, this
+                    # one is asking right now, and a runner that already failed
+                    # to place this task is never offered it again: none of
+                    # them counts as the runner that keeps the task waiting.
+                    online = _online_providers(
+                        db, now, exclude=(writer, runner),
+                        task_id=candidate["task_id"], role="review",
+                        policy=self._runner_policy)
                     if wanted in online and not _benched(db, wanted, now):
                         continue
                     if _FALLBACK_PROVIDER in providers and can_review(_FALLBACK_PROVIDER):

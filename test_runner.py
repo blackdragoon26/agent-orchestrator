@@ -1605,3 +1605,139 @@ class RoleWiringTest(unittest.TestCase):
         self.assertEqual(runner._apply_role_env({"A": "b"}, {}), {"A": "b"})
         self.assertEqual(runner._apply_role_env({}, {"model": "  ", "effort": ""}),
                          {})
+
+
+class ReviewOnlyLeaseAcceptanceTest(unittest.TestCase):
+    """A runner started with --providers vibe auto-detects the installed
+    review-only provider (claude) and advertises it. The review leases it is
+    then handed must be accepted, while claude must never be accepted for a
+    worker lease and an unregistered provider must be refused for both."""
+
+    def make_runner(self, providers=("vibe",), adapters=None, reviews=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        args = SimpleNamespace(
+            queue="http://127.0.0.1:9", token="tok",
+            providers=list(providers),
+            adapters=dict(adapters if adapters is not None else
+                          {"vibe": "vibe.sh", "claude": None}),
+            reviews=dict(reviews if reviews is not None
+                         else {"vibe": "vibe_review.sh",
+                               "claude": "claude_review.sh"}),
+            home=tmp.name, heartbeat=30.0, idle=30.0, pool=1, arch=None,
+            tags=[], opt_in_tags=[], roles=None, auth_checks={}, projects={},
+            projects_path=None, allowed_remotes=None, clone_dir=tmp.name,
+            _defer_auto_load=True,
+        )
+        return runner.Runner(args)
+
+    def worker_lease(self, **over):
+        lease = {"attempt_id": "worker_" + "1" * 12, "task_id": "x",
+                 "kind": "worker", "provider": "vibe", "project": "sandbox",
+                 "base_sha": "a" * 40, "task": "do it", "paths": "",
+                 "acceptance": "", "work_limit": 60, "revisions": 0,
+                 "last_feedback": None}
+        lease.update(over)
+        return lease
+
+    def review_lease(self, **over):
+        patch = b"diff --git a/x b/x\n+one\n"
+        lease = {"attempt_id": "review_" + "1" * 12, "task_id": "x",
+                 "kind": "review", "provider": "claude", "project": "sandbox",
+                 "base_sha": "a" * 40, "task": "do it", "paths": "",
+                 "acceptance": "", "work_limit": 60, "revisions": 0,
+                 "last_feedback": None,
+                 "patch_b64": base64.b64encode(patch).decode("ascii"),
+                 "digest": hashlib.sha256(patch).hexdigest(),
+                 "tree_id": "b" * 40}
+        lease.update(over)
+        return lease
+
+    def test_the_review_only_provider_is_accepted_for_a_review_lease(self):
+        r = self.make_runner()
+        self.assertEqual(r.providers, ["vibe"])
+        self.assertEqual(r.review_providers, ["vibe", "claude"])
+        self.assertTrue(r._valid_lease(self.review_lease(provider="claude")))
+
+    def test_the_review_only_provider_is_refused_for_a_worker_lease(self):
+        r = self.make_runner()
+        self.assertTrue(r._valid_lease(self.worker_lease(provider="vibe")))
+        self.assertFalse(r._valid_lease(self.worker_lease(provider="claude")))
+
+    def test_an_unregistered_review_provider_is_refused(self):
+        r = self.make_runner()
+        for provider in ("codex", "evil", ""):
+            with self.subTest(provider=provider):
+                self.assertFalse(r._valid_lease(self.review_lease(provider=provider)))
+                self.assertFalse(r._valid_lease(self.worker_lease(provider=provider)))
+
+    def test_a_worker_without_a_review_adapter_is_not_a_reviewer(self):
+        r = self.make_runner(adapters={"vibe": "vibe.sh", "claude": None},
+                             reviews={"vibe": "vibe_review.sh", "claude": None})
+        self.assertFalse(r._valid_lease(self.review_lease(provider="claude")))
+
+    def test_without_adapter_maps_the_registered_providers_are_taken_at_their_word(self):
+        r = self.make_runner(providers=["vibe"], adapters={}, reviews={})
+        self.assertEqual((r.work_providers, r.review_providers),
+                         (["vibe"], ["vibe"]))
+        self.assertTrue(r._valid_lease(self.review_lease(provider="vibe")))
+        self.assertTrue(r._valid_lease(self.worker_lease(provider="vibe")))
+        self.assertFalse(r._valid_lease(self.review_lease(provider="claude")))
+
+
+class ReviewOnlyProviderRunTest(WithQueue):
+    """The claude lease a --providers vibe runner advertises must run: the
+    runner auto-detects claude for reviews only (its binary is on PATH), the
+    queue hands it the claude review, and claude's own review adapter runs.
+    Reporting that lease as a placement failure leaves the task in
+    review_pending for ever."""
+
+    def setUp(self):
+        super().setUp()
+        self.rmark = self.tmp / "review-ran"
+        self.cmark = self.tmp / "claude-review-ran"
+        self.review = self.tmp / "review.sh"
+        self.claude_review = self.tmp / "claude_review.sh"
+        self.write_script(self.review, self.rmark,
+                          'echo \'{"verdict":"reject","reason":"wrong reviewer"}\'')
+        self.write_script(self.claude_review, self.cmark,
+                          'echo \'{"verdict":"pass","reason":"claude reviewed"}\'')
+        Path(self.env["FLEET_CONFIG"]).write_text(json.dumps({"workers": [
+            {"name": "vibe", "enabled": True, "worker": str(self.adapter),
+             "review": str(self.review)},
+            # review-only, and installed: the runner adds it to its review half
+            {"name": "claude", "enabled": True, "roles": ["review"],
+             "bin": "claude", "review": str(self.claude_review)},
+        ]}))
+
+    def write_script(self, path, mark, body):
+        path.write_text("#!/usr/bin/env bash\nset -u\n"
+                        f'echo "$1" >> "{mark}"\n' + body + "\n")
+        path.chmod(0o755)
+
+    def review_once(self, providers="vibe"):
+        r = self.run_once(self.url, providers=providers,
+                          token_file=self.reviewer_token_file)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return self.store().get_task("x")
+
+    def test_the_auto_detected_review_only_provider_runs_its_review_lease(self):
+        self.submit(acceptance="test -f EDITED.txt && echo ACC-RAN",
+                    ai={"worker": {"provider": "vibe",
+                                   "model": "deepseek-v4-1-flash-1017"},
+                        "critic": {"provider": "claude", "model": "sonnet"}})
+        r = self.run_once(self.url, providers="vibe")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+        t = self.review_once(providers="vibe")
+        att = t["attempts"][-1]
+        self.assertEqual((att["kind"], att["provider"]), ("review", "claude"))
+        self.assertEqual(att["status"], "done")
+        self.assertEqual(att["verdict"]["verdict"], "pass")
+        self.assertEqual(att["verdict"]["reason"], "claude reviewed")
+        self.assertEqual(t["status"], "ready")
+        self.assertEqual(t["fallback_note"], "")
+        self.assertTrue(self.cmark.exists())   # claude's review adapter ran
+        self.assertFalse(self.rmark.exists())  # never another provider's
+        self.assertTrue(self.cmark.read_text().strip().startswith(
+            str(self.home / "work") + os.sep))
