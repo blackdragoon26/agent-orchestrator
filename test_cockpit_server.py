@@ -237,7 +237,10 @@ def h(token):
 
 
 def clean_env(home, stub_home):
-    env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+    # No inherited ntfy wiring: a sandboxed server may only ever publish a card
+    # alert to a loopback stub a test started.
+    env = {k: v for k, v in os.environ.items()
+           if not k.lower().endswith("_proxy") and not k.startswith("FLEET_NOTIFY_")}
     env["HOME"] = str(home)
     env["STUB_HOME"] = str(stub_home)
     return env
@@ -3794,6 +3797,65 @@ class FleetSubmitScriptAITest(_FleetSubmitHarness):
                           "effort": "medium"})
         self.assertFalse(settings.exists(), "the submit helper must not write settings")
 
+class _NotifyStub:
+    """A loopback ntfy a sandboxed cockpit publishes a confirm card's alert to."""
+
+    def __init__(self, topic="fleet-cockpit-alert"):
+        self.topic = topic
+        self.publishes = []
+        self._lock = threading.Lock()
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length)
+                try:
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                except ValueError:
+                    body = {}
+                with stub._lock:
+                    stub.publishes.append({"path": self.path,
+                                           "headers": dict(self.headers),
+                                           "body": body, "raw": raw})
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d/%s" % (self.server.server_address[1],
+                                           self.topic)
+
+    def count(self):
+        with self._lock:
+            return len(self.publishes)
+
+    def wait_for(self, count, timeout=15.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.count() >= count:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def last(self):
+        with self._lock:
+            return self.publishes[-1]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 class TestAdminBoss(unittest.TestCase):
     """The pinned boss conversation's admin side over real HTTP.
 
@@ -3807,8 +3869,16 @@ class TestAdminBoss(unittest.TestCase):
         cls._tmp = tempfile.TemporaryDirectory()
         tmp = Path(cls._tmp.name)
         cls.queue = FakeQueue(tmp / "qhome")
+        # The phone alert of a prepared card goes no further than this stub,
+        # and the url file is the 0600 shape the operator's own file has.
+        cls.pings = _NotifyStub()
+        cls.notify_url_file = tmp / "notify.url"
+        cls.notify_url_file.write_text(cls.pings.url + "\n")
+        os.chmod(cls.notify_url_file, 0o600)
         cls.srv = Cockpit(tmp / "boss", queue_url=cls.queue.url,
-                          extra_args=("--admin-dry-run",))
+                          extra_args=("--admin-dry-run",
+                                      "--notify-url-file",
+                                      str(cls.notify_url_file)))
         cls.srv.wait_listening()
         cls.project = "bossproj"
         status, _ = cls.srv.call("POST", "/v1/projects", token=cls.srv.chat,
@@ -3819,6 +3889,7 @@ class TestAdminBoss(unittest.TestCase):
     def tearDownClass(cls):
         cls.srv.stop()
         cls.queue.stop()
+        cls.pings.close()
         cls._tmp.cleanup()
 
     def setUp(self):
@@ -3965,6 +4036,38 @@ class TestAdminBoss(unittest.TestCase):
         # ... and the action is never executed a second time
         status, doc = self.srv.call("GET", "/v1/admin/pending/" + card["id"], token=token)
         self.assertEqual(doc["status"], "done")
+
+    def test_a_prepared_card_pings_the_phone_and_never_names_the_url(self):
+        boss, record = self.boss_env()
+        token = record["admin"]["FLEET_ADMIN_TOKEN"]
+        before = self.pings.count()
+        status, doc = self.admin_call(token, "restart", {"service": "fleet-queue"})
+        self.assertEqual(status, 202, doc)
+        self.assertTrue(self.pings.wait_for(before + 1))
+        publish = self.pings.last()
+        self.assertEqual(publish["path"], "/")  # the topic rides in the body
+        self.assertEqual(publish["body"]["title"], "fleet confirm")
+        self.assertEqual(publish["body"]["priority"], 4)
+        self.assertEqual(publish["body"]["topic"], self.pings.topic)
+        self.assertEqual(publish["body"]["message"], doc["confirm"]["summary"])
+        self.assertIn("Restart fleet-queue", publish["body"]["message"])
+        # the topic appears exactly once on the wire: in the body's own field
+        self.assertEqual(publish["raw"].count(self.pings.topic.encode("utf-8")), 1)
+        self.assertNotIn(self.pings.topic, str(publish["headers"]))
+        # neither the card, the conversation nor the server's own log names
+        # where the alert went
+        self.assertNotIn(self.pings.topic, json.dumps(doc))
+        status, conversation = self.srv.call("GET", "/v1/conversations/" + boss["id"],
+                                             token=self.srv.chat)
+        self.assertEqual(status, 200)
+        self.assertNotIn(self.pings.topic, json.dumps(conversation))
+        self.assertNotIn(self.pings.topic, self.srv.err.read_text(encoding="utf-8"))
+        # leave the board clean for the tests that follow
+        status, _doc = self.srv.call(
+            "POST", "/v1/conversations/%s/confirm" % boss["id"],
+            token=self.srv.chat,
+            body={"confirm_id": doc["confirm"]["id"], "decision": "cancel"})
+        self.assertEqual(status, 200)
 
     def test_cancelling_never_executes(self):
         boss, record = self.boss_env()

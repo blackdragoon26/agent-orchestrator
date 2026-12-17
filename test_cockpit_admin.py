@@ -11,14 +11,21 @@ built in the test, and the installed ``fleet-admin`` helper, against a loopback
 stub of the cockpit's own two admin routes.
 """
 
+import ast
+import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -36,6 +43,55 @@ FAKE_OPENAI_KEY = "sk" + "-" + "abcdefghijklmnopqrstuvwx"
 FAKE_AWS_KEY_ID = "AKIA" + "ABCDEFGHIJKLMNOP"
 FAKE_GITHUB_TOKEN = "ghp" + "_" + "abcdefghijklmnopqrstu"
 FLEET_HOME = os.path.join(os.sep, "home", "fleet")
+
+
+@contextlib.contextmanager
+def fake_env(**values):
+    """Set environment variables for one block, then put them back."""
+    saved = {key: os.environ.get(key) for key in values}
+    for key, value in values.items():
+        os.environ[key] = str(value)
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def script_constants():
+    """The installed helper's module-level numbers, read from its own source."""
+    found = {}
+    for node in ast.parse(admin.FLEET_ADMIN_SCRIPT).body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if not isinstance(target, ast.Name):
+            continue
+        try:
+            found[target.id] = ast.literal_eval(node.value)
+        except ValueError:
+            continue
+    return found
+
+
+def helper_module():
+    """The helper's source, exec'd as a module a test can drive in-process."""
+    namespace = {"__name__": "fleet_admin_helper"}
+    exec(compile(admin.FLEET_ADMIN_SCRIPT, "fleet-admin", "exec"), namespace)
+    return namespace
+
+
+def closed_port():
+    """A loopback port nothing listens on: bind one, note it, close it."""
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+    finally:
+        sock.close()
 
 
 class FakeRunner:
@@ -563,6 +619,415 @@ class TestConfirmBoard(unittest.TestCase):
             self.board.resolve("c%d" % index, view["id"], "cancel")
             self.now += 20.0
         self.assertLess(len(self.board._entries), 40)
+
+
+class TestConfirmCardWait(unittest.TestCase):
+    """A card is answerable for a whole hour, and the wait is not the agent."""
+
+    def test_the_default_card_ttl_is_one_hour(self):
+        self.assertEqual(admin.DEFAULT_CONFIRM_TTL, 3600.0)
+        now = 5000.0
+        board = admin.ConfirmBoard(clock=lambda: now)
+        view = board.prepare("c1", "restart", "Restart fleet-cockpit on vivobook")
+        self.assertEqual(view["expires_in"], 3600)
+
+    def test_a_card_survives_fifty_nine_minutes_and_expires_after_sixty(self):
+        now = 5000.0
+        board = admin.ConfirmBoard(clock=lambda: now)
+        view = board.prepare("c1", "restart", "Restart fleet-cockpit on vivobook")
+        now += 3540.0
+        self.assertEqual(board.pending("c1")["id"], view["id"])
+        self.assertEqual(board.resolve("c1", view["id"], "approve")["status"],
+                         "approved")
+        second = board.prepare("c2", "restart", "Restart fleet-queue on vivobook")
+        now += 3599.0
+        self.assertEqual(board.pending("c2")["id"], second["id"])
+        now += 2.0
+        self.assertIsNone(board.pending("c2"))
+
+    def test_an_hour_on_a_card_is_the_human_thinking_not_the_agent_working(self):
+        now = 5000.0
+        waits = ConfirmWaits(clock=lambda: now)
+        board = admin.ConfirmBoard(clock=lambda: now, waits=waits)
+        view = board.prepare("c1", "restart", "Restart fleet-cockpit on vivobook")
+        now += 3600.0
+        self.assertTrue(waits.waiting("c1"))
+        self.assertEqual(waits.paused("c1"), 3600.0)
+        board.resolve("c1", view["id"], "approve")
+        self.assertFalse(waits.waiting("c1"))
+        self.assertEqual(waits.paused("c1"), 3600.0)
+
+    def test_the_installed_helper_waits_an_hour_with_a_short_poll_socket(self):
+        numbers = script_constants()
+        self.assertEqual(numbers["CONFIRM_WAIT"], 3600.0)
+        self.assertEqual(numbers["CONFIRM_WAIT"], admin.DEFAULT_CONFIRM_TTL)
+        # one poll never holds a socket for anything like the whole wait
+        self.assertGreaterEqual(numbers["POLL_TIMEOUT"], 1.0)
+        self.assertLessEqual(numbers["POLL_TIMEOUT"], 60.0)
+        self.assertLess(numbers["POLL_TIMEOUT"], numbers["CONFIRM_WAIT"])
+        self.assertLessEqual(numbers["POLL"], 5.0)
+        self.assertIn("timeout=POLL_TIMEOUT", admin.FLEET_ADMIN_SCRIPT)
+
+    def test_the_servers_card_ttl_follows_the_board_default(self):
+        parser_default = cockpit_server.DEFAULT_CONFIRM_TTL
+        self.assertEqual(parser_default, 3600.0)
+
+
+class _PingStub:
+    """A loopback ntfy: records every publish and answers with one status."""
+
+    def __init__(self, status=200, delay=0.0, topic="fleet-confirm-topic"):
+        self.status = status
+        self.delay = delay
+        self.topic = topic
+        self.publishes = []
+        self._lock = threading.Lock()
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length)
+                try:
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                except ValueError:
+                    body = {}
+                with stub._lock:
+                    stub.publishes.append({"path": self.path,
+                                           "headers": dict(self.headers),
+                                           "body": body, "raw": raw})
+                if stub.delay:
+                    time.sleep(stub.delay)
+                self.send_response(stub.status)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    @property
+    def port(self):
+        return self.server.server_address[1]
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d/%s" % (self.port, self.topic)
+
+    def count(self):
+        with self._lock:
+            return len(self.publishes)
+
+    def wait_for(self, count, timeout=10.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.count() >= count:
+                return True
+            time.sleep(0.02)
+        return False
+
+    def publish(self, index=-1):
+        with self._lock:
+            return self.publishes[index]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class TestConfirmPing(unittest.TestCase):
+    """The phone alert of a prepared card: best effort, off-thread, silent."""
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp(prefix="fleet-ping-")
+        self.addCleanup(shutil.rmtree, self.directory, True)
+
+    def secret_file(self, name, content, mode=0o600):
+        path = os.path.join(self.directory, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(content + "\n")
+        os.chmod(path, mode)
+        return path
+
+    def absent_token(self):
+        """No bearer token file at all, so the url's own auth decides."""
+        return os.path.join(self.directory, "absent.token")
+
+    def ping(self, url="", url_file="", token_file=None, environ=None):
+        return admin.ConfirmPing(url=url, url_file=url_file,
+                                 token_file=token_file or self.absent_token(),
+                                 environ={} if environ is None else environ)
+
+    # -- what goes on the wire ---------------------------------------------
+
+    def test_a_card_is_published_as_json_to_the_servers_base_url(self):
+        stub = _PingStub()
+        self.addCleanup(stub.close)
+        ping = self.ping(environ={"FLEET_NOTIFY_URL": stub.url})
+        self.assertTrue(ping.deliver({"summary": "Restart fleet-queue on vivobook"}))
+        self.assertEqual(stub.count(), 1)
+        publish = stub.publish()
+        self.assertEqual(publish["path"], "/")  # the topic is in the body only
+        self.assertEqual(publish["body"]["topic"], stub.topic)
+        self.assertEqual(publish["body"]["title"], "fleet confirm")
+        self.assertEqual(publish["body"]["priority"], 4)
+        self.assertEqual(publish["body"]["message"],
+                         "Restart fleet-queue on vivobook")
+        self.assertIn("application/json",
+                      publish["headers"].get("Content-Type", ""))
+        self.assertNotIn("Authorization", publish["headers"])
+
+    def test_an_explicit_url_is_used_when_the_environment_is_silent(self):
+        stub = _PingStub()
+        self.addCleanup(stub.close)
+        ping = self.ping(url=stub.url, environ={})
+        self.assertTrue(ping.deliver({"summary": "Restart fleet-cockpit on vivobook"}))
+        self.assertEqual(stub.count(), 1)
+
+    def test_a_url_file_is_read_and_its_own_credentials_are_basic_auth(self):
+        stub = _PingStub()
+        self.addCleanup(stub.close)
+        secret = "pw-" + "a" * 20
+        url = "http://operator:%s@127.0.0.1:%d/%s" % (secret, stub.port, stub.topic)
+        path = self.secret_file("notify.url", url)
+        ping = admin.ConfirmPing(url_file=path, token_file=self.absent_token(),
+                                 environ={})
+        self.assertTrue(ping.deliver({"summary": "Restart fleet-cockpit on vivobook"}))
+        publish = stub.publish()
+        expected = base64.b64encode(("operator:" + secret).encode()).decode("ascii")
+        self.assertEqual(publish["headers"].get("Authorization"), "Basic " + expected)
+        self.assertNotIn(secret.encode("utf-8"), publish["raw"])
+        self.assertNotIn(b"operator:", publish["raw"])
+
+    def test_a_bearer_token_file_is_used_when_the_url_has_no_credentials(self):
+        stub = _PingStub()
+        self.addCleanup(stub.close)
+        token = "tk-" + "b" * 24
+        token_path = self.secret_file("notify.token", token)
+        url_path = self.secret_file("notify.url", stub.url)
+        ping = admin.ConfirmPing(url_file=url_path, token_file=token_path,
+                                 environ={})
+        self.assertTrue(ping.deliver({"summary": "Activate c7dfa73"}))
+        publish = stub.publish()
+        self.assertEqual(publish["headers"].get("Authorization"), "Bearer " + token)
+        self.assertNotIn(token.encode("utf-8"), publish["raw"])
+
+    # -- config that must be refused ---------------------------------------
+
+    def test_a_url_file_other_users_can_read_refuses_the_alert(self):
+        stub = _PingStub()
+        self.addCleanup(stub.close)
+        path = self.secret_file("notify.url", stub.url, mode=0o614)
+        ping = admin.ConfirmPing(url_file=path, token_file=self.absent_token(),
+                                 environ={})
+        self.assertFalse(ping.deliver({"summary": "Restart fleet-cockpit on vivobook"}))
+        self.assertEqual(stub.count(), 0)
+
+    def test_a_token_file_other_users_can_read_refuses_the_alert(self):
+        stub = _PingStub()
+        self.addCleanup(stub.close)
+        token_path = self.secret_file("notify.token", "tk-" + "c" * 24, mode=0o640)
+        url_path = self.secret_file("notify.url", stub.url)
+        ping = admin.ConfirmPing(url_file=url_path, token_file=token_path,
+                                 environ={})
+        self.assertFalse(ping.deliver({"summary": "Restart fleet-cockpit on vivobook"}))
+        self.assertEqual(stub.count(), 0)
+
+    def test_a_directory_where_the_url_file_belongs_refuses_the_alert(self):
+        directory = os.path.join(self.directory, "notify.url")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        ping = admin.ConfirmPing(url_file=directory,
+                                 token_file=self.absent_token(), environ={})
+        self.assertFalse(ping.deliver({"summary": "Restart it"}))
+
+    def test_without_any_configuration_nothing_is_sent(self):
+        ping = admin.ConfirmPing(url_file=os.path.join(self.directory, "absent"),
+                                 token_file=self.absent_token(), environ={})
+        self.assertFalse(ping.deliver({"summary": "Restart fleet-cockpit on vivobook"}))
+        board = admin.ConfirmBoard(clock=lambda: 1000.0, notify=ping)
+        view = board.prepare("c1", "restart", "Restart fleet-cockpit on vivobook")
+        self.assertEqual(view["status"], "pending")
+
+    def test_an_unreachable_phone_never_costs_the_card_anything(self):
+        port = closed_port()
+        ping = self.ping(environ={
+            "FLEET_NOTIFY_URL": "http://127.0.0.1:%d/fleet-unreachable" % port})
+        board = admin.ConfirmBoard(clock=lambda: 1000.0, notify=ping)
+        view = board.prepare("c1", "restart", "Restart fleet-cockpit on vivobook")
+        self.assertEqual(view["status"], "pending")
+        self.assertEqual(board.pending("c1")["id"], view["id"])
+        ping.join(10.0)
+        self.assertFalse(ping.deliver({"summary": "Restart fleet-cockpit on vivobook"}))
+
+    # -- the card path -----------------------------------------------------
+
+    def test_preparing_a_card_never_waits_for_the_phone(self):
+        stub = _PingStub(delay=1.0)
+        self.addCleanup(stub.close)
+        ping = self.ping(environ={"FLEET_NOTIFY_URL": stub.url})
+        board = admin.ConfirmBoard(clock=lambda: 1000.0, notify=ping)
+        started = time.time()
+        view = board.prepare("c1", "restart", "Restart fleet-cockpit on vivobook")
+        elapsed = time.time() - started
+        self.assertLess(elapsed, 0.5)  # the alert is somebody else's latency
+        self.assertEqual(view["status"], "pending")
+        ping.join(10.0)
+        self.assertTrue(stub.wait_for(1, 10.0))
+        self.assertEqual(stub.publish()["body"]["message"],
+                         "Restart fleet-cockpit on vivobook")
+
+    def test_a_broken_notifier_cannot_fail_the_card(self):
+        def explode(card):
+            raise RuntimeError("no phone")
+        board = admin.ConfirmBoard(clock=lambda: 1000.0, notify=explode)
+        view = board.prepare("c1", "restart", "Restart fleet-cockpit on vivobook")
+        self.assertEqual(view["status"], "pending")
+        self.assertIsNotNone(board.pending("c1"))
+
+    def test_a_refused_publish_is_silent_about_where_it_went(self):
+        stub = _PingStub(status=403)
+        self.addCleanup(stub.close)
+        ping = self.ping(environ={"FLEET_NOTIFY_URL": stub.url})
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            sent = ping.deliver({"summary": "Restart fleet-cockpit on vivobook"})
+        self.assertFalse(sent)
+        self.assertEqual(stub.count(), 1)  # one attempt: never a retry
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "")
+        self.assertNotIn(stub.topic, repr(ping))
+        self.assertNotIn("127.0.0.1", repr(ping))
+
+    def test_nothing_about_the_alert_leaks_into_a_card_or_a_log(self):
+        stub = _PingStub()
+        self.addCleanup(stub.close)
+        secret = "pw-" + "d" * 20
+        url = "http://operator:%s@127.0.0.1:%d/%s" % (secret, stub.port, stub.topic)
+        path = self.secret_file("notify.url", url)
+        ping = admin.ConfirmPing(url_file=path, token_file=self.absent_token(),
+                                 environ={})
+        board = admin.ConfirmBoard(clock=lambda: 1000.0, notify=ping)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            view = board.prepare("c1", "restart", "Restart fleet-cockpit on vivobook")
+            ping.join(10.0)
+        self.assertTrue(stub.wait_for(1, 10.0))
+        seen = "\n".join((json.dumps(view), out.getvalue(), err.getvalue(),
+                           repr(ping)))
+        self.assertNotIn(stub.topic, seen)
+        self.assertNotIn(secret, seen)
+        self.assertNotIn("127.0.0.1:%d" % stub.port, seen)
+
+
+class _PollStub:
+    """A loopback cockpit whose pending route answers from a script.
+
+    ``answers`` is a list of ``(status, doc)`` served in order; the last one
+    repeats, so a test can stall the card for as long as it likes.
+    """
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.polls = 0
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _answer(self, status, doc):
+                body = json.dumps(doc).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                self._answer(202, {"ok": False, "status": "pending",
+                                   "confirm": {"id": "c0ffee",
+                                               "summary": "Restart the thing"}})
+
+            def do_GET(self):
+                stub.polls += 1
+                if len(stub.answers) > 1:
+                    status, doc = stub.answers.pop(0)
+                else:
+                    status, doc = stub.answers[0]
+                self._answer(status, doc)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d" % self.server.server_address[1]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class TestHelperPolling(unittest.TestCase):
+    """The helper's wait loop: the whole hour, in short poll requests."""
+
+    def setUp(self):
+        self.module = helper_module()
+
+    def run_helper(self, stub, confirm_wait=1.0, poll=0.05):
+        self.module["CONFIRM_WAIT"] = float(confirm_wait)
+        self.module["POLL"] = float(poll)
+        out, err = io.StringIO(), io.StringIO()
+        with fake_env(FLEET_ADMIN_URL=stub.url,
+                      FLEET_ADMIN_TOKEN="t0ken-" + "e" * 20,
+                      FLEET_ADMIN_CONVERSATION="c-boss"), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = self.module["main"](["restart", "--service", "fleet-cockpit"])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_a_card_nobody_answers_times_out_and_runs_nothing(self):
+        stub = _PollStub([(200, {"confirm": "c0ffee", "status": "pending"})])
+        self.addCleanup(stub.close)
+        code, out, err = self.run_helper(stub, confirm_wait=1.0)
+        self.assertEqual(code, 1, err)
+        self.assertIn("Cancelled by user (no answer in 1s)", out)
+        self.assertGreater(stub.polls, 1)  # it kept asking, it did not hang
+
+    def test_a_stalled_cockpit_is_retried_rather_than_failed(self):
+        stub = _PollStub([(503, {"error": "busy"}),
+                          (200, {"confirm": "c0ffee", "status": "done",
+                                 "output": "fleet-cockpit: active"})])
+        self.addCleanup(stub.close)
+        code, out, err = self.run_helper(stub)
+        self.assertEqual(code, 0, err)
+        self.assertIn("fleet-cockpit: active", out)
+        self.assertEqual(stub.polls, 2)
+
+    def test_an_expired_card_ends_the_wait_without_running_anything(self):
+        stub = _PollStub([(404, {"error": "unknown or expired confirmation"})])
+        self.addCleanup(stub.close)
+        code, out, err = self.run_helper(stub)
+        self.assertEqual(code, 1, err)
+        self.assertIn("Cancelled by user", out)
+        self.assertNotIn("unknown or expired", out)
+
+    def test_the_approval_is_printed_through(self):
+        stub = _PollStub([(200, {"confirm": "c0ffee", "status": "approved"}),
+                          (200, {"confirm": "c0ffee", "status": "done",
+                                 "output": "fleet-cockpit: restart handed over"})])
+        self.addCleanup(stub.close)
+        code, out, err = self.run_helper(stub)
+        self.assertEqual(code, 0, err)
+        self.assertIn("fleet-cockpit: restart handed over", out)
 
 
 class TestAdminTokens(unittest.TestCase):
@@ -1220,6 +1685,36 @@ class TestInstalledHelper(unittest.TestCase):
 
     def test_the_helper_is_a_valid_python_script(self):
         compile(admin.FLEET_ADMIN_SCRIPT, "fleet-admin", "exec")
+
+    def test_installing_refreshes_a_helper_from_an_earlier_cockpit(self):
+        home = tempfile.mkdtemp(prefix="fleet-admin-home-")
+        self.addCleanup(shutil.rmtree, home, True)
+        directory = cockpit_server.install_fleet_admin(home)
+        self.assertEqual(directory, os.path.join(home, "admin-bin"))
+        path = os.path.join(directory, "fleet-admin")
+        self.assertEqual(stat.S_IMODE(os.stat(directory).st_mode), 0o700)
+        with open(path, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), admin.FLEET_ADMIN_SCRIPT)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
+
+        # a helper the previous cockpit left behind (a 600 s wait) is replaced
+        stale = admin.FLEET_ADMIN_SCRIPT.replace("CONFIRM_WAIT = 3600.0",
+                                                 "CONFIRM_WAIT = 600.0")
+        self.assertNotEqual(stale, admin.FLEET_ADMIN_SCRIPT)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(stale)
+        os.chmod(path, 0o644)
+        self.assertEqual(cockpit_server.install_fleet_admin(home), directory)
+        with open(path, encoding="utf-8") as handle:
+            refreshed = handle.read()
+        self.assertEqual(refreshed, admin.FLEET_ADMIN_SCRIPT)
+        self.assertIn("CONFIRM_WAIT = 3600.0", refreshed)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
+
+        # ... and a helper that is already this build's is left alone
+        stamp = os.stat(path).st_mtime_ns
+        cockpit_server.install_fleet_admin(home)
+        self.assertEqual(os.stat(path).st_mtime_ns, stamp)
 
     def test_a_safe_action_answers_first_and_a_risky_one_waits(self):
         stub = _StubCockpit()

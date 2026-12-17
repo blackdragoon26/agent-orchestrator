@@ -53,6 +53,7 @@ from fleet_cockpit_admin import (
     AdminTokens,
     ConfirmBoard,
     check_action,
+    confirm_notifier,
     plain_summary,
 )
 from fleet_cockpit_pending import PendingStore, is_pending_id
@@ -1921,14 +1922,18 @@ def install_fleet_admin(vibe_home):
         os.makedirs(admin_dir, mode=0o700, exist_ok=True)
         os.chmod(admin_dir, 0o700)
         path = os.path.join(admin_dir, ADMIN_HELPER_NAME)
+        wanted = FLEET_ADMIN_SCRIPT.encode("utf-8")
         current = None
         try:
-            with open(path, "r", encoding="utf-8") as handle:
+            with open(path, "rb") as handle:
                 current = handle.read()
-        except (OSError, UnicodeDecodeError):
+        except OSError:
             current = None
-        if current != FLEET_ADMIN_SCRIPT:
-            atomic_write_bytes(path, FLEET_ADMIN_SCRIPT.encode("utf-8"))
+        if current != wanted:
+            # A helper an earlier cockpit deployed -- an older CONFIRM_WAIT,
+            # say -- must not survive a restart: the installed copy is
+            # refreshed whenever its bytes differ from this build's.
+            atomic_write_bytes(path, wanted)
         os.chmod(path, 0o700)
         return admin_dir
     except OSError as error:
@@ -3741,6 +3746,12 @@ def main(argv=None):
                         help="seconds the boss conversation's plain-words y/n "
                              "card stays answerable; must be positive "
                              "(default %d)" % int(DEFAULT_CONFIRM_TTL))
+    parser.add_argument("--notify-url-file", default=None,
+                        help="0600 file holding the ntfy url a confirm card's "
+                             "phone alert is published to; $FLEET_NOTIFY_URL "
+                             "wins when it is set, the default is "
+                             "~/.fleet-notify.url, and an unset or unusable "
+                             "ntfy means no alert -- never a failed card")
     parser.add_argument("--admin-repo-root", default=DEFAULT_ADMIN_REPO_ROOT,
                         help="the local checkout the admin actions apply to and "
                              "push from; a directory that holds it "
@@ -4006,6 +4017,7 @@ def main(argv=None):
         return _SessionEnvAgy(
             args.agy_cmd, model, effort=effort or "high",
             turn_timeout=args.turn_timeout,
+            confirm_allowance=args.confirm_ttl,
             supports_effort=fleet_ai_config.supports_effort_flag(
                 catalog, provider, model),
             sessions=agy_sessions, environ=turn_environ,
@@ -4019,12 +4031,19 @@ def main(argv=None):
     vibe = vibe_runner("vibe", args.model, "")
     active_turns = TurnBoard(
         os.path.join(home, ACTIVE_TURNS_NAME),
+        # A turn sitting on a confirm card is not stale: the card may stay
+        # answerable for the whole confirm ttl, so that hour is added to the
+        # window the board keeps a live turn alive for.
         stale_after=max(DEFAULT_STALE_TURN_SECONDS,
-                        chat_config.runaway_seconds + args.turn_timeout))
+                        chat_config.runaway_seconds + args.turn_timeout
+                        + args.confirm_ttl))
     # The confirm-wait clock: while a plain-words card is pending the human is
     # thinking, so that time is taken out of the message's guard and the
     # runner does not hard-kill the turn that is waiting on the answer.
     confirm_waits = ConfirmWaits()
+    # The phone alert of a prepared card: best effort, off the request thread,
+    # and silent about where it went (see fleet_cockpit_admin.ConfirmPing).
+    confirm_ping = confirm_notifier(url_file=args.notify_url_file or "")
 
     state = CockpitState(store=store, vibe=vibe, projects_root=projects_root,
                          turns_dir=turns_dir, allowed_prefixes=prefixes,
@@ -4036,7 +4055,8 @@ def main(argv=None):
                          active_turns=active_turns,
                          chat_config=chat_config,
                          confirms=ConfirmBoard(ttl=args.confirm_ttl,
-                                               waits=confirm_waits),
+                                               waits=confirm_waits,
+                                               notify=confirm_ping),
                          admins=admin_tokens, admin_executor=admin_executor,
                          ai_home=ai_home, runners=runners,
                          fallback_role=fleet_ai_config.FALLBACK,

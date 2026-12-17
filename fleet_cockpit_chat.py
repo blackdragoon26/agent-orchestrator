@@ -1415,8 +1415,8 @@ class ChatEngine:
 
         A message waiting on the boss's plain-words y/n card is the human
         thinking, not the agent working: that time is taken back out of the
-        clock the guard measures, so a 600 s confirmation can never eat the
-        message's budget or make it look like a runaway.
+        clock the guard measures, so an hour-long confirmation can never eat
+        the message's budget or make it look like a runaway.
         """
         paused = 0.0
         if conversation_id is not None:

@@ -110,11 +110,11 @@ class ConfirmWaits:
     """How long each conversation has been waiting on a human ``y``/``n``.
 
     The boss's admin actions block the turn's tool call while a plain-words
-    card is pending (up to the card's TTL, 600 s by default). That time is the
-    human thinking, not the agent working, so it must not count against the
-    message's runaway guard and must not trip the per-run hard kill. The board,
-    the chat engine and the runner all share one of these, so a wait that
-    starts in one place is seen everywhere.
+    card is pending (up to the card's TTL, an hour by default). That time is
+    the human thinking, not the agent working, so it must not count against
+    the message's runaway guard and must not trip the per-run hard kill. The
+    board, the chat engine and the runner all share one of these, so a wait
+    that starts in one place is seen everywhere.
 
     ``clock`` is the caller's own clock: the engine measures its guard in
     ``time.time``, so the waits do too, and tests drive both with one fake.

@@ -50,6 +50,11 @@ from fleet_cockpit_vibe import (
 # "agy" is only the CLI's own name (fleet_ai_config canonicalizes it to this).
 PROVIDER = "antigravity"
 DEFAULT_EFFORT = "high"
+#: How much longer than the guard ``--print-timeout`` is asked for, so the
+#: CLI's own unpausable wall clock cannot kill a run that is sitting on a
+#: plain-words y/n card: the card stays answerable for an hour (see
+#: ``fleet_cockpit_admin.DEFAULT_CONFIRM_TTL``) and the CLI must outlive it.
+DEFAULT_CONFIRM_ALLOWANCE = 3900.0
 SESSIONS_NAME = "agy_sessions.json"
 MAX_SESSIONS = 200
 # Step types that are the agent's own loop (a model call or a tool effect). The
@@ -334,14 +339,17 @@ class AgyRunner:
     a model whose catalog entry says the CLI takes one (the Gemini names already
     carry their effort), and a model without one is never handed the flag.
     ``budget`` is what the caller's hidden guard has left: ``time_limit``
-    becomes agy's own ``--print-timeout`` and ``turn_timeout`` our hard kill,
-    which ``waiting`` pauses for as long as a confirmation card is pending.
+    becomes agy's own ``--print-timeout`` -- with ``confirm_allowance`` added
+    whenever ``waiting`` says a confirmation card can appear, because that
+    deadline cannot be paused -- and ``turn_timeout`` our hard kill, which
+    ``waiting`` pauses for as long as a card is pending.
     """
 
     provider = PROVIDER
 
     def __init__(self, cmd, model, effort=DEFAULT_EFFORT, turn_timeout=300.0,
-                 supports_effort=False, sessions=None, environ=None):
+                 supports_effort=False, sessions=None, environ=None,
+                 confirm_allowance=DEFAULT_CONFIRM_ALLOWANCE):
         self.cmd = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
         if not self.cmd:
             raise ValueError("empty agy command")
@@ -353,6 +361,10 @@ class AgyRunner:
             raise ValueError("turn timeout must be positive")
         self.sessions = sessions if sessions is not None else AgySessions()
         self._environ = os.environ if environ is None else environ
+        allowance = float(confirm_allowance)
+        if allowance < 0:
+            raise ValueError("confirm allowance must not be negative")
+        self.confirm_allowance = allowance
 
     # -- argv ---------------------------------------------------------------
 
@@ -363,16 +375,34 @@ class AgyRunner:
         never a negative deadline.
 
         The flag runs on agy's wall clock and cannot be paused after the child
-        starts, so it only ever carries the guard's remaining agent time (the
-        caller already keeps confirm waits out of that). A run that sits on a
+        starts, so it only ever carries the guard's remaining agent time plus
+        the confirm allowance (see :meth:`_deadline`): a run that sits on a
         plain-words y/n is bounded by the pause-aware hard kill in ``_wait``,
-        not by this deadline.
+        never by this deadline.
         """
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
             return None
         return max(1, int(value))
 
-    def build_create_argv(self, prompt, time_limit=None):
+    def _deadline(self, time_limit, waiting=None):
+        """The ``--print-timeout`` of one run, in whole seconds.
+
+        The CLI's own deadline cannot be paused after the child has started, so
+        a run that may sit on a plain-words y/n card is handed the guard's
+        remaining time *plus* the allowance the card's own wait needs
+        (``confirm_allowance``, the server's confirm ttl). Our pause-aware hard
+        kill in :meth:`_wait` stays the real limit: the allowance only stops
+        agy from killing a turn the human is still answering.
+        """
+        if waiting is None:
+            return self._print_timeout(time_limit)
+        if isinstance(time_limit, bool) or not isinstance(time_limit, (int, float)):
+            return None
+        if time_limit <= 0:
+            return None
+        return self._print_timeout(float(time_limit) + self.confirm_allowance)
+
+    def build_create_argv(self, prompt, time_limit=None, waiting=None):
         """The argv of a new conversation: no --conversation, no --effort on a
         model that does not take one."""
         argv = self.cmd + [
@@ -382,12 +412,13 @@ class AgyRunner:
         ]
         if self.supports_effort:
             argv += ["--effort", self.effort]
-        seconds = self._print_timeout(time_limit)
+        seconds = self._deadline(time_limit, waiting)
         if seconds is not None:
             argv += ["--print-timeout", "%ds" % seconds]
         return argv + ["--print=" + str(prompt)]
 
-    def build_resume_argv(self, prompt, conversation_id, time_limit=None):
+    def build_resume_argv(self, prompt, conversation_id, time_limit=None,
+                          waiting=None):
         """The argv that continues one existing agy conversation."""
         argv = self.cmd + [
             "--dangerously-skip-permissions",
@@ -397,7 +428,7 @@ class AgyRunner:
         ]
         if self.supports_effort:
             argv += ["--effort", self.effort]
-        seconds = self._print_timeout(time_limit)
+        seconds = self._deadline(time_limit, waiting)
         if seconds is not None:
             argv += ["--print-timeout", "%ds" % seconds]
         return argv + ["--print=" + str(prompt)]
@@ -441,7 +472,8 @@ class AgyRunner:
                budget=None):
         """Start a new agy conversation for this cockpit session and run it."""
         budget = budget or {}
-        argv = self.build_create_argv(prompt, time_limit=budget.get("time_limit"))
+        argv = self.build_create_argv(prompt, time_limit=budget.get("time_limit"),
+                                      waiting=budget.get("waiting"))
         result = self._run(argv, workdir, output_dir, on_step,
                            turn_timeout=budget.get("turn_timeout"),
                            waiting=budget.get("waiting"))
@@ -464,7 +496,8 @@ class AgyRunner:
                 PROVIDER, "no agy conversation is recorded for this session")
         budget = budget or {}
         argv = self.build_resume_argv(prompt, conversation_id,
-                                      time_limit=budget.get("time_limit"))
+                                      time_limit=budget.get("time_limit"),
+                                      waiting=budget.get("waiting"))
         result = self._run(argv, workdir, output_dir, on_step,
                            turn_timeout=budget.get("turn_timeout"),
                            waiting=budget.get("waiting"))

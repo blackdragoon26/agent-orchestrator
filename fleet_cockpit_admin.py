@@ -26,11 +26,17 @@ with AI attribution; on ``oracle-main``/``oracle-main-fleet`` only user
 work, never ``~/.ssh``, ``~/.config`` (except the fleet tool's own), ``/etc``,
 ``/boot``, ``/mnt/backup``.
 
+A prepared card is also announced on the operator's phone through ntfy (see
+:class:`ConfirmPing`), because a card can now wait an hour for a human: the
+alert is best effort and off-thread, and its url, topic and credentials never
+reach a log line, an answer or a transcript.
+
 Stdlib only. No secret is ever logged: the per-conversation admin token is
 generated here, compared by digest, and never written to a file, a message or
 a log line.
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -38,11 +44,15 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 # The two action classes. Anything not listed is refused outright.
 SAFE_ACTIONS = ("status", "runners", "machines", "logs")
@@ -130,8 +140,10 @@ ATTRIBUTION = (
 )
 
 #: How long a prepared confirmation stays answerable, and how often the
-#: installed helper polls it while the boss waits.
-DEFAULT_CONFIRM_TTL = 600.0
+#: installed helper polls it while the boss waits. An hour: a card is a
+#: decision only a human makes, and the phone alert (see :class:`ConfirmPing`)
+#: is what tells them it is waiting.
+DEFAULT_CONFIRM_TTL = 3600.0
 DEFAULT_POLL_INTERVAL = 0.5
 
 #: Secret shapes the apply and push scans refuse to see in a diff. A match is
@@ -773,6 +785,288 @@ def plain_summary(action, detail=None):
     raise AdminError(400, "unknown admin action")
 
 
+# -- the phone alert ---------------------------------------------------------
+#
+# A card that waits an hour for a human is only useful if the human is told:
+# every prepared card is announced on the operator's phone through ntfy. None
+# of this may cost the card anything -- an unset, unreadable or unreachable
+# ntfy never blocks, never fails and never delays the confirmation -- and none
+# of it may leak: the alert's url, its topic and its credentials never reach a
+# log line, an answer, a transcript or an exception message.
+
+#: Where the operator keeps their ntfy url: a regular 0600 file, the same shape
+#: ``queue_notify.py`` requires of its own url file. ``$FLEET_NOTIFY_URL`` wins
+#: over the file when it is set.
+DEFAULT_NOTIFY_URL_FILE = os.path.join("~", ".fleet-notify.url")
+#: The optional bearer token, in the same 0600 shape; absent means the url
+#: carries its own credentials (or the topic needs none).
+DEFAULT_NOTIFY_TOKEN_FILE = os.path.join("~", ".fleet-notify.token")
+#: One alert's socket budget. The phone is a nicety: a thread waiting on an
+#: unreachable host must give up long before anybody notices the card.
+NOTIFY_TIMEOUT = 4.0
+NOTIFY_TITLE = "fleet confirm"
+#: ntfy's "high" priority: nothing else on the phone is a decision.
+NOTIFY_PRIORITY = 4
+#: How much of the card's own summary one alert carries.
+NOTIFY_MESSAGE_CHARS = 200
+
+
+class NotifyConfigError(Exception):
+    """The phone alert is not configured usably: skip it, never fail the card."""
+
+
+def _one_line(value):
+    return " ".join(str(value).split())
+
+
+def _secret_line(path, label):
+    """One line of a secret file, refusing anything but a private 0600 file.
+
+    The file is opened before its mode is checked, so a symlink swapped in
+    between the check and the read cannot hand us a different file's content.
+    Only the *path* may ever reach a message; the line itself is the secret.
+    """
+    shown = _one_line(path)
+    try:
+        descriptor = os.open(os.path.expanduser(str(path)), os.O_RDONLY)
+    except FileNotFoundError:
+        raise NotifyConfigError("%s: missing" % shown) from None
+    except OSError:
+        raise NotifyConfigError("%s: unreadable" % shown) from None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise NotifyConfigError("%s: not a regular file" % shown)
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise NotifyConfigError("%s: permissions too open" % shown)
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = -1
+            raw = handle.read()
+    except NotifyConfigError:
+        raise
+    except OSError:
+        raise NotifyConfigError("%s: unreadable" % shown) from None
+    finally:
+        if descriptor >= 0:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise NotifyConfigError("%s: invalid encoding" % shown) from None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        raise NotifyConfigError("%s: empty" % shown)
+    if len(lines) > 1:
+        raise NotifyConfigError("%s: more than one line" % shown)
+    return lines[0]
+
+
+def load_notify_url(path=None):
+    """The ntfy url from PATH (or the operator's default file)."""
+    return _secret_line(path or DEFAULT_NOTIFY_URL_FILE, "notify url file")
+
+
+def load_notify_token(path=None):
+    """The ntfy bearer token from PATH (or the operator's default file)."""
+    return _secret_line(path or DEFAULT_NOTIFY_TOKEN_FILE, "notify token file")
+
+
+class _NotifyTarget:
+    """Where one alert goes: the publish endpoint, the topic and the auth.
+
+    The url an operator writes is the topic url they would tap on their phone
+    (``https://ntfy.sh/fleet-abcdef``, ``http://host:2586/fleet-abcdef``) and
+    may carry Basic credentials. The publish itself is a JSON POST to the
+    server's base url with the topic in the body, which is what both ntfy.sh
+    and a self-hosted ntfy accept, and keeps the topic out of the request line.
+    """
+
+    def __init__(self, url, token=""):
+        parts = urllib.parse.urlsplit(str(url).strip())
+        scheme = parts.scheme.lower()
+        if scheme not in ("http", "https"):
+            raise NotifyConfigError("notify url: unsupported scheme")
+        host = parts.hostname
+        if not host:
+            raise NotifyConfigError("notify url: no host")
+        try:
+            port = parts.port
+        except ValueError:
+            raise NotifyConfigError("notify url: bad port") from None
+        segments = [segment for segment in parts.path.split("/") if segment]
+        if not segments:
+            raise NotifyConfigError("notify url: no topic")
+        topic = urllib.parse.unquote(segments[-1]).strip()
+        if not topic or any(character in "/ \t\r\n" for character in topic):
+            raise NotifyConfigError("notify url: no topic")
+        netloc = "[%s]" % host if ":" in host else host
+        if port:
+            netloc = "%s:%d" % (netloc, port)
+        # Publish one level above the topic: "/" for the usual topic url, and
+        # "/ntfy/" for a topic served under a reverse proxy's prefix.
+        prefix = "/".join(segments[:-1])
+        self.endpoint = "%s://%s/%s" % (scheme, netloc,
+                                        (prefix + "/") if prefix else "")
+        self.topic = topic
+        self.authorization = ""
+        if parts.username is not None:
+            pair = "%s:%s" % (urllib.parse.unquote(parts.username),
+                              urllib.parse.unquote(parts.password or ""))
+            self.authorization = "Basic " + base64.b64encode(
+                pair.encode("utf-8")).decode("ascii")
+        elif token:
+            self.authorization = "Bearer " + str(token)
+
+    def __repr__(self):
+        return "_NotifyTarget()"
+
+
+def _spawn_daemon(function, card):
+    """Run one alert on its own daemon thread: the card never waits for it."""
+    thread = threading.Thread(target=function, args=(card,),
+                              name="fleet-confirm-ping", daemon=True)
+    thread.start()
+    return thread
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect without ever contacting the target."""
+
+    def redirect_request(self, request, file, code, message, headers, new_url):
+        return None
+
+    http_error_301 = http_error_302 = http_error_303 = None
+    http_error_307 = http_error_308 = None
+
+
+class ConfirmPing:
+    """Announces a boss confirm card on the operator's phone, best effort.
+
+    ``__call__`` is what :meth:`ConfirmBoard.prepare` uses: it hands the card
+    to a daemon thread and returns at once, so neither a slow phone nor a
+    broken config can hold up the human's card. :meth:`deliver` is the send
+    itself and answers True only when the phone accepted the alert.
+
+    The url is resolved per card, from ``$FLEET_NOTIFY_URL`` first, then the
+    url this object was built with, then the 0600 url file, so a fresh url file
+    is picked up without a restart.
+    A missing file, an over-open mode, a bad url or an unreachable host are all
+    the same outcome: no alert, no error, nothing written anywhere.
+
+    ``__repr__`` deliberately hides the url, the topic and the credentials:
+    this object is safe to name in a diagnostic, and there is no other way to
+    get its secrets out.
+    """
+
+    def __init__(self, url="", url_file="", token_file="",
+                 timeout=NOTIFY_TIMEOUT, environ=None, spawn=None):
+        self._url = str(url or "")
+        self._url_file = str(url_file or "")
+        self._token_file = str(token_file or "")
+        self._timeout = min(max(float(timeout), 0.1), 5.0)
+        self._environ = os.environ if environ is None else environ
+        self._spawn = _spawn_daemon if spawn is None else spawn
+        self._lock = threading.Lock()
+        self._threads = []
+
+    def __repr__(self):
+        return "ConfirmPing()"
+
+    # -- the card ------------------------------------------------------------
+
+    def __call__(self, card):
+        """Announce one prepared card without blocking the confirm path."""
+        try:
+            thread = self._spawn(self.deliver, dict(card or {}))
+        except Exception:
+            return None
+        if thread is None:
+            return None
+        with self._lock:
+            self._threads = [entry for entry in self._threads if entry.is_alive()]
+            self._threads.append(thread)
+        return thread
+
+    def join(self, timeout=None):
+        """Wait for this object's alerts to finish (tests and shutdown only)."""
+        with self._lock:
+            threads = list(self._threads)
+        for thread in threads:
+            thread.join(timeout)
+        with self._lock:
+            self._threads = [entry for entry in self._threads if entry.is_alive()]
+
+    # -- the send ------------------------------------------------------------
+
+    def deliver(self, card):
+        """Send one alert now; True only when the phone accepted it."""
+        try:
+            target = self._target()
+        except NotifyConfigError:
+            return False
+        except Exception:
+            return False
+        message = _one_line((card or {}).get("summary")
+                            or (card or {}).get("kind")
+                            or "a fleet admin action")[:NOTIFY_MESSAGE_CHARS]
+        payload = json.dumps({"topic": target.topic, "title": NOTIFY_TITLE,
+                              "priority": NOTIFY_PRIORITY,
+                              "message": message}).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if target.authorization:
+            headers["Authorization"] = target.authorization
+        request = urllib.request.Request(target.endpoint, data=payload,
+                                         headers=headers, method="POST")
+        # No redirects, no environment proxies: the alert goes to the operator's
+        # own ntfy and nowhere else.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                             _NoRedirect())
+        try:
+            with opener.open(request, timeout=self._timeout) as response:
+                code = getattr(response, "status", None)
+                if code is None:
+                    code = response.getcode()
+                response.read(4096)
+        except urllib.error.HTTPError as error:
+            try:
+                error.close()
+            except Exception:
+                pass
+            return False
+        except Exception:
+            return False
+        return isinstance(code, int) and 200 <= code < 300
+
+    def _target(self):
+        """The endpoint for the next alert, resolved fresh (never cached)."""
+        url = str(self._environ.get("FLEET_NOTIFY_URL") or "").strip()
+        if not url:
+            url = self._url.strip()
+        if not url:
+            url = load_notify_url(self._url_file or DEFAULT_NOTIFY_URL_FILE)
+        token = ""
+        token_path = self._token_file or DEFAULT_NOTIFY_TOKEN_FILE
+        if os.path.exists(os.path.expanduser(str(token_path))):
+            # A token file we may not read refuses the alert: it is never
+            # silently dropped, which would send an unauthenticated publish.
+            token = load_notify_token(token_path)
+        return _NotifyTarget(url, token)
+
+
+def confirm_notifier(environ=None, url_file=None, token_file=None, spawn=None):
+    """The ping the server hands its confirm board.
+
+    Never None and never validated here: an unset or unusable ntfy is a card
+    with no phone alert, which is exactly the behaviour the cockpit had before
+    the alert existed.
+    """
+    return ConfirmPing(environ=environ, url_file=url_file or "",
+                       token_file=token_file or "", spawn=spawn)
+
+
 # -- confirmations -----------------------------------------------------------
 
 
@@ -791,12 +1085,18 @@ class ConfirmBoard:
     excluded from the turn's runaway guard and per-run hard kill. Expired and
     long-resolved entries are pruned here, so the board cannot grow without
     bound in a server that runs for weeks.
+
+    ``notify`` is the best-effort phone alert of a prepared card (see
+    :class:`ConfirmPing`): called once per card, off the request thread, and
+    never able to fail, delay or change the card.
     """
 
-    def __init__(self, ttl=DEFAULT_CONFIRM_TTL, clock=time.time, waits=None):
+    def __init__(self, ttl=DEFAULT_CONFIRM_TTL, clock=time.time, waits=None,
+                 notify=None):
         self._ttl = float(ttl)
         self._clock = clock
         self._waits = waits
+        self._notify = notify
         self._lock = threading.Lock()
         self._entries = {}
         self._conversations = {}
@@ -828,7 +1128,23 @@ class ConfirmBoard:
             self._conversations[conversation_id] = entry
             if self._waits is not None:
                 self._waits.begin(conversation_id)
-            return self.view(entry)
+            view = self.view(entry)
+        # Outside the lock: the alert is somebody else's latencies, not ours.
+        self._ping(view)
+        return view
+
+    def _ping(self, card):
+        """Announce a prepared card, best effort.
+
+        An unset ntfy, a refused url file or a phone that never answers is a
+        card without an alert -- never a card the human cannot answer.
+        """
+        if self._notify is None:
+            return
+        try:
+            self._notify(card)
+        except Exception:
+            pass
 
     def resolve(self, conversation_id, confirm_id, decision):
         """Answer a pending confirmation once. Returns its public view.
@@ -1990,10 +2306,11 @@ Usage:
   fleet-admin remote --host oracle-worker-1|oracle-main-fleet --command "..."
 
 Read-only verbs answer immediately. A risky verb makes the cockpit show a
-plain-words y/n card to the human and waits for it (up to 600 s): on y this
-prints the real output of what ran, on n or a timeout it prints
-"Cancelled by user" and nothing was executed. The token it presents is the
-per-conversation one in $FLEET_ADMIN_TOKEN; it is never printed.
+plain-words y/n card to the human, announces it on their phone, and waits for
+it (up to 3600 s): on y this prints the real output of what ran, on n or a
+timeout it prints "Cancelled by user" and nothing was executed. The token it
+presents is the per-conversation one in $FLEET_ADMIN_TOKEN; it is never
+printed.
 """
 import argparse
 import json
@@ -2003,8 +2320,12 @@ import time
 import urllib.error
 import urllib.request
 
-CONFIRM_WAIT = 600.0
+#: How long the human has to answer, and how often the card is re-read. One
+#: poll request has its own short socket budget: a stalled cockpit must never
+#: tie a single socket up for the whole hour the card may stay open.
+CONFIRM_WAIT = 3600.0
 POLL = 0.5
+POLL_TIMEOUT = 30.0
 
 
 def fail(message, code=2):
@@ -2080,7 +2401,16 @@ def main(argv=None):
     deadline = time.time() + CONFIRM_WAIT
     while time.time() < deadline:
         status, doc = request(url, token, "/v1/admin/pending/" + confirm_id,
-                              timeout=CONFIRM_WAIT)
+                              timeout=POLL_TIMEOUT)
+        if status == 0 or status >= 500:
+            # A stalled or restarting cockpit is not an answer: the card is
+            # still pending, so keep polling until the wait itself is over.
+            time.sleep(POLL)
+            continue
+        if status == 404:
+            # Unknown or expired: the card is gone and nothing ran.
+            sys.stdout.write("Cancelled by user\n")
+            return 1
         if status != 200:
             fail(str(doc.get("error") or "the cockpit refused the poll"))
         state = str(doc.get("status") or "")
