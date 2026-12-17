@@ -2285,6 +2285,18 @@ def _read_json_document(path):
         return None
 
 
+def operator_home():
+    """The operator's own home: where ``~/fleet-run`` and ``~/agent-orchestrator`` live.
+
+    The admin executor's ``home`` is that, never ``--home``: ``--home`` is the
+    cockpit's *state* directory (``~/.fleet-cockpit``), so an activation would
+    otherwise back up and swap ``~/.fleet-cockpit/fleet-run`` -- which does not
+    exist -- and fail at its first step. Expanded at call time, from this
+    process's own environment.
+    """
+    return os.path.expanduser("~")
+
+
 def vibe_home_of(state):
     """The vibe home this server can read a session's own files from (empty: none).
 
@@ -3961,7 +3973,8 @@ def main(argv=None):
         privacy_scan=os.path.abspath(os.path.expanduser(args.privacy_scan))
         if args.privacy_scan else "",
         repo_root=os.path.abspath(os.path.expanduser(args.admin_repo_root)),
-        base_sha=args.admin_base_sha, home=home, timeout=args.admin_timeout,
+        base_sha=args.admin_base_sha, home=operator_home(),
+        timeout=args.admin_timeout,
         queue_url=str(args.queue or ""),
         queue_token_file=(os.path.abspath(os.path.expanduser(
             args.queue_actions_token)) if args.queue_actions_token else ""))

@@ -112,21 +112,89 @@ class FakeRunner:
         return [" ".join(call) for call in self.calls]
 
 
-class GitRunner(FakeRunner):
-    """A fake runner that also leaves the patches ``git format-patch`` writes.
+class PushFake:
+    """Answers the push's argv by shape, and leaves the bundle git would write.
 
-    The push refuses a range with no patch in it, so the fake has to produce
-    the file the real command would.
+    A push has no fixed number of commands -- a fetch, a base that may need
+    resolving, one ``show`` per commit -- so this fake answers each command it
+    recognises instead of counting calls. ``overrides`` maps a marker that
+    appears in an argv to the result that step answers with, so a test can
+    break exactly one step, and ``bundles``/``uploaded``/``mode``/``staging``
+    record what the real commands left behind.
     """
 
+    def __init__(self, head=SHA, tree=TREE, base="d" * 40, synced_head=None,
+                 synced_tree=None, scan_head="0 hits\n", scan_base="0 hits\n",
+                 body="chore: one\n\n" + admin.SIGN_OFF,
+                 name=admin.COMMIT_NAME, email=admin.COMMIT_EMAIL,
+                 diff="--- a/x\n+++ b/x\n+y = 1\n", bundle_head=None,
+                 overrides=None):
+        self.head = head
+        self.tree = tree
+        self.base = base
+        self.synced_head = synced_head or head
+        self.synced_tree = synced_tree or tree
+        self.scan_head = scan_head
+        self.scan_base = scan_base
+        self.body = body
+        self.name = name
+        self.email = email
+        self.diff = diff
+        self.bundle_head = bundle_head or head
+        self.overrides = dict(overrides or {})
+        self.calls = []
+        self.bundles = []
+        self.uploaded = None
+        self.mode = None
+        self.staging = None
+
+    def argv(self):
+        return [" ".join(call) for call in self.calls]
+
     def __call__(self, argv, timeout=None):
-        result = super().__call__(argv, timeout)
-        if "format-patch" in argv:
-            directory = argv[argv.index("-o") + 1]
-            with open(os.path.join(directory, "0001-reviewed.patch"), "w",
-                      encoding="utf-8") as handle:
-                handle.write("--- a/x\n+++ b/x\n")
-        return result
+        self.calls.append(list(argv))
+        line = " ".join(argv)
+        for marker, result in self.overrides.items():
+            if marker in line:
+                return result
+        if argv[0] == "bash":                       # privacy_scan.sh
+            return admin.CommandResult(
+                0, self.scan_head if argv[-1] == "HEAD" else self.scan_base)
+        if argv[0] == "scp":
+            self.uploaded = argv[-2]
+            self.mode = os.stat(argv[-2]).st_mode & 0o777
+            self.staging = argv[-1].split(":", 1)[-1]
+            return admin.CommandResult(0, "")
+        if argv[0] == "ssh":
+            if "rev-parse 'HEAD^{tree}'" in argv[2]:
+                return admin.CommandResult(
+                    0, "%s\n%s\n" % (self.synced_head, self.synced_tree))
+            return admin.CommandResult(0, "")
+        if "bundle" in argv and "create" in argv:
+            path = argv[argv.index("create") + 1]
+            with open(path, "wb") as handle:
+                handle.write(b"# v2 git bundle\n")
+            self.bundles.append(path)
+            return admin.CommandResult(0, "")
+        if "bundle" in argv and "list-heads" in argv:
+            return admin.CommandResult(0, "%s HEAD\n" % self.bundle_head)
+        if "remote" in argv:
+            return admin.CommandResult(0, "origin\n")
+        if "fetch" in argv:
+            return admin.CommandResult(0, "")
+        if "rev-list" in argv:
+            return admin.CommandResult(0, self.head + "\n")
+        if "show" in argv:
+            return admin.CommandResult(
+                0, "%s\x00%s\x00%s\x00%s\x00%s"
+                % (self.name, self.email, self.name, self.email, self.body))
+        if "diff" in argv:
+            return admin.CommandResult(0, self.diff)
+        if any(arg.endswith("^{tree}") for arg in argv):
+            return admin.CommandResult(0, self.tree + "\n")
+        if any("origin/main" in arg for arg in argv):
+            return admin.CommandResult(0, self.base + "\n")
+        return admin.CommandResult(0, self.head + "\n")
 
 
 class FakeSpawn:
@@ -1191,175 +1259,340 @@ class TestApplyExecution(unittest.TestCase):
 
 
 class TestPushExecution(unittest.TestCase):
-    """The push scans, checks, syncs to worker-1, verifies the tree, then pushes."""
+    """The push scans, checks, syncs to worker-1, verifies it, then pushes."""
 
-    def git_runner(self, head=None, tree=None, am_head=None, am_tree=None):
-        head = head or SHA
-        tree = tree or TREE
-        commit = ("%s\x00%s\x00%s\x00%s\x00chore: one\n\n%s"
-                  % (admin.COMMIT_NAME, admin.COMMIT_EMAIL,
-                     admin.COMMIT_NAME, admin.COMMIT_EMAIL, admin.SIGN_OFF))
-        return GitRunner([
-            admin.CommandResult(0, head + "\n"),            # rev-parse HEAD
-            admin.CommandResult(0, "0 hits\n"),             # scan HEAD
-            admin.CommandResult(0, "0 hits\n"),             # scan base
-            admin.CommandResult(0, head + "\n"),            # rev-list
-            admin.CommandResult(0, commit),                 # show -s
-            admin.CommandResult(0, "--- a/x\n+++ b/x\n+y = 1\n"),
-            admin.CommandResult(0, tree + "\n"),            # rev-parse HEAD^{tree}
-            admin.CommandResult(0, ""),                     # format-patch
-            admin.CommandResult(0, ""),                     # scp
-            admin.CommandResult(0, "%s\n%s\n" % (am_head or head,
-                                                 am_tree or tree)),   # sync
-            admin.CommandResult(0, "pushed\n"),             # push
-            admin.CommandResult(0, ""),                     # cleanup
-        ])
+    def push(self, run, **kwargs):
+        return executor(run=run, privacy_scan="/scan.sh",
+                        **kwargs).run_risky("push", {})
 
-    def test_the_scan_the_check_the_sync_and_the_push_in_order(self):
-        run = self.git_runner()
-        out = executor(run=run, privacy_scan="/scan.sh",
-                       base_sha="c7dfa73").run_risky("push", {})
-        self.assertEqual(run.calls[1], ["bash", "/scan.sh",
-                                        "/repos/agent-orchestrator", "HEAD"])
-        self.assertEqual(run.calls[2], ["bash", "/scan.sh",
-                                        "/repos/agent-orchestrator", "c7dfa73"])
+    def matching(self, run, marker):
+        return [" ".join(call) for call in run.calls if marker in " ".join(call)]
+
+    def test_the_default_base_is_origin_main_so_no_commit_is_left_behind(self):
+        run = PushFake()
+        out = self.push(run)
+        self.assertEqual(self.matching(run, "fetch -q origin"),
+                         ["git -C /repos/agent-orchestrator fetch -q origin"])
+        self.assertEqual(self.matching(run, "rev-list"),
+                         ["git -C /repos/agent-orchestrator rev-list "
+                          "origin/main..HEAD"])
+        self.assertEqual(self.matching(run, "bundle create"),
+                         ["git -C /repos/agent-orchestrator bundle create %s "
+                          "origin/main..HEAD" % run.bundles[0]])
+        self.assertFalse([call for call in run.argv() if "HEAD~1" in call])
+        self.assertIn("base: origin/main", out)
+
+    def test_the_scan_runs_over_the_exact_range_to_be_pushed(self):
+        run = PushFake()
+        out = self.push(run)
+        self.assertEqual(self.matching(run, "/scan.sh"),
+                         ["bash /scan.sh /repos/agent-orchestrator HEAD",
+                          "bash /scan.sh /repos/agent-orchestrator origin/main"])
         self.assertIn("privacy scan: clean", out)
-        self.assertIn("push: c7dfa73 -> main on oracle-worker-1", out)
+
+    def test_the_bundle_is_the_transfer_and_it_is_0600(self):
+        run = PushFake()
+        self.push(run)
+        self.assertTrue(run.bundles[0].endswith(".bundle"))
+        self.assertEqual(run.mode, 0o600)
+        self.assertEqual(run.uploaded, run.bundles[0])
+        self.assertEqual(self.matching(run, "bundle list-heads"),
+                         ["git -C /repos/agent-orchestrator bundle list-heads %s"
+                          % run.bundles[0]])
+        # no mailable patch ever rewrites the commit that was scanned
+        self.assertEqual(self.matching(run, "format-patch"), [])
+        self.assertEqual(self.matching(run, "am --3way"), [])
+
+    def test_the_sync_switches_to_origin_main_and_fast_forwards(self):
+        run = PushFake()
+        self.push(run)
+        sync = self.matching(run, "merge --ff-only")[0]
+        self.assertTrue(sync.startswith("ssh oracle-worker-1 "))
+        self.assertIn("git -C ~/ao-push fetch -q --prune origin", sync)
+        self.assertIn("git -C ~/ao-push checkout -q --detach origin/main", sync)
+        self.assertIn("git -C ~/ao-push fetch -q /tmp/fleet-push-", sync)
+        self.assertIn("merge --ff-only FETCH_HEAD", sync)
+        self.assertNotIn("reset --hard", sync)
+        self.assertNotIn("--force", sync)
+
+    def test_the_push_is_a_plain_fast_forward_of_main(self):
+        run = PushFake()
+        out = self.push(run)
+        self.assertEqual(self.matching(run, "push origin HEAD:main"),
+                         ["ssh oracle-worker-1 git -C ~/ao-push push origin "
+                          "HEAD:main"])
+        self.assertIn("push: %s -> main on oracle-worker-1" % SHA[:7], out)
         self.assertIn(TREE[:6], out)
         self.assertNotIn("CommandResult", out)
-        # the sync lands patches in ~/ao-push, then the plain push main
-        sync = run.calls[9]
-        self.assertEqual(sync[:2], ["ssh", "oracle-worker-1"])
-        self.assertIn("git -C ~/ao-push am --3way /tmp/fleet-push-", sync[2])
-        push = run.calls[10]
-        self.assertIn("git -C ~/ao-push push origin HEAD:main", push[2])
-        self.assertNotIn("--force", push[2])
-        # nothing was merged without a patch, and the staging dir is cleaned up
-        self.assertIn("format-patch", " ".join(run.calls[7]))
-        self.assertIn("rm -rf /tmp/fleet-push-", run.calls[11][2])
 
-    def test_a_failing_sync_stops_before_the_push(self):
-        run = self.git_runner()
-        run.results[9] = admin.CommandResult(128, "", "fatal: bad revision")
+    def test_a_synced_commit_that_differs_is_refused(self):
+        run = PushFake(synced_head="f" * 40)
         with self.assertRaises(admin.AdminError) as caught:
-            executor(run=run, privacy_scan="/scan.sh",
-                     base_sha="c7dfa73").run_risky("push", {})
-        self.assertEqual(caught.exception.status, 502)
-        self.assertIn("exit 128", caught.exception.message)
-        self.assertFalse([call for call in run.calls
-                          if "push origin HEAD:main" in " ".join(call)])
-
-    def test_a_synced_tree_that_differs_is_refused(self):
-        run = self.git_runner(am_tree="f" * 40)
-        with self.assertRaises(admin.AdminError) as caught:
-            executor(run=run, privacy_scan="/scan.sh",
-                     base_sha="c7dfa73").run_risky("push", {})
+            self.push(run)
         self.assertEqual(caught.exception.status, 502)
         self.assertIn("not the scanned one", caught.exception.message)
-        self.assertFalse([call for call in run.calls
-                          if "push origin HEAD:main" in " ".join(call)])
+        self.assertEqual(self.matching(run, "push origin HEAD:main"), [])
+
+    def test_a_synced_tree_that_differs_is_refused(self):
+        run = PushFake(synced_tree="f" * 40)
+        with self.assertRaises(admin.AdminError) as caught:
+            self.push(run)
+        self.assertEqual(caught.exception.status, 502)
+        self.assertIn("not the scanned one", caught.exception.message)
+        self.assertEqual(self.matching(run, "push origin HEAD:main"), [])
+
+    def test_a_failing_sync_stops_before_the_push(self):
+        run = PushFake(overrides={
+            "merge --ff-only": admin.CommandResult(128, "", "fatal: bad revision")})
+        with self.assertRaises(admin.AdminError) as caught:
+            self.push(run)
+        self.assertEqual(caught.exception.status, 502)
+        self.assertIn("exit 128", caught.exception.message)
+        self.assertEqual(self.matching(run, "push origin HEAD:main"), [])
 
     def test_a_failing_push_fails_clearly(self):
-        run = self.git_runner()
-        run.results[10] = admin.CommandResult(1, "", "! [rejected] main -> main")
+        run = PushFake(overrides={
+            "push origin HEAD:main": admin.CommandResult(
+                1, "", "! [rejected] main -> main")})
         with self.assertRaises(admin.AdminError) as caught:
-            executor(run=run, privacy_scan="/scan.sh",
-                     base_sha="c7dfa73").run_risky("push", {})
+            self.push(run)
         self.assertEqual(caught.exception.status, 502)
         self.assertIn("rejected", caught.exception.message)
 
-    def test_new_privacy_hits_block_the_push_and_never_echo_a_line(self):
-        run = self.git_runner()
-        run.results[1] = admin.CommandResult(
-            0, "2 hit(s):\nHEAD:docs/a.md:4:%s\n"
-               "HEAD:docs/a.md:9:%s\n" % (FAKE_AWS_KEY_ID, FAKE_AWS_KEY_ID))
-        run.results[2] = admin.CommandResult(
-            0, "1 hit(s):\nBASE:docs/a.md:4:%s\n" % FAKE_AWS_KEY_ID)
+    def test_the_bundle_and_the_staging_file_are_cleaned_up(self):
+        run = PushFake()
+        self.push(run)
+        self.assertTrue(run.staging.startswith("/tmp/fleet-push-"))
+        self.assertTrue(run.staging.endswith(".bundle"))
+        self.assertFalse(os.path.exists(run.bundles[0]))
+        self.assertEqual(self.matching(run, "rm -f " + run.staging),
+                         ["ssh oracle-worker-1 rm -f %s" % run.staging])
+
+    def test_a_failed_sync_still_cleans_up_both_sides(self):
+        run = PushFake(overrides={
+            "merge --ff-only": admin.CommandResult(128, "", "fatal: bad revision")})
+        with self.assertRaises(admin.AdminError):
+            self.push(run)
+        self.assertFalse(os.path.exists(run.bundles[0]))
+        self.assertEqual(self.matching(run, "rm -f " + run.staging),
+                         ["ssh oracle-worker-1 rm -f %s" % run.staging])
+
+    def test_an_empty_range_is_refused_instead_of_pushed(self):
+        run = PushFake(overrides={"rev-list": admin.CommandResult(0, "")})
         with self.assertRaises(admin.AdminDenied) as caught:
-            executor(run=run, privacy_scan="/scan.sh",
-                     base_sha="c7dfa73").run_risky("push", {})
+            self.push(run)
+        self.assertIn("nothing new to push", caught.exception.message)
+        self.assertEqual(run.bundles, [])
+        self.assertEqual(self.matching(run, "scp"), [])
+
+    def test_an_unresolvable_base_falls_back_to_the_merge_base(self):
+        base = "e" * 40
+        run = PushFake(overrides={
+            "rev-parse --verify": admin.CommandResult(128, "", "fatal: needed"),
+            "merge-base": admin.CommandResult(0, base + "\n")})
+        out = self.push(run)
+        self.assertIn("base: %s" % base, out)
+        self.assertEqual(self.matching(run, "rev-list"),
+                         ["git -C /repos/agent-orchestrator rev-list %s..HEAD"
+                          % base])
+
+    def test_a_base_that_cannot_be_resolved_at_all_fails_cleanly(self):
+        run = PushFake(overrides={
+            "rev-parse --verify": admin.CommandResult(128, "", "fatal: needed"),
+            "merge-base": admin.CommandResult(1, "", "fatal: no merge base")})
+        with self.assertRaises(admin.AdminError) as caught:
+            self.push(run)
+        self.assertEqual(caught.exception.status, 502)
+        self.assertIn("cannot resolve the base", caught.exception.message)
+        self.assertEqual(run.bundles, [])
+
+    def test_the_configured_base_sha_wins_over_origin_main(self):
+        run = PushFake()
+        self.push(run, base_sha="c7dfa73")
+        self.assertEqual(self.matching(run, "rev-list"),
+                         ["git -C /repos/agent-orchestrator rev-list "
+                          "c7dfa73..HEAD"])
+        self.assertEqual(self.matching(run, "/scan.sh")[-1],
+                         "bash /scan.sh /repos/agent-orchestrator c7dfa73")
+
+    def test_new_privacy_hits_block_the_push_and_never_echo_a_line(self):
+        run = PushFake(
+            scan_head="2 hit(s):\nHEAD:docs/a.md:4:%s\n"
+                      "HEAD:docs/a.md:9:%s\n" % (FAKE_AWS_KEY_ID, FAKE_AWS_KEY_ID),
+            scan_base="1 hit(s):\nBASE:docs/a.md:4:%s\n" % FAKE_AWS_KEY_ID)
+        with self.assertRaises(admin.AdminDenied) as caught:
+            self.push(run)
         self.assertIn("1 new hit", caught.exception.message)
         self.assertIn("docs/a.md", caught.exception.message)
         self.assertNotIn(FAKE_AWS_KEY_ID, caught.exception.message)
-        self.assertEqual(len(run.calls), 3)  # nothing was synced or pushed
+        # nothing was bundled, copied or pushed
+        self.assertEqual(run.bundles, [])
+        self.assertEqual(self.matching(run, "scp"), [])
 
     def test_hits_already_at_the_base_are_not_new(self):
-        run = self.git_runner()
-        run.results[1] = admin.CommandResult(0, "2 hit(s):\nHEAD:a.py:1:x\nHEAD:b.py:1:y\n")
-        run.results[2] = admin.CommandResult(0, "2 hit(s):\nBASE:a.py:1:x\nBASE:b.py:1:y\n")
-        out = executor(run=run, privacy_scan="/scan.sh",
-                       base_sha="c7dfa73").run_risky("push", {})
+        run = PushFake(
+            scan_head="2 hit(s):\nHEAD:a.py:1:x\nHEAD:b.py:1:y\n",
+            scan_base="2 hit(s):\nBASE:a.py:1:x\nBASE:b.py:1:y\n")
+        out = self.push(run)
         self.assertIn("0 new", out)
 
     def test_a_commit_by_anybody_else_is_refused(self):
-        run = GitRunner([
-            admin.CommandResult(0, SHA + "\n"),
-            admin.CommandResult(0, "0 hits\n"),
-            admin.CommandResult(0, "0 hits\n"),
-            admin.CommandResult(0, SHA + "\n"),
-            admin.CommandResult(0, "someone <someone@example.com>\x00"
-                                   "someone@example.com\x00"
-                                   "someone\x00someone@example.com\x00feat: x"),
-        ])
+        run = PushFake(name="someone", email="someone@example.com")
         with self.assertRaises(admin.AdminDenied) as caught:
-            executor(run=run, privacy_scan="/scan.sh").run_risky("push", {})
+            self.push(run)
         self.assertIn("blackdragoon26", caught.exception.message)
 
     def test_a_commit_without_the_exact_trailer_is_refused(self):
         for body in ("feat: x",
                      "feat: x\n\nSigned-off-by: Someone <someone@example.com>",
                      "feat: x\n\nsigned-off-by: blackdragoon26"):
-            run = GitRunner([
-                admin.CommandResult(0, SHA + "\n"),
-                admin.CommandResult(0, "0 hits\n"),
-                admin.CommandResult(0, "0 hits\n"),
-                admin.CommandResult(0, SHA + "\n"),
-                admin.CommandResult(0, "%s\x00%s\x00%s\x00%s\x00%s"
-                                       % (admin.COMMIT_NAME, admin.COMMIT_EMAIL,
-                                          admin.COMMIT_NAME, admin.COMMIT_EMAIL,
-                                          body)),
-            ])
+            run = PushFake(body=body)
             with self.assertRaises(admin.AdminDenied) as caught:
-                executor(run=run, privacy_scan="/scan.sh").run_risky("push", {})
+                self.push(run)
             self.assertIn("Signed-off-by", caught.exception.message)
 
     def test_a_commit_message_with_attribution_is_refused(self):
-        run = GitRunner([
-            admin.CommandResult(0, SHA + "\n"),
-            admin.CommandResult(0, "0 hits\n"),
-            admin.CommandResult(0, "0 hits\n"),
-            admin.CommandResult(0, SHA + "\n"),
-            admin.CommandResult(0, "%s\x00%s\x00%s\x00%s\x00feat: x\n\n"
-                                   "Generated with Claude Code"
-                                   % (admin.COMMIT_NAME, admin.COMMIT_EMAIL,
-                                      admin.COMMIT_NAME, admin.COMMIT_EMAIL)),
-        ])
+        run = PushFake(body="feat: x\n\nGenerated with Claude Code")
         with self.assertRaises(admin.AdminDenied) as caught:
-            executor(run=run, privacy_scan="/scan.sh").run_risky("push", {})
+            self.push(run)
         self.assertIn("AI attribution", caught.exception.message)
 
     def test_a_secret_in_the_diff_is_refused_by_count_and_file_only(self):
-        run = self.git_runner()
-        run.results[5] = admin.CommandResult(
-            0, "--- a/x\n+++ b/notes.md\n+key = %s\n" % FAKE_GITHUB_TOKEN)
+        run = PushFake(diff="--- a/x\n+++ b/notes.md\n+key = %s\n"
+                            % FAKE_GITHUB_TOKEN)
         with self.assertRaises(admin.AdminDenied) as caught:
-            executor(run=run, privacy_scan="/scan.sh").run_risky("push", {})
+            self.push(run)
         self.assertIn("notes.md", caught.exception.message)
         self.assertNotIn(FAKE_GITHUB_TOKEN, caught.exception.message)
 
     def test_push_without_a_configured_scan_is_refused(self):
-        run = FakeRunner()
+        run = PushFake()
         with self.assertRaises(admin.AdminDenied):
             executor(run=run).run_risky("push", {})
         self.assertEqual(run.calls, [])
 
     def test_a_failing_privacy_scan_binary_is_not_a_clean_one(self):
-        run = GitRunner([admin.CommandResult(0, SHA + "\n"),
-                         admin.CommandResult(2, "", "no such file")])
+        run = PushFake(overrides={"scan.sh": admin.CommandResult(
+            2, "", "no such file")})
         with self.assertRaises(admin.AdminError) as caught:
-            executor(run=run, privacy_scan="/scan.sh").run_risky("push", {})
+            self.push(run)
         self.assertEqual(caught.exception.status, 502)
         self.assertIn("privacy scan", caught.exception.message)
+
+
+class TestPushExactSha(unittest.TestCase):
+    """Real git: a bundle carries the commit unchanged, a patch rewrite cannot.
+
+    A temporary bare origin, a real checkout with two commits ahead of it and a
+    real ``~/ao-push`` clone stand in for the fleet. Only the ssh hop and the
+    final push are answered here, so the bundle, the fast-forward and the two
+    rev-parse reads really run -- which is what proves the sha that lands is
+    the sha that was scanned.
+    """
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="admin-push-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith("GIT_")}
+        self.env.update(HOME=self.root, GIT_CONFIG_NOSYSTEM="1",
+                        GIT_TERMINAL_PROMPT="0")
+        self.repo = os.path.join(self.root, admin.PUSH_REPO)
+        self.origin = os.path.join(self.root, "origin.git")
+        self.ao_push = os.path.join(self.root, "ao-push")
+        self.calls = []
+        self.uploaded = None
+        self.staging = None
+        self.modes = []
+        self.pushes = []
+        self.addCleanup(self.tidy)
+        self.scan = os.path.join(self.root, "scan.sh")
+        with open(self.scan, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\necho '0 hits'\n")
+        os.chmod(self.scan, 0o700)
+        self.git(["init", "-q", "-b", "main", self.repo], self.root)
+        self.commit("chore: seed")
+        self.git(["clone", "-q", "--bare", self.repo, self.origin], self.root)
+        self.git(["-C", self.repo, "remote", "add", "origin", self.origin],
+                 self.root)
+        self.git(["-C", self.repo, "fetch", "-q", "origin"], self.root)
+        self.commit("feat: one")
+        self.commit("feat: two")
+        self.git(["clone", "-q", self.origin, self.ao_push], self.root)
+
+    def tidy(self):
+        for path in (self.staging, self.uploaded):
+            if path and os.path.exists(path):
+                os.unlink(path)
+
+    def git(self, argv, cwd):
+        proc = subprocess.run(["git"] + list(argv), cwd=cwd, capture_output=True,
+                              text=True, env=self.env, timeout=120)
+        self.assertEqual(proc.returncode, 0,
+                         "%s: %s" % (" ".join(argv), proc.stderr))
+        return proc.stdout
+
+    def commit(self, message):
+        """One real commit as the fleet identity, signed off, adding a file."""
+        name = message.split(": ")[-1].replace(" ", "-") + ".txt"
+        with open(os.path.join(self.repo, name), "w", encoding="utf-8") as handle:
+            handle.write(message + "\n")
+        self.git(["-C", self.repo, "add", "-A"], self.root)
+        self.git(["-C", self.repo, "-c", "user.name=" + admin.COMMIT_NAME,
+                  "-c", "user.email=" + admin.COMMIT_EMAIL,
+                  "commit", "-q", "-s", "-m", message], self.root)
+
+    def runner(self, argv, timeout=None):
+        """The local half runs; the ssh hop runs as ``sh -c`` with this HOME.
+
+        The one command that would leave the machine -- the push of main -- is
+        recorded instead of run: everything before it is real.
+        """
+        self.calls.append(list(argv))
+        if argv[0] == "scp":
+            self.uploaded = argv[-2]
+            self.modes.append(os.stat(argv[-2]).st_mode & 0o777)
+            self.staging = argv[-1].split(":", 1)[-1]
+            shutil.copyfile(argv[-2], self.staging)
+            return admin.CommandResult(0, "")
+        if argv[0] == "ssh":
+            command = argv[2]
+            if "push origin HEAD:main" in command:
+                self.pushes.append(command)
+                return admin.CommandResult(0, "pushed\n")
+            proc = subprocess.run(["sh", "-c", command], capture_output=True,
+                                  text=True, env=self.env, cwd=self.root,
+                                  timeout=120)
+            return admin.CommandResult(proc.returncode, proc.stdout, proc.stderr)
+        proc = subprocess.run(list(argv), capture_output=True, text=True,
+                              env=self.env, cwd=self.root, timeout=120)
+        return admin.CommandResult(proc.returncode, proc.stdout, proc.stderr)
+
+    def test_both_commits_land_on_ao_push_with_the_scanned_sha(self):
+        head = self.git(["-C", self.repo, "rev-parse", "HEAD"], self.root).strip()
+        tree = self.git(["-C", self.repo, "rev-parse", "HEAD^{tree}"],
+                        self.root).strip()
+        worker = admin.AdminExecutor(ops=FakeOps(), run=self.runner,
+                                     privacy_scan=self.scan,
+                                     repo_root=self.root, home=self.root)
+        out = worker.run_risky("push", {})
+        self.assertEqual(self.git(["-C", self.ao_push, "rev-parse", "HEAD"],
+                                  self.root).strip(), head)
+        self.assertEqual(self.git(["-C", self.ao_push, "rev-parse", "HEAD^{tree}"],
+                                  self.root).strip(), tree)
+        # both commits arrived, not just the last one: they are objects now
+        self.assertEqual(self.git(["-C", self.ao_push, "log", "-2", "--format=%s"],
+                                  self.root).splitlines(),
+                         ["feat: two", "feat: one"])
+        self.assertIn("base: origin/main", out)
+        self.assertIn("push: %s -> main on oracle-worker-1" % head[:7], out)
+        self.assertEqual(self.pushes, ["git -C ~/ao-push push origin HEAD:main"])
+        self.assertNotIn("--force", self.pushes[0])
+        # the transfer was one 0600 bundle, and both copies are gone
+        self.assertEqual(self.modes, [0o600])
+        self.assertTrue(self.staging.startswith("/tmp/fleet-push-"))
+        self.assertFalse(os.path.exists(self.uploaded))
+        self.assertFalse(os.path.exists(self.staging))
 
 
 class TestRestartExecution(unittest.TestCase):
@@ -1474,6 +1707,59 @@ class TestActivation(unittest.TestCase):
         self.assertFalse([call for call in ops.calls if call[0] == "resume"])
         self.assertFalse([line for line in run.argv() if "fleet-runner" in line])
         self.assertEqual(spawn.scripts, [])
+
+    def test_the_vivobook_backup_is_idempotent_like_the_remote_ones(self):
+        steps = admin.activation_steps(SHA, "/home/op")
+        local = [step for step in steps
+                 if step.phase == 2 and step.host in (None, "vivobook")]
+        self.assertEqual(len(local), 1)
+        argv = local[0].argv
+        self.assertEqual(argv[:2], ["sh", "-c"])
+        self.assertIn("test -e /home/op/fleet-run.pre-%s" % SHA, argv[2])
+        self.assertIn("|| cp -a /home/op/fleet-run /home/op/fleet-run.pre-%s"
+                      % SHA, argv[2])
+        # the same shape the two remote hosts use: an existing backup is kept
+        remote = [step for step in steps if step.phase == 2
+                  and step.host == "oracle-worker-1"
+                  and "fleet-run" in " ".join(step.argv)]
+        self.assertEqual(remote[0].argv[:2], ["sh", "-c"])
+        self.assertTrue(remote[0].argv[2].startswith("test -e "))
+
+    def test_a_failed_backup_resumes_what_phase_one_paused(self):
+        # The vivobook backup is the first step after the pauses: failing there
+        # must not leave the whole fleet paused with nothing swapped.
+        ops = FakeOps()
+        spawn = FakeSpawn()
+        run = FakeRunner([admin.CommandResult(1, "", "cp: cannot stat")])
+        with self.assertRaises(admin.AdminError) as caught:
+            executor(ops=ops, run=run, spawn=spawn).run_risky("activate",
+                                                             {"sha": SHA})
+        self.assertEqual(caught.exception.status, 502)
+        self.assertIn("cannot stat", caught.exception.message)
+        self.assertIn("resumed", caught.exception.message)
+        self.assertEqual([call for call in ops.calls
+                          if call[0] in ("pause", "resume")],
+                         [("pause", "vivobook"), ("pause", "worker1"),
+                          ("pause", "oracle-main"), ("resume", "vivobook"),
+                          ("resume", "worker1"), ("resume", "oracle-main")])
+        self.assertEqual(spawn.scripts, [])
+
+    def test_a_resume_that_fails_does_not_hide_the_real_cause(self):
+        class Stuck(FakeOps):
+            def resume(self, runner):
+                self.calls.append(("resume", runner))
+                if runner == "worker1":
+                    raise admin.AdminError(502, "the queue is down")
+
+        ops = Stuck()
+        run = FakeRunner([admin.CommandResult(1, "", "no space left")])
+        with self.assertRaises(admin.AdminError) as caught:
+            executor(ops=ops, run=run, spawn=FakeSpawn()).run_risky(
+                "activate", {"sha": SHA})
+        self.assertEqual(caught.exception.status, 502)
+        self.assertIn("no space left", caught.exception.message)
+        self.assertIn("resumed vivobook, oracle-main", caught.exception.message)
+        self.assertIn("could not resume worker1", caught.exception.message)
 
     def test_the_machines_api_is_verified_before_the_cockpit_moves(self):
         calls = []

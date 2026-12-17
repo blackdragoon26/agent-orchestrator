@@ -170,6 +170,9 @@ _SCAN_COUNT = re.compile(r"^(\d+)\s+hits?\b")
 
 _MAX_OUTPUT = 20000
 _SHA = re.compile(r"[0-9a-f]{7,40}")
+#: A rev a push may name as its base: a branch, a tag, ``origin/main`` or a
+#: sha, and never an option (the first character is never ``-``).
+_REV = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}")
 _TASK_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _REPO_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 
@@ -1710,48 +1713,66 @@ class AdminExecutor:
         """Scan the local commits, sync them to ``~/ao-push``, then push main.
 
         Nothing is pushed before the scan is clean, every commit carries the
-        human's exact identity and trailer, and the synced tree matches the
-        scanned one byte for byte.
+        human's exact identity and trailer, and the synced commit and tree are
+        the scanned ones byte for byte. The range travels as one git bundle:
+        ``format-patch`` + ``git am`` rewrites each commit's committer
+        timestamp, so the sha that landed in ``~/ao-push`` never matched the
+        one that was scanned and the verification below failed every time. A
+        bundle carries the objects themselves, so HEAD arrives unchanged.
         """
         repo = self.repo_path(detail.get("repo") or PUSH_REPO)
         host = detail.get("host") or "oracle-worker-1"
         if not self.privacy_scan:
             raise AdminDenied("refused: pushing without the privacy scan")
-        base = self.base_sha or "HEAD~1"
         head = self._require(self._local(["git", "-C", repo, "rev-parse", "HEAD"]),
                              "git rev-parse").strip()
         if not _SHA.fullmatch(head):
             raise AdminError(502, "cannot read the commit to push")
+        base = self._push_base(repo, detail)
         scan_line = self._privacy_scan(repo, base)
         self._check_commits(repo, base)
         tree = self._require(self._local(
             ["git", "-C", repo, "rev-parse", "HEAD^{tree}"]),
             "git rev-parse").strip()
-        patches = self._format_patches(repo, base)
-        staging = PUSH_STAGING_PREFIX + secrets.token_hex(6)
+        bundle = self._make_bundle(repo, base, head)
+        staging = PUSH_STAGING_PREFIX + secrets.token_hex(6) + ".bundle"
         try:
-            self._require(self._local(["scp", "-q", "-r", patches,
-                                       "%s:%s" % (self.ssh_target(host), staging)]),
-                          "scp")
+            self._require(self._local([
+                "scp", "-q", bundle,
+                "%s:%s" % (self.ssh_target(host), staging)]), "scp")
+            # ``checkout --detach origin/main`` rather than ``reset --hard``:
+            # no published history is rewritten, and the bundle's commit is
+            # only ever reached by a fast-forward.
             synced = self._require(self._remote_built(host, (
-                "git -C %s fetch -q --prune origin && "
-                "git -C %s am --3way %s/*.patch && "
-                "git -C %s rev-parse HEAD && git -C %s rev-parse 'HEAD^{tree}'"
-                % (AO_PUSH, AO_PUSH, staging, AO_PUSH, AO_PUSH))), "the sync")
+                "git -C %(target)s fetch -q --prune origin && "
+                "git -C %(target)s checkout -q --detach origin/main && "
+                "git -C %(target)s fetch -q %(staging)s HEAD && "
+                "git -C %(target)s merge --ff-only FETCH_HEAD && "
+                "git -C %(target)s rev-parse HEAD && "
+                "git -C %(target)s rev-parse 'HEAD^{tree}'")
+                % {"target": AO_PUSH, "staging": staging}), "the sync")
             lines = [line.strip() for line in synced.splitlines() if line.strip()]
             if len(lines) < 2:
                 raise AdminError(502, "the sync did not report what it applied")
-            if not lines[0].startswith(head) or lines[1] != tree:
+            if lines[-2] != head:
                 raise AdminError(502, "the synced commit is not the scanned one "
+                                      "(%s, scanned %s)"
+                                 % (lines[-2][:7], head[:7]))
+            if lines[-1] != tree:
+                raise AdminError(502, "the synced tree is not the scanned one "
                                       "(tree %s, scanned %s)"
-                                 % (lines[1][:7], tree[:7]))
+                                 % (lines[-1][:7], tree[:7]))
             self._require(self._remote_built(
                 host, "git -C %s push origin HEAD:main" % AO_PUSH), "the push")
         finally:
-            _remove(patches)
-            self._remote_built(host, "rm -rf %s" % staging)
+            _remove(bundle)
+            try:
+                self._remote_built(host, "rm -f %s" % staging)
+            except AdminError:
+                pass
         return "\n".join([
             "privacy scan: %s" % scan_line,
+            "base: %s" % base,
             "push: %s -> main on %s" % (head[:7], host),
             "tree: %s" % tree[:7],
         ])
@@ -1786,16 +1807,79 @@ class AdminExecutor:
                                  (": " + ", ".join(names[:5])) if names else ""))
         return "clean (%d hit(s) at %s, 0 new)" % (head_count, base or "HEAD")
 
-    def _format_patches(self, repo, base):
-        """The scanned commits as mailable patches, in their own 0700 dir."""
-        directory = tempfile.mkdtemp(prefix="fleet-patches-")
-        os.chmod(directory, 0o700)
-        self._require(self._local(["git", "-C", repo, "format-patch", "-q",
-                                   "-o", directory, "%s..HEAD" % base]),
-                      "git format-patch")
-        if not [name for name in os.listdir(directory) if name.endswith(".patch")]:
-            raise AdminDenied("refused: there is nothing new to push")
-        return directory
+    def _push_base(self, repo, detail):
+        """The commit the pushed range starts from: never a blind ``HEAD~1``.
+
+        ``--admin-base-sha`` (or the request's own ``base``) wins. Otherwise
+        the base is ``origin/main``, fetched first, so one push carries every
+        commit ahead of the remote: a default of ``HEAD~1`` silently dropped
+        all but the last one. A base that does not resolve falls back to the
+        merge-base with ``origin/main``, so a diverged checkout still pushes
+        only its own commits; a range with nothing in it is refused by
+        :meth:`_check_commits` rather than pushed empty.
+        """
+        if self._has_origin(repo):
+            self._local(["git", "-C", repo, "fetch", "-q", "origin"])
+        base = str(detail.get("base") or self.base_sha or "origin/main").strip()
+        if not _REV.fullmatch(base):
+            raise AdminError(400, "invalid base")
+        if not self._commit_at(repo, base):
+            base = self._merge_base(repo, "origin/main")
+        if not base:
+            raise AdminError(502, "cannot resolve the base to push from")
+        return base
+
+    def _has_origin(self, repo):
+        """Whether this checkout has an ``origin`` to fetch the base from."""
+        result = self._local(["git", "-C", repo, "remote"])
+        return result.ok and "origin" in (result.text() or "").split()
+
+    def _commit_at(self, repo, rev):
+        """The commit ``rev`` names, or ``""`` when it does not resolve."""
+        result = self._local(["git", "-C", repo, "rev-parse", "--verify",
+                              "--quiet", "%s^{commit}" % rev])
+        return (result.text() or "").strip() if result.ok else ""
+
+    def _merge_base(self, repo, rev):
+        """The commit this branch shares with ``rev``, or ``""`` for none."""
+        result = self._local(["git", "-C", repo, "merge-base", rev, "HEAD"])
+        return (result.text() or "").strip() if result.ok else ""
+
+    def _make_bundle(self, repo, base, head):
+        """``base..HEAD`` as one 0600 bundle: the lossless way to carry it.
+
+        The bundle holds the commits themselves, so the sha that arrives on
+        the other side is the sha that was scanned. ``list-heads`` proves the
+        file carries exactly that commit before a byte is copied, and the mode
+        is 0600 because a bundle is the commits' contents before they are
+        published.
+        """
+        handle, path = tempfile.mkstemp(prefix="fleet-bundle-", suffix=".bundle")
+        os.close(handle)
+        try:
+            self._require(self._local(["git", "-C", repo, "bundle", "create",
+                                       path, "%s..HEAD" % base]),
+                          "git bundle create")
+            # git writes the file itself, so the mode is set afterwards.
+            os.chmod(path, 0o600)
+            if not os.path.getsize(path):
+                raise AdminDenied("refused: there is nothing new to push")
+            listed = self._require(self._local(
+                ["git", "-C", repo, "bundle", "list-heads", path]),
+                "git bundle list-heads").split()
+            if not listed:
+                raise AdminDenied("refused: there is nothing new to push")
+            if listed[0] != head:
+                raise AdminError(502, "the bundle does not carry the scanned "
+                                      "commit (%s, scanned %s)"
+                                 % (listed[0][:7], head[:7]))
+        except AdminError:
+            _remove(path)
+            raise
+        except OSError as error:
+            _remove(path)
+            raise AdminError(502, "cannot prepare the bundle: %s" % error)
+        return path
 
     def _check_commits(self, repo, base=""):
         """Every commit to push: the human's exact identity, ``-s``, no AI.
@@ -1864,47 +1948,82 @@ class AdminExecutor:
         cockpit restart, the machines check, the resumes and the final runner
         check run in a detached helper that waits for this answer to go out,
         so a runner can never be left permanently paused by a restart that
-        killed its own requester.
+        killed its own requester. A step that fails before the first tree swap
+        resumes what Phase 1 paused, so a failed backup never strands the whole
+        fleet in the paused state either.
         """
         sha = detail["sha"]
         lines = []
         tail = []
-        for step in activation_steps(sha, self.home):
-            if step.deferred:
-                tail.append(step.deferred)
-                continue
-            lines.append("== %s: %s" % (step.phase, step.what))
-            if step.ops_action == "pause":
-                self.ops.pause(step.runner)
-                lines.append("  paused %s" % step.runner)
-                continue
-            if step.ops_action == "resume":
-                self.ops.resume(step.runner)
-                lines.append("  resumed %s" % step.runner)
-                continue
-            if step.ops_action == "preflight":
-                self.ops.preflight()
-                lines.append("  " + (self.ops.runners() or "").strip())
-                continue
-            if step.ops_action == "machines":
-                lines.append("  " + self._machines_check())
-                continue
-            if step.host in (None, "vivobook"):
-                result = self._local([self.home_path(arg) if arg.startswith("~/")
-                                      else arg for arg in step.argv])
-            else:
-                result = self._remote(step.host, shlex.join(step.argv))
-            if not result.ok:
-                raise AdminError(502, "activation stopped at %s: %s"
-                                 % (step.what, result.text()[-400:]))
-            if result.text():
-                lines.append("  " + result.text())
+        paused = []
+        swapping = False
+        try:
+            for step in activation_steps(sha, self.home):
+                if step.deferred:
+                    tail.append(step.deferred)
+                    continue
+                lines.append("== %s: %s" % (step.phase, step.what))
+                if step.ops_action == "pause":
+                    self.ops.pause(step.runner)
+                    paused.append(step.runner)
+                    lines.append("  paused %s" % step.runner)
+                    continue
+                if step.ops_action == "resume":
+                    self.ops.resume(step.runner)
+                    lines.append("  resumed %s" % step.runner)
+                    continue
+                if step.ops_action == "preflight":
+                    self.ops.preflight()
+                    lines.append("  " + (self.ops.runners() or "").strip())
+                    continue
+                if step.ops_action == "machines":
+                    lines.append("  " + self._machines_check())
+                    continue
+                if step.phase >= 3:
+                    # From the first swap on, staying paused is the honest
+                    # state: a resumed runner would run the tree being replaced.
+                    swapping = True
+                if step.host in (None, "vivobook"):
+                    result = self._local([self.home_path(arg) if arg.startswith("~/")
+                                          else arg for arg in step.argv])
+                else:
+                    result = self._remote(step.host, shlex.join(step.argv))
+                if not result.ok:
+                    raise AdminError(502, "activation stopped at %s: %s"
+                                     % (step.what, result.text()[-400:]))
+                if result.text():
+                    lines.append("  " + result.text())
+        except AdminError as error:
+            if swapping or not paused:
+                raise
+            raise self._resume_after_failure(error, paused) from error
         line = self._defer("activate", deferred_script(
             self._deferred_payload(tail)), "the cockpit restart")
         lines.append("== 6..8: cockpit restart, machines check, resumes and the "
                      "final runner check handed to a detached helper")
         lines.append("  " + line)
         return "\n".join(lines)
+
+    def _resume_after_failure(self, error, paused):
+        """The error to raise after resuming what Phase 1 paused.
+
+        Only used before any tree swap started: nothing was exchanged, so the
+        runners paused for the activation can go back to work instead of
+        leaving the fleet paused behind a backup that failed. A resume that
+        itself fails is named, never raised over the real cause.
+        """
+        resumed = []
+        stuck = []
+        for runner in paused:
+            try:
+                self.ops.resume(runner)
+                resumed.append(runner)
+            except AdminError:
+                stuck.append(runner)
+        note = "resumed %s after the failure" % (", ".join(resumed) or "nothing")
+        if stuck:
+            note += " (could not resume %s)" % ", ".join(stuck)
+        return AdminError(error.status, "%s; %s" % (error.message, note))
 
     def _machines_check(self):
         """``/v1/machines`` answers 401 bare and 200 with a chat token."""
@@ -1982,7 +2101,8 @@ def activation_steps(sha, home=None):
     for runner in ACTIVATION_RUNNERS:
         steps.append(Step(1, "pause %s" % runner, ops_action="pause", runner=runner))
     steps.append(Step(2, "back up the tree on vivobook",
-                      argv=["cp", "-a", tree, backup]))
+                      argv=["sh", "-c", "test -e %s || cp -a %s %s"
+                            % (backup, tree, backup)]))
     for host in ("oracle-worker-1", "oracle-main-fleet"):
         steps.append(Step(2, "back up the tree on %s" % host, host=host,
                           argv=["sh", "-c", "test -e %s || cp -a %s %s"

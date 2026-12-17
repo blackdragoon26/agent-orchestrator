@@ -3855,6 +3855,37 @@ class _NotifyStub:
         self.server.shutdown()
         self.server.server_close()
 
+class TestAdminHomeWiring(unittest.TestCase):
+    """The admin executor's home is the operator's, never ``--home``.
+
+    ``--home`` is the cockpit's own state directory (``~/.fleet-cockpit``):
+    an activation backs up and swaps ``~/fleet-run``, so an executor built with
+    it looked for ``~/.fleet-cockpit/fleet-run`` -- a path that never exists --
+    and failed at the very first step after pausing every runner.
+    """
+
+    def test_the_operator_home_is_the_real_one(self):
+        self.assertEqual(cockpit_server.operator_home(), os.path.expanduser("~"))
+        # an activation's tree is the operator's ~/fleet-run, never a path
+        # under the cockpit's own state directory
+        self.assertEqual(os.path.join(cockpit_server.operator_home(), "fleet-run"),
+                         os.path.expanduser("~/fleet-run"))
+        self.assertNotEqual(cockpit_server.operator_home(),
+                            os.path.expanduser("~/.fleet-cockpit"))
+
+    def test_the_operator_home_follows_the_process_environment(self):
+        with mock.patch.dict(os.environ, {"HOME": "/home/operator"}):
+            self.assertEqual(cockpit_server.operator_home(), "/home/operator")
+
+    def test_the_executor_is_constructed_with_the_operator_home(self):
+        source = Path(cockpit_server.__file__).read_text(encoding="utf-8")
+        start = source.index("admin_executor = AdminExecutor(")
+        block = source[start:source.index("if not admin_executor.privacy_scan",
+                                          start)]
+        self.assertIn("home=operator_home()", block)
+        self.assertNotIn("home=home", block)
+        self.assertNotIn("args.home", block)
+
 
 class TestAdminBoss(unittest.TestCase):
     """The pinned boss conversation's admin side over real HTTP.
