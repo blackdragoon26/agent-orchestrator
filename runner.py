@@ -34,6 +34,7 @@ import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
+import fleet_ai_config
 import guardrails
 import preflight
 import redact
@@ -58,11 +59,11 @@ _LIMIT_RE = re.compile(
     re.I)
 
 # An adapter that hit the hidden runaway guard (workers/_vibe_loop.py prints
-# "stopped at runaway safety guard (<tokens> tokens / <seconds>s)", or
-# "stopped after <n> chunks with no progress") stopped without a verdict. Not a
-# provider usage limit: the provider is NOT benched for it, and a normal
-# multi-chunk completion is not a retry either -- it ends with the last chunk's
-# verdict.
+# "stopped at runaway safety guard (<n> new tokens: uncached input + output /
+# <seconds>s)", or "stopped after <n> chunks with no progress") stopped without a
+# verdict. Not a provider usage limit: the provider is NOT benched for it, and a
+# normal multi-chunk completion is not a retry either -- it ends with the last
+# chunk's verdict.
 _RUNAWAY_GUARD_RE = re.compile(
     r"stopped at runaway safety guard|chunks? with no progress", re.I)
 
@@ -89,6 +90,24 @@ CLONE_RETRY_INTERVAL = 600.0
 FETCH_TIMEOUT = 300
 LEGACY_LEASE_DURATION = 600.0
 HEALTH_POST_INTERVAL = 60.0
+
+# The prompt one worker attempt receives. The last paragraph is about how the
+# worker spends its turns: a long-context model that explores one file per turn,
+# re-reads what it already saw or wanders into unrelated files burns the runaway
+# guard's budget over a warm prompt cache without ever making an edit, so it is
+# told to batch its reads and to start editing as soon as it understands the
+# files the task is about.
+WORKER_PROMPT = (
+    "Task: %(task)s\n"
+    "Only edit files under: %(paths)s\n"
+    "Acceptance: %(acceptance)s\n"
+    "The runner runs acceptance tests itself and gives you the result, do not try to run tests.\n"
+    "Edit files in this working directory only. Do not commit or push.\n"
+    "Work in few, wide turns: batch related file reads and greps together instead "
+    "of one small lookup per turn, and start editing as soon as the relevant files "
+    "are understood. Do not re-read files you already inspected, and do not read "
+    "files unrelated to the task."
+)
 
 
 def clean_git_env(environ=None):
@@ -1579,13 +1598,9 @@ class Runner:
             revisions = revisions if (isinstance(revisions, int)
                                       and not isinstance(revisions, bool)) else 0
             feedback = lease.get("last_feedback")
-            prompt = ("Task: %s\n"
-                      "Only edit files under: %s\n"
-                      "Acceptance: %s\n"
-                      "The runner runs acceptance tests itself and gives you the result, do not try to run tests.\n"
-                      "Edit files in this working directory only. Do not commit or push."
-                      % (lease["task"], lease["paths"] or "(repo)",
-                         lease["acceptance"] or "(none given)"))
+            prompt = WORKER_PROMPT % {
+                "task": lease["task"], "paths": lease["paths"] or "(repo)",
+                "acceptance": lease["acceptance"] or "(none given)"}
             if revisions > 0 and feedback:
                 prompt += ("\n\nThis is a REVISION. A previous attempt was rejected.\n"
                            "Reviewer feedback: %s\n"
@@ -2143,12 +2158,22 @@ def _apply_role_env(env, role):
     task pinned to DeepSeek or to a Claude critic runs on exactly that, through
     the same plan, with no extra key. A role with no model leaves the adapter's
     own default in place.
+
+    A model the catalog records a context window for also puts
+    ORCH_CONTEXT_TOKENS on the environment: workers/_vibe_loop.py scales the
+    runaway guard's default token budget with it, so a long-context model gets a
+    budget that matches its window instead of one flat number. A model the
+    catalog does not know simply leaves the helper on its own safe default.
     """
     if not isinstance(role, dict):
         return env
     model = role.get("model")
     if isinstance(model, str) and model.strip():
         env["ORCH_MODEL"] = model.strip()
+        window = fleet_ai_config.context_window(
+            fleet_ai_config.load_catalog(), role.get("provider"), model.strip())
+        if window > 0:
+            env["ORCH_CONTEXT_TOKENS"] = str(window)
     effort = role.get("effort")
     if isinstance(effort, str) and effort.strip():
         env["ORCH_EFFORT"] = effort.strip()

@@ -10,9 +10,13 @@ wording in the transcript.
 
 Two things are transparent to the user:
 
-* the runaway guard (default 2 000 000 tokens or 1800 s of wall clock per
-  message) — when it trips, the message ends with a plain-English note instead
-  of a raw ``stopped: token_limit``;
+* the runaway guard (a token budget and 1800 s of wall clock per message) — the
+  token half counts NEW tokens only: output plus input that was NOT served from
+  the provider's prompt cache, so a long message over a warm prompt cache is
+  never killed for reading. Without an operator pin (--runaway-tokens) the
+  budget scales with the answering model's context window
+  (fleet_ai_config.runaway_token_budget). When it trips, the message ends with a
+  plain-English note instead of a raw ``stopped: token_limit``;
 * session rollover — when the current vibe session's spend crosses the
   rollover threshold (or vibe answers a prompt-too-long error), the engine
   starts a fresh session with a bounded summary of the conversation carried
@@ -32,15 +36,19 @@ import threading
 import time
 from uuid import uuid4
 
-from fleet_ai_config import fallback_note
+from fleet_ai_config import fallback_note, runaway_tokens_for
 from fleet_cockpit_store import atomic_write_bytes, counter, user_turn_count
 from fleet_cockpit_vibe import (CHUNK_STOP_REASONS, ConfirmWaits,
-                                ProviderUnavailableError)
+                                ProviderUnavailableError, cached_usage,
+                                new_tokens)
 from redact import sanitize_line, sanitize_lines
 
-# The one hidden per-message guard. Both are far above any useful message and
-# low enough that a stuck loop cannot spend the machine's whole budget.
-DEFAULT_RUNAWAY_TOKENS = 2_000_000
+# The one hidden per-message guard. The token half counts NEW tokens only
+# (output plus uncached input), so it is far above any useful message, and the
+# default scales with the answering model's context window (see
+# fleet_ai_config.runaway_token_budget, whose floor is the old flat budget). The
+# wall clock is far above any useful message and low enough that a stuck loop
+# cannot spend the machine's whole budget.
 DEFAULT_RUNAWAY_SECONDS = 1800.0
 # Roll the session over with this much context headroom left for the model's
 # own window (terse default, configurable).
@@ -104,8 +112,10 @@ SWITCH_MARKER = ("started a fresh session on the newly selected provider, model 
                  "carried over")
 GUARD_NOTE = ("I stopped this message at the safety guard after about %(tokens)s "
               "tokens and %(minutes)d minutes so one message cannot run away "
-              "with the plan's budget. Nothing is lost: say \"continue\" and I "
-              "will pick the work back up.")
+              "with the plan's budget. The limit is %(limit)s new tokens "
+              "(uncached input plus output, so a prompt-cache hit is never "
+              "charged). Nothing is lost: say \"continue\" and I will pick the "
+              "work back up.")
 NO_PROGRESS_NOTE = ("I stopped retrying this message: the agent ended %(count)d "
                     "times in a row without new progress. Say \"continue\" if "
                     "you want me to try again.")
@@ -129,9 +139,15 @@ class ChatError(Exception):
 
 class ChatConfig:
     """Every knob the engine honours. All values are per server, not per user
-    message, and all are configurable so tests can drive them."""
+    message, and all are configurable so tests can drive them.
 
-    def __init__(self, runaway_tokens=DEFAULT_RUNAWAY_TOKENS,
+    ``runaway_tokens`` is the NEW-token budget of one message: None means "scale
+    it with the context window of the model that answers" (see
+    :meth:`guard_tokens`), and a positive number is the operator's own choice
+    (--runaway-tokens), which wins outright.
+    """
+
+    def __init__(self, runaway_tokens=None,
                  runaway_seconds=DEFAULT_RUNAWAY_SECONDS,
                  rollover_tokens=DEFAULT_ROLLOVER_TOKENS,
                  empty_continue_cap=DEFAULT_EMPTY_CONTINUE_CAP,
@@ -139,7 +155,7 @@ class ChatConfig:
                  max_rollovers=DEFAULT_MAX_ROLLOVERS,
                  summary_messages=SUMMARY_MESSAGES,
                  summary_chars=SUMMARY_CHARS):
-        self.runaway_tokens = int(runaway_tokens)
+        self.runaway_tokens = None if runaway_tokens is None else int(runaway_tokens)
         self.runaway_seconds = float(runaway_seconds)
         self.rollover_tokens = int(rollover_tokens)
         self.empty_continue_cap = int(empty_continue_cap)
@@ -147,7 +163,7 @@ class ChatConfig:
         self.max_rollovers = int(max_rollovers)
         self.summary_messages = int(summary_messages)
         self.summary_chars = int(summary_chars)
-        if self.runaway_tokens < 1:
+        if self.runaway_tokens is not None and self.runaway_tokens < 1:
             raise ValueError("runaway tokens must be positive")
         if self.runaway_seconds <= 0:
             raise ValueError("runaway seconds must be positive")
@@ -161,6 +177,18 @@ class ChatConfig:
             raise ValueError("max rollovers must not be negative")
         if self.summary_messages < 1 or self.summary_chars < 1:
             raise ValueError("the summary bounds must be positive")
+
+    def guard_tokens(self, role=None):
+        """The message's new-token budget.
+
+        An explicit operator number (--runaway-tokens, or ChatConfig's own value)
+        always wins; otherwise the default scales with the context window of the
+        model that ``role`` names, and an unknown model (or no role at all) gets
+        the floor of that scale.
+        """
+        if self.runaway_tokens is not None:
+            return self.runaway_tokens
+        return runaway_tokens_for(role)
 
 
 def build_summary(messages, max_messages=SUMMARY_MESSAGES, max_chars=SUMMARY_CHARS,
@@ -1142,13 +1170,17 @@ class ChatEngine:
             return self._result(*args, **kwargs)
 
         while True:
+            # The message's new-token budget: the operator's number when one was
+            # configured, else the default scaled from the context window of the
+            # model answering now (a fallback or a switch changes it too).
+            guard_tokens = cfg.guard_tokens(active_role)
             if iterations >= cfg.max_iterations:
                 return finish(
                     pieces, usage, tokens, session_ids, stopped=True,
                     iterations=iterations, rollovers=rollovers,
                     session_spend=session_spend,
-                    note=self._guard_note(tokens, started,
-                                          conversation_id))
+                    note=self._guard_note(tokens, started, conversation_id,
+                                          guard_tokens))
             # A session at or past the rollover threshold is replaced before
             # the next subprocess run: the user never restarts anything.
             if (rollovers < cfg.max_rollovers
@@ -1178,7 +1210,7 @@ class ChatEngine:
 
             # Only the budget the message has left reaches the subprocess, so
             # a multi-chunk message cannot outspend the guard.
-            budget = self._budget(tokens, started, conversation_id)
+            budget = self._budget(tokens, started, conversation_id, guard_tokens)
             # The turn's own identity travels with the run: the admin wiring
             # must follow the conversation through a rollover, before the store
             # has been told about the fresh session.
@@ -1239,13 +1271,23 @@ class ChatEngine:
             # non-streaming tool-only chunk): the export counts those.
             iteration_steps = max(state["steps"], int(result.steps or 0))
             result_usage = result.usage or {}
-            spent = result_usage.get("total_tokens") or 0
-            tokens += int(spent)
-            session_spend += int(spent)
-            for key in usage:
+            # The guard counts NEW tokens only: output plus the input that was
+            # not served from the prompt cache. A cached prompt read is re-sent
+            # on every tool turn of a long message, so charging it would end a
+            # healthy message that had barely started.
+            spent = new_tokens(result_usage)
+            tokens += spent
+            session_spend += spent
+            # The stored totals stay honest: the prompt/completion figures the
+            # provider reported (cached reads included, so nothing is hidden)
+            # and the cache read itself, which is reported but never charged.
+            for key in ("input_tokens", "output_tokens", "total_tokens"):
                 value = result_usage.get(key)
                 if isinstance(value, (int, float)) and not isinstance(value, bool):
                     usage[key] += int(value)
+            cached = cached_usage(result_usage)
+            if cached:
+                usage["cached_tokens"] = usage.get("cached_tokens", 0) + int(cached)
             if result.reply:
                 pieces.append(result.reply)
             progressed = bool(result.reply) or iteration_steps > 0
@@ -1275,7 +1317,7 @@ class ChatEngine:
                     session_spend=session_spend,
                     note=STOPPED_NOTE % {"reason": "the conversation outgrew the "
                                                    "model's context window"})
-            trip = self._trip(tokens, started, conversation_id)
+            trip = self._trip(tokens, started, conversation_id, guard_tokens)
             if trip is not None:
                 return finish(pieces, usage, tokens, session_ids,
                                     stopped=True, iterations=iterations,
@@ -1350,13 +1392,14 @@ class ChatEngine:
             paused = self.waits.paused(conversation_id)
         return max(0.0, self._clock() - started - paused)
 
-    def _budget(self, tokens, started, conversation_id=None):
+    def _budget(self, tokens, started, conversation_id=None, guard_tokens=None):
         """The budget the next subprocess may still use: what is left of the
-        hidden runaway guard in tokens and seconds, and a hard per-run timeout
-        that cannot outlive it."""
+        hidden runaway guard in NEW tokens (uncached input + output) and seconds,
+        and a hard per-run timeout that cannot outlive it."""
         cfg = self.config
         elapsed = self._elapsed(started, conversation_id)
-        remaining_tokens = max(1, int(cfg.runaway_tokens) - int(tokens))
+        limit = cfg.guard_tokens() if guard_tokens is None else int(guard_tokens)
+        remaining_tokens = max(1, int(limit) - int(tokens))
         remaining_seconds = max(1, int(round(cfg.runaway_seconds - elapsed)))
         timeout = float(remaining_seconds)
         runner_timeout = getattr(self.vibe, "turn_timeout", None)
@@ -1372,19 +1415,25 @@ class ChatEngine:
                                  self.waits.waiting(key))
         return budget
 
-    def _trip(self, tokens, started, conversation_id=None):
+    def _trip(self, tokens, started, conversation_id=None, guard_tokens=None):
         """The plain-English note when the single hidden guard has tripped, or
         None while the message may still continue."""
-        if tokens >= self.config.runaway_tokens:
-            return self._guard_note(tokens, started, conversation_id)
+        if tokens >= (self.config.guard_tokens() if guard_tokens is None
+                      else int(guard_tokens)):
+            return self._guard_note(tokens, started, conversation_id,
+                                    guard_tokens)
         if self._elapsed(started, conversation_id) >= self.config.runaway_seconds:
-            return self._guard_note(tokens, started, conversation_id)
+            return self._guard_note(tokens, started, conversation_id,
+                                    guard_tokens)
         return None
 
-    def _guard_note(self, tokens, started, conversation_id=None):
+    def _guard_note(self, tokens, started, conversation_id=None,
+                    guard_tokens=None):
         elapsed = self._elapsed(started, conversation_id)
         minutes = max(1, int(round(elapsed / 60.0)))
+        limit = self.config.guard_tokens() if guard_tokens is None else guard_tokens
         return GUARD_NOTE % {"tokens": "{:,}".format(int(tokens)),
+                             "limit": "{:,}".format(int(limit)),
                              "minutes": minutes}
 
     def _result(self, pieces, usage, tokens, session_ids, stopped=False,

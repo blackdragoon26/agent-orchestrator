@@ -9,7 +9,92 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import importlib.util
+
 import fleet_ai_config as ai
+
+
+class RunawayBudgetTest(unittest.TestCase):
+    """The default runaway guard's token budget: NEW tokens (output plus
+    uncached input) scaled with the model's context window, with a floor and a
+    ceiling, and an unknown model on the floor rather than unbounded."""
+
+    def test_the_default_scales_with_the_context_window(self):
+        # 4 x the window, clamped to [floor, ceiling]
+        self.assertEqual(ai.runaway_token_budget(1048576), 4194304)
+        self.assertEqual(ai.runaway_token_budget(2000000), 8000000)
+        self.assertEqual(ai.runaway_token_budget(8000000),
+                         ai.RUNAWAY_TOKEN_CEILING)
+        self.assertEqual(ai.runaway_token_budget(100000000),
+                         ai.RUNAWAY_TOKEN_CEILING)
+        # a small window is floored at the old flat budget, never below it
+        for window in (200000, 262144, 131072, 4096, 1):
+            with self.subTest(window=window):
+                self.assertEqual(ai.runaway_token_budget(window),
+                                 ai.RUNAWAY_TOKEN_FLOOR)
+        self.assertEqual(ai.RUNAWAY_TOKEN_FLOOR, 2000000)
+        self.assertEqual(ai.RUNAWAY_TOKEN_MULTIPLIER, 4)
+        self.assertEqual(ai.RUNAWAY_TOKEN_CEILING, 16000000)
+
+    def test_an_unknown_context_falls_back_to_the_safe_default(self):
+        for window in (None, 0, -1, "", "lots", [], {}, True):
+            with self.subTest(window=window):
+                self.assertEqual(ai.runaway_token_budget(window),
+                                 ai.RUNAWAY_TOKEN_FLOOR)
+        self.assertEqual(ai.DEFAULT_CONTEXT_WINDOW, 131072)
+
+    def test_a_role_gets_its_models_budget(self):
+        catalog = ai.load_catalog()
+        long_context = {"provider": "vibe", "model": "deepseek-v4-1-flash-1017"}
+        self.assertEqual(ai.runaway_tokens_for(long_context, catalog), 4194304)
+        # the short-provider alias resolves too
+        self.assertEqual(ai.runaway_tokens_for(
+            {"provider": "agy", "model": "Gemini 4 Neon (High)"}, catalog), 4194304)
+        # a 200k model is under the floor
+        self.assertEqual(ai.runaway_tokens_for(
+            {"provider": "claude", "model": "sonnet"}, catalog), 2000000)
+        # an unknown model, an unknown provider, a role with no model at all
+        for role in ({"provider": "vibe", "model": "nope"},
+                     {"provider": "nope", "model": "nope"},
+                     {"provider": "vibe"}, {}, None, "nope", 5):
+            with self.subTest(role=role):
+                self.assertEqual(ai.runaway_tokens_for(role, catalog), 2000000)
+
+    def test_an_overlay_only_model_with_a_small_window_still_gets_the_floor(self):
+        tmp = tempfile.TemporaryDirectory(prefix="aiset-")
+        self.addCleanup(tmp.cleanup)
+        overlay = {"vibe": {"models": {"tiny": {"context_window": 32768,
+                                                "roles": ["worker"]}}}}
+        Path(ai.catalog_path(tmp.name)).write_text(json.dumps(overlay),
+                                                   encoding="utf-8")
+        catalog = ai.load_catalog(tmp.name)
+        self.assertEqual(ai.runaway_tokens_for({"provider": "vibe",
+                                                "model": "tiny"}, catalog), 2000000)
+
+    def test_the_worker_loop_carries_the_same_scale(self):
+        """workers/_vibe_loop.py runs under `python3 -I` and cannot import this
+        module, so it keeps its own copy of the four numbers: they must agree,
+        or a worker and the cockpit would guard the same run differently."""
+        loop = _load_worker_loop()
+        self.assertEqual(loop.RUNAWAY_TOKEN_MULTIPLIER,
+                         ai.RUNAWAY_TOKEN_MULTIPLIER)
+        self.assertEqual(loop.RUNAWAY_TOKEN_FLOOR, ai.RUNAWAY_TOKEN_FLOOR)
+        self.assertEqual(loop.RUNAWAY_TOKEN_CEILING, ai.RUNAWAY_TOKEN_CEILING)
+        self.assertEqual(loop.DEFAULT_CONTEXT_TOKENS, ai.DEFAULT_CONTEXT_WINDOW)
+        for window in (None, 0, 4096, 131072, 200000, 262144, 1048576, 8000000):
+            with self.subTest(window=window):
+                self.assertEqual(loop.runaway_budget(window),
+                                 ai.runaway_token_budget(window))
+
+
+def _load_worker_loop():
+    """workers/_vibe_loop.py, imported by path (it is not on sys.path)."""
+    spec = importlib.util.spec_from_file_location(
+        "vibe_loop_for_ai_config", Path(__file__).resolve().parent
+        / "workers" / "_vibe_loop.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class CatalogTest(unittest.TestCase):

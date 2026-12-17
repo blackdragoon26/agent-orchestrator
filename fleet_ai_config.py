@@ -14,9 +14,10 @@ Mistral through the Vibe CLI (``mistral-large-4-0``) can serve every role and is
 the fallback when a provider is down, out of quota or missing.
 
 Each model entry also records its real ``context_window``, which the chat usage
-strip divides the current session's context by, and ``provider_quotas`` reports
-a remaining plan/quota per provider -- a figure only when a real source exposes
-one, never a guess.
+strip divides the current session's context by and which the runaway guard's
+default token budget scales with, and ``provider_quotas`` reports a remaining
+plan/quota per provider -- a figure only when a real source exposes one, never a
+guess.
 
 Stdlib only.
 """
@@ -41,6 +42,24 @@ PROVIDER_ALIASES = {"agy": "antigravity"}
 # The providers the chat usage strip reports a remaining quota for, in the
 # order it shows them: the short names the CLIs and the operator use.
 QUOTA_PROVIDERS = ("agy", "vibe", "claude")
+
+# How much NEW work one run may spend before the runaway safety guard stops it.
+# "New" means output plus the input that was not served from the provider's
+# prompt cache: a cached prompt read is re-sent on every tool turn of a long
+# run and costs a fraction, so charging it would end a healthy run that had
+# barely started editing. The default budget is this many context windows' worth
+# of new tokens, clamped between the floor (the guard's long-standing flat
+# default, so a small or unknown window keeps exactly the old budget) and the
+# ceiling (a hard backstop no model can raise). An explicit operator override
+# (ORCH_RUNAWAY_TOKENS, the cockpit's --runaway-tokens) always wins over it.
+# workers/_vibe_loop.py carries the same four numbers because it runs under
+# `python3 -I` and cannot import this module; test_ai_config asserts they agree.
+RUNAWAY_TOKEN_MULTIPLIER = 4
+RUNAWAY_TOKEN_FLOOR = 2000000
+RUNAWAY_TOKEN_CEILING = 16000000
+# The context window assumed when the active model's is unknown or unset: 128k,
+# the smallest window of any supported model, which lands on the floor.
+DEFAULT_CONTEXT_WINDOW = 131072
 
 # One entry per provider; one entry per model inside it. ``efforts`` lists what
 # the model may be asked for (a single value means it is fixed, as the Gemini
@@ -390,6 +409,39 @@ def context_window(catalog, provider, model):
     """The model's context window in tokens (0 when it is not recorded)."""
     entry = model_entry(catalog, provider, model)
     return int(entry.get("context_window") or 0) if entry else 0
+
+
+def runaway_token_budget(context_window_tokens=None):
+    """The default runaway budget for one model: how many NEW tokens (output plus
+    uncached input) a run may spend, from a context window.
+
+    It is RUNAWAY_TOKEN_MULTIPLIER context windows, clamped to
+    [RUNAWAY_TOKEN_FLOOR, RUNAWAY_TOKEN_CEILING]. A missing, zero or unusable
+    window means DEFAULT_CONTEXT_WINDOW, which lands on the floor: an unknown
+    model keeps the old flat budget instead of getting an unbounded one.
+    """
+    try:
+        window = int(context_window_tokens or 0)
+    except (TypeError, ValueError):
+        window = 0
+    if window <= 0:
+        window = DEFAULT_CONTEXT_WINDOW
+    return min(RUNAWAY_TOKEN_CEILING,
+               max(RUNAWAY_TOKEN_FLOOR, window * RUNAWAY_TOKEN_MULTIPLIER))
+
+
+def runaway_tokens_for(role=None, catalog=None):
+    """The default runaway budget for one role's model (``{"provider", "model"}``).
+
+    The catalog is the one in force when the caller has it; otherwise the
+    built-in catalog answers. A role with no model, or a model whose window is
+    not recorded (an overlay-only model, an unknown provider), gets the floor.
+    """
+    window = 0
+    if isinstance(role, dict) and isinstance(role.get("model"), str):
+        catalog = load_catalog() if catalog is None else catalog
+        window = context_window(catalog, role.get("provider"), role.get("model"))
+    return runaway_token_budget(window)
 
 
 def validate_role(entry, role, catalog):

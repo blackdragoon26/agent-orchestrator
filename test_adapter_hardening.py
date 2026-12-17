@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import runner
+
 ROOT = Path(os.getcwd())
 
 
@@ -248,8 +250,9 @@ class TestAdapterHardening(unittest.TestCase):
         return r.stdout
 
     def test_shared_guard_helper_defaults_and_env_overrides(self):
-        # one guard for every adapter: 2000000 tokens / 1800 s, env-overridable,
-        # and anything that is not a positive integer means the default
+        # one guard for every adapter: 2000000 NEW tokens (uncached input +
+        # output) / 1800 s, env-overridable, and anything that is not a positive
+        # integer means the default
         self.assertEqual(self._helper("runaway_guard").split(), ["2000000", "1800"])
         self.assertEqual(
             self._helper("runaway_guard",
@@ -261,6 +264,27 @@ class TestAdapterHardening(unittest.TestCase):
                          {"ORCH_RUNAWAY_TOKENS": "0",
                           "ORCH_RUNAWAY_SECONDS": "lots"}).split(),
             ["2000000", "1800"])
+
+    def test_the_guard_budget_scales_with_the_model_context_window(self):
+        # the default is 4 context windows of new tokens, floored at the old
+        # flat 2000000 and capped at 16000000
+        cases = {
+            "1048576": "4194304",
+            "262144": "2000000",
+            "200000": "2000000",
+            "8000000": "16000000",
+            "lots": "2000000",
+        }
+        for window, tokens in cases.items():
+            with self.subTest(window=window):
+                self.assertEqual(
+                    self._helper("runaway_tokens",
+                                 {"ORCH_CONTEXT_TOKENS": window}).strip(), tokens)
+        # an explicit ORCH_RUNAWAY_TOKENS still wins over the scaling
+        self.assertEqual(
+            self._helper("runaway_tokens", {"ORCH_CONTEXT_TOKENS": "1048576",
+                                            "ORCH_RUNAWAY_TOKENS": "700"}).strip(),
+            "700")
 
     def test_time_limit_helper_prefers_overrides_and_follows_the_work_limit(self):
         self.assertEqual(self._helper("time_limit").strip(), "1800")
@@ -306,6 +330,29 @@ class TestAdapterHardening(unittest.TestCase):
                                     for l in code_lines), name)
                 self.assertFalse(any(re.search(r"--max-turns", l) for l in code_lines), name)
                 self.assertTrue(os.access(ROOT / "workers" / "_vibe_loop.py", os.R_OK))
+
+    def test_the_worker_prompt_asks_for_batched_reads_and_an_earlier_edit(self):
+        """The prompt a worker attempt receives tells it to batch its reads and
+        to start editing sooner: many small one-file exploration turns over a
+        long context are what spent the token budget before any edit landed."""
+        no_test_line = ("The runner runs acceptance tests itself and gives you "
+                        "the result, do not try to run tests.")
+        prompt = runner.WORKER_PROMPT % {"task": "Update README",
+                                         "paths": "README.md",
+                                         "acceptance": "python3 -m unittest"}
+        for phrase in ("batch related file reads and greps together",
+                       "start editing as soon as the relevant files are understood",
+                       "Do not re-read files you already inspected",
+                       "do not read files unrelated to the task"):
+            self.assertIn(phrase, prompt)
+        lines = prompt.splitlines()
+        # the lines the runner's own tests pin keep their place: the acceptance
+        # line, then the one no-test line, and the guidance after both
+        acc = lines.index("Acceptance: python3 -m unittest")
+        self.assertEqual(lines[acc + 1], no_test_line)
+        self.assertEqual(prompt.count(no_test_line), 1)
+        self.assertTrue(lines[-1].startswith("Work in few, wide turns:"))
+        self.assertGreater(len(lines), acc + 2)
 
 
 class AdapterRunawayLoopTest(unittest.TestCase):
@@ -424,10 +471,26 @@ sys.exit(int(os.environ.get("FAKE_EXIT", "3")))
                                                "FAKE_TOKENS": "1000"})
                 self.assertEqual(proc.returncode, 1)
                 self.assertEqual(
-                    proc.stderr, "stopped at runaway safety guard (2000 tokens / 1800s)\n")
+                    proc.stderr, "stopped at runaway safety guard (2000 new "
+                                 "tokens: uncached input + output / 1800s)\n")
                 for gone in ("token cap", "120000", "600000", "turn limit"):
                     self.assertNotIn(gone, proc.stderr)
                 self.assertEqual(len(self.calls()), 2)
+
+    def test_a_named_model_context_reaches_the_adapters_budget(self):
+        """ORCH_CONTEXT_TOKENS (what the runner sets from the catalog) scales the
+        chunk budget the CLI is handed, without any --guard-tokens of its own."""
+        for name in ("vibe.sh", "vibe_review.sh"):
+            with self.subTest(adapter=name):
+                if self.log.exists():
+                    self.log.unlink()
+                proc = self.run_adapter(name, {"ORCH_CONTEXT_TOKENS": "1048576",
+                                               "FAKE_STOP_AFTER": "1"})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                calls = self.calls()
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][calls[0].index("--max-tokens") + 1],
+                                 "4194304")
 
 
 class CodexWorkerAdapterTest(unittest.TestCase):

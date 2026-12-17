@@ -8,12 +8,17 @@
 # The prompt itself lives once, in workers/_review_prompt.sh, so every review
 # adapter hands its reviewer the same words. The run is driven by
 # workers/_vibe_loop.py under the one shared runaway guard
-# (ORCH_RUNAWAY_TOKENS / ORCH_RUNAWAY_SECONDS, 2000000 tokens / 1800 s): a
-# chunk that stops on a turn or token limit is continued silently in the same
-# session, so the reviewer is told to finish its verdict instead of dying on a
-# small cap. The wall clock is the guard's seconds (ORCH_RUNAWAY_SECONDS,
-# default 1800), an explicit ORCH_REVIEW_TIMELIMIT or ORCH_VIBE_TIMELIMIT wins,
-# and the lease's ORCH_WORK_LIMIT is the ceiling: never a 600 s cap.
+# (ORCH_RUNAWAY_TOKENS / ORCH_RUNAWAY_SECONDS): a chunk that stops on a turn or
+# token limit is continued silently in the same session, so the reviewer is told
+# to finish its verdict instead of dying on a small cap. The token half counts
+# NEW tokens only (output plus uncached input -- a cached prompt read is never
+# charged) and scales with the critic model's context window
+# (ORCH_CONTEXT_TOKENS, set by the runner from the catalog: 4 x the window,
+# floored at 2000000 and capped at 16000000), while an explicit
+# ORCH_RUNAWAY_TOKENS still wins. The wall clock is the guard's seconds
+# (ORCH_RUNAWAY_SECONDS, default 1800), an explicit ORCH_REVIEW_TIMELIMIT or
+# ORCH_VIBE_TIMELIMIT wins, and the lease's ORCH_WORK_LIMIT is the ceiling: never
+# a 600 s cap.
 # ORCH_MODEL / ORCH_EFFORT are the critic role's model and thinking level, set
 # by the runner from the task's settings (ORCH_VIBE_MODEL / default as before).
 set -u

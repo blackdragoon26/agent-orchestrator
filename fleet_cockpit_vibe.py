@@ -10,6 +10,13 @@ stdout is read as it arrives (``--output streaming``: one JSON entry per
 line, see ``parse_entries``), so the server can count steps live while the
 turn runs. A single JSON array of entries — what ``--output json`` prints, and
 what the test stubs write — is still understood.
+
+The usage the run reports is read twice over: ``new_tokens`` says how much it
+really spent fresh (output plus input that was NOT served from the prompt cache),
+which is what the caller's runaway guard charges, while ``cached_usage`` reports
+the cache read beside it so nothing is hidden. A cached prompt read is re-sent on
+every tool turn of a long turn and costs a fraction, so charging it would end a
+healthy turn that had barely begun.
 """
 
 import json
@@ -289,7 +296,9 @@ def read_export(output_dir):
     """The fields of <output_dir>/export.json the server uses, or {} when the
     file is missing or unreadable: {usage, outcome, error_code,
     error_message, steps}. ``usage`` is None unless it is the full
-    {input_tokens, output_tokens, total_tokens} trio."""
+    {input_tokens, output_tokens, total_tokens} trio; the cache figures the
+    provider states are carried beside it (see cached_usage) so the guard can
+    discount cached prompt reads while the usage strip still reports them."""
     try:
         with open(os.path.join(str(output_dir), "export.json"), "r", encoding="utf-8") as handle:
             doc = json.load(handle)
@@ -308,6 +317,10 @@ def read_export(output_dir):
                 clean = None
                 break
             clean[key] = int(value)
+        if clean is not None:
+            # Only the cache figures the provider really stated: a plain export
+            # keeps exactly the trio it always did.
+            clean.update(_stated_cache(usage))
         result["usage"] = clean
     outcome = doc.get("outcome")
     if isinstance(outcome, str) and outcome:
@@ -324,6 +337,146 @@ def read_export(output_dir):
     if isinstance(steps, int) and not isinstance(steps, bool) and steps > 0:
         result["steps"] = steps
     return result
+
+
+# Where a usage block may state how much of the prompt came from the provider's
+# cache. Two families, told apart by what the figure means for the prompt count
+# beside it: a *details* figure (OpenAI/Mistral shapes, and Vibe's own
+# normalised `cached_tokens`) is a SUBSET of the prompt count, while a bare
+# `cache_read_*` figure (Anthropic's shape) is a SEPARATE counter the prompt
+# count already excludes.
+CACHED_SUBSET_PATHS = (("cached_tokens",), ("cached_input_tokens",),
+                       ("prompt_tokens_details", "cached_tokens"),
+                       ("input_tokens_details", "cached_tokens"))
+CACHED_SEPARATE_PATHS = (("cache_read_input_tokens",), ("cache_read_tokens",))
+# The top-level spellings a cleaned usage dict carries forward, and the nested
+# detail dict each of them may hide a cached figure in.
+_CACHE_SCALARS = ("cached_tokens", "cached_input_tokens",
+                  "cache_read_input_tokens", "cache_read_tokens")
+_CACHE_DETAILS = ("prompt_tokens_details", "input_tokens_details")
+
+
+def _stated_cache(usage):
+    """The cache figures one raw usage block really states, ready to be carried
+    in a cleaned usage dict: a top-level ``cached_tokens`` style count and/or a
+    ``prompt_tokens_details`` style dict holding one. Empty when it states none.
+    """
+    stated = {}
+    for key in _CACHE_SCALARS:
+        value = usage.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)) and value >= 0:
+            stated[key] = int(value)
+    for key in _CACHE_DETAILS:
+        details = usage.get(key)
+        if not isinstance(details, dict):
+            continue
+        cached = details.get("cached_tokens")
+        if isinstance(cached, bool):
+            continue
+        if isinstance(cached, (int, float)) and cached >= 0:
+            stated[key] = {"cached_tokens": int(cached)}
+    return stated
+
+
+def _cached_from(usage, paths):
+    """The largest readable cache figure among ``paths`` (a stated zero counts
+    and stays 0), or None when the block states no readable figure at all."""
+    found = None
+    for path in paths:
+        value = usage
+        for key in path:
+            value = value.get(key) if isinstance(value, dict) else None
+            if value is None:
+                break
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        # Two spellings of one figure never disagree; the larger keeps a partial
+        # one from charging tokens that really were cached.
+        found = max(found or 0, int(value))
+    return found
+
+
+def cached_usage(usage):
+    """How many of one usage dict's prompt tokens came from the provider's
+    cache, or None when it states no cache figure at all."""
+    subset = _cached_from(usage, CACHED_SUBSET_PATHS)
+    separate = _cached_from(usage, CACHED_SEPARATE_PATHS)
+    if subset is None or separate is None:
+        return subset if separate is None else separate
+    return max(subset, separate)
+
+
+def _count(usage, *keys):
+    """The first of ``keys`` the usage states as a non-negative count: None when
+    it states none, and False when it states something that is not a count."""
+    for key in keys:
+        value = usage.get(key) if isinstance(usage, dict) else None
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        return max(0, int(value))
+    return None
+
+
+def new_tokens(usage):
+    """The tokens one usage block really spent fresh: output plus the input that
+    was NOT served from the prompt cache.
+
+    This is what the hidden runaway guard counts. A cached prompt read is
+    re-sent on every tool turn of a long message and costs a fraction, so
+    charging it would end a healthy message that had barely begun; the cached
+    figure is still reported (``cached_usage``) and stored with the totals,
+    never counted against the guard.
+
+    The rule, in order:
+    * a *subset* cache figure (``cached_tokens``, ``cached_input_tokens``,
+      ``prompt_tokens_details.cached_tokens``,
+      ``input_tokens_details.cached_tokens``) means the prompt count includes
+      it: fresh input = prompt - cached, clamped to >= 0 for a provider whose
+      two figures do not quite agree;
+    * a *separate* cache figure (``cache_read_input_tokens``,
+      ``cache_read_tokens``) is reported beside an already-uncached prompt: the
+      prompt count is charged as it stands, and only a ``total_tokens`` figure
+      (which does count the cache read) has it subtracted;
+    * with no cache figure at all, an explicit ``total_tokens`` is charged as it
+      stands -- the provider gave no breakdown, so nothing is known to be cached
+      -- and prompt + output is charged when there is no total either;
+    * a figure stated as something other than a count makes the block
+      unreadable: 0, never an exception.
+
+    workers/_vibe_loop.py applies the same rule to export.json in the worker and
+    review adapters; test_vibe_loop asserts the two agree.
+    """
+    if not isinstance(usage, dict):
+        return 0
+    prompt = _count(usage, "input_tokens", "prompt_tokens")
+    output = _count(usage, "output_tokens", "completion_tokens")
+    total = _count(usage, "total_tokens")
+    if prompt is False or output is False or total is False:
+        return 0
+    output = 0 if output is None else output
+    subset = _cached_from(usage, CACHED_SUBSET_PATHS)
+    separate = _cached_from(usage, CACHED_SEPARATE_PATHS)
+    if subset is not None:
+        if prompt is not None:
+            return max(0, prompt - subset) + output
+        if total is not None:
+            return max(0, total - subset)
+        return output
+    if separate is not None:
+        if prompt is not None:
+            return prompt + output
+        if total is not None:
+            return max(0, total - separate)
+        return output
+    if prompt is not None:
+        return prompt + output
+    if total is not None:
+        return total
+    return output
 
 
 def read_usage(output_dir):

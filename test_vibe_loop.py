@@ -1,6 +1,8 @@
 """Tests for workers/_vibe_loop.py, the chunk driver both Vibe adapters run
-under: one hidden runaway guard, silent auto-continue past a chunk limit, a
-bounded no-progress cap and one plain-words stop line.
+under: one hidden runaway guard counting NEW tokens only (uncached input plus
+output, never a cached prompt read), a default budget that scales with the
+model's context window, silent auto-continue past a chunk limit, a bounded
+no-progress cap and one plain-words stop line.
 
 Run from the repo root: python3 -m unittest -q test_vibe_loop
 """
@@ -19,12 +21,16 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import fleet_ai_config
+import fleet_cockpit_vibe
+
 ROOT = Path(__file__).resolve().parent
 HELPER = ROOT / "workers" / "_vibe_loop.py"
 
 # Stand-in for the vibe CLI: records its argv, writes one export.json into
 # --output-dir (unless the run is the final, finished chunk), prints one line
-# and exits as told.
+# and exits as told. FAKE_CACHED makes it report a prompt-cache figure beside the
+# prompt count, the way a warm cache does after a few tool turns.
 STUB = r'''#!/usr/bin/env python3
 import json
 import os
@@ -43,11 +49,14 @@ final = bool(final) and calls >= final
 tokens = int(os.environ.get("FAKE_TOKENS", "1000"))
 outcome = os.environ.get("FAKE_OUTCOME", "token_limit")
 if not final and outcome != "none":
+    usage = {"input_tokens": tokens, "output_tokens": 0, "total_tokens": tokens}
+    cached = os.environ.get("FAKE_CACHED")
+    if cached:
+        usage["prompt_tokens_details"] = {"cached_tokens": int(cached)}
     path = os.path.join(output_dir, "export.json")
     with open(path, "w", encoding="utf-8") as handle:
         json.dump({"outcome": outcome, "cost_usd": float(os.environ.get("FAKE_COST", "0")),
-                   "usage": {"input_tokens": tokens, "output_tokens": 0,
-                             "total_tokens": tokens}}, handle)
+                   "usage": usage}, handle)
     os.chmod(path, 0o600)
 print("chunk %d" % calls)
 if final:
@@ -72,12 +81,17 @@ class GuardNumbersTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         os.environ.pop("ORCH_RUNAWAY_TOKENS", None)
         os.environ.pop("ORCH_RUNAWAY_SECONDS", None)
+        os.environ.pop("ORCH_CONTEXT_TOKENS", None)
 
     def test_defaults_are_two_million_tokens_and_thirty_minutes(self):
+        # No model context named: the floor of the scale, which is the old flat
+        # budget, and the guard line says what it counts.
         self.assertEqual(self.loop.guard_tokens(), 2000000)
         self.assertEqual(self.loop.guard_seconds(), 1800)
+        self.assertEqual(self.loop.guard_settings(), (2000000, None))
         self.assertEqual(self.loop.guard_reason(2000000, 1800),
-                         "stopped at runaway safety guard (2000000 tokens / 1800s)")
+                         "stopped at runaway safety guard (2000000 new tokens: "
+                         "uncached input + output / 1800s)")
 
     def test_env_overrides_and_invalid_values(self):
         os.environ["ORCH_RUNAWAY_TOKENS"] = "5000"
@@ -90,6 +104,53 @@ class GuardNumbersTest(unittest.TestCase):
                 self.assertEqual((self.loop.guard_tokens(), self.loop.guard_seconds()),
                                  (2000000, 1800))
 
+    def test_the_default_budget_scales_with_the_model_context_window(self):
+        # 4 x the window, clamped to [2000000, 16000000]
+        cases = {
+            "1048576": 4194304,   # the shipped long-context models
+            "262144": 2000000,    # 4 x 262144 is under the floor
+            "131072": 2000000,    # the safe default context, same floor
+            "200000": 2000000,
+            "8000000": 16000000,  # above the ceiling: capped
+        }
+        for window, expected in cases.items():
+            os.environ["ORCH_CONTEXT_TOKENS"] = window
+            with self.subTest(window=window):
+                self.assertEqual(self.loop.guard_tokens(), expected)
+                self.assertEqual(self.loop.guard_settings(),
+                                 (expected, int(window)))
+        # an unusable window means the safe default, never an unbounded budget
+        for bad in ("0", "-1", "lots", ""):
+            os.environ["ORCH_CONTEXT_TOKENS"] = bad
+            with self.subTest(bad=bad):
+                self.assertEqual(self.loop.guard_settings(), (2000000, None))
+
+    def test_an_explicit_override_wins_over_the_scaled_default(self):
+        os.environ["ORCH_CONTEXT_TOKENS"] = "1048576"
+        os.environ["ORCH_RUNAWAY_TOKENS"] = "700"
+        self.assertEqual(self.loop.guard_settings(), (700, None))
+        # and the guard line then does not claim a scaling that did not happen
+        self.assertEqual(self.loop.guard_reason(700, 60),
+                         "stopped at runaway safety guard (700 new tokens: "
+                         "uncached input + output / 60s)")
+
+    def test_the_scaled_default_and_fleet_ai_config_agree(self):
+        """The helper runs under `python3 -I` and carries its own copy of the
+        scale; the cockpit's copy must be the same four numbers."""
+        self.assertEqual(self.loop.RUNAWAY_TOKEN_MULTIPLIER,
+                         fleet_ai_config.RUNAWAY_TOKEN_MULTIPLIER)
+        self.assertEqual(self.loop.RUNAWAY_TOKEN_FLOOR,
+                         fleet_ai_config.RUNAWAY_TOKEN_FLOOR)
+        self.assertEqual(self.loop.RUNAWAY_TOKEN_CEILING,
+                         fleet_ai_config.RUNAWAY_TOKEN_CEILING)
+        self.assertEqual(self.loop.DEFAULT_CONTEXT_TOKENS,
+                         fleet_ai_config.DEFAULT_CONTEXT_WINDOW)
+        for window in (None, 0, -5, 4096, 131072, 200000, 262144, 1048576,
+                       2000000, 8000000, 100000000):
+            with self.subTest(window=window):
+                self.assertEqual(self.loop.runaway_budget(window),
+                                 fleet_ai_config.runaway_token_budget(window))
+
     def test_guard_subcommand_prints_the_numbers(self):
         proc = subprocess.run([sys.executable, str(HELPER), "guard"],
                               capture_output=True, text=True, timeout=60)
@@ -100,6 +161,11 @@ class GuardNumbersTest(unittest.TestCase):
                               env={**os.environ, "ORCH_RUNAWAY_TOKENS": "700",
                                    "ORCH_RUNAWAY_SECONDS": "9"})
         self.assertEqual(proc.stdout.strip(), "700 9")
+        # the adapters ask the helper, so a named model context reaches them
+        proc = subprocess.run([sys.executable, str(HELPER), "guard"],
+                              capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "ORCH_CONTEXT_TOKENS": "1048576"})
+        self.assertEqual(proc.stdout.strip(), "4194304 1800")
 
 
 class ExportAndDecisionTest(unittest.TestCase):
@@ -117,7 +183,8 @@ class ExportAndDecisionTest(unittest.TestCase):
             path.write_text(json.dumps(doc), encoding="utf-8")
 
     def test_read_export_tolerates_missing_and_broken_files(self):
-        missing = {"outcome": None, "tokens": 0, "cost": 0.0}
+        missing = {"outcome": None, "tokens": 0, "cached": 0, "total": 0,
+                   "cost": 0.0}
         self.assertEqual(self.loop.read_export(str(self.dir)), missing)
         self.write_export("{not json")
         self.assertEqual(self.loop.read_export(str(self.dir)), missing)
@@ -129,7 +196,8 @@ class ExportAndDecisionTest(unittest.TestCase):
                            "usage": {"input_tokens": 10, "output_tokens": 5,
                                      "total_tokens": 15}})
         self.assertEqual(self.loop.read_export(str(self.dir)),
-                         {"outcome": "token_limit", "tokens": 15, "cost": 0.0125})
+                         {"outcome": "token_limit", "tokens": 15, "cached": 0,
+                          "total": 15, "cost": 0.0125})
         # no total_tokens: input + output
         self.write_export({"usage": {"input_tokens": 7, "output_tokens": 3}})
         self.assertEqual(self.loop.read_export(str(self.dir))["tokens"], 10)
@@ -147,6 +215,88 @@ class ExportAndDecisionTest(unittest.TestCase):
         for bad in (True, "1.5", None, -2):
             self.write_export({"cost_usd": bad})
             self.assertEqual(self.loop.read_export(str(self.dir))["cost"], 0.0, bad)
+
+    def test_read_export_reports_the_cache_apart_from_the_charged_tokens(self):
+        """A warm prompt cache is reported (for the operator) and never charged:
+        the chunk's tokens are the uncached input plus the output."""
+        self.write_export({"outcome": "turn_limit",
+                           "usage": {"input_tokens": 200000, "output_tokens": 400,
+                                     "total_tokens": 200400,
+                                     "prompt_tokens_details": {"cached_tokens": 195000}}})
+        info = self.loop.read_export(str(self.dir))
+        self.assertEqual(info["tokens"], 5400)     # 5000 uncached + 400 output
+        self.assertEqual(info["cached"], 195000)
+        self.assertEqual(info["total"], 200400)
+        # a cache figure the provider states as a separate counter (Anthropic's
+        # shape) is not part of the prompt count, so nothing is subtracted twice
+        self.write_export({"usage": {"input_tokens": 100, "output_tokens": 20,
+                                     "cache_read_input_tokens": 195000}})
+        info = self.loop.read_export(str(self.dir))
+        self.assertEqual((info["tokens"], info["cached"]), (120, 195000))
+
+    def test_new_tokens_understands_both_provider_shapes(self):
+        cases = [
+            # (usage, expected new tokens, expected cached or None)
+            ({"total_tokens": 1000}, 1000, None),
+            ({"input_tokens": 900}, 900, None),
+            ({"input_tokens": 10, "output_tokens": 5}, 15, None),
+            # OpenAI/Mistral shape: the prompt count includes the cached part
+            ({"prompt_tokens": 1000, "completion_tokens": 50,
+              "prompt_tokens_details": {"cached_tokens": 900}}, 150, 900),
+            ({"input_tokens": 1000, "output_tokens": 50,
+              "input_tokens_details": {"cached_tokens": 900}}, 150, 900),
+            ({"prompt_tokens": 1000, "completion_tokens": 50,
+              "cached_tokens": 900}, 150, 900),
+            ({"input_tokens": 1000, "output_tokens": 50,
+              "cached_input_tokens": 900}, 150, 900),
+            # Anthropic shape: input_tokens is already the uncached part
+            ({"input_tokens": 100, "output_tokens": 20,
+              "cache_read_input_tokens": 195000}, 120, 195000),
+            ({"output_tokens": 20, "total_tokens": 195120,
+              "cache_read_input_tokens": 195000}, 120, 195000),
+            # a provider whose two figures do not agree never goes negative
+            ({"input_tokens": 100, "output_tokens": 20, "cached_tokens": 5000}, 20, 5000),
+            # nothing at all, and figures that are not counts
+            ({}, 0, None),
+            ({"total_tokens": True}, 0, None),
+            ({"input_tokens": "9", "output_tokens": 1}, 0, None),
+        ]
+        for usage, expected, cached in cases:
+            with self.subTest(usage=usage):
+                self.assertEqual(self.loop.new_tokens(usage), expected)
+                self.assertEqual(self.loop.cached_tokens(usage), cached)
+
+    def test_the_worker_and_cockpit_count_new_tokens_the_same_way(self):
+        """workers/_vibe_loop.py and fleet_cockpit_vibe.py each carry the rule
+        (the helper runs isolated and cannot import the cockpit's copy), so they
+        must never drift."""
+        cases = [
+            {"total_tokens": 1000},
+            {"input_tokens": 900},
+            {"output_tokens": None, "input_tokens": 42},
+            {"input_tokens": "9", "output_tokens": 1},
+            {"total_tokens": True},
+            {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            {"prompt_tokens": 1000, "completion_tokens": 50,
+             "prompt_tokens_details": {"cached_tokens": 900}},
+            {"input_tokens": 1000, "output_tokens": 50,
+             "input_tokens_details": {"cached_tokens": 900}},
+            {"prompt_tokens": 1000, "completion_tokens": 50, "cached_tokens": 900},
+            {"input_tokens": 1000, "output_tokens": 50, "cached_input_tokens": 900},
+            {"input_tokens": 100, "output_tokens": 20,
+             "cache_read_input_tokens": 195000},
+            {"output_tokens": 20, "total_tokens": 195120,
+             "cache_read_input_tokens": 195000},
+            {"input_tokens": 100, "output_tokens": 20, "cached_tokens": 5000},
+            {"cache_read_input_tokens": 300, "output_tokens": 7},
+            {},
+        ]
+        for usage in cases:
+            with self.subTest(usage=usage):
+                self.assertEqual(self.loop.new_tokens(usage),
+                                 fleet_cockpit_vibe.new_tokens(usage))
+                self.assertEqual(self.loop.cached_tokens(usage),
+                                 fleet_cockpit_vibe.cached_usage(usage))
 
     def test_chunk_stop_reasons(self):
         self.assertTrue(self.loop.chunk_stopped(3, None))       # vibe's time limit
@@ -177,13 +327,15 @@ class ExportAndDecisionTest(unittest.TestCase):
     def decide(self, **over):
         kwargs = {"exit_code": 3, "outcome": None, "chunk_tokens": 1000,
                   "used_tokens": 0, "elapsed": 10, "max_tokens": 2000000,
-                  "max_seconds": 1800, "no_progress": 0, "price_cap": None}
+                  "max_seconds": 1800, "no_progress": 0, "price_cap": None,
+                  "context_window_tokens": None}
         kwargs.update(over)
         return self.loop.decide(
             kwargs["exit_code"], kwargs["outcome"], kwargs["chunk_tokens"],
             kwargs["used_tokens"], kwargs["elapsed"], kwargs["max_tokens"],
             kwargs["max_seconds"], kwargs["no_progress"],
-            price_cap=kwargs["price_cap"])
+            price_cap=kwargs["price_cap"],
+            context_window_tokens=kwargs["context_window_tokens"])
 
     def test_decide_continues_under_the_guard(self):
         action, used, no_progress, reason = self.decide()
@@ -195,10 +347,17 @@ class ExportAndDecisionTest(unittest.TestCase):
     def test_decide_stops_on_the_token_and_second_guards(self):
         action, used, _, reason = self.decide(chunk_tokens=1000, used_tokens=1999000)
         self.assertEqual((action, used), ("stop", 2000000))
-        self.assertEqual(reason, "stopped at runaway safety guard (2000000 tokens / 1800s)")
+        self.assertEqual(reason, "stopped at runaway safety guard (2000000 new "
+                                 "tokens: uncached input + output / 1800s)")
         action, _, _, reason = self.decide(elapsed=1800)
         self.assertEqual(action, "stop")
         self.assertIn("1800s", reason)
+        # a budget that was scaled from a named model context says so
+        _, _, _, reason = self.decide(chunk_tokens=4194304, max_tokens=4194304,
+                                     context_window_tokens=1048576)
+        self.assertEqual(reason, "stopped at runaway safety guard (4194304 new "
+                                 "tokens: uncached input + output; scaled from a "
+                                 "1048576-token context / 1800s)")
 
     def test_decide_bounds_consecutive_empty_chunks(self):
         action, used, no_progress, reason = self.decide(chunk_tokens=0)
@@ -272,7 +431,11 @@ class LoopRunTest(unittest.TestCase):
         argv = [sys.executable, str(HELPER), "--vibe", str(self.vibe),
                 "--workdir", str(self.workdir), "--prompt-file", str(self.prompt),
                 *extra]
-        full = {**os.environ, "FAKE_LOG": str(self.log)}
+        # never inherit the operator's own guard: every number below is the
+        # helper's default or one this test sets on purpose
+        full = {key: value for key, value in os.environ.items()
+                if not key.startswith("ORCH_")}
+        full["FAKE_LOG"] = str(self.log)
         full.update(env or {})
         return subprocess.run(argv, capture_output=True, text=True, timeout=180,
                               env=full)
@@ -316,7 +479,8 @@ class LoopRunTest(unittest.TestCase):
                              env={"FAKE_TOKENS": "1000"})
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(proc.stderr,
-                         "stopped at runaway safety guard (2000 tokens / 1800s)\n")
+                         "stopped at runaway safety guard (2000 new tokens: "
+                         "uncached input + output / 1800s)\n")
         self.assertNotIn("token cap", proc.stderr)
         self.assertEqual(len(self.calls()), 2)
 
@@ -328,6 +492,72 @@ class LoopRunTest(unittest.TestCase):
         self.assertIn("stopped at runaway safety guard", proc.stderr)
         self.assertIn("/ 1s)", proc.stderr)
         self.assertEqual(len(self.calls()), 1)
+
+    def test_heavy_cached_prompt_tokens_never_trip_the_guard(self):
+        """The whole point of counting new tokens: eleven chunks that each
+        re-send a 200k prompt over a warm cache spend 2.2M prompt tokens (over
+        the old flat 2M guard) but only 55k new ones, so the run keeps going."""
+        proc = self.run_loop(env={"FAKE_TOKENS": "200000", "FAKE_CACHED": "195000",
+                                  "FAKE_STOP_AFTER": "11"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(self.calls()), 11)
+        self.assertIn('{"verdict":"pass"}', proc.stdout)
+        # not one guard line: nothing was charged for the cached reads
+        self.assertEqual(proc.stderr, "")
+
+    def test_the_same_volume_of_uncached_tokens_does_trip_the_guard(self):
+        # the same eleven chunks, with nothing cached: 2.2M new tokens is past
+        # the 2M budget after the eleventh chunk
+        proc = self.run_loop(env={"FAKE_TOKENS": "200000",
+                                  "FAKE_STOP_AFTER": "11"})
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stderr,
+                         "stopped at runaway safety guard (2000000 new tokens: "
+                         "uncached input + output / 1800s)\n")
+        self.assertEqual(len(self.calls()), 10)
+
+    def test_a_guard_stop_reports_the_cached_tokens_it_did_not_charge(self):
+        proc = self.run_loop("--guard-tokens", "5000",
+                             env={"FAKE_TOKENS": "200000", "FAKE_CACHED": "195000"})
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stderr.splitlines(), [
+            "stopped at runaway safety guard (5000 new tokens: uncached input + "
+            "output / 1800s)",
+            "195000 cached prompt tokens were read and not counted"])
+
+    def test_the_guard_scales_with_the_model_context_and_says_so(self):
+        # 4 x a 1M window: a 3M-new-token run continues where the flat 2M guard
+        # would have killed it, and the stop line names the scaling
+        env = {"ORCH_CONTEXT_TOKENS": "1048576", "FAKE_TOKENS": "1000000"}
+        proc = self.run_loop(env=env)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stderr,
+                         "stopped at runaway safety guard (4194304 new tokens: "
+                         "uncached input + output; scaled from a 1048576-token "
+                         "context / 1800s)\n")
+        # five chunks of 1M new tokens = 5M > 4.19M, but each chunk's own budget
+        # is what is left: the last one is under it, so the loop stops
+        self.assertEqual([c[c.index("--max-tokens") + 1] for c in self.calls()],
+                         ["4194304", "3194304", "2194304", "1194304", "194304"])
+        # an explicit ORCH_RUNAWAY_TOKENS still wins over the scaling
+        proc = self.run_loop(env={**env, "ORCH_RUNAWAY_TOKENS": "2000",
+                                  "FAKE_TOKENS": "1000"})
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stderr,
+                         "stopped at runaway safety guard (2000 new tokens: "
+                         "uncached input + output / 1800s)\n")
+
+    def test_an_explicit_guard_flag_wins_over_the_scaled_default(self):
+        proc = self.run_loop("--guard-tokens", "2000",
+                             env={"ORCH_CONTEXT_TOKENS": "1048576",
+                                  "FAKE_TOKENS": "1000"})
+        self.assertEqual(proc.returncode, 1)
+        # the operator's own number was spent, so no scaling is claimed
+        self.assertEqual(proc.stderr,
+                         "stopped at runaway safety guard (2000 new tokens: "
+                         "uncached input + output / 1800s)\n")
+        self.assertEqual(self.calls()[0][self.calls()[0].index("--max-tokens") + 1],
+                         "2000")
 
     def test_no_progress_chunks_are_bounded(self):
         proc = self.run_loop(env={"FAKE_OUTCOME": "none", "FAKE_EXIT": "3"})
@@ -468,6 +698,13 @@ class HardKillTest(unittest.TestCase):
     plain-words guard line is printed, so the runner can name the stop."""
 
     def setUp(self):
+        # the helper reads the guard from this process's environment: the
+        # operator's own numbers must not leak into the expectation below
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("ORCH_RUNAWAY_TOKENS", None)
+        os.environ.pop("ORCH_CONTEXT_TOKENS", None)
         tmp = tempfile.TemporaryDirectory(prefix="vibe-loop-hardkill-")
         self.addCleanup(tmp.cleanup)
         self.t = Path(tmp.name).resolve()
@@ -500,7 +737,8 @@ class HardKillTest(unittest.TestCase):
             code = loop.run(args)
         self.assertEqual(code, loop.HARD_KILL_EXIT)
         self.assertEqual(stderr.getvalue(),
-                         "stopped at runaway safety guard (2000000 tokens / 1s)\n")
+                         "stopped at runaway safety guard (2000000 new tokens: "
+                         "uncached input + output / 1s)\n")
 
 
 if __name__ == "__main__":

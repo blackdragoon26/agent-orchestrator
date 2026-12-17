@@ -37,7 +37,6 @@ from fleet_cockpit_chat import (
     ACTIVE_TURNS_NAME,
     DEFAULT_ROLLOVER_TOKENS,
     DEFAULT_RUNAWAY_SECONDS,
-    DEFAULT_RUNAWAY_TOKENS,
     DEFAULT_STALE_TURN_SECONDS,
     FAILED_NOTE,
     ChatConfig,
@@ -3797,10 +3796,12 @@ def main(argv=None):
     parser.add_argument("--time-limit", type=int, default=180,
                         help="legacy, accepted and superseded (see "
                              "--runaway-seconds)")
-    parser.add_argument("--runaway-tokens", type=int, default=DEFAULT_RUNAWAY_TOKENS,
-                        help="the one hidden per-message guard: stop after this "
-                             "many tokens in a single user message (default "
-                             "2000000)")
+    parser.add_argument("--runaway-tokens", type=int, default=None,
+                        help="pin the one hidden per-message guard: stop a single "
+                             "user message after this many NEW tokens (uncached "
+                             "input + output). Default: scaled from the answering "
+                             "model's context window (4 x the window, never below "
+                             "2000000, never above 16000000)")
     parser.add_argument("--runaway-seconds", type=float,
                         default=DEFAULT_RUNAWAY_SECONDS,
                         help="the one hidden per-message guard: stop after this "
@@ -3927,9 +3928,11 @@ def main(argv=None):
     # the subprocess gets the guard numbers as its chunk limits, and the chat
     # engine continues the message silently when a chunk ends.
     sys.stderr.write("cockpit_server: per-message limits are gone; the hidden "
-                     "guard is %d tokens / %ds per message (rollover at %d "
-                     "tokens per session)\n"
-                     % (chat_config.runaway_tokens,
+                     "guard is %s new tokens (uncached input + output) / %ds per "
+                     "message (rollover at %d tokens per session)\n"
+                     % ("pinned at %d" % chat_config.runaway_tokens
+                        if chat_config.runaway_tokens is not None
+                        else "scaled with the model's context window",
                         int(chat_config.runaway_seconds),
                         chat_config.rollover_tokens))
     sys.stderr.flush()
@@ -3990,7 +3993,7 @@ def main(argv=None):
         catalog = current_catalog()
         return _SessionEnvVibe(
             args.vibe_cmd, vibe_home, model or args.model,
-            VIBE_CHUNK_MAX_TURNS, chat_config.runaway_tokens,
+            VIBE_CHUNK_MAX_TURNS, chat_config.guard_tokens(),
             max(1, int(chat_config.runaway_seconds)), args.turn_timeout,
             environ=turn_environ, submit_env=submit_env,
             admin_env=admin_env_now, admin_bin=admin_bin,

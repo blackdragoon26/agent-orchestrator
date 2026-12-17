@@ -182,11 +182,11 @@ class ReviewAdapterScriptTest(unittest.TestCase):
         self.assertNotIn("f40.py", p)
 
     def test_vibe_review_gets_the_one_guard_not_a_small_cap(self):
-        # ONE guard: ORCH_RUNAWAY_TOKENS (default 2000000) tokens and
-        # ORCH_RUNAWAY_SECONDS (default 1800) seconds for the whole review, an
-        # explicit override wins, and the lease's ORCH_WORK_LIMIT is the ceiling
-        # when it is smaller. There is no 120000/600000 patch-scaled cap and no
-        # 600 s review cap left.
+        # ONE guard: ORCH_RUNAWAY_TOKENS (default 2000000 NEW tokens: uncached
+        # input + output) and ORCH_RUNAWAY_SECONDS (default 1800) seconds for
+        # the whole review, an explicit override wins, and the lease's
+        # ORCH_WORK_LIMIT is the ceiling when it is smaller. There is no
+        # 120000/600000 patch-scaled cap and no 600 s review cap left.
         cases = [
             ({}, ("2000000", "1800")),
             ({"ORCH_RUNAWAY_TOKENS": "5000"}, ("5000", "1800")),
@@ -197,6 +197,12 @@ class ReviewAdapterScriptTest(unittest.TestCase):
             ({"ORCH_WORK_LIMIT": "300"}, ("2000000", "300")),
             ({"ORCH_WORK_LIMIT": "1740", "ORCH_REVIEW_TIMELIMIT": "90"},
              ("2000000", "90")),
+            # the runner names the critic model's context window: the budget
+            # scales with it (4 x the window) unless the operator pinned one
+            ({"ORCH_CONTEXT_TOKENS": "1048576"}, ("4194304", "1800")),
+            ({"ORCH_CONTEXT_TOKENS": "262144"}, ("2000000", "1800")),
+            ({"ORCH_CONTEXT_TOKENS": "1048576", "ORCH_RUNAWAY_TOKENS": "5000"},
+             ("5000", "1800")),
         ]
         for extra_env, (tokens, limit) in cases:
             with self.subTest(extra_env=extra_env):

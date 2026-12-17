@@ -92,6 +92,22 @@ def usage(total, spent_input=None):
     return {"input_tokens": spent_input, "output_tokens": 0, "total_tokens": total}
 
 
+def warm_usage(prompt, cached, output=0):
+    """A usage block from a provider that counts the cached part INSIDE the
+    prompt count (OpenAI/Mistral's shape, and Vibe's own normalised one)."""
+    return {"input_tokens": prompt, "output_tokens": output,
+            "total_tokens": prompt + output,
+            "prompt_tokens_details": {"cached_tokens": cached}}
+
+
+def separate_cache_usage(prompt, cache_read, output=0):
+    """A usage block from a provider that reports the cache read BESIDE an
+    already-uncached input count (Anthropic's shape)."""
+    return {"input_tokens": prompt, "output_tokens": output,
+            "total_tokens": prompt + cache_read + output,
+            "cache_read_input_tokens": cache_read}
+
+
 def stopped(reply, reason, total=100, steps=1, context=False):
     return TurnResult(reply, True, usage(total), stop_reason=reason,
                       context_too_long=context, steps=steps)
@@ -248,6 +264,130 @@ class RunawayGuardTest(EngineFixture):
         for raw in ("turn_limit", "token_limit", "stopped:"):
             self.assertNotIn(raw, text)
         self.assertNotIn("never reached", text)
+
+    def test_the_guard_note_names_the_limit_and_what_it_counts(self):
+        conversation = self.conversation()
+        config = ChatConfig(runaway_tokens=1000)
+        engine, _vibe = self.engine([stopped("part", "turn_limit", total=1000)],
+                                    config=config)
+        run = engine.run(conversation["id"], "run away")
+        self.assertTrue(run.message["stopped"])
+        self.assertIn("The limit is 1,000 new tokens", run.message["text"])
+        self.assertIn("uncached input plus output", run.message["text"])
+        self.assertIn("prompt-cache hit is never charged", run.message["text"])
+
+    def test_heavy_cached_prompt_tokens_never_trip_the_guard(self):
+        """The bug this guards against: twenty-one turns that each re-send a 200k
+        prompt over a warm cache are 4.2M prompt tokens -- twice the old flat
+        guard -- but only 126k new ones, so the message keeps going."""
+        conversation = self.conversation()
+        config = ChatConfig(runaway_tokens=200_000, runaway_seconds=600.0)
+        results = [TurnResult("part %d" % n, True, warm_usage(200_000, 195_000, 1_000),
+                              stop_reason="turn_limit", steps=1)
+                   for n in range(20)]
+        results.append(TurnResult("done", False, warm_usage(200_000, 195_000, 1_000),
+                                  steps=1))
+        engine, vibe = self.engine(results, config=config)
+        run = engine.run(conversation["id"], "read the world")
+        self.assertEqual(len(vibe.calls), 21)
+        self.assertFalse(run.message["stopped"])
+        self.assertNotIn("safety guard", run.message["text"])
+        # the guard only ever charged the new tokens: 5k uncached + 1k output
+        entry = self.store.get_conversation(conversation["id"])
+        self.assertEqual(entry["total_tokens"], 21 * 6_000)
+        self.assertEqual(entry["session_tokens"], 21 * 6_000)
+        # and the cached reads are still reported, never charged
+        self.assertEqual(run.message["usage"]["cached_tokens"], 21 * 195_000)
+        self.assertEqual(run.message["usage"]["total_tokens"], 21 * 201_000)
+
+    def test_the_same_volume_of_uncached_tokens_does_trip_the_guard(self):
+        conversation = self.conversation()
+        config = ChatConfig(runaway_tokens=200_000, runaway_seconds=600.0)
+        engine, vibe = self.engine(
+            [TurnResult("spend it", True, warm_usage(200_000, 0, 5_000),
+                        stop_reason="turn_limit", steps=1),
+             finished("never reached")], config=config)
+        run = engine.run(conversation["id"], "read the world")
+        self.assertEqual(len(vibe.calls), 1)
+        self.assertTrue(run.message["stopped"])
+        self.assertIn("205,000 tokens", run.message["text"])
+        self.assertIn("safety guard", run.message["text"])
+
+    def test_both_cache_shapes_are_discounted_and_never_go_negative(self):
+        conversation = self.conversation()
+        config = ChatConfig(runaway_tokens=50_000, runaway_seconds=600.0)
+        engine, vibe = self.engine(
+            [# OpenAI/Mistral shape: the prompt count includes the cached part
+             TurnResult("a", True, warm_usage(200_000, 190_000, 4_000),
+                        stop_reason="turn_limit", steps=1),
+             # Anthropic shape: input_tokens is already the uncached part, and
+             # cache_read_input_tokens is reported beside it
+             TurnResult("b", True, separate_cache_usage(10_000, 190_000, 4_000),
+                        stop_reason="turn_limit", steps=1),
+             # a provider whose two figures do not agree: clamped to 0, never
+             # a negative charge
+             TurnResult("c", True, warm_usage(1_000, 500_000, 4_000),
+                        stop_reason="turn_limit", steps=1),
+             finished("done")], config=config)
+        run = engine.run(conversation["id"], "read it")
+        self.assertEqual(len(vibe.calls), 4)
+        self.assertFalse(run.message["stopped"])
+        # 14k + 14k + 4k + whatever the final scripted turn spent
+        self.assertEqual(self.store.get_conversation(
+            conversation["id"])["total_tokens"], 14_000 + 14_000 + 4_000 + 100)
+
+    def test_the_default_guard_scales_with_the_answering_model(self):
+        """A 1M-context model gets 4 x its window of new tokens, so a 2.5M-token
+        message that the flat 2M guard would have killed runs to the end."""
+        conversation = self.conversation()
+        role = {"provider": "vibe", "model": "deepseek-v4-1-flash-1017",
+                "effort": "high"}
+        vibe = FakeVibe([stopped("a", "turn_limit", total=2_500_000),
+                         finished("b", total=10)])
+        engine = ChatEngine(
+            store=self.store, vibe=vibe, turns_dir=str(self.turns),
+            config=ChatConfig(runaway_seconds=600.0), board=self.board,
+            clock=self.clock, resolve=lambda name: dict(role))
+        run = engine.run(conversation["id"], "a big job")
+        self.assertEqual(vibe.calls[0]["budget"]["max_tokens"], 4_194_304)
+        self.assertFalse(run.message["stopped"])
+        self.assertEqual(run.message["text"], "a\n\nb")
+
+    def test_an_unknown_model_gets_the_floor_and_an_explicit_pin_still_wins(self):
+        # no role resolved at all: the safe default window, i.e. the floor
+        conversation = self.conversation()
+        engine, vibe = self.engine(
+            [stopped("a", "turn_limit", total=2_000_000), finished("never")],
+            config=ChatConfig(runaway_seconds=600.0))
+        run = engine.run(conversation["id"], "a big job")
+        self.assertEqual(vibe.calls[0]["budget"]["max_tokens"], 2_000_000)
+        self.assertTrue(run.message["stopped"])
+        self.assertIn("The limit is 2,000,000 new tokens", run.message["text"])
+
+        # an operator pin wins over any model's scaling
+        conversation2 = self.conversation("session-2")
+        role = {"provider": "vibe", "model": "deepseek-v4-1-flash-1017",
+                "effort": "high"}
+        vibe2 = FakeVibe([finished("ok", total=10)])
+        engine2 = ChatEngine(
+            store=self.store, vibe=vibe2, turns_dir=str(self.turns),
+            config=ChatConfig(runaway_tokens=1234, runaway_seconds=600.0),
+            board=self.board, clock=self.clock, resolve=lambda name: dict(role))
+        engine2.run(conversation2["id"], "small")
+        self.assertEqual(vibe2.calls[0]["budget"]["max_tokens"], 1234)
+
+    def test_a_small_context_model_keeps_the_floor(self):
+        # claude's 200k window is under the floor: 4 x 200k would be less, so
+        # the answer is the old flat budget
+        self.assertEqual(ChatConfig().guard_tokens(
+            {"provider": "claude", "model": "sonnet"}), 2_000_000)
+        self.assertEqual(ChatConfig().guard_tokens(
+            {"provider": "vibe", "model": "mistral-medium-latest"}), 2_000_000)
+        self.assertEqual(ChatConfig().guard_tokens(
+            {"provider": "vibe", "model": "nope"}), 2_000_000)
+        self.assertEqual(ChatConfig().guard_tokens(None), 2_000_000)
+        self.assertEqual(ChatConfig(runaway_tokens=99).guard_tokens(
+            {"provider": "vibe", "model": "deepseek-v4-1-flash-1017"}), 99)
 
     def test_the_time_guard_stops_the_message_cleanly(self):
         conversation = self.conversation()
@@ -655,11 +795,18 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(turn_view({"thinking": True, "step": 2})["step"], 2)
 
     def test_a_config_refuses_nonsense(self):
-        for kwargs in ({"runaway_tokens": 0}, {"runaway_seconds": 0},
+        for kwargs in ({"runaway_tokens": 0}, {"runaway_tokens": -5},
+                       {"runaway_seconds": 0},
                        {"rollover_tokens": 0}, {"empty_continue_cap": 0},
                        {"max_iterations": 0}, {"max_rollovers": -1}):
             with self.assertRaises(ValueError):
                 ChatConfig(**kwargs)
+
+    def test_no_runaway_tokens_means_the_guard_scales_with_the_model(self):
+        # None is not "no guard": it is "scale the default with the answering
+        # model's context window", which the engine resolves per message
+        self.assertIsNone(ChatConfig().runaway_tokens)
+        self.assertEqual(ChatConfig().guard_tokens(None), 2_000_000)
 
 
 class ConfirmWaitTest(EngineFixture):
