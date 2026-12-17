@@ -32,6 +32,7 @@ Stdlib only.
 import json
 import os
 import socket
+import sys
 import threading
 import time
 from uuid import uuid4
@@ -100,6 +101,9 @@ SUBAGENT_LABEL_CHARS = 40
 SNIPPET_KEYS = ("text", "reasoning", "output", "result", "stdout", "preview",
                 "summary")
 SNIPPET_CHARS = 160
+# How much of a provider's own failure output reaches the server log: a tail,
+# sanitized and redacted, never a whole stderr dump and never a token.
+PROVIDER_ERROR_TAIL_CHARS = 300
 SUMMARY_MESSAGES = 8
 SUMMARY_CHARS = 2000
 SUMMARY_MESSAGE_CHARS = 600
@@ -1155,7 +1159,12 @@ class ChatEngine:
             wanted_triple = (str(role.get("provider") or ""),
                              str(role.get("model") or ""),
                              str(role.get("effort") or ""))
-            if session_triple[0] and session_triple != wanted_triple:
+            # A conversation that predates swappable AI recorded no provider at
+            # all: its session belongs to nobody this engine can resume (agy's
+            # resume, for one, raises "no agy conversation is recorded for this
+            # session" without ever spawning its CLI), so a missing provider
+            # rolls over exactly as a changed one does.
+            if not session_triple[0] or session_triple != wanted_triple:
                 create = True
                 pending_session = str(uuid4())
                 pending_reason = "switch"
@@ -1243,14 +1252,17 @@ class ChatEngine:
             except ProviderUnavailableError as error:
                 # The resolved provider cannot serve this turn at all: keep the
                 # same message going on the fallback, from a carried-over
-                # summary, and say so in plain words once.
+                # summary, and say so in plain words once -- with what really
+                # went wrong, not a generic quota line.
+                self._log_provider_error(conversation_id, error)
                 if fallback_used or self.fallback is None:
                     raise
                 fallback_used = True
                 active_role = dict(self.fallback)
                 runner = self.runner_for(active_role)
                 transcript_note = fallback_note("boss", error.provider,
-                                                active_role["model"])
+                                                active_role["model"],
+                                                reason=error.message)
                 # The panel must not keep naming the provider that refused the
                 # turn: from here on the fallback one is answering.
                 self.board.update_identity(
@@ -1356,6 +1368,25 @@ class ChatEngine:
                 note=STOPPED_NOTE % {"reason": result.stop_reason or "stopped"})
 
     # -- pieces of the loop -----------------------------------------------
+
+    def _log_provider_error(self, conversation_id, error):
+        """Journal the real reason a provider refused a turn, to stderr.
+
+        The transcript's fallback note is one calm line for the user; the
+        server log is where the operator reads what actually happened -- the
+        provider's own message and a short tail of its raw output, both
+        sanitized, so a token that a failing CLI printed on its stderr never
+        reaches the log.
+        """
+        parts = ["chat %s: provider %s unavailable: %s"
+                 % (str(conversation_id),
+                    sanitize_line(error.provider, ACTIVITY_CHARS),
+                    sanitize_line(error.message))]
+        raw = sanitize_line(error.raw, PROVIDER_ERROR_TAIL_CHARS)
+        if raw:
+            parts.append("(%s)" % raw)
+        sys.stderr.write(" ".join(parts) + "\n")
+        sys.stderr.flush()
 
     def _rollover_prompt(self, conversation_id, project, repo, raw_text, pieces,
                          is_boss=False):

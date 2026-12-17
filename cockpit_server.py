@@ -3585,7 +3585,8 @@ class Handler(BaseHTTPRequestHandler):
             # back -- so this clause must come first.) The raw tail goes to the
             # server log only, never to the client.
             if error.raw:
-                sys.stderr.write("cockpit_server: vibe turn failed: %s\n" % error.raw)
+                sys.stderr.write("cockpit_server: vibe turn failed: %s\n"
+                                 % redact.sanitize_line(error.raw))
                 sys.stderr.flush()
             self._safe_reply(500, {"error": error.message})
         except ProviderUnavailableError as error:

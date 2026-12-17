@@ -25,6 +25,9 @@ ROLES = ("user", "assistant", "system")
 # How many task ids a conversation keeps (newest last); the chat screen shows
 # at most the last 5, the cap only bounds the file.
 TASK_IDS_MAX = 100
+# The provider every conversation from before swappable AI really ran on: only
+# vibe existed then, so backfilling it is a record, never a guess.
+LEGACY_PROVIDER = "vibe"
 
 
 class StoreError(Exception):
@@ -84,6 +87,30 @@ def counter(entry, key):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0
     return int(value)
+
+
+def backfill_provider(conversations):
+    """Name the provider every conversation written before swappable AI ran on.
+
+    A record from before the provider was stored has messages but no
+    ``"provider"`` key, and the chat engine cannot resume a session that
+    belongs to nobody: those sessions were all vibe's, so recording it is the
+    truth, not a guess. A record that already names a provider is never
+    touched, and a brand-new empty conversation is left alone (its first turn
+    records the provider that really answered). Returns True when any record
+    changed, so the caller persists the file once.
+    """
+    changed = False
+    for entry in conversations or []:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("provider") or "").strip():
+            continue
+        if counter(entry, "message_count") <= 0 and user_turn_count(entry) <= 0:
+            continue
+        entry["provider"] = LEGACY_PROVIDER
+        changed = True
+    return changed
 
 
 def load_runner_projects(path):
@@ -187,6 +214,10 @@ class CockpitStore:
             raise CorruptState("%s is corrupt: %s" % (os.path.basename(path), error))
         if not isinstance(doc, dict) or not isinstance(doc.get(key), list):
             raise CorruptState("%s has no \"%s\" list" % (os.path.basename(path), key))
+        if path == self.conversations_path and backfill_provider(doc[key]):
+            # Written once, on the first load that finds a record from before
+            # the provider was stored; every later load finds nothing to do.
+            self._save(path, doc)
         return doc
 
     def _save(self, path, doc):

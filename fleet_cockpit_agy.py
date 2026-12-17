@@ -523,7 +523,7 @@ class AgyRunner:
                 out_reader.preview()) or looks_provider_unavailable(str(out_reader.status))
             if unavailable:
                 raise ProviderUnavailableError(
-                    PROVIDER, "agy is unavailable or out of quota",
+                    PROVIDER, "agy is unavailable (signed out or out of quota)",
                     raw=tail(stderr) or tail(out_reader.preview())) from None
             raise ProviderUnavailableError(
                 PROVIDER, "agy exited with status %d" % proc.returncode,
@@ -533,7 +533,7 @@ class AgyRunner:
             # 429 / RESOURCE_EXHAUSTED / signed out arrive as a result status,
             # not as a failing exit code.
             raise ProviderUnavailableError(
-                PROVIDER, "agy is unavailable or out of quota",
+                PROVIDER, "agy is unavailable (signed out or out of quota)",
                 raw=tail(status_text)) from None
         status_reason = stop_reason_for(status_text)
         if status_reason is None and not out_reader.reply():

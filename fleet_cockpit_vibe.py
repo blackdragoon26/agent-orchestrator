@@ -798,7 +798,7 @@ class VibeRunner:
             # provider cannot serve the turn, so the caller falls back instead
             # of reporting a broken turn.
             raise ProviderUnavailableError(
-                "vibe", "the vibe CLI is not installed: %s"
+                "vibe", "the vibe CLI is not installed or not executable: %s"
                 % (error.strerror or "cannot be started"))
         out_reader = _StreamReader(proc.stdout, on_step, parse=True)
         err_reader = _StreamReader(proc.stderr, None, parse=False)
@@ -851,7 +851,8 @@ class VibeRunner:
             # cap: no chunk of this turns it into an answer, so the caller
             # switches to the fallback provider instead of continuing here.
             raise ProviderUnavailableError(
-                "vibe", "vibe is unavailable or out of quota", raw=tail(stderr))
+                "vibe", "vibe is unavailable (signed out or out of quota)",
+                raw=tail(stderr))
         if returncode in stopped_codes:
             reason = outcome
             if not reason:
@@ -875,8 +876,13 @@ class VibeRunner:
                 return TurnResult(reply, False, info.get("usage"), steps=steps)
             raise VibeFailure("vibe output unreadable",
                               raw=tail(out_reader.preview()) + "\n" + tail(stderr))
-        detail = tail(stderr) or ("vibe exited with status %d" % returncode)
-        raise VibeFailure(detail, raw=tail(stderr))
+        detail = tail(stderr)
+        if detail:
+            # What the CLI itself said, with the status that carries it: neither
+            # alone tells the operator (or the chat's fallback note) what broke.
+            raise VibeFailure("vibe exited with status %d: %s"
+                              % (returncode, detail), raw=detail)
+        raise VibeFailure("vibe exited with status %d" % returncode)
 
 
 class SessionEnvMixin:

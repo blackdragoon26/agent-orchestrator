@@ -27,12 +27,17 @@ import json
 import os
 import tempfile
 
+from redact import sanitize_line
+
 ROLES = ("boss", "worker", "critic")
 SETTINGS_NAME = "ai_settings.json"
 CATALOG_NAME = "ai_catalog.json"
 # The provider/model every role falls back to when its own is unavailable. It
 # runs through the operator's existing Vibe plan, so no extra key is needed.
 FALLBACK = {"provider": "vibe", "model": "mistral-large-4-0", "effort": "high"}
+# How much of a provider's own failure reason the chat note shows: enough to
+# say what broke, short enough to stay one readable line.
+FALLBACK_REASON_CHARS = 120
 # Runners advertise the registry name of the Antigravity provider
 # (config/workers.json: "antigravity"), while the CLI and everyone who types a
 # provider by hand call it "agy". One canonical form here, so a task pinned to
@@ -584,11 +589,24 @@ def effective(settings, catalog, project=None):
             for role in ROLES}
 
 
-def fallback_note(role, failed_provider, fallback_model):
-    """One plain-words line saying what a role fell back to, and from what."""
-    return ("%s provider %s is unavailable or out of quota - switched to "
-            "Mistral (%s) for this %s."
-            % (str(role).capitalize(), failed_provider, fallback_model,
+def fallback_note(role, failed_provider, fallback_model, reason=None):
+    """One plain-words line saying what a role fell back to, and why.
+
+    ``reason`` is the provider's own failure in one calm line -- a missing
+    recorded session, a CLI that is not installed, a non-zero exit, a quota
+    error. It is sanitized (control characters and newlines collapsed, any
+    secret redacted) and capped, because it comes from a CLI's own output.
+    Without a reason -- or with one that says nothing -- the note keeps the
+    generic "unavailable or out of quota" wording, so every three-argument
+    caller reads exactly as it always did.
+    """
+    detail = sanitize_line(reason, FALLBACK_REASON_CHARS)
+    if detail:
+        failure = "failed (%s)" % detail
+    else:
+        failure = "is unavailable or out of quota"
+    return ("%s provider %s %s - switched to Mistral (%s) for this %s."
+            % (str(role).capitalize(), failed_provider, failure, fallback_model,
                "reply" if role == "boss" else role))
 
 
