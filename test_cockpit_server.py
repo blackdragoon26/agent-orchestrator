@@ -127,6 +127,21 @@ if mode == "slow":
     while not os.path.exists(os.path.join(home, "release")) and time.time() < deadline:
         time.sleep(0.05)
 
+if mode == "leaky":
+    # A child that puts a token on its own command line, then stays live until
+    # the test releases it: the cockpit must redact that token before it
+    # reaches the conversation answer or active_turns.json.
+    token = "".join(["sk", "-", "Q7" * 12])
+    emit(entry("reasoning", "reading the queue", id="r1"))
+    emit(entry("effect", id="e1", tool="bash",
+               name="fleet-submit --token %s ." % token))
+    open(os.path.join(home, "leaked"), "w").close()
+    deadline = time.time() + 30
+    while not os.path.exists(os.path.join(home, "release")) and time.time() < deadline:
+        time.sleep(0.05)
+    write_export()
+    sys.exit(0)
+
 if mode == "exit3":
     sys.stderr.write("noise line\nrun interrupted by the time limit\n")
     write_export()
@@ -354,6 +369,9 @@ sys.exit(1)
 #: A synthetic queue-log token, built from pieces so this file never carries a
 #: token-shaped string of its own.
 FAKE_LOG_KEY = "".join(["sk", "-", "Z9" * 12])
+# The token the stub's own command line carries in "leaky" mode, built from
+# pieces so the tree never holds a token-shaped string of its own.
+FAKE_COMMAND_KEY = "".join(["sk", "-", "Q7" * 12])
 
 
 class FakeQueueHandler(BaseHTTPRequestHandler):
@@ -4021,6 +4039,65 @@ class TestConversationAgents(unittest.TestCase):
         body = "\n".join(doc["lines"])
         self.assertNotIn(FAKE_LOG_KEY, body)
         self.assertIn("REDACTED", body)
+
+    def test_a_secret_in_a_live_command_never_reaches_answer_or_disk(self):
+        """Blocking 1, over HTTP: the activity is answered *and* mirrored."""
+        s = self.srv
+        marker = s.stub_home / "leaked"
+        release = s.stub_home / "release"
+        for path in (marker, release):
+            if path.exists():
+                path.unlink()
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "seeded", "message": "hello"})
+        self.assertEqual(status, 201, doc)
+        conv_id = doc["conversation"]["id"]
+        s.set_stub_mode("leaky")
+        try:
+            status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                                 token=s.chat, body={"text": "leak one",
+                                                     "async": True})
+            self.assertEqual(status, 202, doc)
+            wait_for_path(marker, 15, "the stub never streamed its tool call")
+            body = ""
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                status, got = s.call("GET", "/v1/conversations/" + conv_id,
+                                     token=s.chat)
+                self.assertEqual(status, 200, got)
+                body = json.dumps(got)
+                if "bash: fleet-submit" in body:
+                    break
+                time.sleep(0.05)
+            # the activity says what ran, with the token redacted
+            self.assertIn("bash: fleet-submit", body)
+            self.assertNotIn(FAKE_COMMAND_KEY, body)
+            self.assertIn("REDACTED", body)
+            # the same is true of the board's own mirror on disk
+            on_disk = (s.home / "active_turns.json").read_text()
+            self.assertIn("fleet-submit", on_disk)
+            self.assertNotIn(FAKE_COMMAND_KEY, on_disk)
+            # and of the turn's own log
+            status, log = s.call("GET", "/v1/conversations/%s/agents/%s/log"
+                                 % (conv_id, "turn:" + conv_id), token=s.chat)
+            self.assertEqual(status, 200, log)
+            self.assertNotIn(FAKE_COMMAND_KEY, "\n".join(log["lines"]))
+            self.assertIn("fleet-submit", "\n".join(log["lines"]))
+        finally:
+            release.write_text("go")
+            s.set_stub_mode("ok")
+            # the turn really ends before the next test starts sharing this
+            # server, so no live entry leaks into its answer
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                status, got = s.call("GET", "/v1/conversations/" + conv_id,
+                                     token=s.chat)
+                if status == 200 and not got["turn"]:
+                    break
+                time.sleep(0.05)
+            for path in (marker, release):
+                if path.exists():
+                    path.unlink()
 
     def test_an_unreachable_queue_still_answers_the_panel(self):
         tmp = tempfile.TemporaryDirectory()

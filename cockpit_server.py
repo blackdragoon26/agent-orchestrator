@@ -1052,8 +1052,13 @@ def machine_view(runner):
 
 # -- tasks recorded on the conversation that created them ---------------------
 
+# The "no docs were fetched" marker of ``conversation_tasks``: it has to stay
+# distinct from ``None``, which is what a queue that cannot answer returns.
+_TASK_DOCS_UNFETCHED = object()
 
-def conversation_tasks(state, conversation, limit=TASKS_SHOWN_MAX, docs=None):
+
+def conversation_tasks(state, conversation, limit=TASKS_SHOWN_MAX,
+                       docs=_TASK_DOCS_UNFETCHED):
     """Resolve the conversation's recorded task ids (newest last, at most
     ``limit``) into [{"id", "status"}]. A task id the queue no longer knows
     is skipped; a queue that cannot answer keeps the id with status
@@ -1061,11 +1066,17 @@ def conversation_tasks(state, conversation, limit=TASKS_SHOWN_MAX, docs=None):
 
     ``docs`` are the task dicts the caller already fetched for this answer
     (``conversation_task_docs``): one GET of a conversation then costs one
-    queue read per task, not two.
+    queue read per task, not two. ``None`` is that helper's answer when the
+    queue could not be read at all, which is *not* the same as an empty list:
+    every recorded id is then kept with status "unknown" instead of dropped.
     """
     raw = conversation.get("tasks")
     ids = [t for t in (raw or []) if isinstance(t, str)][-limit:]
-    if docs is not None:
+    if docs is not _TASK_DOCS_UNFETCHED:
+        if docs is None:
+            # The queue could not be read: the tasks are not gone, they are
+            # simply unknown, so every recorded id is kept.
+            return [{"id": task_id, "status": "unknown"} for task_id in ids]
         by_id = {str(doc.get("id")): doc for doc in docs if isinstance(doc, dict)}
         return [{"id": task_id,
                  "status": str(by_id[task_id].get("status") or "unknown")}
@@ -1102,31 +1113,39 @@ def conversation_tasks(state, conversation, limit=TASKS_SHOWN_MAX, docs=None):
 TURN_AGENT_PREFIX = "turn:"
 ATTEMPT_AGENT_PREFIX = "attempt:"
 TASK_AGENT_PREFIX = "task:"
-# Attempt statuses: launching is live, done finished, anything else stopped.
-ATTEMPT_RUNNING = frozenset({"launching"})
+# Attempt statuses: launching and running are live, done finished, anything
+# else stopped.
+ATTEMPT_RUNNING = frozenset({"launching", "running"})
 ATTEMPT_DONE = frozenset({"done"})
 
 
 def conversation_task_docs(state, conversation, limit=TASKS_SHOWN_MAX):
     """The conversation's recorded tasks (newest last, at most ``limit``) as
-    the queue's own dicts.
+    the queue's own dicts, or ``None`` when the queue cannot be read at all.
 
-    Every call is bounded by ``QUEUE_AGENT_TIMEOUT`` and a queue that cannot
-    answer degrades to the tasks it did answer: the agents panel is a view of
-    the chat, so it must never break the chat or wait on a wedged queue. A task
-    the queue no longer knows is skipped.
+    Every call is bounded by ``QUEUE_AGENT_TIMEOUT``. ``None`` -- no queue
+    configured, unreachable, or refusing for any reason other than "no such
+    task" -- means the tasks are *unknown*, not absent: the caller keeps the
+    recorded ids (with status "unknown") instead of dropping them. A task the
+    queue no longer knows is skipped.
     """
     raw = conversation.get("tasks")
     ids = [task_id for task_id in (raw or []) if isinstance(task_id, str)][-limit:]
+    if not ids:
+        return []
     queue = state.queue_actions
-    docs = []
     if queue is None:
-        return docs
+        return None
+    docs = []
     for task_id in ids:
         try:
             doc = queue.task(task_id, timeout=QUEUE_AGENT_TIMEOUT)
-        except (QueueRejected, QueueUnreachable):
-            continue
+        except QueueRejected as error:
+            if error.status == 404:
+                continue  # gone: skip it
+            return None
+        except QueueUnreachable:
+            return None
         if isinstance(doc, dict):
             docs.append(doc)
     return docs
@@ -1147,8 +1166,6 @@ def _attempt_activity(role, attempt):
     status = _attempt_status(attempt)
     if status == "running":
         return "reviewing the patch" if role == "critic" else "writing the patch"
-    if status == "queued":
-        return "queued"
     if status == "done":
         if role == "critic":
             verdict = attempt.get("verdict")
@@ -1163,14 +1180,36 @@ def _attempt_activity(role, attempt):
     return "stopped (%s)" % (str(attempt.get("status") or "unknown"),)
 
 
+def _ai_field(cfg, key):
+    """One string field of a task's ``ai`` role block, or "" when it has none."""
+    value = cfg.get(key) if isinstance(cfg, dict) else None
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
+
+def _ai_identity(ai, role):
+    """(provider, model, effort) a task's ``ai`` block records for ``role``.
+
+    The block comes from the queue's own store, so it can be missing, ``None``,
+    ``{}`` or carry a ``None`` role: nothing here may raise, and nothing here
+    may turn ``None`` into the literal ``"None"`` the panel would then show.
+    """
+    if not isinstance(ai, dict):
+        return "", "", ""
+    cfg = ai.get(role)
+    if not isinstance(cfg, dict):
+        return "", "", ""
+    return tuple(_ai_field(cfg, key) for key in ("provider", "model", "effort"))
+
+
 def _attempt_agent(task, attempt, role):
     """One worker/critic attempt as an agent entry (fields as agent_view)."""
+    provider, model, effort = _ai_identity(task.get("ai"), role)
     return {
         "id": ATTEMPT_AGENT_PREFIX + str(attempt.get("id") or ""),
         "role": role,
-        "provider": str(attempt.get("provider") or ""),
-        "model": "",
-        "effort": "",
+        "provider": str(attempt.get("provider") or "") or provider,
+        "model": model,
+        "effort": effort,
         "machine": str(attempt.get("runner") or ""),
         "status": _attempt_status(attempt),
         "activity": _attempt_activity(role, attempt),
@@ -1194,13 +1233,13 @@ def _task_agent_entries(task):
     if status == "queued" and not attempts:
         # Nothing has picked it up yet: it is still an agent of this
         # conversation, waiting for a runner.
+        provider, model, effort = _ai_identity(task.get("ai"), "worker")
         entries.append({
             "id": TASK_AGENT_PREFIX + task_id,
             "role": "worker",
-            "provider": str((task.get("ai") or {}).get("worker", {}).get("provider")
-                            if isinstance(task.get("ai"), dict) else ""),
-            "model": "",
-            "effort": "",
+            "provider": provider,
+            "model": model,
+            "effort": effort,
             "machine": "",
             "status": "queued",
             "activity": "queued",
@@ -1215,15 +1254,17 @@ def _task_agent_entries(task):
     return entries
 
 
-def conversation_agents(state, conversation, docs=None):
+def conversation_agents(state, conversation, docs=_TASK_DOCS_UNFETCHED):
     """Every agent of one conversation, in the ``agent_view`` shape.
 
     The conversation's own live (or just finished) turn and its subagents come
     first -- that is the agent the human is talking to -- then the queued tasks
     and the worker/critic attempts of every task it submitted. ``docs`` are the
-    task dicts already fetched for the same answer. A pinned conversation whose
-    turn is parked on a plain-words card says so: the human is being waited on,
-    and the panel must not look stuck.
+    task dicts already fetched for the same answer (``None`` when the queue
+    could not be read at all: the turn is then the only agent this server
+    knows). A pinned conversation whose turn is parked on a plain-words card
+    says so -- the human is being waited on, and the panel must not look stuck
+    -- while a subagent that is working keeps saying what it is working on.
     """
     conversation_id = str(conversation.get("id") or "")
     agents = state.active_turns.agents(conversation_id)
@@ -1232,30 +1273,18 @@ def conversation_agents(state, conversation, docs=None):
         pending = state.confirms.pending(conversation_id)
     if pending is not None:
         for agent in agents:
-            if agent["status"] == "running":
+            if agent["status"] == "running" and agent["role"] != "subagent":
                 agent["activity"] = "waiting for confirm"
-    if docs is None:
+    if docs is _TASK_DOCS_UNFETCHED:
         docs = conversation_task_docs(state, conversation)
-    for task in docs:
+    for task in docs or []:
         agents.extend(fleet_cockpit_chat.agent_view(entry)
                       for entry in _task_agent_entries(task))
     return [agent for agent in agents if agent is not None]
 
 
-def agent_log_view(state, conversation, agent_id):
-    """The answer of GET /v1/conversations/{id}/agents/{agent_id}/log.
-
-    ``agent_id`` must name an agent this conversation owns: a turn or subagent
-    of its own board entry, or the task/attempt row of one of its own tasks.
-    Anything else is a 404 with a generic body -- a conversation never learns
-    about another one's work, and never about a task id it did not submit.
-    """
-    conversation_id = str(conversation.get("id") or "")
-    agents = conversation_agents(state, conversation)
-    agent = next((item for item in agents if item["id"] == agent_id), None)
-    if agent is None:
-        raise HttpError(404, "unknown agent")
-    lines = _agent_lines(state, conversation, agent)
+def _log_answer(agent, lines):
+    """The one field shape both halves of the agent-log route answer with."""
     return {
         "agent_id": agent["id"],
         "role": agent["role"],
@@ -1269,15 +1298,36 @@ def agent_log_view(state, conversation, agent_id):
     }
 
 
+def agent_log_view(state, conversation, agent_id):
+    """The answer of GET /v1/conversations/{id}/agents/{agent_id}/log.
+
+    ``agent_id`` must name an agent this conversation owns: a turn or subagent
+    of its own board entry, or the task/attempt row of one of its own tasks.
+    Anything else is a 404 with a generic body -- a conversation never learns
+    about another one's work, and never about a task id it did not submit.
+
+    A turn (or one of its subagents) is answered straight from the board: this
+    route is polled every 1.5 s, and reading a local ring must never query the
+    queue.
+    """
+    conversation_id = str(conversation.get("id") or "")
+    wanted = str(agent_id or "")
+    if wanted.startswith(TURN_AGENT_PREFIX):
+        agent = state.active_turns.agent(conversation_id, wanted)
+        if agent is None:
+            raise HttpError(404, "unknown agent")
+        return _log_answer(agent, redact.sanitize_lines(
+            state.active_turns.agent_log(conversation_id, wanted),
+            AGENT_LOG_TAIL_LINES, AGENT_LOG_LINE_CHARS))
+    agents = conversation_agents(state, conversation)
+    agent = next((item for item in agents if item["id"] == wanted), None)
+    if agent is None:
+        raise HttpError(404, "unknown agent")
+    return _log_answer(agent, _agent_lines(state, conversation, agent))
+
+
 def _agent_lines(state, conversation, agent):
     """The bounded, sanitized log lines of one agent of one conversation."""
-    if agent["id"].startswith(TURN_AGENT_PREFIX):
-        # The turn's own ring: already sanitized when it was written, and cut
-        # again here so a client can never be handed an unbounded answer.
-        return redact.sanitize_lines(
-            state.active_turns.agent_log(str(conversation.get("id") or ""),
-                                         agent["id"]),
-            AGENT_LOG_TAIL_LINES, AGENT_LOG_LINE_CHARS)
     task_id = agent.get("task_id") or ""
     queue = state.queue_actions
     if not task_id or queue is None:
@@ -2360,8 +2410,18 @@ def start_async_turn(state, conversation_id, text):
         if not repo or not os.path.isdir(repo):
             raise HttpError(409, "project repository is not available locally")
         # Mark the turn live before the thread starts: the 202 answer and the
-        # very first poll must both see it.
-        state.active_turns.start(conversation_id)
+        # very first poll must both see it, carrying the identity that will
+        # answer it. Without the role and the triple here, every poll between
+        # the 202 and the engine's own start would show the boss conversation
+        # as a plain "chat" turn on no provider at all.
+        answering = active_ai(state, conversation)
+        state.active_turns.start(
+            conversation_id,
+            role="boss" if conversation.get("pinned") else "chat",
+            provider=answering.get("provider"),
+            model=answering.get("model"),
+            effort=answering.get("effort"),
+            machine=fleet_cockpit_chat.local_machine())
         thread = threading.Thread(target=_async_turn,
                                   args=(state, conversation_id, text, lock),
                                   name="cockpit-turn", daemon=True)

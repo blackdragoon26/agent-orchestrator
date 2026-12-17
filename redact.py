@@ -94,34 +94,47 @@ LOG_LINE_CHARS = 400
 LOG_LINES_MAX = 200
 # Control characters a terminal would obey (cursor moves, bell, screen
 # switches) but a human never wants to read. Tabs and newlines are handled
-# separately, so a line can never carry a line break of its own.
-_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+# separately, so a line can never carry a line break of its own. The C1 range
+# (including the 8-bit CSI, \x9b) goes too: a terminal obeys those as well.
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]")
+# A whole ANSI control sequence, not only its ESC: dropping the ESC of
+# '\x1b[31m' would leave the parameter bytes '[31m' behind as readable text.
+_ANSI_CSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
 def sanitize_line(text, limit=LOG_LINE_CHARS):
     """One log line that can never carry a secret or a terminal escape.
 
-    Control characters are dropped (``ESC`` included, so a child's coloured
+    Every ANSI control sequence and every control character is dropped (``ESC``
+    and its parameters included, and the C1 controls too, so a child's coloured
     output cannot move the cursor of whatever reads the line), every run of
     whitespace -- tabs and newlines too -- becomes one space, a recognized
     secret becomes ``[REDACTED:<kind>]`` and the result is capped at ``limit``
-    characters. ``None`` renders as ``""``.
+    characters, its last three being the ellipsis. ``None`` renders as ``""``.
     """
     if text is None:
         return ""
-    line = _CONTROL_CHARS.sub("", str(text).replace("\t", " "))
+    line = _ANSI_CSI.sub("", str(text).replace("\t", " "))
+    line = _CONTROL_CHARS.sub("", line)
     line = " ".join(line.split())
     line = redact(line)
-    if limit is not None and limit > 0 and len(line) > int(limit):
-        line = line[: int(limit) - 3] + "..."
+    if limit is not None and limit > 0:
+        limit = int(limit)
+        if len(line) > limit:
+            if limit <= 3:
+                # Too narrow for an ellipsis: the cap still holds.
+                line = line[:limit]
+            else:
+                line = line[: limit - 3] + "..."
     return line
 
 
 def sanitize_lines(lines, max_lines=LOG_LINES_MAX, limit=LOG_LINE_CHARS):
     """The last ``max_lines`` of ``lines``, each sanitized, empty ones dropped.
 
-    A ``str`` counts as one line (its own newlines are collapsed), so a caller
-    that already holds a blob can hand it over unchanged.
+    A ``str`` is split on its own newlines first, so a caller that already
+    holds a blob can hand it over unchanged; every resulting line is then
+    sanitized on its own and the empty ones are dropped.
     """
     if isinstance(lines, str):
         lines = lines.splitlines()

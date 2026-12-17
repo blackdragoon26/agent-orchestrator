@@ -1156,7 +1156,7 @@ class TestAgentsPanel(unittest.TestCase):
             role="boss", provider="antigravity", model="Gemini 4 Neon (High)",
             activity="bash: fleet-submit", steps=4))
         self.assertEqual(
-            line, "\u25cf boss agy/Gemini/high @vivobook bash: fleet-submit step 4")
+            line, "\u25cf boss agy/Neon/high @vivobook bash: fleet-submit step 4")
 
     def test_unknown_parts_are_absent_not_empty_slashes(self):
         self.assertEqual(model.agent_line({"id": "x", "role": "worker",
@@ -1179,7 +1179,9 @@ class TestAgentsPanel(unittest.TestCase):
         self.assertEqual(model.short_provider("Vibe"), "vibe")
         self.assertEqual(model.short_provider("something-long"), "someth")
         self.assertEqual(model.short_provider(None), "")
-        self.assertEqual(model.short_model("Gemini 4 Neon (High)"), "Gemini")
+        # the family, not the vendor: 'Neon', and 'sonnet' out of a claude id
+        self.assertEqual(model.short_model("Gemini 4 Neon (High)"), "Neon")
+        self.assertEqual(model.short_model("claude-sonnet-4-6"), "sonnet")
         self.assertEqual(model.short_model("deepseek-v4-1-flash-1017"), "deepseek")
         self.assertEqual(model.short_model("mistral-large-4-0"), "mistral")
         self.assertEqual(model.short_model(None), "")
@@ -1209,6 +1211,36 @@ class TestAgentsPanel(unittest.TestCase):
         self.assertEqual([agent["id"] for agent in
                           model.visible_agents(agents, now=self.NOW)],
                          ["a", "b", "c", "e"])
+
+    def test_a_finished_agent_without_a_time_expires_from_when_it_was_seen(self):
+        """A server that never stamps ``finished_at`` cannot pin the panel (and
+        the chat's polling) forever: the screen's own memory expires it."""
+        agents = [self._agent("e", status="done", finished_at=None)]
+        seen = {}
+        self.assertEqual([agent["id"] for agent in model.visible_agents(
+            agents, now=self.NOW, seen=seen)], ["e"])
+        self.assertEqual(seen, {"e": self.NOW})
+        later = self.NOW + model.AGENT_FADE_SECONDS + 1.0
+        self.assertEqual(model.visible_agents(agents, now=later, seen=seen), [])
+        self.assertEqual(model.agents_panel(agents, now=later, seen=seen)[0]["text"],
+                         model.AGENTS_IDLE_LINE)
+        # a running agent is never expired by that memory
+        running = [self._agent("r", status="running")]
+        self.assertEqual(len(model.visible_agents(running, now=self.NOW + 99.0,
+                                                 seen={"r": self.NOW})), 1)
+
+    def test_a_panel_line_never_exceeds_its_width(self):
+        agents = [self._agent("turn:x", role="boss", provider="antigravity",
+                              model="Gemini 4 Neon (High)",
+                              activity="bash: fleet-submit --all --to main")]
+        for ascii_only in (False, True):
+            for width in range(1, 13):
+                with self.subTest(width=width, ascii=ascii_only):
+                    rows = model.agents_panel(agents, now=self.NOW, width=width,
+                                              ascii_only=ascii_only)
+                    self.assertEqual(len(rows), 1)
+                    self.assertLessEqual(len(rows[0]["text"]), width,
+                                         (width, ascii_only, rows[0]["text"]))
 
     def test_the_fade_window_is_configurable_and_survives_bad_values(self):
         agents = [self._agent("c", status="done", finished_at=self.NOW - 5.0)]

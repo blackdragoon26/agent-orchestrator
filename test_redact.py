@@ -156,6 +156,28 @@ class LogLineTest(unittest.TestCase):
         self.assertTrue(long_line.endswith("..."))
         self.assertEqual(self.r.sanitize_line(None), "")
 
+    def test_a_whole_ansi_sequence_goes_not_only_its_escape(self):
+        line = self.r.sanitize_line(
+            "\x1b[31mred\x1b[0m and \x1b[?25lhidden\x1b[2K")
+        self.assertEqual(line, "red and hidden")
+        # the 8-bit forms a terminal obeys too: every C1 control goes, the
+        # 8-bit CSI (\x9b) and a bare C1 control included
+        line = self.r.sanitize_line("a\x9b\x9dc\x80d")
+        for code in ("\x9b", "\x9d", "\x80"):
+            self.assertNotIn(code, line)
+        self.assertIn("a", line)
+        self.assertIn("c", line)
+        self.assertIn("d", line)
+
+    def test_a_narrow_limit_still_caps_the_line(self):
+        for limit in (1, 2, 3, 4, 10):
+            with self.subTest(limit=limit):
+                line = self.r.sanitize_line("x" * 40, limit)
+                self.assertLessEqual(len(line), limit)
+                self.assertTrue(line)
+        self.assertEqual(self.r.sanitize_line("abcdef", 3), "abc")
+        self.assertEqual(self.r.sanitize_line("abcdef", 4), "a...")
+
     def test_a_blob_is_split_capped_and_emptied(self):
         lines = self.r.sanitize_lines("one\ntwo\n\nthree", max_lines=2)
         self.assertEqual(lines, ["two", "three"])

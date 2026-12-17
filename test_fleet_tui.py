@@ -4540,7 +4540,7 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                 lines = list(screen.query(fleet_tui.AgentLine))
                 boss, worker = (_widget_plain(line) for line in lines)
                 # dot, role, provider/model/effort, machine, activity, step
-                self.assertTrue(boss.startswith("\u25cf boss agy/Gemini/high @vivobook"), boss)
+                self.assertTrue(boss.startswith("\u25cf boss agy/Neon/high @vivobook"), boss)
                 self.assertIn("bash: fleet-submit", boss)
                 self.assertIn("step 4", boss)
                 self.assertTrue(worker.startswith("\u25cb worker claude/sonnet/medium @worker1"), worker)
@@ -4743,6 +4743,157 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                     # the transcript keeps the rest of the screen
                     self.assertGreaterEqual(
                         screen.query_one("#chat-log").size.height, 3, size)
+
+        asyncio.run(_run())
+
+    def test_a_send_while_an_agent_polls_keeps_the_optimistic_rows(self):
+        """Blocking 5: a poll that lands before the server has the new turn.
+
+        The panel keeps polling while a worker runs or fades, so a message sent
+        in that window meets a poll whose answer has no turn yet. That silence
+        must not be read as "the turn is over": the user's own row, the
+        thinking row and the locked input all stay.
+        """
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c20", "alpha", "chat twenty", 30.0)
+            cockpit.add_conversation(conv, messages=[])
+            cockpit.add_agents("c20", [self._agent("attempt:worker_20",
+                                                   role="worker",
+                                                   machine="worker1",
+                                                   activity="writing the patch")])
+            posted = threading.Event()
+            release = threading.Event()
+            original = cockpit.send_message
+
+            def slow_send(conversation_id, text, async_=False):
+                posted.set()
+                release.wait(5.0)
+                return original(conversation_id, text, async_)
+
+            cockpit.send_message = slow_send
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                screen._poll_delay = 0.02
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot, lambda: len(screen.query(fleet_tui.AgentLine)) == 1))
+                self.assertIsNotNone(screen._poll_timer)
+                await screen._send("hello there")
+                self.assertTrue(await _until_sleep(posted.is_set))
+                # several polls land while the POST is still in flight
+                await pilot.pause(0.25)
+                self.assertTrue(screen._sending)
+                self.assertTrue(screen._awaiting_send)
+                self.assertTrue(screen.query_one("#chat-input").disabled)
+                self.assertIsNotNone(screen._thinking_row)
+                self.assertIn("hello there", "\n".join(_chat_lines(app)))
+                self.assertEqual(len(screen.query(fleet_tui.AgentLine)), 1)
+                # once the server answers, the turn is followed and finished
+                release.set()
+                self.assertTrue(await _until(
+                    pilot, lambda: "pong: hello there"
+                    in "\n".join(_chat_lines(app))))
+                self.assertFalse(screen._sending)
+                self.assertFalse(screen.query_one("#chat-input").disabled)
+
+        asyncio.run(_run())
+
+    def test_back_to_back_agent_payloads_are_coalesced_not_dropped(self):
+        """Blocking 6: two paints at once must not lose the newer payload."""
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c21", "alpha", "chat twenty one", 30.0)
+            cockpit.add_conversation(conv, messages=[])
+            cockpit.add_agents("c21", [self._agent("turn:c21", role="boss",
+                                                   provider="antigravity",
+                                                   model="Gemini 4 Neon (High)",
+                                                   activity="thinking")])
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot, lambda: app.screen is screen
+                    and len(screen.query(fleet_tui.AgentLine)) == 1))
+                first = [self._agent("turn:c21", role="chat", activity="thinking")]
+                second = [self._agent("turn:c21", role="worker", machine="worker1",
+                                      activity="writing the patch")]
+                await asyncio.gather(screen._apply_agents(first),
+                                     screen._apply_agents(second))
+                await pilot.pause(0.05)
+                # the newer payload won, exactly once and fully painted
+                self.assertEqual(screen._agents[0]["role"], "worker")
+                lines = list(screen.query(fleet_tui.AgentLine))
+                self.assertEqual(len(lines), 1)
+                text = _widget_plain(lines[0])
+                self.assertIn("worker", text)
+                self.assertIn("@worker1", text)
+                self.assertEqual(len(screen.query_one("#chat-agents").children), 1)
+
+        asyncio.run(_run())
+
+    def test_the_mount_never_clobbers_the_agents_it_loaded(self):
+        """Blocking 6: the idle panel is painted before the transcript loads."""
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c22", "alpha", "chat twenty two", 30.0)
+            cockpit.add_conversation(conv, messages=[])
+            cockpit.add_agents("c22", [self._agent("attempt:worker_22",
+                                                   role="worker",
+                                                   activity="writing the patch")])
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot, lambda: len(screen.query(fleet_tui.AgentLine)) == 1))
+                # the worker keeps the poll alive: no later idle paint may win
+                await pilot.pause(0.2)
+                self.assertEqual(len(screen.query(fleet_tui.AgentLine)), 1)
+                self.assertEqual(list(screen.query("#agents-idle")), [])
+
+        asyncio.run(_run())
+
+    def test_a_fading_agent_expires_on_its_own_and_the_poll_stops(self):
+        """The fade window ends the poll from the timer, not from a test call."""
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c23", "alpha", "chat twenty three", 30.0)
+            cockpit.add_conversation(conv, messages=[])
+            cockpit.add_agents("c23", [self._agent("attempt:worker_23",
+                                                   role="worker",
+                                                   activity="writing the patch")])
+            now = {"value": self.NOW}
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv, agent_clock=lambda: now["value"])
+                screen._poll_delay = 0.02
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot, lambda: len(screen.query(fleet_tui.AgentLine)) == 1))
+                self.assertIsNotNone(screen._poll_timer)
+                # the worker finishes: the panel keeps it, dimmed, and polls on
+                cockpit.add_agents("c23", [self._agent("attempt:worker_23",
+                                                       role="worker", status="done",
+                                                       activity="done",
+                                                       finished_at=self.NOW)])
+                self.assertTrue(await _until(
+                    pilot, lambda: "chat-agent-done" in
+                    screen.query(fleet_tui.AgentLine).first().classes))
+                self.assertIsNotNone(screen._poll_timer)
+                # past the fade window the timer stops by itself
+                now["value"] = self.NOW + 60.0
+                self.assertTrue(await _until(pilot,
+                                             lambda: screen._poll_timer is None))
+                self.assertEqual(
+                    _widget_plain(screen.query_one("#agents-idle")).strip(),
+                    "agents: idle")
 
         asyncio.run(_run())
 

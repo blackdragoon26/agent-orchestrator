@@ -161,6 +161,40 @@ class BoardActivityTest(BoardFixture):
                          "waiting for confirm")
 
 
+    def test_a_step_records_a_brief_snippet_of_what_the_agent_wrote(self):
+        """A live log line says more than "thinking" when it can."""
+        self.board.start("c1", provider="vibe")
+        self.board.note_step("c1", 1, {"type": "reasoning",
+                                       "text": "I should read the queue "
+                                               "first.\nThen submit."})
+        line = self.board.agent_log("c1", "turn:c1")[-1]
+        self.assertEqual(line,
+                         "[step 1] thinking: I should read the queue first. "
+                         "Then submit.")
+        # a tool's own output travels with it, and a secret in it is redacted
+        self.board.note_step("c1", 2, {"type": "effect", "tool": "bash",
+                                       "name": "cat .env",
+                                       "output": "API_KEY=%s" % FAKE_OPENAI})
+        line = self.board.agent_log("c1", "turn:c1")[-1]
+        self.assertTrue(line.startswith("[step 2] bash: cat .env"), line)
+        self.assertNotIn(FAKE_OPENAI, line)
+
+    def test_a_log_line_can_name_the_turn_itself(self):
+        self.board.start("c1")
+        self.board.add_log("c1", "a line for the turn", agent_id="turn:c1")
+        self.assertIn("a line for the turn", self.board.agent_log("c1", "turn:c1"))
+        # an agent id nobody has is still ignored, not raised
+        self.board.add_log("c1", "for nobody", agent_id="turn:nope")
+        self.assertNotIn("for nobody", self.board.agent_log("c1", "turn:c1"))
+
+    def test_a_new_identity_clears_the_effort_that_belonged_to_the_old_one(self):
+        self.board.start("c1", provider="antigravity", model="Neon", effort="high")
+        self.board.update_identity("c1", provider="vibe", model="deepseek")
+        self.assertEqual(self.board.agents("c1")[0]["effort"], "")
+        self.board.update_identity("c1", effort="medium")
+        self.assertEqual(self.board.agents("c1")[0]["effort"], "medium")
+
+
 class SubagentTest(BoardFixture):
     def test_a_subagent_tool_call_becomes_its_own_agent(self):
         self.board.start("c1", role="boss", provider="antigravity",
@@ -205,6 +239,30 @@ class SubagentTest(BoardFixture):
         agents = self.board.agents("c1")
         self.assertEqual([agent["status"] for agent in agents], ["done", "done"])
         self.assertTrue(all(agent["finished_at"] is not None for agent in agents))
+
+
+    def test_an_ordinary_fleet_command_spawns_no_subagent(self):
+        """A task queue's own vocabulary is not a subagent.
+
+        ``task`` in a command or a path ('/v1/tasks/1', 'test_tasks.py',
+        'fleet-tasks') is an ordinary argument of an ordinary tool: only a
+        subagent's own tool name may add a row, or the panel would be crowded
+        out by every second bash call.
+        """
+        self.board.start("c1")
+        for tool, detail in (("bash", "curl /v1/tasks/1"),
+                             ("read", "test_tasks.py"),
+                             ("bash", "fleet-tasks list --all"),
+                             ("grep", "task_ids")):
+            with self.subTest(detail=detail):
+                self.assertIsNone(subagent_label(effect(tool, detail)))
+                self.board.note_entry("c1", effect(tool, detail))
+                self.assertEqual(len(self.board.agents("c1")), 1)
+        # a real subagent tool still is one, and so is an explicit marker
+        self.assertEqual(subagent_label(effect("invoke_subagent", "research")),
+                         "research")
+        self.assertEqual(subagent_label({"type": "subagent", "text": "dig"}),
+                         "dig")
 
 
 class BoardLogTest(BoardFixture):
@@ -313,6 +371,87 @@ class MirrorTest(unittest.TestCase):
         self.assertEqual((agent["role"], agent["provider"], agent["model"]),
                          ("boss", "antigravity", "Neon"))
         self.assertEqual(again.agent_log("c1", "turn:c1"), [])
+
+
+class SecretNeverReachesTheBoardTest(unittest.TestCase):
+    """The activity field is answered by HTTP *and* mirrored to disk, so a
+    token a child put on a command line must be redacted before it is stored.
+
+    Both surfaces are checked: the agent view ``GET /v1/conversations/{id}``
+    answers with, and the ``active_turns.json`` the board writes.
+    """
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = self.tmp / "active_turns.json"
+        self.clock = FakeClock()
+        self.board = TurnBoard(path=self.path, clock=self.clock)
+        self.board.start("c1", role="chat", provider="vibe",
+                         model="deepseek-v4-1-flash-1017")
+
+    def test_a_token_in_a_tool_command_never_reaches_the_activity(self):
+        self.board.note_step("c1", 1, effect("bash", "fleet-submit --token %s ."
+                                             % FAKE_OPENAI))
+        agent = self.board.agents("c1")[0]
+        self.assertNotIn(FAKE_OPENAI, agent["activity"])
+        self.assertTrue(agent["activity"].startswith("bash: fleet-submit"),
+                        agent["activity"])
+        self.assertIn("REDACTED", agent["activity"])
+        self.assertEqual(agent["steps"], 1)
+        # the on-disk mirror carries the same sanitized activity, never the token
+        self.assertNotIn(FAKE_OPENAI, self.path.read_text())
+        # the log ring is sanitized as well
+        self.assertNotIn(FAKE_OPENAI,
+                         "\n".join(self.board.agent_log("c1", "turn:c1")))
+
+    def test_an_activity_set_from_outside_is_sanitized_too(self):
+        self.board.set_activity("c1", "running %s" % FAKE_OPENAI)
+        self.assertNotIn(FAKE_OPENAI, self.board.agents("c1")[0]["activity"])
+        self.assertNotIn(FAKE_OPENAI, self.path.read_text())
+
+    def test_a_subagent_label_is_sanitized_and_stays_out_of_the_mirror(self):
+        self.board.note_step("c1", 1, effect("subagent",
+                                             "run it with %s" % FAKE_OPENAI))
+        agents = self.board.agents("c1")
+        self.assertEqual([agent["role"] for agent in agents], ["chat", "subagent"])
+        self.assertNotIn(FAKE_OPENAI, agents[1]["activity"])
+        self.assertEqual(agents[1]["activity"],
+                         "subagent: run it with [REDACTED:openai-key]")
+        self.assertNotIn(FAKE_OPENAI, self.path.read_text())
+        self.assertNotIn(FAKE_OPENAI,
+                         "\n".join(self.board.agent_log("c1", agents[1]["id"])))
+
+
+class MirrorWriteTest(unittest.TestCase):
+    """One step rewrites ``active_turns.json`` once, and a log line never does."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.writes = []
+        original = fleet_cockpit_chat.atomic_write_bytes
+
+        def counting(path, data):
+            self.writes.append(path)
+            return original(path, data)
+
+        fleet_cockpit_chat.atomic_write_bytes = counting
+        self.addCleanup(setattr, fleet_cockpit_chat, "atomic_write_bytes", original)
+        self.board = TurnBoard(path=self.tmp / "active_turns.json",
+                               clock=FakeClock())
+
+    def test_a_step_is_one_write_and_a_log_line_is_none(self):
+        self.board.start("c1")
+        del self.writes[:]
+        self.board.note_step("c1", 1, effect("bash", "fleet-submit"))
+        self.assertEqual(len(self.writes), 1)
+        entry = json.loads((self.tmp / "active_turns.json").read_text())["turns"]["c1"]
+        self.assertEqual(entry["step"], 1)
+        self.assertEqual(entry["activity"], "bash: fleet-submit")
+        # a log ring is memory only: appending a line does not rewrite the file
+        self.board.add_log("c1", "another line")
+        self.assertEqual(len(self.writes), 1)
 
 
 class EngineWiringTest(unittest.TestCase):
@@ -568,6 +707,117 @@ class QueueAgentsTest(unittest.TestCase):
         agents = self.agents()
         self.assertEqual(len(agents), 1)
         self.assertEqual(agents[0]["role"], "chat")
+
+    def test_a_dead_queue_keeps_the_recorded_tasks_as_unknown(self):
+        """An unreachable queue means "unknown", never "the tasks are gone"."""
+        self.store.record_task(self.conversation["id"], "t1")
+        self.store.record_task(self.conversation["id"], "t2")
+        self.queue.reject = cockpit_server.QueueUnreachable("down")
+        conversation = self.store.get_conversation(self.conversation["id"])
+        # the helper distinguishes "cannot answer" from "nothing recorded"
+        docs = cockpit_server.conversation_task_docs(self.state, conversation)
+        self.assertIsNone(docs)
+        expected = [{"id": "t1", "status": "unknown"},
+                    {"id": "t2", "status": "unknown"}]
+        self.assertEqual(cockpit_server.conversation_tasks(
+            self.state, conversation, docs=docs), expected)
+        # and a caller that fetched nothing gets the same answer
+        self.assertEqual(cockpit_server.conversation_tasks(
+            self.state, conversation), expected)
+        # a conversation that never recorded a task is still empty
+        quiet = self.store.create_conversation("p", "sid-quiet")
+        quiet = self.store.get_conversation(quiet["id"])
+        self.assertEqual(cockpit_server.conversation_task_docs(
+            self.state, quiet), [])
+        self.assertEqual(cockpit_server.conversation_tasks(
+            self.state, quiet, docs=[]), [])
+
+    def test_a_queued_task_with_an_ai_block_names_its_role(self):
+        """Every shape of ``ai`` is read safely: no crash, no 'None' string."""
+        self.store.record_task(self.conversation["id"], "t4")
+        cases = (
+            ({}, ("", "", "")),
+            ({"worker": None}, ("", "", "")),
+            ({"worker": {}}, ("", "", "")),
+            ({"critic": None}, ("", "", "")),
+            ({"worker": {"provider": "vibe",
+                         "model": "deepseek-v4-1-flash-1017",
+                         "effort": "high"}},
+             ("vibe", "deepseek-v4-1-flash-1017", "high")),
+        )
+        for ai, expected in cases:
+            with self.subTest(ai=ai):
+                self.queue.docs["t4"] = {"id": "t4", "status": "queued",
+                                         "attempts": [], "ai": ai}
+                agent = self.agents()[0]
+                self.assertEqual((agent["provider"], agent["model"],
+                                  agent["effort"]), expected)
+                self.assertNotIn("None", (agent["provider"], agent["model"],
+                                          agent["effort"]))
+        # an ai block with a None role must not crash a task with attempts
+        self.queue.docs["t5"] = {
+            "id": "t5", "status": "running", "ai": {"worker": None},
+            "attempts": [{"id": "w5", "kind": "worker", "runner": "worker1",
+                          "provider": "vibe", "status": "running",
+                          "started": 5.0, "ended": None}],
+        }
+        self.store.record_task(self.conversation["id"], "t5")
+        agent = [item for item in self.agents()
+                 if item["id"] == "attempt:w5"][0]
+        self.assertEqual((agent["provider"], agent["model"], agent["effort"]),
+                         ("vibe", "", ""))
+
+    def test_a_running_attempt_is_running_and_carries_its_model(self):
+        self.store.record_task(self.conversation["id"], "t6")
+        self.queue.docs["t6"] = {
+            "id": "t6", "status": "running",
+            "ai": {"worker": {"provider": "vibe",
+                              "model": "deepseek-v4-1-flash-1017",
+                              "effort": "high"}},
+            "attempts": [{"id": "w6", "kind": "worker", "runner": "worker1",
+                          "provider": "vibe", "status": "running",
+                          "started": 5.0, "ended": None}],
+        }
+        agent = self.agents()[0]
+        self.assertEqual((agent["status"], agent["activity"]),
+                         ("running", "writing the patch"))
+        self.assertEqual((agent["model"], agent["effort"]),
+                         ("deepseek-v4-1-flash-1017", "high"))
+
+    def test_a_pending_card_never_hides_a_working_subagent(self):
+        self.board.start(self.conversation["id"], role="boss", provider="vibe")
+        self.board.note_step(self.conversation["id"], 1,
+                             {"type": "effect", "tool": "subagent",
+                              "name": "research the queue"})
+        self.conversation = self.store.pin_conversation(self.conversation["id"])
+        self.state.confirms.prepare(self.conversation["id"], "restart_cockpit",
+                                    "restart the cockpit", {})
+        agents = self.agents()
+        self.assertEqual(agents[0]["activity"], "waiting for confirm")
+        self.assertEqual(agents[1]["role"], "subagent")
+        self.assertEqual(agents[1]["activity"],
+                         "subagent: research the queue")
+
+    def test_a_turn_log_is_read_from_the_board_without_the_queue(self):
+        self.store.record_task(self.conversation["id"], "t7")
+        self.queue.docs["t7"] = {"id": "t7", "status": "queued", "attempts": []}
+        self.board.start(self.conversation["id"], role="chat", provider="vibe")
+        conversation = self.store.get_conversation(self.conversation["id"])
+        self.queue.calls.clear()
+        answer = cockpit_server.agent_log_view(
+            self.state, conversation, turn_agent_id(self.conversation["id"]))
+        self.assertEqual(answer["agent_id"],
+                         turn_agent_id(self.conversation["id"]))
+        self.assertTrue(answer["running"])
+        self.assertIn("started (vibe", "\n".join(answer["lines"]))
+        # a local ring is read from the board: the queue was never asked
+        self.assertEqual(self.queue.calls, [])
+        # and a turn of another conversation is still a 404
+        with self.assertRaises(cockpit_server.HttpError) as raised:
+            cockpit_server.agent_log_view(self.state, conversation,
+                                          "turn:elsewhere")
+        self.assertEqual((raised.exception.status, raised.exception.message),
+                         (404, "unknown agent"))
 
     def test_a_task_the_queue_forgot_is_skipped(self):
         self.store.record_task(self.conversation["id"], "gone")

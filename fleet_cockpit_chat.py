@@ -68,12 +68,30 @@ RECENT_AGENTS_MAX = 20
 SUBAGENTS_MAX = 8
 # The id prefix of the agent that is the conversation's own chat/boss turn.
 TURN_AGENT_PREFIX = "turn:"
-# A subagent is recognized by the tool it was invoked through: these markers in
-# a streamed effect/callback's tool name mean "another agent is working".
-SUBAGENT_MARKERS = ("subagent", "sub-agent", "sub agent", "delegate", "task",
-                    "spawn")
+# A subagent is recognized by the tool it was invoked through -- by that tool's
+# own name, never by a word that merely appears in a command or a path (this is
+# a task-queue cockpit, so '/v1/tasks/1', 'test_tasks.py' and 'fleet-tasks' are
+# ordinary arguments of ordinary tools).
+SUBAGENT_TOOL_NAMES = frozenset({
+    "subagent", "subagents", "sub_agent", "sub-agent", "invoke_subagent",
+    "invoke_subagents", "task_agent", "agent_delegate", "delegate_agent",
+    "spawn_agent", "spawn_subagent",
+})
+# A tool whose own name carries an explicit subagent marker ('task:subagent',
+# 'agents.invoke_subagent') is one, without having to be listed above.
+SUBAGENT_TOOL_MARKERS = ("subagent", "sub_agent", "sub-agent")
 # Tool names that mean "a shell command is running", rendered as ``bash: ...``.
 SHELL_TOOLS = ("bash", "sh", "shell", "terminal", "exec", "run", "command")
+# What the panel is told an agent is doing, and what a subagent's label may say:
+# both are sanitized before they are stored, so these are the only caps they
+# need.
+ACTIVITY_CHARS = 80
+SUBAGENT_LABEL_CHARS = 40
+# The keys a streamed entry may carry a short human-readable snippet in (a
+# model's reasoning, a tool's own output), so the live log says something real.
+SNIPPET_KEYS = ("text", "reasoning", "output", "result", "stdout", "preview",
+                "summary")
+SNIPPET_CHARS = 160
 SUMMARY_MESSAGES = 8
 SUMMARY_CHARS = 2000
 SUMMARY_MESSAGE_CHARS = 600
@@ -219,13 +237,37 @@ def _tool_parts(entry):
     return tool, detail
 
 
+def _entry_parts(entry):
+    """(activity, subagent label) of one streamed entry, both sanitized."""
+    if not isinstance(entry, dict):
+        return "thinking", None
+    return activity_of(entry), subagent_label(entry)
+
+
+def _entry_snippet(entry):
+    """A short sanitized snippet of one entry's reasoning or tool output.
+
+    A live log line that only says ``[step 4] thinking`` tells the human
+    nothing; the first few words of what the agent actually wrote (or of what
+    its tool printed) is what makes the modal worth opening.
+    """
+    if not isinstance(entry, dict):
+        return ""
+    text = _entry_text(entry, SNIPPET_KEYS)
+    if not text:
+        return ""
+    return sanitize_line(text, SNIPPET_CHARS)
+
+
 def activity_of(entry):
     """What one streamed entry says the agent is doing, in a few words.
 
     A reasoning entry is ``thinking``; a tool effect or a callback says the
     tool and what it ran on (``bash: fleet-submit``, ``tool: cockpit_server.py``)
     so the panel reports something real instead of a spinner. An entry with no
-    tool at all is just ``tool``.
+    tool at all is just ``tool``. The answer is sanitized here, at the point the
+    command is read: a token a child put on its own command line never becomes
+    the activity the HTTP answer and ``active_turns.json`` carry.
     """
     if not isinstance(entry, dict):
         return "thinking"
@@ -237,31 +279,46 @@ def activity_of(entry):
         return "tool"
     head = (tool or name).split(" ", 1)[0].strip(":").lower()
     prefix = "bash" if head in SHELL_TOOLS else "tool"
-    if name == tool and not detail:
-        return prefix
-    if len(name) > 60:
-        name = name[:57] + "..."
-    return "%s: %s" % (prefix, name)
+    if name == tool and not detail and prefix == "bash":
+        return "bash"
+    # A named tool is worth naming even when the entry says nothing else.
+    return sanitize_line("%s: %s" % (prefix, name), ACTIVITY_CHARS)
+
+
+def _is_subagent_tool(tool):
+    """True when this *tool name* is a subagent's, never when a command is."""
+    name = str(tool or "").strip().lower()
+    if not name:
+        return False
+    if name in SUBAGENT_TOOL_NAMES:
+        return True
+    return any(marker in name for marker in SUBAGENT_TOOL_MARKERS)
 
 
 def subagent_label(entry):
     """The label of the subagent one streamed entry invokes, or None.
 
-    A tool name or detail that mentions a subagent (``subagent``, ``delegate``,
-    ``spawn``, ``task``) means another agent is working on the turn's behalf;
-    the label is what that agent was asked to do, so two different subagents
-    stay apart instead of sharing one line.
+    Only the tool the entry ran counts: a tool whose own name is a subagent's
+    (``subagent``, ``invoke_subagent``, ``task_agent``, ...), an entry whose
+    ``type`` is ``subagent``, or one that says so with ``subagent: true``. An
+    ordinary tool whose command happens to mention a task -- ``bash: curl
+    /v1/tasks/1``, ``read test_tasks.py`` -- invokes no agent and gets no row.
+    The label is what that agent was asked to do, sanitized, so two different
+    subagents stay apart instead of sharing one line.
     """
     if not isinstance(entry, dict):
         return None
-    if str(entry.get("type") or "") not in ("effect", "callback"):
+    kind = str(entry.get("type") or "")
+    if kind not in ("effect", "callback", "subagent"):
         return None
     tool, detail = _tool_parts(entry)
-    haystack = " ".join(part for part in (tool, detail) if part).lower()
-    if not haystack or not any(marker in haystack for marker in SUBAGENT_MARKERS):
+    if not (kind == "subagent" or entry.get("subagent") is True
+            or _is_subagent_tool(tool)):
         return None
-    label = detail or tool
-    return label if len(label) <= 40 else label[:37] + "..."
+    label = detail or tool or _entry_snippet(entry)
+    if not label:
+        return None
+    return sanitize_line(label, SUBAGENT_LABEL_CHARS)
 
 
 def agent_view(entry):
@@ -546,13 +603,7 @@ class TurnBoard:
             entry = self._turns.get(key)
             if entry is None:
                 return
-            entry["step"] = max(int(entry.get("step") or 0), int(step))
-            entry["thinking"] = True
-            entry["updated"] = now
-            if phase:
-                entry["phase"] = str(phase)
-            if activity:
-                entry["activity"] = str(activity)
+            self._advance_locked(entry, step, phase, activity, now)
             self._mirror_locked()
 
     def note_entry(self, conversation_id, entry):
@@ -561,31 +612,42 @@ class TurnBoard:
         The agent's activity becomes what the entry says it is doing, any
         subagent the entry invokes gets (or continues) its own agent line, and
         one bounded, sanitized log line records it. An entry that arrives after
-        the turn finished is ignored: it cannot belong to it.
+        the turn finished is ignored: it cannot belong to it. The activity is
+        sanitized before it is stored, so a command carrying a token never
+        reaches the HTTP answer or the on-disk mirror through this field.
         """
         key = str(conversation_id)
         now = self._clock()
-        if isinstance(entry, dict):
-            activity = activity_of(entry)
-            label = subagent_label(entry)
-        else:
-            activity, label = "thinking", None
+        activity, label = _entry_parts(entry)
         with self._lock:
             turn = self._turns.get(key)
             if turn is None:
                 return
-            turn["activity"] = activity
-            turn["updated"] = now
-            if label:
-                self._bump_subagent_locked(key, turn, label, activity, now)
-            self._log_locked(turn, "[step %d] %s"
-                             % (int(turn.get("step") or 0), activity))
+            self._note_locked(key, turn, entry, activity, label, now)
+            self._mirror_locked()
+
+    def note_step(self, conversation_id, step, entry=None, phase=None):
+        """One streamed step of a running turn: its counter *and* what the entry
+        says, under one lock and one atomic mirror write.
+
+        The engine sees both halves of a step at once, so writing them apart
+        would rewrite ``active_turns.json`` twice per step for no reason.
+        """
+        key = str(conversation_id)
+        now = self._clock()
+        activity, label = _entry_parts(entry)
+        with self._lock:
+            turn = self._turns.get(key)
+            if turn is None:
+                return
+            self._advance_locked(turn, step, phase, None, now)
+            self._note_locked(key, turn, entry, activity, label, now)
             self._mirror_locked()
 
     def set_activity(self, conversation_id, activity):
         """Say what the turn is doing right now (``waiting for confirm``)."""
         key = str(conversation_id)
-        text = str(activity or "").strip()
+        text = sanitize_line(activity, ACTIVITY_CHARS)
         if not text:
             return
         now = self._clock()
@@ -599,7 +661,12 @@ class TurnBoard:
 
     def update_identity(self, conversation_id, provider=None, model=None,
                         effort=None):
-        """Correct who is answering: a fallback switched provider mid-turn."""
+        """Correct who is answering: a fallback switched provider mid-turn.
+
+        An effort that is not supplied is cleared when the provider or model
+        changes: the old effort belonged to the provider that is no longer
+        answering, and showing it would be a lie.
+        """
         key = str(conversation_id)
         now = self._clock()
         with self._lock:
@@ -615,12 +682,18 @@ class TurnBoard:
                 changed = True
             if not changed:
                 return
+            if effort is None:
+                entry["effort"] = ""
             entry["updated"] = now
             self._log_locked(entry, "now running on %s" % _identity_text(entry))
             self._mirror_locked()
 
     def add_log(self, conversation_id, line, agent_id=None):
-        """Append one line to the turn's (or one subagent's) bounded log."""
+        """Append one line to the turn's (or one subagent's) bounded log.
+
+        The log ring is memory only -- the on-disk mirror never carries it --
+        so appending a line does not rewrite that file.
+        """
         key = str(conversation_id)
         now = self._clock()
         with self._lock:
@@ -628,7 +701,7 @@ class TurnBoard:
             if entry is None:
                 return
             target = entry
-            if agent_id is not None:
+            if agent_id is not None and str(agent_id) != turn_agent_id(key):
                 for sub in entry.get("subagents") or []:
                     if isinstance(sub, dict) and str(sub.get("id")) == str(agent_id):
                         target = sub
@@ -637,7 +710,6 @@ class TurnBoard:
                     return
             self._log_locked(target, line)
             entry["updated"] = now
-            self._mirror_locked()
 
     def finish(self, conversation_id, status="done"):
         """End the turn: it becomes idle, and its agent entry (with its
@@ -708,6 +780,34 @@ class TurnBoard:
         }
         subs.append(sub)
         self._log_locked(sub, "started (%s)" % label)
+
+    @staticmethod
+    def _advance_locked(entry, step, phase, activity, now):
+        """The counter half of one step (caller holds the lock)."""
+        entry["step"] = max(int(entry.get("step") or 0), int(step))
+        entry["thinking"] = True
+        entry["updated"] = now
+        if phase:
+            entry["phase"] = str(phase)
+        if activity:
+            clean = sanitize_line(activity, ACTIVITY_CHARS)
+            if clean:
+                entry["activity"] = clean
+
+    def _note_locked(self, key, turn, entry, activity, label, now):
+        """The activity half of one step (caller holds the lock).
+
+        The activity is already sanitized (``activity_of`` does that), and it
+        is sanitized once more here: this is the field the HTTP answer and the
+        mirror both read, so it is the one that must never carry a secret.
+        """
+        turn["activity"] = sanitize_line(activity, ACTIVITY_CHARS) or "thinking"
+        turn["updated"] = now
+        if label:
+            self._bump_subagent_locked(key, turn, label, turn["activity"], now)
+        snippet = _entry_snippet(entry)
+        line = "[step %d] %s" % (int(turn.get("step") or 0), turn["activity"])
+        self._log_locked(turn, "%s: %s" % (line, snippet) if snippet else line)
 
     @staticmethod
     def _log_locked(entry, line):
@@ -1070,11 +1170,11 @@ class ChatEngine:
 
             def on_step(step, entry=None, _state=state, _base=steps_done):
                 _state["steps"] = max(_state["steps"], int(step))
-                self.board.advance(conversation_id, _base + int(step),
-                                   phase=phase_of(entry))
-                # What the entry says the agent is doing (and which subagent it
-                # invoked) reaches the panel live, not only at the end.
-                self.board.note_entry(conversation_id, entry)
+                # The counter and what the entry says the agent is doing (and
+                # which subagent it invoked) reach the panel live, in one
+                # atomic write instead of one per change.
+                self.board.note_step(conversation_id, _base + int(step), entry,
+                                     phase=phase_of(entry))
 
             # Only the budget the message has left reaches the subprocess, so
             # a multi-chunk message cannot outspend the guard.

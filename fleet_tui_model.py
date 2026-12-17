@@ -1351,18 +1351,33 @@ def short_provider(provider):
     return key[:6]
 
 
-def short_model(model):
-    """The compact model name: its own first word, without the effort suffix.
+#: Vendors that prefix a model id with their own name, so the family follows:
+#: the panel's provider field already says ``claude``, and ``claude/claude``
+#: tells the human nothing.
+_MODEL_VENDOR_PREFIXES = frozenset({"claude", "anthropic", "openai", "google"})
 
-    ``Gemini 4 Neon (High)`` -> ``Gemini``, ``deepseek-v4-1-flash-1017`` ->
-    ``deepseek``, ``mistral-large-4-0`` -> ``mistral``. The panel has one line
-    per agent, so the model is a hint, not the whole identifier.
+
+def short_model(model):
+    """The compact model name: the family, without the effort suffix.
+
+    ``Gemini 4 Neon (High)`` -> ``Neon``, ``claude-sonnet-4-6`` -> ``sonnet``,
+    ``deepseek-v4-1-flash-1017`` -> ``deepseek``, ``mistral-large-4-0`` ->
+    ``mistral``. The panel has one line per agent, so the model is a hint, not
+    the whole identifier.
     """
     text = str(model or "").strip()
     head = text.split("(")[0].split("[")[0].strip()
-    for separator in ("/", "-", " "):
-        head = head.split(separator)[0]
-    return head.strip()
+    if not head:
+        return ""
+    if " " in head:
+        # A spaced name puts the family last: 'Gemini 4 Neon'.
+        return head.split()[-1]
+    parts = [part for part in head.split("-") if part]
+    if not parts:
+        return ""
+    if parts[0].lower() in _MODEL_VENDOR_PREFIXES and len(parts) > 1:
+        return parts[1]
+    return parts[0]
 
 
 def agent_triple(agent):
@@ -1416,9 +1431,15 @@ def agent_line(agent, ascii_only=False):
     return " ".join(parts)
 
 
-def visible_agents(agents, now=None, fade_seconds=AGENT_FADE_SECONDS):
+def visible_agents(agents, now=None, fade_seconds=AGENT_FADE_SECONDS, seen=None):
     """The agents the panel shows: every running or queued one, plus each
-    finished one for ``fade_seconds`` after it finished."""
+    finished one for ``fade_seconds`` after it finished.
+
+    A finished agent the server did not stamp a ``finished_at`` on is expired
+    from the moment it was first seen finished -- ``seen`` remembers that by
+    agent id and is updated in place -- so a server that never sets the time
+    cannot keep the panel, and the chat's polling, alive forever.
+    """
     try:
         now = time.time() if now is None else float(now)
     except (TypeError, ValueError):
@@ -1435,24 +1456,25 @@ def visible_agents(agents, now=None, fade_seconds=AGENT_FADE_SECONDS):
             shown.append(agent)
             continue
         finished_at = _epoch(agent.get("finished_at"))
+        if finished_at is None and isinstance(seen, dict):
+            finished_at = seen.setdefault(str(agent.get("id") or ""), now)
         if finished_at is None or now - finished_at <= fade:
-            # A finished agent without a time (an older server) stays until the
-            # server's own ring drops it; one inside the window is still shown.
             shown.append(agent)
     return shown
 
 
 def agents_panel(agents, now=None, fade_seconds=AGENT_FADE_SECONDS,
-                 ascii_only=False, width=None):
+                 ascii_only=False, width=None, seen=None):
     """The lines of the chat's live agents panel.
 
     One entry per shown agent -- ``{"id", "text", "dim", "agent"}`` -- running
     and queued first, then the ones fading out, at most ``AGENT_PANEL_MAX``
     lines in all (the rest collapse into one ``agents: +N more`` line). With
     nothing to show the panel is the single dim ``agents: idle`` line, so the
-    strip is always there and always honest.
+    strip is always there and always honest. ``seen`` is
+    :func:`visible_agents`' memory of when an unstamped agent finished.
     """
-    shown = visible_agents(agents, now=now, fade_seconds=fade_seconds)
+    shown = visible_agents(agents, now=now, fade_seconds=fade_seconds, seen=seen)
     order = {"running": 0, "queued": 1}
     shown.sort(key=lambda agent: order.get(str(agent.get("status") or ""), 2))
     limit = max(1, int(AGENT_PANEL_MAX))
@@ -1508,4 +1530,7 @@ def _clip(text, width, ascii_only=False):
     if width <= 0 or len(text) <= width:
         return text
     ellipsis = "..." if ascii_only else "\u2026"
-    return text[: max(0, width - len(ellipsis))] + ellipsis
+    if width <= len(ellipsis):
+        # Too narrow for the ellipsis itself: the cap still has to hold.
+        return text[:width]
+    return text[: width - len(ellipsis)] + ellipsis
