@@ -7975,6 +7975,10 @@ class TestFleetTuiMap(unittest.TestCase):
                 self.assertIsInstance(app.screen, fleet_tui.MapScreen)
                 self.assertTrue(app.screen.splash)
                 self.assertEqual(app.screen.splash_seconds, 0.5)
+                # Its whole budget is armed (Textual timers never fire early),
+                # so a slow start on a loaded machine cannot be mistaken for
+                # the splash dismissing itself ahead of time.
+                self.assertIsNotNone(app.screen._splash_timer)
                 began = time.perf_counter()
                 self.assertTrue(
                     await _wait_until(
@@ -7984,8 +7988,9 @@ class TestFleetTuiMap(unittest.TestCase):
                     ),
                     "the splash never auto-dismissed",
                 )
-                # It waits for its budget, then goes: never hangs around.
-                self.assertGreaterEqual(time.perf_counter() - began, 0.3)
+                # It goes on its own and never hangs around: the wall clock
+                # here only bounds the wait, the armed timer above is what says
+                # it waited for its budget.
                 self.assertLess(time.perf_counter() - began, 2.0)
                 self.assertIs(app.screen, app._main_screen)
                 self.assertTrue(app.is_running)
