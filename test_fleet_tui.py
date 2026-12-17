@@ -8352,6 +8352,30 @@ class TestFleetTuiConfirmCard(unittest.TestCase):
     def _resolves(self, cockpit):
         return cockpit.calls_of("resolve_confirm")
 
+    async def _click_laid_out(self, pilot, app, selector):
+        """Click a chat button only once it really has a box to click.
+
+        A freshly mounted widget keeps an empty region until the next layout
+        pass, and Pilot.click derives its coordinates from that region: the
+        early click aims at the screen origin, lands on nothing and reports
+        False, so the button's handler never runs.
+        """
+        def laid_out():
+            try:
+                widget = app.screen.query_one(selector)
+            except Exception:
+                return False
+            return widget.region.width > 0 and widget.region.height > 0
+
+        self.assertTrue(
+            await _until(pilot, laid_out),
+            "%s was never laid out to be clicked" % selector,
+        )
+        self.assertTrue(
+            await pilot.click(selector),
+            "the click on %s did not land on it" % selector,
+        )
+
     def test_the_card_shows_plain_words_and_both_buttons_at_every_size(self):
         for size in ((80, 24), (100, 30), (140, 44)):
             with self.subTest(size=size):
@@ -8428,7 +8452,7 @@ class TestFleetTuiConfirmCard(unittest.TestCase):
                 await pilot.pause(0.1)
                 self._mount(app, conv)
                 self.assertTrue(await _until(pilot, lambda: self._card(app)))
-                await pilot.click("#confirm-approve")
+                await self._click_laid_out(pilot, app, "#confirm-approve")
                 self.assertTrue(await _until(
                     pilot, lambda: bool(self._resolves(cockpit))))
                 self.assertEqual(self._resolves(cockpit)[0][1],
@@ -8437,7 +8461,7 @@ class TestFleetTuiConfirmCard(unittest.TestCase):
                 card2 = cockpit.add_confirm(conv["id"], self.SUMMARY)
                 await app.screen._load_transcript()
                 self.assertTrue(await _until(pilot, lambda: self._card(app)))
-                await pilot.click("#confirm-cancel")
+                await self._click_laid_out(pilot, app, "#confirm-cancel")
                 self.assertTrue(await _until(
                     pilot, lambda: len(self._resolves(cockpit)) == 2))
                 self.assertEqual(self._resolves(cockpit)[1][1],
