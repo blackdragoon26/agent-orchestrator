@@ -1844,7 +1844,7 @@ class TestDeferredScript(unittest.TestCase):
     STEPS = [
         {"do": "restart", "service": "fleet-cockpit"},
         {"do": "resume", "runner": "oracle-main", "url": "http://127.0.0.1:9/",
-         "token_file": "/home/fleet/.fleet-queue/tokens.json",
+         "token_file": "/tmp/fleet-tokens.json",
          "retry": True, "fallback": None, "count": 3,
          "note": 'a "quoted" value with an \'apostrophe\''},
         {"do": "machines", "on": False,
