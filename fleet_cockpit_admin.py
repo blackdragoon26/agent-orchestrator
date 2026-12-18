@@ -2241,7 +2241,11 @@ def deferred_script(steps, delay=DEFERRED_DELAY):
     """
     payload = json.dumps({"delay": float(delay), "steps": list(steps or [])},
                          sort_keys=True)
-    return _DEFERRED_PROGRAM.replace("__PAYLOAD__", payload)
+    # ``payload`` is JSON text; the helper's own ``json.loads`` decodes it. It is
+    # substituted as a *python string literal* holding that text, so a step value
+    # that is a boolean, a null, a quote or a newline stays inside the literal
+    # instead of turning into python source.
+    return _DEFERRED_PROGRAM.replace("__PAYLOAD__", json.dumps(payload))
 
 
 _DEFERRED_PROGRAM = r"""#!/usr/bin/env python3

@@ -77,6 +77,15 @@ def script_constants():
     return found
 
 
+def deferred_payload(script):
+    """The payload a generated helper decodes, read back from its own source."""
+    for node in ast.parse(script).body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and getattr(node.targets[0], "id", "") == "PAYLOAD"):
+            return json.loads(ast.literal_eval(node.value.args[0]))
+    raise AssertionError("the deferred helper assigns no PAYLOAD")
+
+
 def helper_module():
     """The helper's source, exec'd as a module a test can drive in-process."""
     namespace = {"__name__": "fleet_admin_helper"}
@@ -1621,9 +1630,11 @@ class TestRestartExecution(unittest.TestCase):
         self.assertEqual(len(spawn.scripts), 1)
         script = spawn.scripts[0]
         compile(script, "deferred", "exec")
-        self.assertIn('"do": "restart"', script)
-        self.assertIn("fleet-cockpit", script)
-        self.assertIn('"do": "wait_active"', script)
+        payload = deferred_payload(script)
+        self.assertEqual(payload["steps"],
+                         [{"do": "restart", "service": "fleet-cockpit"},
+                          {"do": "wait_active", "service": "fleet-cockpit"}])
+        self.assertEqual(payload["delay"], admin.DEFERRED_DELAY)
         self.assertIn("handed to a detached helper", out)
         self.assertNotIn("CommandResult", out)
 
@@ -1684,12 +1695,17 @@ class TestActivation(unittest.TestCase):
         self.assertEqual(len(spawn.scripts), 1)
         script = spawn.scripts[0]
         compile(script, "deferred", "exec")
-        for name in ("restart", "wait_active", "machines", "resume", "runners"):
-            self.assertIn('"do": "%s"' % name, script)
-        for runner in ("vivobook", "worker1", "oracle-main"):
-            self.assertIn('"runner": "%s"' % runner, script)
+        payload = deferred_payload(script)
+        self.assertEqual([step["do"] for step in payload["steps"]],
+                         ["restart", "wait_active", "machines", "resume",
+                          "resume", "resume", "runners"])
+        self.assertEqual([step.get("runner") for step in payload["steps"]
+                          if step["do"] == "resume"],
+                         ["vivobook", "worker1", "oracle-main"])
+        self.assertTrue([step for step in payload["steps"]
+                         if step["do"] in ("resume", "runners")
+                         and "token_file" in step])
         # the queue token is named by file, never copied into the script
-        self.assertIn('"token_file"', script)
         self.assertNotIn("Authorization", script.split("def get(")[0])
 
     def test_a_failed_step_stops_the_activation_without_resuming(self):
@@ -1820,6 +1836,37 @@ class TestActivation(unittest.TestCase):
             self.assertNotIn("sudo", lowered)
             self.assertNotIn("rm -rf", lowered)
             self.assertNotIn("fleet@oracle-worker-1", lowered)
+
+
+class TestDeferredScript(unittest.TestCase):
+    """The deferred helper's PAYLOAD is a python literal holding valid json."""
+
+    STEPS = [
+        {"do": "restart", "service": "fleet-cockpit"},
+        {"do": "resume", "runner": "oracle-main", "url": "http://127.0.0.1:9/",
+         "token_file": "/home/fleet/.fleet-queue/tokens.json",
+         "retry": True, "fallback": None, "count": 3,
+         "note": 'a "quoted" value with an \'apostrophe\''},
+        {"do": "machines", "on": False,
+         "label": "line\nbreak\tand a backslash \\ here"},
+    ]
+
+    def test_the_payload_round_trips_every_step_value(self):
+        script = admin.deferred_script(self.STEPS, delay=2.5)
+        self.assertEqual(deferred_payload(script),
+                         {"delay": 2.5, "steps": self.STEPS})
+
+    def test_the_generated_helper_loads_and_decodes_its_payload(self):
+        # The whole program is compiled and exec'd as a module, never run as
+        # __main__: the payload is set, no service is restarted, no runner is
+        # resumed. Nothing here reaches systemctl or the network.
+        script = admin.deferred_script(self.STEPS, delay=0)
+        namespace = {"__name__": "fleet_deferred_helper"}
+        exec(compile(script, "deferred", "exec"), namespace)
+        self.assertEqual(namespace["PAYLOAD"],
+                         {"delay": 0.0, "steps": self.STEPS})
+        self.assertEqual(sorted(namespace["HANDLERS"]),
+                         ["machines", "resume", "runners"])
 
 
 class TestQueueBackupScript(unittest.TestCase):
