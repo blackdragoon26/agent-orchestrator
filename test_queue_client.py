@@ -4,6 +4,7 @@ repo and a temp projects file.
 Run from the repo root: python3 -m unittest -q test_queue_client
 """
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -341,3 +343,112 @@ class QueueClientTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _FakeResponse:
+    def __init__(self, status, body):
+        self.status = status
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _ScriptedOpener:
+    """An opener that raises the scripted errors in order, then answers."""
+
+    def __init__(self, errors, status=200, body=b"[]"):
+        self.errors = list(errors)
+        self.status = status
+        self.body = body
+        self.calls = 0
+
+    def open(self, req, timeout=None):
+        self.calls += 1
+        if self.errors:
+            raise self.errors.pop(0)
+        return _FakeResponse(self.status, self.body)
+
+
+class ResetRetryTest(unittest.TestCase):
+    """A reset on a read-only request is retried; nothing else ever is."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.token = "tok-" + secrets.token_hex(8)
+        self.token_file = self.tmp / "submit.token"
+        self.token_file.write_text(self.token + "\n")
+        os.chmod(self.token_file, 0o600)
+
+    def client(self, errors, status=200, body=b"[]"):
+        client = QueueClient("http://queue.invalid:8787", str(self.token_file))
+        opener = _ScriptedOpener(errors, status, body)
+        client._opener = opener
+        return client, opener
+
+    def reset(self):
+        return ConnectionResetError(104, "Connection reset by peer")
+
+    def test_get_is_retried_after_a_connection_reset(self):
+        client, opener = self.client([self.reset()])
+        self.assertEqual(client.status(), [])
+        self.assertEqual(opener.calls, 2)
+
+    def test_get_is_retried_after_a_remote_disconnect(self):
+        client, opener = self.client(
+            [http.client.RemoteDisconnected("Remote end closed connection without response")])
+        self.assertEqual(client.status(), [])
+        self.assertEqual(opener.calls, 2)
+
+    def test_get_is_retried_when_urllib_wraps_the_reset(self):
+        client, opener = self.client([urllib.error.URLError(self.reset())])
+        self.assertEqual(client.status(), [])
+        self.assertEqual(opener.calls, 2)
+
+    def test_get_succeeds_on_the_last_allowed_attempt(self):
+        client, opener = self.client([self.reset(), self.reset()])
+        self.assertEqual(client.status(), [])
+        self.assertEqual(opener.calls, 3)
+
+    def test_get_fails_cleanly_after_exhausting_the_retries(self):
+        client, opener = self.client([self.reset(), self.reset(), self.reset()])
+        with self.assertRaises(QueueError) as cm:
+            client.status()
+        self.assertEqual(cm.exception.status, 0)
+        self.assertEqual(opener.calls, 3)
+        text = str(cm.exception) + " " + cm.exception.message
+        self.assertIn("cannot reach the queue at http://queue.invalid:8787", text)
+        self.assertNotIn(self.token, text)
+        self.assertNotIn("<redacted>", text)
+
+    def test_post_is_never_retried(self):
+        client, opener = self.client([self.reset()])
+        task = {"project": "p", "base_sha": "a" * 40, "task": "t"}
+        with self.assertRaises(QueueError) as cm:
+            client.submit(task)
+        self.assertEqual(cm.exception.status, 0)
+        self.assertEqual(opener.calls, 1)
+        self.assertNotIn(self.token, str(cm.exception))
+
+    def test_a_non_reset_transport_error_is_not_retried(self):
+        client, opener = self.client(
+            [urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))])
+        with self.assertRaises(QueueError) as cm:
+            client.status()
+        self.assertEqual(cm.exception.status, 0)
+        self.assertEqual(opener.calls, 1)
+
+    def test_an_http_error_answer_is_never_retried(self):
+        client, opener = self.client([], status=500, body=b'{"error": "nope"}')
+        with self.assertRaises(QueueError) as cm:
+            client.status()
+        self.assertEqual((cm.exception.status, cm.exception.message), (500, "nope"))
+        self.assertEqual(opener.calls, 1)

@@ -2,7 +2,9 @@
 Run from the repo root: python3 -m unittest -v test_queue_server
 """
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -12,11 +14,14 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+import queue_server
 
 ROOT = Path(os.getcwd())
 SHA = "a" * 40
@@ -828,3 +833,121 @@ class SwappableAIServerTest(ServerTest):
                                      {"providers": ["vibe"]})
         self.assertEqual((code, review["provider"]), (200, "vibe"))
         self.assertIn("claude", review["fallback_note"])
+
+
+class ConnectionResilienceTest(ServerTest):
+    """Task: a polling burst must not show up as a client-side reset."""
+
+    def test_listen_backlog_is_deep_enough_for_polling_bursts(self):
+        # socketserver.TCPServer defaults to 5; the dashboard and three runners
+        # polling at ~10 req/s overflow that and the kernel answers with a reset.
+        self.assertGreaterEqual(queue_server.QueueHTTPServer.request_queue_size, 128)
+
+    def test_a_burst_of_concurrent_pollers_is_all_served(self):
+        workers = 32
+        barrier = threading.Barrier(workers)
+        lock = threading.Lock()
+        results = []
+
+        def poll():
+            barrier.wait()
+            try:
+                code = self.srv.call("GET", "/v1/tasks", self.SUB)[0]
+            except Exception as error:  # a refused/reset connection lands here
+                code = repr(error)
+            with lock:
+                results.append(code)
+
+        threads = [threading.Thread(target=poll) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertEqual(len(results), workers)
+        self.assertEqual(results, [200] * workers)
+
+    def test_keep_alive_connection_still_answers_after_a_close_request(self):
+        host, port = self.srv.base[len("http://"):].split(":")
+
+        def read_response(sock, buffered=b""):
+            data = buffered
+            while b"\r\n\r\n" not in data:
+                data += sock.recv(4096)
+            head, _, body = data.partition(b"\r\n\r\n")
+            length = 0
+            for line in head.split(b"\r\n")[1:]:
+                name, _, value = line.partition(b":")
+                if name.strip().lower() == b"content-length":
+                    length = int(value.strip())
+            while len(body) < length:
+                body += sock.recv(4096)
+            return head, body[:length], body[length:]
+
+        first = ("GET /v1/tasks HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n"
+                 "Connection: keep-alive\r\n\r\n" % self.SUB).encode()
+        second = ("GET /v1/runners HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n"
+                  "Connection: close\r\n\r\n" % self.SUB).encode()
+        with socket.create_connection((host, int(port)), timeout=15) as sock:
+            sock.sendall(first)
+            head, body, leftover = read_response(sock)
+            self.assertIn(b" 200 ", head.split(b"\r\n")[0] + b" ")
+            self.assertIn(b"Connection: keep-alive", head)
+            self.assertIsInstance(json.loads(body.decode()), list)
+            sock.sendall(second)
+            head, body, _ = read_response(sock, leftover)
+            self.assertIn(b" 200 ", head.split(b"\r\n")[0] + b" ")
+            self.assertIn(b"Connection: close", head)
+            self.assertIsInstance(json.loads(body.decode()), list)
+            self.assertEqual(sock.recv(4096), b"")  # the server closed, cleanly
+
+
+class HandleErrorLogTest(unittest.TestCase):
+    """handle_error must say what failed without ever saying what was asked."""
+
+    SECRET = "tok-secret-" + secrets.token_hex(8)
+
+    def server(self):
+        return object.__new__(queue_server.QueueHTTPServer)
+
+    def capture(self, thunk):
+        out = io.StringIO()
+        with contextlib.redirect_stderr(out):
+            thunk()
+        return out.getvalue()
+
+    def test_logs_only_the_exception_type_name(self):
+        server = self.server()
+
+        def boom():
+            try:
+                raise ConnectionResetError(
+                    104, "Connection reset by peer: /v1/tasks?token=" + self.SECRET)
+            except ConnectionResetError:
+                server.handle_error(object(), ("127.0.0.1", 5555))
+
+        text = self.capture(boom)
+        self.assertEqual(len(text.splitlines()), 1)
+        self.assertIn("ConnectionResetError", text)
+        for noise in (self.SECRET, "/v1/tasks", "Errno", "Traceback",
+                      "reset by peer", "127.0.0.1"):
+            self.assertNotIn(noise, text)
+
+    def test_another_exception_class_is_named_the_same_way(self):
+        server = self.server()
+
+        def boom():
+            try:
+                raise BrokenPipeError(32, "Broken pipe while writing " + self.SECRET)
+            except BrokenPipeError:
+                server.handle_error(object(), ("127.0.0.1", 5555))
+
+        text = self.capture(boom)
+        self.assertEqual(len(text.splitlines()), 1)
+        self.assertIn("BrokenPipeError", text)
+        self.assertNotIn(self.SECRET, text)
+        self.assertNotIn("Broken pipe", text)
+
+    def test_no_active_exception_is_still_one_safe_line(self):
+        text = self.capture(lambda: self.server().handle_error(object(), ("127.0.0.1", 1)))
+        self.assertEqual(len(text.splitlines()), 1)
+        self.assertFalse(text.lstrip().startswith("Traceback"))

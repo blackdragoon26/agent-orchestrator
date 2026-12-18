@@ -24,6 +24,12 @@ from queue_store import ProjectConflict, QueueStore, StaleAttempt, UnknownTask
 
 MAX_BODY = 8 * 1024 * 1024
 DRAIN_CAP = 16 * 1024 * 1024
+# How long a closing connection may take to drain what the peer still sends.
+# A close() with unread bytes in the receive buffer makes the kernel answer
+# with RST, which the client sees as "Connection reset by peer" even though its
+# response was already written. Lingering briefly avoids that race; it is
+# bounded and per connection, so a burst of polling clients cannot stack up.
+LINGER_SECONDS = 0.05
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _RUNNER_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _METHODS = {"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"}
@@ -226,10 +232,21 @@ class _DeadlineRFile:
     def readable(self):
         return True
 
+    def close(self):
+        # StreamRequestHandler.finish() closes rfile; without this the wrapped
+        # buffered reader (and the socket's io ref) is never released.
+        self._rfile.close()
+
 
 class QueueHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # socketserver.TCPServer defaults to a listen backlog of 5. The dashboard
+    # and the runners poll in bursts (a dozen requests a second is normal), so
+    # the kernel queue has to be deep enough that a burst is queued instead of
+    # refused: an overflowed backlog is exactly what surfaces as a client-side
+    # "cannot reach the queue ... [Errno 104] Connection reset by peer".
+    request_queue_size = 128
 
     def __init__(self, address, handler, store, token_entries, lease_seconds,
                  client_timeout, request_deadline, require_known_project=None):
@@ -245,8 +262,14 @@ class QueueHTTPServer(ThreadingHTTPServer):
         super().__init__(address, handler)
 
     def handle_error(self, request, client_address):
-        # Tracebacks can contain request data (paths, headers); never print them.
-        pass
+        # Tracebacks can contain request data (paths, headers); never print
+        # them. A connection-level failure is reported with the exception class
+        # name only, which is all an operator needs to tell a reset from a
+        # timeout, so nothing request-derived can reach the logs.
+        error = sys.exc_info()[1]
+        name = type(error).__name__ if isinstance(error, BaseException) else "Exception"
+        sys.stderr.write("connection error: %s\n" % name)
+        sys.stderr.flush()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -296,10 +319,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _reply(self, status, payload=None, close=False, headers=None):
         body = b"" if payload is None else json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        if close:
-            self.send_header("Connection", "close")
+        # Always say what happens to the connection. A client that asked for
+        # "Connection: close" (that is every urllib request) is told the same,
+        # so it stops waiting for another answer on a socket we are tearing
+        # down instead of racing the close.
+        if close or getattr(self, "close_connection", True):
             self.close_connection = True
+            connection = "close"
+        else:
+            connection = "keep-alive"
+        self.send_response(status)
+        self.send_header("Connection", connection)
         if headers:
             for name, value in headers.items():
                 self.send_header(name, value)
@@ -309,6 +339,41 @@ class Handler(BaseHTTPRequestHandler):
         if body and self.command != "HEAD":
             self.wfile.write(body)
         self._log(status)
+
+    def finish(self):
+        # Clean teardown: half-close, drain what the peer may still be sending,
+        # then let socketserver close the socket. Closing a socket that still
+        # has unread bytes in its receive buffer makes the kernel send RST,
+        # which a polling client reports as "Connection reset by peer" even
+        # though its response was written.
+        try:
+            self._linger()
+        finally:
+            super().finish()
+
+    def _linger(self):
+        try:
+            self.wfile.flush()
+        except Exception:
+            pass
+        sock = getattr(self, "connection", None)
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            return
+        deadline = time.monotonic() + LINGER_SECONDS
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sock.settimeout(remaining)
+                if not sock.recv(65536):
+                    break
+        except OSError:
+            pass
 
     def _content_length(self):
         raw = self.headers.get("Content-Length")

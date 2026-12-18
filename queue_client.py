@@ -8,18 +8,30 @@ follows redirects — any 3xx is an error, so the header is never re-sent to
 whatever host a Location header names. The token file must not be readable or
 writable by group or others. Every request has a timeout, and every non-2xx
 answer raises QueueError(status, message) whose text never contains the token.
+A read-only request (GET, HEAD) that dies on a transport reset is retried a
+couple of times; a request that changes state (POST) never is, so a reset can
+never duplicate work.
 """
 
+import http.client
 import json
 import os
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 HTTP_TIMEOUT = 30
 _SHA = re.compile(r"[0-9a-f]{40}")
+# A polling burst can overflow the server's listen backlog, or catch a socket
+# the server is closing; both arrive as a reset. Retrying is only safe for a
+# method that changes nothing: GET and HEAD. POST (submit, lease, result,
+# actions) is never retried, so a reset can never duplicate work.
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD"})
+_RETRY_DELAYS = (0.05, 0.15)
+_RESETS = (ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected)
 
 
 class QueueError(Exception):
@@ -41,6 +53,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class _TransportReset(Exception):
+    """A reset on the wire (not an HTTP answer): worth one more try when the
+    request could not have changed anything server-side."""
 
 
 def _load_token(path):
@@ -88,29 +105,19 @@ class QueueClient:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(self.url + path, data=data, method=method,
                                      headers=headers)
-        try:
-            with self._opener.open(req, timeout=self._timeout) as resp:
-                status = resp.status
-                raw = resp.read()
-        except urllib.error.HTTPError as error:
-            # Every non-2xx answer, including every 3xx: redirects are never
-            # followed, so a 302 arrives here as an error.
-            status = error.code
+        delays = _RETRY_DELAYS if method in _IDEMPOTENT_METHODS else ()
+        for attempt in range(len(delays) + 1):
             try:
-                raw = error.read()
-            except Exception:
-                raw = b""
-            finally:
-                try:
-                    error.close()
-                except Exception:
-                    pass
-        except urllib.error.URLError as error:
-            raise QueueError(0, self._clean("cannot reach the queue at %s: %s"
-                                            % (self.url, getattr(error, "reason", error)))) from None
-        except OSError as error:
-            raise QueueError(0, self._clean("cannot reach the queue at %s: %s"
-                                            % (self.url, error))) from None
+                status, raw = self._open(req)
+                break
+            except _TransportReset as error:
+                # A reset before any byte of an answer: retry a GET/HEAD a
+                # couple of times, and give up the same way any other
+                # transport failure does -- QueueError(0, ...), no token.
+                if attempt >= len(delays):
+                    raise QueueError(0, self._clean("cannot reach the queue at %s: %s"
+                                                    % (self.url, error))) from None
+                time.sleep(delays[attempt])
         doc = None
         if raw:
             try:
@@ -126,6 +133,39 @@ class QueueClient:
                 message = "HTTP %d" % status
             raise QueueError(status, self._clean(message))
         return doc
+
+    def _open(self, req):
+        """One round trip: (status, body). Every non-2xx answer, including
+        every 3xx, comes back as a status -- redirects are never followed, so
+        a 302 arrives here as an error. A transport reset raises
+        _TransportReset (the caller decides about retrying); any other
+        transport failure raises QueueError(0, ...) straight away."""
+        try:
+            with self._opener.open(req, timeout=self._timeout) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as error:
+            status = error.code
+            try:
+                raw = error.read()
+            except Exception:
+                raw = b""
+            finally:
+                try:
+                    error.close()
+                except Exception:
+                    pass
+            return status, raw
+        except urllib.error.URLError as error:
+            reason = getattr(error, "reason", error)
+            if isinstance(reason, _RESETS):
+                raise _TransportReset(reason) from None
+            raise QueueError(0, self._clean("cannot reach the queue at %s: %s"
+                                            % (self.url, reason))) from None
+        except OSError as error:
+            if isinstance(error, _RESETS):
+                raise _TransportReset(error) from None
+            raise QueueError(0, self._clean("cannot reach the queue at %s: %s"
+                                            % (self.url, error))) from None
 
     def submit(self, task):
         """POST /v1/tasks with a queue task dict; returns the task id."""
