@@ -552,15 +552,18 @@ class TestUsageStrip(unittest.TestCase):
     fields, current-session context, vibe session files, model catalog cache).
     Pure: no network, no real vibe home."""
 
-    def test_quota_unavailable_is_the_exact_literal(self):
+    def test_an_unknown_quota_renders_nothing_at_all(self):
+        """A quota no source knows is left out, never spelled "not available"."""
         self.assertEqual(model.QUOTA_UNAVAILABLE, "not available")
-        self.assertEqual(model.quota_cell("vibe", None), "vibe not available")
-        self.assertEqual(model.quota_cell("vibe", ""), "vibe not available")
-        self.assertEqual(model.quota_cell("vibe", "not-a-number"), "vibe not-a-number")
-        self.assertEqual(
-            model.quota_segments({"agy": None, "vibe": None})[-1], "quota: n/a"
-        )
-        self.assertIn("not available", model.usage_strip(1, 1, 100, {"agy": None}))
+        self.assertEqual(model.quota_cell("vibe", None), "")
+        self.assertEqual(model.quota_cell("vibe", ""), "")
+        self.assertEqual(model.quota_cell("vibe", "not-a-number"),
+                         "vibe not-a-number")
+        self.assertEqual(model.quota_segments({"agy": None, "vibe": None}), [])
+        strip = model.usage_strip(1, 1, 100, {"agy": None})
+        self.assertNotIn("not available", strip)
+        self.assertNotIn("quota", strip)
+        self.assertEqual(strip, model.usage_head(1, 1, 100))
 
     def test_bar_width_is_fixed_and_filled_cells_follow_the_fraction(self):
         self.assertEqual(model.render_bar(42, 100, width=10), "\u2588" * 4 + "\u2591" * 6)
@@ -620,34 +623,44 @@ class TestUsageStrip(unittest.TestCase):
         self.assertEqual(model.format_tokens(-3), "?")
 
     def test_usage_strip_composes_tokens_ctx_bar_and_quotas(self):
+        # only the provider that really reports a figure has a cell
         strip = model.usage_strip(12400, 12400, 200000,
-                                  {"agy": None, "vibe": None, "claude": None})
+                                  {"agy": "68%", "vibe": None, "claude": None})
         self.assertEqual(
             strip,
             "tokens: 12.4k  ctx [\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591] 6%"
-            "  quota: agy not available \u00b7 vibe not available"
-            " \u00b7 claude not available",
+            "  quota: agy 68%",
+        )
+        # and a strip with no known quota is just tokens and ctx
+        self.assertEqual(
+            model.usage_strip(12400, 12400, 200000,
+                              {"agy": None, "vibe": None, "claude": None}),
+            "tokens: 12.4k  ctx [\u2588\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591\u2591] 6%",
         )
 
     def test_usage_strip_ascii_variant(self):
-        strip = model.usage_strip(12400, 12400, 200000, {"agy": None}, "agy",
+        strip = model.usage_strip(12400, 12400, 200000, {"agy": "68%"}, "agy",
                                   ascii_only=True)
         self.assertEqual(
-            strip, "tokens: 12.4k  ctx [#---------] 6%  quota: agy not available"
+            strip, "tokens: 12.4k  ctx [#---------] 6%  quota: agy 68%"
         )
         self.assertTrue(strip.isascii())
+        self.assertEqual(
+            model.usage_strip(12400, 12400, 200000, {"agy": None}, "agy",
+                              ascii_only=True),
+            "tokens: 12.4k  ctx [#---------] 6%",
+        )
 
     def test_usage_strip_unknown_window_keeps_tokens_and_marks_bar_unknown(self):
         strip = model.usage_strip(12400, None, None)
-        self.assertEqual(strip,
-                         "tokens: 12.4k  ctx [??????????] ?%  quota: not available")
+        self.assertEqual(strip, "tokens: 12.4k  ctx [??????????] ?%")
 
     def test_usage_strip_known_window_without_a_context_figure_is_still_unknown(self):
         # the window is known but the current session's usage is not: "?%" is
         # the honest answer -- neither 0% nor 100% would be true
         self.assertEqual(
             model.usage_strip(12400, None, 1048576, {"agy": None}),
-            "tokens: 12.4k  ctx [??????????] ?%  quota: agy not available",
+            "tokens: 12.4k  ctx [??????????] ?%",
         )
 
     def test_usage_strip_clamps_an_overfull_context_to_100(self):
@@ -666,7 +679,8 @@ class TestUsageStrip(unittest.TestCase):
                     self.assertLessEqual(len(line), line_width, line)
                     self.assertIn("tokens: ", line)
                     self.assertIn("ctx [", line)
-                    self.assertIn("quota: ", line)
+                    self.assertIn("quota: agy", line)
+                    self.assertNotIn("not available", line)
                     self.assertNotIn("\n", line)
 
     def test_usage_strip_keeps_the_active_provider_when_a_provider_exposes_one(self):
@@ -677,33 +691,31 @@ class TestUsageStrip(unittest.TestCase):
                                  "\u2591\u2591\u2591\u2591\u2591] 0%  quota: agy 68%")
 
     def test_quota_segments_degrade_from_every_provider_to_one_word(self):
+        # only providers that report a figure appear, so the active provider
+        # (vibe, which reports none) is simply absent from every variant
         segments = model.quota_segments({"agy": "68%", "vibe": None,
                                          "claude": "12 left"}, "vibe")
         self.assertEqual(segments[0],
-                         "quota: agy 68% \u00b7 vibe not available"
-                         " \u00b7 claude 12 left")
-        self.assertEqual(segments[1], "quota: vibe not available +2 more")
-        self.assertEqual(segments[2], "quota: vibe not available")
-        # a provider that really reports a figure keeps a segment of its own,
-        # so a narrow terminal shortens it instead of denying it exists
-        self.assertIn("quota: agy 68%", segments)
+                         "quota: agy 68% \u00b7 claude 12 left")
+        self.assertEqual(segments[1], "quota: agy 68%")
         self.assertIn("quota: claude 12 left", segments)
+        # with the active provider reporting a figure, the narrow form counts
+        # the others instead of naming them
+        segments = model.quota_segments({"agy": "68%", "vibe": None,
+                                         "claude": "12 left"}, "agy")
+        self.assertEqual(segments[1], "quota: agy 68% +1 more")
         self.assertNotIn("quota: not available", segments)
         self.assertNotIn("quota: n/a", segments)
-        # every provider unavailable: the compact form says so instead of
-        # pretending the active one has a figure
-        segments = model.quota_segments({"agy": None, "vibe": None}, "vibe")
-        self.assertEqual(segments[1], "quota: vibe not available +1 not available")
-        self.assertEqual(segments[-1], "quota: n/a")
-        # no quotas at all (an older server): "not available", never a zero
-        self.assertEqual(model.quota_segments({}, "agy"),
-                         ["quota: not available", "quota: n/a"])
+        # every provider unavailable: no quota text at all, at any width
+        self.assertEqual(model.quota_segments({"agy": None, "vibe": None},
+                                              "vibe"), [])
+        self.assertEqual(model.quota_segments({}, "agy"), [])
 
     def test_quota_segments_match_an_antigravity_key_to_the_active_agy(self):
         # the server may key its map by the long provider name
         self.assertEqual(
             model.quota_segments({"antigravity": "68%", "vibe": None}, "agy")[0],
-            "quota: agy 68% \u00b7 vibe not available",
+            "quota: agy 68%",
         )
         self.assertEqual(
             model.quota_segments({"antigravity": "68%"}, "agy")[0],
@@ -734,10 +746,55 @@ class TestUsageStrip(unittest.TestCase):
         self.assertEqual(model.quota_cell("agy", 0.68), "agy 68%")
         self.assertEqual(model.quota_cell("agy", 1), "agy 100%")
         self.assertEqual(model.quota_cell("agy", 0), "agy 0%")
-        # not a figure: out of range, a bool, a NaN
-        self.assertEqual(model.quota_cell("agy", 5), "agy not available")
-        self.assertEqual(model.quota_cell("agy", True), "agy not available")
-        self.assertEqual(model.quota_cell("agy", float("nan")), "agy not available")
+        # not a figure: out of range, a bool, a NaN -> no cell at all
+        self.assertEqual(model.quota_cell("agy", 5), "")
+        self.assertEqual(model.quota_cell("agy", True), "")
+        self.assertEqual(model.quota_cell("agy", float("nan")), "")
+
+    def test_the_thinking_line_is_alive_and_keeps_its_elapsed_time(self):
+        """Spinner, elapsed time and step count: the line never looks frozen."""
+        turn = {"thinking": True, "started_at": 100.0, "step": 3}
+        first = model.thinking_line(turn, now=112.0, index=0)
+        self.assertEqual(first, "thinking... (step 3) %s 12s"
+                         % model.SPINNER_FRAMES[0])
+        # the next tick moves the spinner, not the clock or the step count
+        second = model.thinking_line(turn, now=112.0, index=1)
+        self.assertNotEqual(first, second)
+        self.assertEqual(second, "thinking... (step 3) %s 12s"
+                         % model.SPINNER_FRAMES[1])
+        # a later repaint counts on, and the step count is the server's
+        later = model.thinking_line({"started_at": 100.0, "step": 7},
+                                    now=145.0, index=2)
+        self.assertEqual(later, "thinking... (step 7) %s 45s"
+                         % model.SPINNER_FRAMES[2])
+        # before the first step there is no step word at all
+        self.assertEqual(
+            model.thinking_line({"started_at": 100.0}, now=101.0, index=0),
+            "thinking... %s 1s" % model.SPINNER_FRAMES[0])
+
+    def test_the_spinner_wraps_and_has_an_ascii_variant(self):
+        self.assertEqual(len(model.SPINNER_FRAMES), 10)
+        self.assertEqual(model.spinner_frame(0), model.SPINNER_FRAMES[0])
+        self.assertEqual(model.spinner_frame(len(model.SPINNER_FRAMES)),
+                         model.SPINNER_FRAMES[0])
+        self.assertEqual(model.spinner_frame(-1), model.SPINNER_FRAMES[-1])
+        self.assertEqual(model.spinner_frame("nope"), model.SPINNER_FRAMES[0])
+        self.assertEqual(model.spinner_frame(0, ascii_only=True), "|")
+        line = model.thinking_line({"started_at": 100.0, "step": 2}, now=103.0,
+                                   index=1, ascii_only=True)
+        self.assertTrue(line.isascii(), line)
+        self.assertIn("thinking... (step 2)", line)
+
+    def test_turn_elapsed_prefers_the_servers_own_figure(self):
+        self.assertEqual(model.turn_elapsed({"elapsed": 5}, now=100.0), 5.0)
+        self.assertEqual(model.turn_elapsed({"started_at": 90.0}, now=100.0), 10.0)
+        # a clock that ran backwards is 0, never a negative age
+        self.assertEqual(model.turn_elapsed({"started_at": 200.0}, now=100.0), 0.0)
+        self.assertIsNone(model.turn_elapsed({}, now=100.0))
+        self.assertEqual(model.format_elapsed(8), "8s")
+        self.assertEqual(model.format_elapsed(192), "3m12s")
+        self.assertEqual(model.format_elapsed(3840), "1h04m")
+        self.assertEqual(model.format_elapsed(None), "")
 
     def test_short_provider_name(self):
         self.assertEqual(model.short_provider_name("antigravity"), "agy")

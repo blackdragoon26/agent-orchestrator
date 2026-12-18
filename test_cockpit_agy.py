@@ -477,7 +477,10 @@ class FallbackTest(EngineFixture):
         with self.assertRaises(VibeFailure):
             engine.run(self.conversation["id"], "hello")
         self.assertEqual(len(agy.calls) + len(vibe.calls), 2)
-        self.assertEqual(self.messages(), [])
+        # nothing was answered, but what the human said is never dropped
+        self.assertEqual([message["role"] for message in self.messages()],
+                         ["user"])
+        self.assertEqual(self.messages()[0]["text"], "hello")
 
     def test_without_a_fallback_the_error_stands(self):
         agy = FakeRunner(error=ProviderUnavailableError("agy", "down"))
@@ -507,9 +510,11 @@ class DispatchTest(EngineFixture):
         self.assertEqual([call["kind"] for call in agy.calls], ["create"])
         self.assertEqual([call["kind"] for call in vibe.calls], ["create"])
         self.assertIn("second", vibe.calls[0]["prompt"])
+        # the sent message is stored when its turn starts, so it precedes the
+        # switch marker written while answering it
         self.assertEqual([message["role"] for message in self.messages()],
-                         ["user", "assistant", "system", "user", "assistant"])
-        self.assertEqual(self.messages()[2]["text"], SWITCH_MARKER)
+                         ["user", "assistant", "user", "system", "assistant"])
+        self.assertEqual(self.messages()[3]["text"], SWITCH_MARKER)
         self.assertEqual(self.store.get_conversation(self.conversation["id"])["provider"],
                          "vibe")
 

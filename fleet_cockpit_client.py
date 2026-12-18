@@ -259,6 +259,31 @@ class CockpitClient:
         return self._request("POST", path, body,
                              timeout=self._turn_timeout)
 
+    def stop_turn(self, conversation_id):
+        """POST /v1/conversations/{id}/stop -> {"stopped": bool, "turn": ...}.
+
+        Asks the server to stop the turn this conversation is running. A turn
+        that already finished is not an error: ``stopped`` says whether one was
+        running, so an idle chat answers calmly instead of failing.
+        """
+        path = ("/v1/conversations/"
+                + urllib.parse.quote(str(conversation_id), safe="") + "/stop")
+        return self._request("POST", path, {}, timeout=self._timeout)
+
+    def set_viewing(self, conversation_id, watching=True):
+        """POST /v1/viewing {"conversation": id, "watching": bool}.
+
+        The conversation this client is looking at right now. ``watching=False``
+        says it no longer is (the screen closed, or another tab opened). The
+        server uses it to decide whether a finished reply is worth ringing the
+        operator's phone about: a chat that is on screen is not.
+        """
+        value = str(conversation_id or "").strip() or None
+        return self._request("POST", "/v1/viewing",
+                             {"conversation": value,
+                              "watching": bool(watching)},
+                             timeout=self._timeout)
+
     # -- AI settings (which provider/model/effort each role runs on) ----------
 
     def get_ai_settings(self):

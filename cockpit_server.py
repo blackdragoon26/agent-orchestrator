@@ -54,6 +54,7 @@ from fleet_cockpit_admin import (
     ConfirmBoard,
     check_action,
     confirm_notifier,
+    chat_notifier,
     plain_summary,
 )
 from fleet_cockpit_pending import PendingStore, is_pending_id
@@ -1955,6 +1956,67 @@ class _SessionEnvAgy(SessionEnvMixin, AgyRunner):
     whichever provider is answering."""
 
 
+#: How long a TUI's "I am looking at this conversation" report counts. The
+#: chat screen refreshes it on mount and on every poll of a live turn, so a
+#: reply that lands while the human is reading is never pinged; a client that
+#: crashed or was closed stops counting on its own, and its chat pings again.
+VIEWING_TTL_SECONDS = 120.0
+
+
+class Viewers:
+    """Which conversation each client is looking at right now, best effort.
+
+    Presence only decides whether a finished reply is worth ringing a phone
+    about, so it is deliberately tiny and forgiving: a report names one
+    conversation, an empty report clears it, and a report older than ``ttl``
+    counts for nothing (a TUI that died never said goodbye). Nothing here
+    identifies a client, and nothing is written to disk.
+    """
+
+    def __init__(self, ttl=VIEWING_TTL_SECONDS, clock=time.time):
+        self._ttl = float(ttl)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries = {}
+
+    def note(self, conversation_id):
+        """Record that one conversation is on somebody's screen now."""
+        key = str(conversation_id or "").strip()
+        if not key:
+            return
+        with self._lock:
+            self._entries[key] = self._clock()
+
+    def clear(self, conversation_id):
+        """Forget one conversation (the screen that showed it is gone)."""
+        key = str(conversation_id or "").strip()
+        if not key:
+            return
+        with self._lock:
+            self._entries.pop(key, None)
+
+    def viewing(self, conversation_id):
+        """True while a live report says that chat is being watched."""
+        key = str(conversation_id or "").strip()
+        if not key:
+            return False
+        now = self._clock()
+        with self._lock:
+            stamp = self._entries.get(key)
+            if stamp is None:
+                return False
+            if now - float(stamp) > self._ttl:
+                self._entries.pop(key, None)
+                return False
+            return True
+
+    def snapshot(self):
+        """The conversation ids currently being watched (fresh ones only)."""
+        with self._lock:
+            keys = list(self._entries)
+        return [key for key in keys if self.viewing(key)]
+
+
 # -- state -------------------------------------------------------------------
 
 
@@ -1968,7 +2030,8 @@ class CockpitState:
                  queue_actions_token=None, queue_actions=None, pending=None,
                  chat=None, active_turns=None, chat_config=None, confirms=None,
                  admins=None, admin_executor=None, ai_home=None, runners=None,
-                 fallback_role=None, vibe_home=None, quota_provider=None):
+                 fallback_role=None, vibe_home=None, quota_provider=None,
+                 viewers=None, chat_notify=None):
         self.store = store
         self.vibe = vibe
         self.projects_root = projects_root
@@ -2038,6 +2101,41 @@ class CockpitState:
         self._quota_cache = None
         self._quota_probe = None
         self._quota_stamp = 0.0
+        # Which conversation a TUI is looking at right now (a short-lived
+        # presence report): a reply that lands in a chat nobody is watching is
+        # the one worth a phone alert.
+        self.viewers = viewers if viewers is not None else Viewers()
+        # The best-effort phone alert of a finished chat reply, sharing the
+        # confirm card's own publisher (never None in a real server; a test
+        # leaves it None and nothing is ever sent).
+        self.chat_notify = chat_notify
+        # The stop request of every conversation that runs a turn: a turn the
+        # human stopped ends between steps, and its thread frees the lock.
+        self._stops_guard = threading.Lock()
+        self._stop_signals = {}
+
+    # -- stopping a running turn -------------------------------------------
+
+    def begin_stop_signal(self, conversation_id):
+        """The signal a turn started now watches for a stop request."""
+        signal = threading.Event()
+        with self._stops_guard:
+            self._stop_signals[str(conversation_id)] = signal
+        return signal
+
+    def end_stop_signal(self, conversation_id):
+        """Forget a finished turn's signal (its thread is done with it)."""
+        with self._stops_guard:
+            self._stop_signals.pop(str(conversation_id), None)
+
+    def request_stop(self, conversation_id):
+        """Ask the running turn of one conversation to stop; False when idle."""
+        with self._stops_guard:
+            signal = self._stop_signals.get(str(conversation_id))
+        if signal is None:
+            return False
+        signal.set()
+        return True
 
     def chat_engine(self):
         """The conversation turn engine, built once from this state."""
@@ -2372,6 +2470,16 @@ def current_session_messages(messages=None, generation=0):
     return messages[start:]
 
 
+def current_session_is_known(messages=None, generation=0):
+    """True when the transcript names the session that is current now.
+
+    A ``started a fresh session`` row is that name: everything after it belongs
+    to the session the model is holding, so its being empty is a real (empty)
+    context rather than an unknown one.
+    """
+    return any(_fresh_session_row(message) for message in messages or [])
+
+
 def latest_input_tokens(messages=None, generation=0):
     """``input_tokens`` of the newest turn of the current session, or None."""
     for message in reversed(current_session_messages(messages, generation)):
@@ -2404,8 +2512,14 @@ def conversation_context_tokens(state, conversation, messages=None, provider=Non
     used here -- those tokens mostly belong to sessions that are gone. The
     session files are the vibe CLI's, so they answer only a conversation that
     really runs on vibe: another provider's turns leave no such files, and
-    reading them would report some other session's context. None when no real
-    figure exists, which the strip paints as ``?``.
+    reading them would report some other session's context.
+
+    A rollover starts an empty session, and an empty session is a real figure:
+    the transcript's fresh-session marker row says which session is current, so
+    a current session with no turn in it yet answers ``0`` -- a genuinely empty
+    window -- instead of ``None``, which used to paint ``[????????] ?%`` over a
+    bar that had just been reset. ``None`` therefore means "no real source
+    knows", not "the session is new".
     """
     conversation = conversation if isinstance(conversation, dict) else {}
     provider = str(provider or conversation.get("provider") or "")
@@ -2415,12 +2529,18 @@ def conversation_context_tokens(state, conversation, messages=None, provider=Non
         value = vibe_session_context_tokens(session_id, vibe_home_of(state))
     if value is not None:
         return value
-    value = latest_input_tokens(messages,
-                                _token_total(conversation.get("session_generation")))
+    generation = _token_total(conversation.get("session_generation"))
+    value = latest_input_tokens(messages, generation)
     if value is not None:
         return value
     session_tokens = _token_total(conversation.get("session_tokens"))
-    return session_tokens if session_tokens > 0 else None
+    if session_tokens > 0:
+        return session_tokens
+    if current_session_is_known(messages, generation):
+        # The marker row names the session that is current, and it has spent
+        # nothing yet: the bar is empty, not unknown.
+        return 0
+    return None
 
 
 def context_window_for(state, provider, model):
@@ -2646,16 +2766,20 @@ def add_local_project(state, name):
         return project, created
 
 
-def run_turn(state, conversation, text):
+def run_turn(state, conversation, text, stop=None):
     """Run one user message for the conversation through the chat engine and
     store it (the exact text the caller sent; the preamble is never stored)
     plus the assistant reply. Returns the assistant message dict.
 
     The engine owns the per-message work: the hidden runaway guard, the silent
     auto-continue across vibe's chunk limits, and transparent session
-    rollover. On VibeFailure nothing is stored; a missing repo is a 409."""
+    rollover. ``stop`` is the signal a human's stop request sets: the engine
+    ends the turn between steps (killing the run it is waiting on) and stores
+    the reply it got so far. The user's own message is stored at the start of
+    the turn, so it survives a failure, a stop and a rollover alike. A missing
+    repo is a 409."""
     store = state.store
-    run = state.chat_engine().run(conversation["id"], text)
+    run = state.chat_engine().run(conversation["id"], text, stop=stop)
     # Tasks a session submitted through fleet-submit during this turn are
     # recorded on the conversation that created them (newest last). A message
     # that rolled its session over may have submitted from either session.
@@ -2668,13 +2792,21 @@ def run_turn(state, conversation, text):
     return run.message
 
 
-def _async_turn(state, conversation_id, text, lock):
+def _async_turn(state, conversation_id, text, lock, stop=None):
     """Body of an asynchronous turn: run it, record a plain-English failure
     message when it cannot finish, then clear the live turn and free the
-    conversation. Never raises into the request thread that started it."""
+    conversation. Never raises into the request thread that started it.
+
+    A turn that answered pings the operator's phone when that conversation is
+    not on anybody's screen (see :func:`announce_chat_reply`); that is decided
+    here, where the reply and the presence report are both in hand.
+    """
+    message = None
+    stopped = False
     try:
         conversation = state.store.get_conversation(conversation_id)
-        run_turn(state, conversation, text)
+        message = run_turn(state, conversation, text, stop=stop)
+        stopped = bool(stop is not None and stop.is_set())
     except (ProviderUnavailableError, VibeFailure, ChatError, HttpError) as error:
         _store_turn_failure(state, conversation_id, error.message)
     except StoreError:
@@ -2684,11 +2816,15 @@ def _async_turn(state, conversation_id, text, lock):
         sys.stderr.flush()
         _store_turn_failure(state, conversation_id, "internal error")
     finally:
-        state.active_turns.finish(conversation_id)
+        state.active_turns.finish(conversation_id,
+                                  status="stopped" if stopped else None)
+        state.end_stop_signal(conversation_id)
         try:
             lock.release()
         except RuntimeError:
             pass
+    if isinstance(message, dict) and not stopped:
+        announce_chat_reply(state, conversation_id, message)
 
 
 def _store_turn_failure(state, conversation_id, reason):
@@ -2730,20 +2866,78 @@ def start_async_turn(state, conversation_id, text):
             model=answering.get("model"),
             effort=answering.get("effort"),
             machine=fleet_cockpit_chat.local_machine())
+        signal = state.begin_stop_signal(conversation_id)
         thread = threading.Thread(target=_async_turn,
-                                  args=(state, conversation_id, text, lock),
+                                  args=(state, conversation_id, text, lock, signal),
                                   name="cockpit-turn", daemon=True)
         thread.start()
     except BaseException:
         # Nothing will run, so nothing may stay live on the board: a stuck
-        # "thinking..." entry disables the chat input for good.
+        # "thinking..." entry leaves the screen waiting on a turn that will
+        # never answer.
         state.active_turns.finish(conversation_id)
+        state.end_stop_signal(conversation_id)
         try:
             lock.release()
         except RuntimeError:
             pass
         raise
     return conversation, state.active_turns.view(conversation_id)
+
+
+#: How much of a reply one phone alert carries: the conversation's own name,
+#: then the first non-empty line of what the boss answered, never more.
+CHAT_PING_NAME_CHARS = 80
+CHAT_PING_REPLY_CHARS = 160
+
+
+def chat_reply_headline(text):
+    """The first non-empty line of one reply, collapsed and bounded.
+
+    Whitespace is flattened and the line is cut to ``CHAT_PING_REPLY_CHARS``, so
+    a reply that starts with a table, a code block or a very long sentence still
+    becomes one short, safe line on a phone. Nothing here reads a credential:
+    the summary is the conversation's name plus this line.
+    """
+    for line in str(text or "").splitlines():
+        clean = " ".join(line.split())
+        if clean:
+            return clean[:CHAT_PING_REPLY_CHARS]
+    return ""
+
+
+def announce_chat_reply(state, conversation_id, message):
+    """Ring the operator's phone about a reply nobody is watching.
+
+    Returns True when an alert was handed to the publisher. A conversation that
+    a TUI reports as being on screen is never pinged -- the human is reading it
+    -- and an unset or broken ntfy, or a reply with no text, simply means no
+    alert. Nothing blocks: the publisher hands the send to its own thread.
+    """
+    notify = getattr(state, "chat_notify", None)
+    if notify is None:
+        return False
+    viewers = getattr(state, "viewers", None)
+    if viewers is not None and viewers.viewing(conversation_id):
+        return False
+    headline = chat_reply_headline((message or {}).get("text")
+                                  if isinstance(message, dict) else "")
+    if not headline:
+        return False
+    try:
+        conversation = state.store.get_conversation(conversation_id)
+    except Exception:
+        conversation = {}
+    conversation = conversation if isinstance(conversation, dict) else {}
+    name = " ".join(str(conversation.get("title") or conversation_id).split())
+    summary = "%s: %s" % (name[:CHAT_PING_NAME_CHARS], headline)
+    try:
+        notify({"summary": summary, "kind": "chat reply",
+                "conversation": str(conversation_id)})
+    except Exception:
+        # A phone alert may never fail, delay or change a reply that landed.
+        return False
+    return True
 
 
 # -- routes ------------------------------------------------------------------
@@ -3003,6 +3197,9 @@ def post_message(handler, body, role, groups):
             messages = []
     finally:
         lock.release()
+    # A synchronous reply is a reply like any other: ping the phone when that
+    # conversation is not on anybody's screen.
+    announce_chat_reply(state, conversation_id, message)
     handler._reply(200, {"message": message, "conversation": conversation_view(
         updated, default_model(state), active_ai(state, updated)),
         # The answered turn's own usage, so a client that never re-reads the
@@ -3082,6 +3279,61 @@ def _admin_conversation(handler):
     if not conversation.get("pinned"):
         raise HttpError(403, "admin is only available in the boss conversation")
     return conversation
+
+
+@route("POST", "/v1/conversations/{id}/stop", r"/v1/conversations/([^/]+)/stop",
+       {"chat", "actions"})
+def stop_conversation(handler, body, role, groups):
+    """Stop the turn this conversation runs, cleanly.
+
+    ``{"stopped": true, "turn": null}`` once the turn is asked to end: the
+    engine stops between steps (killing the run it is waiting on), stores what
+    the boss had said and frees the conversation for the next message. A chat
+    that is idle is not an error -- ``stopped`` is simply false, so a screen
+    can call this calmly.
+    """
+    error = require_keys(body, set(), set())
+    if error:
+        raise HttpError(400, error)
+    state = handler.server.state
+    conversation_id = groups[0]
+    state.store.get_conversation(conversation_id)
+    stopped = state.request_stop(conversation_id)
+    if not stopped and state.active_turns.get(conversation_id) is not None:
+        # A turn that predates this server's own signal cannot be asked to
+        # stop: end it on the board, so the screen does not wait forever.
+        state.active_turns.finish(conversation_id, status="stopped")
+        stopped = True
+    handler._reply(200, {"stopped": bool(stopped),
+                         "turn": state.active_turns.view(conversation_id)})
+
+
+@route("POST", "/v1/viewing", r"/v1/viewing", {"chat", "actions"})
+def post_viewing(handler, body, role, groups):
+    """Report which conversation a TUI is looking at right now.
+
+    ``{"conversation": id}`` means that chat is on screen (so a finished reply
+    is not worth a phone alert); ``{"conversation": id, "watching": false}``
+    means it no longer is. Presence only decides whether to ping: it is never
+    an authorization, and an unknown id is accepted as-is because a
+    conversation can be created between the report and the reply.
+    """
+    error = require_keys(body, {"conversation", "watching"}, {"conversation"})
+    if error:
+        raise HttpError(400, error)
+    value = body["conversation"]
+    if value is not None and not isinstance(value, str):
+        raise HttpError(400, "conversation must be a string or null")
+    watching = body.get("watching", True)
+    if not isinstance(watching, bool):
+        raise HttpError(400, "watching must be a boolean")
+    state = handler.server.state
+    if value and watching:
+        state.viewers.note(value)
+    elif value:
+        state.viewers.clear(value)
+    handler._reply(200, {"ok": True, "watching": bool(value and watching),
+                         "viewing": state.viewers.snapshot()})
 
 
 @route("POST", "/v1/conversations/{id}/confirm", r"/v1/conversations/([^/]+)/confirm",
@@ -4057,6 +4309,9 @@ def main(argv=None):
     # The phone alert of a prepared card: best effort, off the request thread,
     # and silent about where it went (see fleet_cockpit_admin.ConfirmPing).
     confirm_ping = confirm_notifier(url_file=args.notify_url_file or "")
+    # The phone alert of a finished chat reply: the same publisher, titled for
+    # a reply, and used only when the reply lands in a chat nobody is watching.
+    chat_ping = chat_notifier(url_file=args.notify_url_file or "")
 
     state = CockpitState(store=store, vibe=vibe, projects_root=projects_root,
                          turns_dir=turns_dir, allowed_prefixes=prefixes,
@@ -4075,7 +4330,7 @@ def main(argv=None):
                          fallback_role=fleet_ai_config.FALLBACK,
                          # The vibe home every turn runs with: where the usage
                          # strip reads the current session's real context from.
-                         vibe_home=vibe_home)
+                         vibe_home=vibe_home, chat_notify=chat_ping)
     live_state["state"] = state
     # Built from the state, so a turn resolves the boss role and picks its
     # runner per message (and falls back to Mistral when it must).

@@ -1387,7 +1387,11 @@ class CockpitServerTest(unittest.TestCase):
         self.assertEqual(status, 500)
         self.assertIn("unexpected argument", doc["error"])
         got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)[1]
-        self.assertEqual(len(got["messages"]), 2)  # nothing new stored
+        # the turn stored the human's own message when it started, and no
+        # answer was invented for the failure
+        self.assertEqual(len(got["messages"]), 3)
+        self.assertEqual(got["messages"][-1]["role"], "user")
+        self.assertEqual(got["messages"][-1]["text"], "boom")
 
         s.set_stub_mode("notjson")
         status, doc = s.call("POST", messages_url, token=s.chat, body={"text": "junk"})
@@ -1986,6 +1990,12 @@ class StartupTest(unittest.TestCase):
             # validated write, both behind the chat/actions token.
             ("GET", "/v1/settings/ai"),
             ("PUT", "/v1/settings/ai"),
+            # ctrl+x: stop the turn a conversation runs, and the presence
+            # report that keeps a watched chat from ringing a phone. Both are
+            # behind the chat/actions token (covered by TestStopTurn and
+            # TestChatReplyPing).
+            ("POST", "/v1/conversations/{id}/stop"),
+            ("POST", "/v1/viewing"),
         })
 
 

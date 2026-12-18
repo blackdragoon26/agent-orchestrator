@@ -467,9 +467,11 @@ class RolloverTest(EngineFixture):
         entry = self.store.get_conversation(conversation["id"])
         self.assertEqual(entry["session_generation"], 1)
         self.assertEqual(entry["total_tokens"], 150)  # 50 + the new session's 100
-        # one user row for the message, one system marker, one answer
+        # one user row for the message, one system marker, one answer. The
+        # message is stored when its turn starts (so it is never lost), which
+        # puts it ahead of the marker the rollover writes while answering it.
         self.assertEqual(self.roles(conversation),
-                         ["user", "assistant", "system", "user", "assistant"])
+                         ["user", "assistant", "user", "system", "assistant"])
 
     def test_rollovers_are_bounded(self):
         conversation = self.conversation()
@@ -570,7 +572,11 @@ class RolloverTest(EngineFixture):
 
     def test_a_failed_rollover_leaves_the_session_and_the_marker_alone(self):
         """A rollover whose fresh session fails must not have swapped the
-        session or written its marker row into the transcript."""
+        session or written its marker row into the transcript.
+
+        What the human said is still there: the user row is stored when the
+        turn starts, so a failure never erases the message it was answering.
+        """
         conversation = self.conversation()
 
         def boom(record):
@@ -586,7 +592,8 @@ class RolloverTest(EngineFixture):
         entry = self.store.get_conversation(conversation["id"])
         self.assertEqual(entry["session_id"], "session-1")
         self.assertEqual(entry["session_generation"], 0)
-        self.assertEqual(self.messages(conversation), [])
+        self.assertEqual(self.roles(conversation), ["user"])
+        self.assertEqual(self.messages(conversation)[0]["text"], "the long one")
         self.assertIsNone(self.board.get(conversation["id"]))
 
 
@@ -765,7 +772,9 @@ class FailureTest(EngineFixture):
         self.assertEqual(self.messages(conversation), [])
         self.assertIsNone(self.board.get(conversation["id"]))
 
-    def test_a_failure_before_the_first_answer_stores_nothing(self):
+    def test_a_failure_before_the_first_answer_keeps_the_users_message(self):
+        """The message the human sent is stored at turn start and stays there,
+        even when the very first subprocess run fails."""
         conversation = self.conversation()
 
         def boom(record):
@@ -774,8 +783,9 @@ class FailureTest(EngineFixture):
         engine, _vibe = self.engine([boom])
         with self.assertRaises(VibeFailure):
             engine.run(conversation["id"], "go")
-        self.assertEqual(self.messages(conversation), [])
-        self.assertEqual(self.store.get_conversation(conversation["id"])["user_turns"], 0)
+        self.assertEqual(self.roles(conversation), ["user"])
+        self.assertEqual(self.messages(conversation)[0]["text"], "go")
+        self.assertEqual(self.store.get_conversation(conversation["id"])["user_turns"], 1)
 
 
 class HelpersTest(unittest.TestCase):

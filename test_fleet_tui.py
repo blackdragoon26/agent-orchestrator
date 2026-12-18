@@ -54,6 +54,11 @@ def _install_stub_package(name, submodules):
 if _module_missing("rich"):
     _install_stub_package("rich", ("text",))
 HAVE_TEXTUAL = not _module_missing("textual")
+#: Set by the acceptance runner (``FLEET_REQUIRE_TEXTUAL=1``): the pilot tests
+#: are then a hard requirement, so a missing Textual must fail loudly instead of
+#: skipping the whole chat screen.
+REQUIRE_TEXTUAL = str(os.environ.get("FLEET_REQUIRE_TEXTUAL", "")).strip().casefold() in (
+    "1", "true", "yes")
 if not HAVE_TEXTUAL:
     _install_stub_package(
         "textual",
@@ -73,6 +78,28 @@ import fleet_tui
 import fleet_tui_cache
 import fleet_tui_map
 import fleet_tui_model
+
+
+class TextualRequirementTest(unittest.TestCase):
+    """Textual is optional for a casual run and mandatory when it is demanded.
+
+    ``FLEET_REQUIRE_TEXTUAL`` is what the acceptance runner sets: with it, the
+    pilot tests above must really run, so a missing package fails here with the
+    command that installs one instead of quietly skipping every chat test.
+    """
+
+    def test_textual_is_available_when_the_run_demands_it(self):
+        if not REQUIRE_TEXTUAL:
+            # Nothing is demanded: the ``skipUnless`` decorators are the right
+            # answer for a checkout without Textual, and this guard is silent.
+            return
+        self.assertTrue(
+            HAVE_TEXTUAL,
+            "the run requires Textual (FLEET_REQUIRE_TEXTUAL=%r) but the "
+            "package is missing: run the suite with "
+            "$HOME/.local/share/fleet-tui-venv/bin/python"
+            % os.environ.get("FLEET_REQUIRE_TEXTUAL"),
+        )
 
 
 def _sample_snapshot(now=2000.0):
@@ -2751,6 +2778,11 @@ class _FakeCockpit:
         self.turn_gate = None
         self.turns = {}
         self.send_replies = []
+        # Presence: what the chat screen told the server it was looking at
+        # (None means "not watching anything"), and the stop requests it made.
+        self.viewing = None
+        self.viewing_calls = []
+        self.stop_calls = []
         # The usage dict the finished reply carries (an older server puts a
         # turn's figures on the message only) and whether this server answers
         # the turn inline instead of accepting it with a 202.
@@ -3042,10 +3074,46 @@ class _FakeCockpit:
             "lines": list(entry["lines"]),
         }
 
+    def set_viewing(self, conversation_id, watching=True):
+        """The TUI's presence report: which chat is on screen right now."""
+        self._record("set_viewing", (conversation_id, bool(watching)))
+        self.viewing_calls.append((conversation_id, bool(watching)))
+        self.viewing = str(conversation_id) if watching and conversation_id else None
+        return {"ok": True, "watching": bool(watching)}
+
+    def stop_turn(self, conversation_id):
+        """POST /v1/conversations/{id}/stop: end the live turn, if any.
+
+        The server stores the stopped turn's own transcript row, so the fake
+        does too: the user's message stays exactly where it was, and the stop
+        is visible as a stopped assistant row.
+        """
+        self._record("stop_turn", (conversation_id,))
+        self._maybe_raise("stop_turn")
+        cid = str(conversation_id)
+        conv = self.conversations.get(cid)
+        if conv is None:
+            raise fleet_tui.CockpitError(404, "no such conversation: %s" % cid)
+        entry = self.turns.pop(cid, None)
+        self.stop_calls.append(cid)
+        if entry is None:
+            return {"stopped": False, "turn": None}
+        self.messages.setdefault(cid, []).append(
+            {"role": "assistant", "text": "stopped by you", "ts": self.now,
+             "stopped": True, "usage": None})
+        conv = dict(conv)
+        conv["message_count"] = len(self.messages[cid])
+        self.conversations[cid] = conv
+        return {"stopped": True, "turn": None}
+
     def send_message(self, conversation_id, text, async_=False):
         """Submit a message. ``async_`` is the server's 202 shape: the turn is
         registered as live and every ``get_conversation`` poll advances its
-        step counter until ``turn_gate`` is set, when the reply lands."""
+        step counter until ``turn_gate`` is set, when the reply lands.
+
+        Like the real server, the human's message is stored the moment the turn
+        starts, so it survives a repaint, a poll and a stop.
+        """
         self._record("send_message", (conversation_id, text, bool(async_)))
         self._maybe_raise("send_message")
         cid = str(conversation_id)
@@ -3056,6 +3124,10 @@ class _FakeCockpit:
             gate = self.turn_gate or threading.Event()
             if self.turn_gate is None:
                 gate.set()
+            # Persisted at turn start, exactly as the server does it.
+            self.messages.setdefault(cid, []).append(
+                {"role": "you", "text": str(text), "ts": self.now,
+                 "stopped": None, "usage": None})
             self.turns[cid] = {"text": str(text), "step": 0, "gate": gate}
             return {"pending": True, "turn": self.turn_view(cid),
                     "conversation": dict(conv)}
@@ -3079,13 +3151,18 @@ class _FakeCockpit:
             reply_text = self.send_replies.pop(0)
         if reply_text is None:
             reply_text = "pong: %s" % text
-        user_msg = {"role": "you", "text": text, "ts": self.now,
-                    "stopped": None, "usage": None}
         reply = {"role": "assistant", "text": reply_text, "ts": self.now,
                  "stopped": None,
                  "usage": dict(self.reply_usage)
                  if isinstance(self.reply_usage, dict) else None}
-        self.messages.setdefault(cid, []).extend([user_msg, reply])
+        rows = self.messages.setdefault(cid, [])
+        # A message already stored at turn start is not stored again; a
+        # synchronous send (which had no live turn) is stored here.
+        if not any(row.get("role") == "you" and row.get("text") == text
+                   for row in rows):
+            rows.append({"role": "you", "text": text, "ts": self.now,
+                         "stopped": None, "usage": None})
+        rows.append(reply)
         conv = dict(conv)
         conv["message_count"] = len(self.messages[cid])
         conv["last_activity"] = self.now
@@ -3482,7 +3559,9 @@ class TestFleetTuiCockpit(unittest.TestCase):
                         lambda: any("thinking..." in line for line in _chat_lines(app)),
                     )
                 )
-                self.assertTrue(inp.disabled)
+                # the input stays usable while the turn runs: a follow-up
+                # typed now is queued, never refused
+                self.assertFalse(inp.disabled)
                 self.assertTrue(
                     any(line.startswith("You: ping") for line in _chat_lines(app))
                 )
@@ -3592,8 +3671,9 @@ class TestFleetTuiCockpit(unittest.TestCase):
                     ),
                     "the live turn was lost on re-entry",
                 )
-                # still a live turn, so typing waits for it
-                self.assertTrue(app.screen.query_one("#chat-input").disabled)
+                # still a live turn, and the input is still usable for a
+                # follow-up that queues behind it
+                self.assertFalse(app.screen.query_one("#chat-input").disabled)
                 gate.set()
                 self.assertTrue(
                     await _until(
@@ -3838,7 +3918,8 @@ class TestFleetTuiCockpit(unittest.TestCase):
                     ),
                     "the live first turn was never painted",
                 )
-                self.assertTrue(app.screen.query_one("#chat-input").disabled)
+                # the input is never locked while the boss works
+                self.assertFalse(app.screen.query_one("#chat-input").disabled)
                 gate.set()
                 self.assertTrue(
                     await _until(
@@ -4294,14 +4375,14 @@ class TestFleetTuiChatUsage(unittest.TestCase):
     """The usage strip under the chat header: ``#chat-usage``.
 
     It sits directly under ``#chat-header`` and above ``#chat-agents`` and the
-    transcript, and it shows three things, each from a real source only: the
-    conversation's own token spend, how full the active model's window is (the
-    current session's real context as a bar and a percentage), and each
-    provider's remaining quota -- "not available" for a provider that exposes
-    none. The server's ``usage`` object answers all three first, so a remote
-    client with no ``$VIBE_HOME`` of its own is exactly as accurate as the
-    cockpit host; ``?`` appears only when a figure is genuinely unknown. The
-    strip never uses a timer.
+    transcript, and it shows one slim line, each figure from a real source
+    only: the conversation's own token spend, how full the active model's
+    window is (the current session's real context as a bar and a percentage),
+    and a provider's remaining quota -- only when a source really reports one,
+    because a quota nobody knows renders nothing at all. The server's ``usage``
+    object answers all three first, so a remote client with no ``$VIBE_HOME``
+    of its own is exactly as accurate as the cockpit host; ``?`` appears only
+    when a figure is genuinely unknown. The strip never uses a timer.
     """
 
     #: A server answer for one conversation, as the cockpit builds it.
@@ -4373,9 +4454,10 @@ class TestFleetTuiChatUsage(unittest.TestCase):
                 self.assertIn("tokens: 28.4k", strip)
                 self.assertIn("ctx [", strip)
                 self.assertIn("3%", strip)
-                self.assertIn("quota: agy not available", strip)
-                self.assertIn("vibe not available", strip)
-                self.assertIn("claude not available", strip)
+                # no provider of this map reports a figure: the strip says
+                # nothing about quota instead of saying "not available"
+                self.assertNotIn("quota", strip)
+                self.assertNotIn("not available", strip)
                 self.assertNotIn("?", strip)
 
         asyncio.run(_run())
@@ -4405,10 +4487,12 @@ class TestFleetTuiChatUsage(unittest.TestCase):
                 self.assertIn("tokens: 28.4k", strip)
                 self.assertIn("ctx [", strip)
                 self.assertIn("3%", strip)
-                # the one provider that exposes a figure shows exactly it
-                self.assertIn("agy 68%", strip)
-                self.assertIn("vibe not available", strip)
+                # the one provider that exposes a figure shows exactly it,
+                # and the providers that expose none are left out entirely
+                self.assertIn("quota: agy 68%", strip)
+                self.assertNotIn("vibe", strip)
                 self.assertNotIn("plan:", strip)
+                self.assertNotIn("not available", strip)
                 self.assertNotIn("?%", strip)
 
         asyncio.run(_run())
@@ -4483,7 +4567,8 @@ class TestFleetTuiChatUsage(unittest.TestCase):
                 self.assertIn("tokens: 12.4k", strip)
                 # 12000 / 200000 -> 6%, ascii bar (one filled cell of ten)
                 self.assertIn("ctx [#---------] 6%", strip)
-                self.assertIn("quota: not available", strip)
+                self.assertNotIn("quota", strip)
+                self.assertNotIn("not available", strip)
                 self.assertTrue(strip.isascii())
 
         asyncio.run(_run())
@@ -4510,7 +4595,9 @@ class TestFleetTuiChatUsage(unittest.TestCase):
                 strip = self._usage_strip_text(app)
                 self.assertIn("tokens: ?", strip)
                 self.assertIn("ctx [??????????] ?%", strip)
-                self.assertIn("not available", strip)
+                # an unknown quota is silence, never a word about itself
+                self.assertNotIn("quota", strip)
+                self.assertNotIn("not available", strip)
 
         asyncio.run(_run())
 
@@ -4538,7 +4625,9 @@ class TestFleetTuiChatUsage(unittest.TestCase):
                         self.assertLessEqual(len(strip), cols - 2)
                         self.assertIn("tokens: 28.4k", strip)
                         self.assertIn("ctx [", strip)
-                        self.assertIn("quota: ", strip)
+                        # this server reports no quota at all: no quota text
+                        self.assertNotIn("quota", strip)
+                        self.assertNotIn("not available", strip)
                         ids = [getattr(w, "id", None) for w in app.screen.children]
                         self.assertIn("chat-header", ids)
                         self.assertIn("chat-agents", ids)
@@ -4776,6 +4865,335 @@ class TestFleetTuiChatUsage(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiChatPolish(unittest.TestCase):
+    """The chat screen's calm bits: header, badge, queue, thinking line, ctrl+x.
+
+    Everything here is driven through real Textual pilots: the header carries
+    the title, the model and one busy-state word; the slim second line carries
+    tokens and the ctx bar and never a "not available"; a follow-up typed while
+    the boss works is queued (the input stays usable) and runs next on its own;
+    the thinking line keeps its spinner, elapsed time and step count across a
+    repaint; and ctrl+x asks before it stops anything, is a calm no-op when
+    nothing runs, and leaves the chat ready for the next message.
+    """
+
+    NOW = 2000.0
+
+    @staticmethod
+    def _app(cockpit, ascii_only=False):
+        return fleet_tui.FleetTuiApp(
+            client=_FakeClient(),
+            projects_file="/tmp/projects.json",
+            refresh=60.0,
+            ascii_only=ascii_only,
+            clock=lambda: TestFleetTuiChatPolish.NOW,
+            cockpit_client=cockpit,
+        )
+
+    def _screen(self, conv, **kwargs):
+        kwargs.setdefault("agent_clock", lambda: self.NOW)
+        return fleet_tui.ChatScreen(conversation=conv, vibe_home="/tmp", **kwargs)
+
+    def _cockpit(self, cid="c1", title="chat one"):
+        cockpit = _FakeCockpit(now=self.NOW)
+        conv = _cockpit_conversation(cid, "alpha", title, 30.0)
+        cockpit.add_conversation(conv, messages=[])
+        return cockpit, conv
+
+    @staticmethod
+    def _badge(app):
+        return _widget_plain(app.screen.query_one("#chat-badge")).strip()
+
+    @staticmethod
+    def _thinking_rows(app):
+        return [line for line in _chat_lines(app) if line.startswith("thinking...")]
+
+    async def _busy_chat(self, pilot, cockpit, screen, text="first ask"):
+        """Open the screen and start one live turn that stays live."""
+        cockpit.turn_gate = threading.Event()
+        app = pilot.app
+        self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+        await screen._send(text)
+        self.assertTrue(await _until(
+            pilot, lambda: self._thinking_rows(app) != []))
+
+    def test_the_header_carries_the_title_the_model_and_the_busy_badge(self):
+        async def _run():
+            cockpit, conv = self._cockpit(title="polish one")
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                screen._poll_delay = 0.02
+                app.push_screen(screen)
+                self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+                # line 1: the title, the model, and the word "idle"
+                self.assertEqual(self._badge(app), "idle")
+                self.assertIn("polish one",
+                              _widget_plain(screen.query_one("#chat-title")))
+                self.assertEqual(
+                    _widget_plain(screen.query_one("#chat-model")).strip(),
+                    "mistral-large-4")
+                ids = [getattr(w, "id", None) for w in screen.children]
+                self.assertLess(ids.index("chat-header"), ids.index("chat-usage"))
+                # line 2: tokens and the ctx bar, and no "not available" text
+                strip = _widget_plain(screen.query_one("#chat-usage"))
+                self.assertIn("tokens: ", strip)
+                self.assertIn("ctx [", strip)
+                self.assertNotIn("not available", strip)
+                self.assertNotIn("quota", strip)
+                # the badge follows the turn: working, then idle again
+                await self._busy_chat(pilot, cockpit, screen)
+                self.assertEqual(self._badge(app), "working")
+                cockpit.turn_gate.set()
+                self.assertTrue(await _until(
+                    pilot, lambda: self._badge(app) == "idle"))
+                self.assertEqual(self._thinking_rows(app), [])
+
+        asyncio.run(_run())
+
+    def test_a_message_sent_while_busy_is_queued_and_runs_next(self):
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(110, 34)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                screen._poll_delay = 0.02
+                app.push_screen(screen)
+                await self._busy_chat(pilot, cockpit, screen)
+                # the input is still usable, so a follow-up really types
+                self.assertFalse(screen.query_one("#chat-input").disabled)
+                await pilot.press(*list("second ask"))
+                await pilot.press("enter")
+                self.assertTrue(await _until(
+                    pilot, lambda: any("queued, runs next" in line
+                                       for line in _chat_lines(app))))
+                queued = [line for line in _chat_lines(app)
+                          if "queued, runs next" in line]
+                self.assertIn("second ask", queued[0])
+                # it is queued, not sent: the running turn is untouched
+                self.assertEqual(len(cockpit.calls_of("send_message")), 1)
+                self.assertEqual(len(screen._queue), 1)
+                cockpit.turn_gate.set()
+                # the reply lands and the queued message runs next, by itself
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("send_message")) == 2))
+                sends = cockpit.calls_of("send_message")
+                self.assertEqual(sends[1][1], ("c1", "second ask", True))
+                self.assertTrue(await _until(
+                    pilot, lambda: any("pong: second ask" in line
+                                       for line in _chat_lines(app))))
+                self.assertFalse(any("queued, runs next" in line
+                                     for line in _chat_lines(app)))
+                self.assertEqual(screen._queue, [])
+
+        asyncio.run(_run())
+
+    def test_a_queued_message_survives_a_repaint_and_a_poll(self):
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(110, 34)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                screen._poll_delay = 0.02
+                app.push_screen(screen)
+                await self._busy_chat(pilot, cockpit, screen)
+                await screen._send("queued one")
+                self.assertTrue(await _until(
+                    pilot, lambda: any("queued, runs next" in line
+                                       for line in _chat_lines(app))))
+                # several polls land while it waits: the row never goes away
+                await pilot.pause(0.3)
+                self.assertTrue(any("queued, runs next" in line
+                                    for line in _chat_lines(app)))
+                # and a full repaint from the server's own answer keeps it too
+                data = await asyncio.to_thread(cockpit.get_conversation, "c1")
+                await screen._render_data(data)
+                await pilot.pause(0.05)
+                self.assertTrue(any("queued, runs next" in line
+                                    for line in _chat_lines(app)))
+                self.assertTrue(any("queued one" in line
+                                    for line in _chat_lines(app)))
+
+        asyncio.run(_run())
+
+    def test_a_sent_message_survives_a_repaint_and_a_stop(self):
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(110, 34)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                screen._poll_delay = 0.02
+                app.push_screen(screen)
+                await self._busy_chat(pilot, cockpit, screen, text="keep me")
+                self.assertTrue(any("keep me" in line for line in _chat_lines(app)))
+                # a repaint (what a rollover forces) does not lose it
+                data = await asyncio.to_thread(cockpit.get_conversation, "c1")
+                await screen._render_data(data)
+                await pilot.pause(0.05)
+                self.assertTrue(any("keep me" in line for line in _chat_lines(app)))
+                # ctrl+x, confirmed: the turn stops and the message stays
+                await pilot.press("ctrl+x")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(screen.query("#stop-confirm")) == 1))
+                await pilot.click("#stop-yes")
+                self.assertTrue(await _until(
+                    pilot, lambda: cockpit.stop_calls == ["c1"]))
+                self.assertTrue(await _until(
+                    pilot, lambda: self._badge(app) == "idle"))
+                await pilot.pause(0.1)
+                lines = _chat_lines(app)
+                self.assertTrue(any("keep me" in line for line in lines), lines)
+                self.assertTrue(any("stopped" in line for line in lines), lines)
+                self.assertEqual(self._thinking_rows(app), [])
+
+        asyncio.run(_run())
+
+    def test_ctrl_x_asks_first_and_cancelling_leaves_the_turn_running(self):
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(110, 34)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                screen._poll_delay = 0.02
+                app.push_screen(screen)
+                await self._busy_chat(pilot, cockpit, screen)
+                await pilot.press("ctrl+x")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(screen.query("#stop-confirm")) == 1))
+                # cancelling from the row: nothing is stopped
+                await pilot.click("#stop-no")
+                self.assertEqual(list(screen.query("#stop-confirm")), [])
+                self.assertEqual(cockpit.stop_calls, [])
+                self.assertTrue(screen._turn_running())
+                self.assertTrue(self._thinking_rows(app))
+                # and the same answer from the keyboard, focus off the input
+                screen.query_one("#chat-send").focus()
+                await pilot.press("ctrl+x")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(screen.query("#stop-confirm")) == 1))
+                await pilot.press("n")
+                self.assertTrue(await _until(
+                    pilot, lambda: list(screen.query("#stop-confirm")) == []))
+                self.assertEqual(cockpit.stop_calls, [])
+                self.assertTrue(screen._turn_running())
+                # the turn really did keep running: its reply still lands
+                cockpit.turn_gate.set()
+                self.assertTrue(await _until(
+                    pilot, lambda: any("pong: first ask" in line
+                                       for line in _chat_lines(app))))
+
+        asyncio.run(_run())
+
+    def test_ctrl_x_confirmed_stops_the_turn_and_the_chat_stays_usable(self):
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(110, 34)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                screen._poll_delay = 0.02
+                app.push_screen(screen)
+                await self._busy_chat(pilot, cockpit, screen, text="long one")
+                # the y answer, with the focus off the input
+                screen.query_one("#chat-send").focus()
+                await pilot.press("ctrl+x")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(screen.query("#stop-confirm")) == 1))
+                await pilot.press("y")
+                self.assertTrue(await _until(
+                    pilot, lambda: cockpit.stop_calls == ["c1"]))
+                self.assertTrue(await _until(
+                    pilot, lambda: self._badge(app) == "idle"))
+                self.assertEqual(list(screen.query("#stop-confirm")), [])
+                # no stale thinking line, no timer, an input that still works
+                self.assertEqual(self._thinking_rows(app), [])
+                self.assertIsNone(screen._poll_timer)
+                self.assertFalse(screen.query_one("#chat-input").disabled)
+                self.assertEqual(screen._stop_inflight, False)
+                cockpit.turn_gate = None
+                await screen._send("next one")
+                self.assertTrue(await _until(
+                    pilot, lambda: any("pong: next one" in line
+                                       for line in _chat_lines(app))))
+                self.assertEqual(len(cockpit.calls_of("send_message")), 2)
+                self.assertEqual(self._badge(app), "idle")
+
+        asyncio.run(_run())
+
+    def test_ctrl_x_on_an_idle_chat_is_a_calm_no_op(self):
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(110, 34)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+                await pilot.press("ctrl+x")
+                await pilot.pause(0.1)
+                # no confirmation row, no stop request, nothing broken
+                self.assertEqual(list(screen.query("#stop-confirm")), [])
+                self.assertEqual(cockpit.stop_calls, [])
+                self.assertEqual(self._badge(app), "idle")
+                self.assertEqual(
+                    _widget_plain(screen.query_one("#chat-status")).strip(),
+                    "nothing is running")
+                # and the chat takes a message immediately afterwards
+                await screen._send("still here")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("send_message")) == 1))
+                self.assertTrue(await _until(
+                    pilot, lambda: any("pong: still here" in line
+                                       for line in _chat_lines(app))))
+
+        asyncio.run(_run())
+
+    def test_the_thinking_line_keeps_ticking_and_survives_a_repaint(self):
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(110, 34)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                screen._poll_delay = 0.02
+                app.push_screen(screen)
+                await self._busy_chat(pilot, cockpit, screen)
+                # a step counter and a spinner frame, both really moving
+                self.assertTrue(await _until(
+                    pilot, lambda: any("(step " in line
+                                       for line in self._thinking_rows(app))))
+                first = self._thinking_rows(app)[0]
+                frames = set(fleet_tui_model.SPINNER_FRAMES)
+                self.assertTrue(frames & set(first), first)
+                screen._advance_spinner()
+                await pilot.pause(0.05)
+                second = self._thinking_rows(app)[0]
+                self.assertNotEqual(first, second)
+                self.assertIn("(step ", second)
+                # a repaint (what a session rollover forces) keeps the line,
+                # its step counter and its elapsed clock
+                data = await asyncio.to_thread(cockpit.get_conversation, "c1")
+                await screen._render_data(data)
+                await pilot.pause(0.05)
+                after = self._thinking_rows(app)
+                self.assertEqual(len(after), 1, after)
+                self.assertIn("(step ", after[0])
+                self.assertTrue(frames & set(after[0]), after[0])
+                self.assertTrue(screen._spinner_timer is not None)
+                cockpit.turn_gate.set()
+                self.assertTrue(await _until(
+                    pilot, lambda: self._thinking_rows(app) == []))
+                self.assertIsNone(screen._spinner_timer)
+
+        asyncio.run(_run())
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TestFleetTuiChatAgents(unittest.TestCase):
     """The chat's live agents panel and the log modal it opens.
 
@@ -4822,7 +5240,8 @@ class TestFleetTuiChatAgents(unittest.TestCase):
         kwargs.setdefault("agent_clock", lambda: self.NOW)
         return fleet_tui.ChatScreen(conversation=conv, vibe_home="/tmp", **kwargs)
 
-    def test_the_panel_is_always_there_and_says_idle(self):
+    def test_the_panel_box_is_hidden_while_nothing_runs(self):
+        """With no agent working, the whole box is gone: no heading, no lines."""
         async def _run():
             cockpit = _FakeCockpit(now=self.NOW)
             conv = _cockpit_conversation("c1", "alpha", "chat one", 30.0)
@@ -4835,16 +5254,22 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                 self.assertTrue(await _until(
                     pilot,
                     lambda: app.screen is screen
-                    and screen.query("#agents-idle") != []))
-                # one thin dim line, between the usage strip and the transcript
+                    and list(screen.query("#agents-lines")) != []
+                    and list(screen.query("#chat-agents")) != []))
+                # its own box, between the usage strip and the transcript
                 ids = [getattr(w, "id", None) for w in screen.children]
                 self.assertIn("chat-agents", ids)
                 self.assertLess(ids.index("chat-usage"), ids.index("chat-agents"))
                 self.assertLess(ids.index("chat-agents"), ids.index("chat-log"))
-                idle = screen.query_one("#agents-idle")
-                self.assertEqual(_widget_plain(idle).strip(), "agents: idle")
-                self.assertIn("dim", str(idle.styles.text_style))
-                self.assertEqual(int(screen.query_one("#chat-agents").styles.max_height.value), 4)
+                box = screen.query_one("#chat-agents")
+                # idle: the box, its heading and its lines take no room at all
+                self.assertFalse(box.display)
+                self.assertEqual(list(screen.query("#agents-lines")[0].children), [])
+                self.assertEqual(len(screen.query(fleet_tui.AgentLine)), 0)
+                # the heading is what the box is for, and it never says "idle"
+                self.assertEqual(
+                    _widget_plain(screen.query_one("#agents-heading")).strip(),
+                    "Agents")
                 # nothing is running, so the panel does not keep the poll alive
                 self.assertIsNone(screen._poll_timer)
 
@@ -4884,7 +5309,8 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                 # every line fits the 80-column terminal, no wrapping
                 for line in lines:
                     self.assertLessEqual(len(_widget_plain(line)), 78)
-                self.assertFalse(screen.query("#agents-idle"))
+                self.assertEqual(list(screen.query("#agents-note-0")), [])
+                self.assertTrue(screen.query_one("#chat-agents").display)
                 # the panel keeps polling while an agent is still working
                 self.assertIsNotNone(screen._poll_timer)
                 self.assertTrue(screen._agents_active())
@@ -4917,8 +5343,10 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                 await screen._apply_agents(cockpit.agents["c3"])
                 await pilot.pause(0.05)
                 self.assertEqual(len(screen.query(fleet_tui.AgentLine)), 0)
-                self.assertEqual(_widget_plain(screen.query_one("#agents-idle")).strip(),
-                                 "agents: idle")
+                # nothing left to show: the box hides itself again
+                self.assertFalse(screen.query_one("#chat-agents").display)
+                self.assertEqual(
+                    list(screen.query_one("#agents-lines").children), [])
 
         asyncio.run(_run())
 
@@ -5061,16 +5489,18 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                     app.push_screen(screen)
                     self.assertTrue(await _until(
                         pilot, lambda: app.screen is screen
-                        and len(screen.query_one("#chat-agents").children) == 4),
+                        and len(screen.query_one("#agents-lines").children) == 4),
                         size)
                     panel = screen.query_one("#chat-agents")
-                    rows = list(panel.children)
+                    rows = list(screen.query_one("#agents-lines").children)
                     # three agents spelled out, the two that did not fit in
                     # one "+N more" note: four lines at most
                     self.assertEqual(len(screen.query(fleet_tui.AgentLine)), 3, size)
                     self.assertEqual(_widget_plain(rows[-1]).strip(),
                                      "agents: +2 more", size)
-                    self.assertLessEqual(panel.size.height, 4, size)
+                    self.assertTrue(panel.display)
+                    # the box holds the heading plus at most five rows
+                    self.assertLessEqual(panel.size.height, 7, size)
                     for row in rows:
                         text = _widget_plain(row)
                         self.assertLessEqual(len(text), size[0] - 2, (size, text))
@@ -5122,7 +5552,7 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                 await pilot.pause(0.25)
                 self.assertTrue(screen._sending)
                 self.assertTrue(screen._awaiting_send)
-                self.assertTrue(screen.query_one("#chat-input").disabled)
+                self.assertFalse(screen.query_one("#chat-input").disabled)
                 self.assertIsNotNone(screen._thinking_row)
                 self.assertIn("hello there", "\n".join(_chat_lines(app)))
                 self.assertEqual(len(screen.query(fleet_tui.AgentLine)), 1)
@@ -5167,7 +5597,8 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                 text = _widget_plain(lines[0])
                 self.assertIn("worker", text)
                 self.assertIn("@worker1", text)
-                self.assertEqual(len(screen.query_one("#chat-agents").children), 1)
+                self.assertEqual(
+                    len(screen.query_one("#agents-lines").children), 1)
 
         asyncio.run(_run())
 
@@ -5226,9 +5657,8 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                 now["value"] = self.NOW + 60.0
                 self.assertTrue(await _until(pilot,
                                              lambda: screen._poll_timer is None))
-                self.assertEqual(
-                    _widget_plain(screen.query_one("#agents-idle")).strip(),
-                    "agents: idle")
+                # the faded agent took the whole box with it
+                self.assertFalse(screen.query_one("#chat-agents").display)
 
         asyncio.run(_run())
 

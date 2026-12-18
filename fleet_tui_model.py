@@ -1038,8 +1038,9 @@ def _arrow(task, agent_ids=None):
 # the server's payload answers all three, and the local reads below are the
 # graceful fallback for an older server.
 
-# Rendered verbatim for a provider whose remaining plan/quota no real source
-# exposes (never a guess, never a zero).
+# What an unknown quota used to say. Kept as the name older callers import, but
+# never rendered: a quota no real source exposes is left out of the strip
+# entirely, so the line says nothing rather than "not available".
 QUOTA_UNAVAILABLE = "not available"
 
 # Fixed width (cells) of the ctx bar.
@@ -1114,16 +1115,100 @@ def format_tokens(value):
     return "%.1fM" % (count / 1000000.0)
 
 
+#: The braille-dots spinner the live thinking line animates with. A terminal
+#: without unicode (``ascii_only``) gets ``SPINNER_ASCII_FRAMES`` instead.
+SPINNER_FRAMES = ("\u280b", "\u2819", "\u2839", "\u2838",
+                  "\u283c", "\u2834", "\u2826", "\u2827",
+                  "\u2807", "\u280f")
+SPINNER_ASCII_FRAMES = ("|", "/", "-", "\\")
+
+
+def spinner_frame(index, ascii_only=False):
+    """Frame ``index`` of the spinner (any integer, wrapped, never raising)."""
+    frames = SPINNER_ASCII_FRAMES if ascii_only else SPINNER_FRAMES
+    try:
+        value = int(index)
+    except (TypeError, ValueError):
+        value = 0
+    return frames[value % len(frames)]
+
+
+def format_elapsed(seconds):
+    """Elapsed time in short human form: ``8s``, ``3m12s``, ``1h04m``.
+
+    ``None`` (a turn whose start the server did not report) renders as an empty
+    string, so the line says nothing rather than ``0s``: a clock that was never
+    read is not a clock that has not moved.
+    """
+    number = _number(seconds)
+    if number is None or number < 0:
+        return ""
+    total = int(number)
+    if total < 60:
+        return "%ds" % total
+    minutes, secs = divmod(total, 60)
+    if minutes < 60:
+        return "%dm%02ds" % (minutes, secs)
+    hours, minutes = divmod(minutes, 60)
+    return "%dh%02dm" % (hours, minutes)
+
+
+def turn_elapsed(turn, now=None):
+    """Seconds since one live turn started, or ``None`` when it did not say.
+
+    ``started_at`` is the server's own clock on the turn entry; ``elapsed`` is
+    accepted too (an older server), and a turn that carries neither has no
+    measurable age here.
+    """
+    turn = turn if isinstance(turn, dict) else {}
+    value = _number(turn.get("elapsed"))
+    if value is not None and value >= 0:
+        return float(value)
+    started = _number(turn.get("started_at"))
+    if started is None:
+        return None
+    reference = _number(now)
+    if reference is None:
+        reference = time.time()
+    elapsed = reference - started
+    return elapsed if elapsed >= 0 else 0.0
+
+
+def thinking_line(turn=None, now=None, index=0, ascii_only=False):
+    """The alive thinking line: the step count, the spinner and the elapsed time.
+
+    ``thinking... (step 3) \u2839 12s`` while the boss works on a turn, and
+    ``thinking... \u2839 12s`` before the first step lands. The spinner advances with
+    ``index``, so a screen that repaints every tick really moves; the elapsed
+    time comes from the turn's own ``started_at``, so it keeps counting across a
+    repaint, a poll and a session rollover; the step count is the server's, so
+    it starts again from zero only when the server itself does.
+    """
+    turn = turn if isinstance(turn, dict) else {}
+    frame = spinner_frame(index, ascii_only)
+    step = turn.get("step")
+    if isinstance(step, bool) or not isinstance(step, int):
+        step = 0
+    line = "thinking..."
+    if step > 0:
+        line = "%s (step %d)" % (line, step)
+    elapsed = format_elapsed(turn_elapsed(turn, now))
+    if elapsed:
+        return "%s %s %s" % (line, frame, elapsed)
+    return "%s %s" % (line, frame)
+
+
 def quota_cell(provider, value):
-    """One provider's quota cell: ``agy 68%`` or ``vibe not available``.
+    """One provider's quota cell: ``agy 68%``, or ``""`` for no figure.
 
     ``value`` is the exact remaining figure the server's map carries (a string,
-    or a fraction 0..1 rendered as a percentage) and ``QUOTA_UNAVAILABLE`` when
-    it carries none.
+    or a fraction 0..1 rendered as a percentage). A provider that exposes no
+    figure has no cell at all: the strip leaves it out instead of spelling out
+    what it cannot know.
     """
     name = str(provider or "").strip()
     text = _number_or_text(value)
-    return "%s %s" % (name, text if text else QUOTA_UNAVAILABLE)
+    return "%s %s" % (name, text) if text else ""
 
 
 def _number_or_text(value):
@@ -1146,17 +1231,19 @@ def _number_or_text(value):
 def quota_segments(quotas, active_provider=None, ascii_only=False):
     """The quota segment candidates of the strip, most detailed first.
 
-    - every provider, in the server's order (``agy 68% | vibe not available |
-      claude not available``) for a wide terminal;
+    - every provider that really reports a figure, in the server's order
+      (``agy 68% | claude 3 requests left``) for a wide terminal;
     - the active provider's own cell plus a count of the rest, for a narrow
-      one (``agy 68% +2 not available``), when that still says something;
+      one (``agy 68% +2 more``), when that still says something;
     - the active provider's cell alone;
-    - then every provider that DOES expose a figure, on its own
+    - then any provider that DOES expose a figure, on its own
       (``quota: vibe 12 requests left``), so a narrow terminal shortens a real
-      figure instead of losing it;
-    - ``not available`` and ``n/a`` only when no provider exposes any figure
-      at all: a terminal must never be told quota is unavailable while the
-      server really reports one.
+      figure instead of losing it.
+
+    A provider that exposes no figure has no cell and adds no word: quota no
+    real source knows renders as nothing at all, never as "not available". The
+    answer is ``[]`` when no provider reports anything, and ``usage_strip``
+    then paints the head alone.
 
     ``quotas`` is the server's ``{provider: text|None}`` map; a value that is
     not a figure counts as no figure. Keys are normalized through
@@ -1171,28 +1258,21 @@ def quota_segments(quotas, active_provider=None, ascii_only=False):
         if short and short not in values:
             values[short] = value
     cells = [(name, quota_cell(name, value)) for name, value in values.items()]
+    cells = [cell for cell in cells if cell[1]]
+    if not cells:
+        return []
     active = short_provider_name(active_provider)
     ordered = sorted(cells, key=lambda cell: 0 if cell[0] == active else 1)
-    segments = []
-    if cells:
-        segments.append("quota: %s" % sep.join(cell for _name, cell in cells))
+    segments = ["quota: %s" % sep.join(cell for _name, cell in cells)]
     if active and len(cells) > 1:
         own = next((cell for name, cell in cells if name == active), None)
-        rest = [name for name in values if name != active]
-        missing = [name for name in rest if not _number_or_text(values.get(name))]
-        if own is not None and len(missing) == len(rest):
-            segments.append("quota: %s +%d %s"
-                            % (own, len(rest), QUOTA_UNAVAILABLE))
-        elif own is not None:
-            segments.append("quota: %s +%d more" % (own, len(rest)))
+        rest = len(cells) - 1
+        if own is not None:
+            segments.append("quota: %s +%d more" % (own, rest))
     if ordered:
         segments.append("quota: %s" % ordered[0][1])
-    real = [cell for name, cell in ordered if _number_or_text(values.get(name))]
-    for cell in real:
+    for _name, cell in ordered:
         segments.append("quota: %s" % cell)
-    if not real:
-        segments.append("quota: %s" % QUOTA_UNAVAILABLE)
-        segments.append("quota: n/a")
     unique = []
     for segment in segments:
         if segment not in unique:
@@ -1253,20 +1333,22 @@ def usage_strip(tokens_used=None, context_tokens=None, context_window=None,
     - ``tokens:`` the conversation's spend (``?`` when no real source);
     - ``ctx``: the current session's real context over the active model's real
       window, as a bar and a whole-number percentage (``?%`` when unknown);
-    - the per-provider quota segment, the most detailed variant that fits.
+    - the per-provider quota segment, the most detailed variant that fits, and
+      nothing at all when no provider really reports a figure.
 
     ``line_width`` is the number of cells the strip may occupy (0 means no
-    limit): the quota segment degrades from every provider to the active one
-    plus a count, to the active one alone, to any provider that really reports
-    a figure -- clipped to the room left, so a narrow terminal shows a shorter
-    real figure rather than claiming quota is unavailable. Only when no
-    provider has a figure does the segment say ``not available`` / ``n/a``, so
-    the line never wraps on an ``80x24``, a ``100x30``, a ``140x44`` or a
-    narrow Termux terminal.
+    limit): the quota segment degrades from every provider that reports a
+    figure to the active one plus a count, to the active one alone, to any
+    provider that really reports one -- clipped to the room left, so a narrow
+    terminal shows a shorter real figure. A quota no source knows is never
+    written out, so the line never wraps on an ``80x24``, a ``100x30``, a
+    ``140x44`` or a narrow Termux terminal.
     """
     head = usage_head(tokens_used, context_tokens, context_window, width,
                       ascii_only)
     segments = quota_segments(quotas, active_provider, ascii_only)
+    if not segments:
+        return head
     line = "%s  %s" % (head, segments[0])
     if line_width and line_width > 0 and len(line) > line_width:
         fitted = None
@@ -1279,9 +1361,9 @@ def usage_strip(tokens_used=None, context_tokens=None, context_window=None,
             line = fitted
         else:
             # Not even the shortest variant fits beside the head. A real
-            # figure is still worth more than a false "not available": clip
-            # it to the room the head leaves, and keep the head alone when
-            # there is no real figure or no room for one.
+            # figure is still worth keeping: clip it to the room the head
+            # leaves, and keep the head alone when there is no real figure or
+            # no room for one.
             cell = _real_quota_cell(quotas, active_provider)
             room = line_width - len(head) - 2
             text = "quota: %s" % cell if cell else ""

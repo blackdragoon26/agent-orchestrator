@@ -752,7 +752,8 @@ class TurnBoard:
             entry = self._turns.pop(key, None)
             if entry is None:
                 return
-            outcome = "failed" if str(status) == "failed" else "done"
+            outcome = ("failed" if str(status) == "failed"
+                       else "stopped" if str(status) == "stopped" else "done")
             entry["thinking"] = False
             entry["status"] = outcome
             entry["activity"] = outcome
@@ -1026,10 +1027,17 @@ class ChatEngine:
 
     # -- the public entry point -------------------------------------------
 
-    def run(self, conversation_id, text):
+    def run(self, conversation_id, text, stop=None):
         """Run one user message. Returns a TurnRun; raises ChatError when the
         project repo is not available and VibeFailure when the very first
-        subprocess run fails before producing anything (nothing is stored)."""
+        subprocess run fails before producing anything.
+
+        The user's own message is stored the moment the turn starts, before any
+        subprocess runs: it is what the human said, so it stays in the
+        transcript through a failure, a stop, a repaint and a session rollover.
+        ``stop`` is the caller's stop request (a ``threading.Event``, or any
+        object with ``is_set()``): it ends the turn between steps and kills the
+        run it is waiting on."""
         conversation = self.store.get_conversation(conversation_id)
         project = self.store.get_project(conversation["project"])
         repo = project.get("repo")
@@ -1046,6 +1054,10 @@ class ChatEngine:
         output_dir = os.path.join(self.turns_dir, conversation_id, str(user_turns + 1))
         role = self.role_for(project["name"])
         runner = self.runner_for(role)
+        # Persist the message BEFORE the first subprocess run: the transcript
+        # must show what the human sent even while the boss is still working,
+        # and even if the turn fails, is stopped, or rolls the session over.
+        self.store.append_message(conversation_id, "user", text)
         # The live agents panel reads this identity: who is working on this
         # conversation, on what, and where. The runner answers for a server
         # whose settings name no role.
@@ -1064,16 +1076,16 @@ class ChatEngine:
             # summary are never wrapped around an already-wrapped prompt.
             run = self._drive(conversation, project, repo, prompt, text,
                               output_dir, started, create=first, is_boss=is_boss,
-                              role=role, runner=runner)
+                              role=role, runner=runner, stop=stop)
             failed = False
         finally:
             # A turn that raised ends failed, one that answered ends done: the
             # panel says which, and both stay readable for the fade window.
             self.board.finish(conversation_id,
                               status="failed" if failed else "done")
-        # The transcript is written only now: a failure before the first
-        # answer stores nothing, and a multi-chunk message is one user row.
-        self.store.append_message(conversation_id, "user", text)
+        # The user row is already in the transcript (written at turn start); a
+        # multi-chunk message is still exactly one user row, and the answer
+        # follows it.
         if run.note:
             # A fallback or a provider switch is the user's business: one plain
             # system row, before the answer it explains, never inside it.
@@ -1104,7 +1116,8 @@ class ChatEngine:
     # -- the loop ---------------------------------------------------------
 
     def _drive(self, conversation, project, repo, prompt, raw_text, output_dir,
-               started, create, is_boss=False, role=None, runner=None):
+               started, create, is_boss=False, role=None, runner=None,
+               stop=None):
         """Run one user message over as many subprocess runs as it needs.
 
         ``prompt`` is what the next run receives; ``raw_text`` is the user's
@@ -1183,6 +1196,13 @@ class ChatEngine:
             # configured, else the default scaled from the context window of the
             # model answering now (a fallback or a switch changes it too).
             guard_tokens = cfg.guard_tokens(active_role)
+            if stop is not None and stop.is_set():
+                # The human stopped this turn: end it here, keeping whatever
+                # the boss had already said.
+                return finish(pieces, usage, tokens, session_ids, stopped=True,
+                              iterations=iterations, rollovers=rollovers,
+                              session_spend=session_spend,
+                              note=STOPPED_NOTE % {"reason": "stopped by you"})
             if iterations >= cfg.max_iterations:
                 return finish(
                     pieces, usage, tokens, session_ids, stopped=True,
@@ -1225,6 +1245,9 @@ class ChatEngine:
             # has been told about the fresh session.
             budget["conversation"] = conversation_id
             budget["boss"] = bool(is_boss)
+            # A stop request reaches the run that is waiting on a subprocess,
+            # so ctrl+x ends the turn in seconds instead of at the next step.
+            budget["stop"] = None if stop is None else stop.is_set
             try:
                 if create:
                     result = runner.create(
@@ -1305,6 +1328,14 @@ class ChatEngine:
             progressed = bool(result.reply) or iteration_steps > 0
             steps_done += max(iteration_steps, 1)
             self.board.advance(conversation_id, steps_done)
+            if stop is not None and stop.is_set():
+                # Stopped while this run was in flight: its own tokens and
+                # reply are already counted above, and the message ends here
+                # rather than continuing on a fresh chunk.
+                return finish(pieces, usage, tokens, session_ids, stopped=True,
+                              iterations=iterations, rollovers=rollovers,
+                              session_spend=session_spend,
+                              note=STOPPED_NOTE % {"reason": "stopped by you"})
             if not result.stopped:
                 return finish(pieces, usage, tokens, session_ids,
                                     iterations=iterations, rollovers=rollovers,
@@ -1395,6 +1426,21 @@ class ChatEngine:
         user message. Never a bare ``continue``, never a wrapped prompt."""
         cfg = self.config
         history = list(self.store.read_messages(conversation_id))
+        # The message being answered is already in the transcript (it is stored
+        # the moment the turn starts), and it is appended verbatim below: the
+        # summary must not repeat it, or a rollover would send it twice. A
+        # fresh-session marker written by an earlier rollover of this same
+        # message goes too: it describes the session, not the conversation.
+        while history:
+            role = str(history[-1].get("role") or "")
+            text = str(history[-1].get("text") or "")
+            if role in ("user", "you") and text == str(raw_text or ""):
+                history.pop()
+                continue
+            if role == "system":
+                history.pop()
+                continue
+            break
         partial = "\n\n".join(piece for piece in pieces if piece)
         if partial:
             history.append({"role": "assistant", "text": partial})

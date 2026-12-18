@@ -736,7 +736,8 @@ class VibeRunner:
                                       time_limit=budget.get("time_limit"))
         return self._run(argv, workdir, output_dir, on_step,
                          turn_timeout=budget.get("turn_timeout"),
-                         waiting=budget.get("waiting"))
+                         waiting=budget.get("waiting"),
+                         stop=budget.get("stop"))
 
     def resume(self, session_id, workdir, prompt, output_dir, on_step=None,
                budget=None):
@@ -748,15 +749,18 @@ class VibeRunner:
                                       time_limit=budget.get("time_limit"))
         return self._run(argv, workdir, output_dir, on_step,
                          turn_timeout=budget.get("turn_timeout"),
-                         waiting=budget.get("waiting"))
+                         waiting=budget.get("waiting"),
+                         stop=budget.get("stop"))
 
-    def _wait(self, proc, timeout, waiting=None):
+    def _wait(self, proc, timeout, waiting=None, stop=None):
         """Wait for ``proc`` for at most ``timeout`` of the agent's own time.
 
         A run blocked on a pending confirmation keeps running while the human
         thinks: every poll that finds ``waiting()`` true pushes the deadline out
         by the time that poll just spent, so the hard kill only ever counts the
-        seconds the agent actually had. Returns True when it timed out.
+        seconds the agent actually had. ``stop`` is the human's stop request:
+        when it answers true the run is killed at once, exactly like a timeout.
+        Returns True when the run has to be killed.
         """
         step = min(0.2, max(0.01, timeout))
         deadline = time.monotonic() + timeout
@@ -768,6 +772,8 @@ class VibeRunner:
                 return False
             except subprocess.TimeoutExpired:
                 spent = max(0.0, time.monotonic() - started)
+                if stop is not None and stop():
+                    return True
                 if waiting is not None and waiting():
                     deadline += spent
                     continue
@@ -775,7 +781,7 @@ class VibeRunner:
                     return True
 
     def _run(self, argv, workdir, output_dir, on_step=None, turn_timeout=None,
-             waiting=None):
+             waiting=None, stop=None):
         os.makedirs(os.path.dirname(str(output_dir)), mode=0o700, exist_ok=True)
         os.chmod(os.path.dirname(str(output_dir)), 0o700)
         os.makedirs(output_dir, mode=0o700, exist_ok=True)
@@ -806,7 +812,8 @@ class VibeRunner:
         err_reader.start()
         timed_out = self._wait(proc, self._timeout(turn_timeout,
                                                    self.turn_timeout),
-                               waiting=waiting)
+                               waiting=waiting, stop=stop)
+        stopped = bool(stop is not None and stop())
         if timed_out:
             _kill_process_group(proc)
             try:
@@ -826,6 +833,11 @@ class VibeRunner:
         # to its own daemon thread: it closes its pipe when that write end
         # finally goes away. Joining (or closing from here) would trade the
         # hang for a deadlock, and the turn must answer now.
+        if stopped:
+            # The human stopped this turn: keep what it answered before the
+            # kill, and say plainly why it ended.
+            return TurnResult(out_reader.reply() or "", True, read_usage(output_dir),
+                              stop_reason="stopped", steps=out_reader.step_count())
         if timed_out:
             # Whatever the run did answer before the kill is still the user's.
             return TurnResult(out_reader.reply() or "", True, read_usage(output_dir),

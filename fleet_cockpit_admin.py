@@ -808,6 +808,8 @@ DEFAULT_NOTIFY_TOKEN_FILE = os.path.join("~", ".fleet-notify.token")
 #: unreachable host must give up long before anybody notices the card.
 NOTIFY_TIMEOUT = 4.0
 NOTIFY_TITLE = "fleet confirm"
+#: A finished chat reply's own title: the phone says which kind of news it is.
+NOTIFY_CHAT_TITLE = "fleet chat"
 #: ntfy's "high" priority: nothing else on the phone is a decision.
 NOTIFY_PRIORITY = 4
 #: How much of the card's own summary one alert carries.
@@ -965,7 +967,9 @@ class ConfirmPing:
     """
 
     def __init__(self, url="", url_file="", token_file="",
-                 timeout=NOTIFY_TIMEOUT, environ=None, spawn=None):
+                 timeout=NOTIFY_TIMEOUT, environ=None, spawn=None,
+                 title=NOTIFY_TITLE):
+        self._title = str(title or NOTIFY_TITLE)
         self._url = str(url or "")
         self._url_file = str(url_file or "")
         self._token_file = str(token_file or "")
@@ -1015,7 +1019,7 @@ class ConfirmPing:
         message = _one_line((card or {}).get("summary")
                             or (card or {}).get("kind")
                             or "a fleet admin action")[:NOTIFY_MESSAGE_CHARS]
-        payload = json.dumps({"topic": target.topic, "title": NOTIFY_TITLE,
+        payload = json.dumps({"topic": target.topic, "title": self._title,
                               "priority": NOTIFY_PRIORITY,
                               "message": message}).encode("utf-8")
         headers = {"Content-Type": "application/json"}
@@ -1068,6 +1072,19 @@ def confirm_notifier(environ=None, url_file=None, token_file=None, spawn=None):
     """
     return ConfirmPing(environ=environ, url_file=url_file or "",
                        token_file=token_file or "", spawn=spawn)
+
+
+def chat_notifier(environ=None, url_file=None, token_file=None, spawn=None):
+    """The ping a finished chat reply sends when nobody is watching that chat.
+
+    The very same publisher the confirm card uses (url, token, timeout,
+    truncation, no proxies, no redirects, nothing logged), only titled for a
+    reply. Never None and never validated here: an unset or unusable ntfy is a
+    chat with no phone alert, never a failed reply.
+    """
+    return ConfirmPing(environ=environ, url_file=url_file or "",
+                       token_file=token_file or "", spawn=spawn,
+                       title=NOTIFY_CHAT_TITLE)
 
 
 # -- confirmations -----------------------------------------------------------

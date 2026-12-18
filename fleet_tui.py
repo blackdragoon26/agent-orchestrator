@@ -2620,7 +2620,8 @@ class ChatTextArea(TextArea):
     here: Enter sends the message and every pasted line must survive intact.
     Ctrl+J (``newline``) is the explicit newline key, matching the terminal's
     own send/newline split, and a paste is left entirely to ``TextArea`` so it
-    keeps all its lines.
+    keeps all its lines. Ctrl+X is the boss's stop key, so it is handed to the
+    screen instead of cutting the text the way ``TextArea`` would.
     """
 
     class Submitted(Message):
@@ -2641,6 +2642,15 @@ class ChatTextArea(TextArea):
             event.prevent_default()
             self.insert("\n")
             return
+        if event.key == "ctrl+x":
+            # A stop request is a screen decision, not a text edit: hand it on
+            # (and never let TextArea cut the input instead).
+            stop = getattr(self.screen, "action_stop_turn", None)
+            if callable(stop):
+                event.stop()
+                event.prevent_default()
+                stop()
+                return
         # A pending confirm card takes a bare y/n, but only while this input is
         # empty: someone typing "yes, but move it to src/" must keep typing.
         screen = self.screen
@@ -3065,6 +3075,23 @@ class AgentLine(Static):
         self.post_message(self.Pressed(self.agent))
 
 
+class StopConfirmRow(Vertical):
+    """The ctrl+x confirmation: one calm question and two buttons.
+
+    It is only ever mounted for a turn that is really running: an idle chat
+    answers ctrl+x with nothing at all, so there is never a confirmation asking
+    to stop work that does not exist. ``y``/``n`` and the two buttons are the
+    same two answers.
+    """
+
+    def compose(self) -> ComposeResult:
+        yield Static(Text("stop the boss's current turn?"),
+                     classes="stop-confirm-text")
+        with Horizontal(classes="stop-confirm-buttons"):
+            yield Button("stop turn", id="stop-yes", variant="warning")
+            yield Button("keep working", id="stop-no")
+
+
 class ChatScreen(Screen):
     """One conversation: the transcript plus a multi-line input.
 
@@ -3084,18 +3111,26 @@ class ChatScreen(Screen):
     #chat-header { height: 1; padding: 0 1; }
     #chat-title { width: 1fr; height: 1; text-style: bold; }
     #chat-model { width: auto; height: 1; padding: 0 2; color: $text-muted; text-style: dim; }
+    #chat-badge { width: auto; height: 1; padding: 0 1; }
+    #chat-badge.working { color: $warning; text-style: bold; }
+    #chat-badge.idle { color: $text-muted; text-style: dim; }
     #chat-keys { width: auto; height: 1; text-align: right; color: $text-muted; }
     #chat-usage { height: 1; padding: 0 1; color: $text-muted; }
-    #chat-agents { height: auto; max-height: 4; padding: 0 1; }
-    #agents-idle { height: 1; color: $text-muted; text-style: dim; }
+    #chat-agents { height: auto; max-height: 6; padding: 0 1; margin: 0 1 1 1; border: round $panel; }
+    #agents-heading { height: 1; color: $text-muted; text-style: bold; }
+    #agents-lines { height: auto; }
     .agents-note { height: 1; color: $text-muted; text-style: dim; }
     .chat-agent { width: 1fr; height: 1; padding: 0; border: none; background: $surface; text-align: left; }
     .chat-agent:hover { background: $boost; }
     .chat-agent-done { color: $text-muted; text-style: dim; }
     #chat-log { height: 1fr; padding: 0 1; }
     #chat-status { height: 1; padding: 0 1; color: $text-muted; }
+    #stop-confirm { width: 1fr; height: auto; border: round $warning; padding: 0 1; margin: 0 0 1 0; }
+    .stop-confirm-text { width: 1fr; height: auto; }
+    .stop-confirm-buttons { height: 3; }
     .chat-block { width: 1fr; height: auto; }
     .chat-msg { width: 1fr; height: auto; }
+    .chat-msg.queued { color: $text-muted; text-style: dim; }
     .chat-copy { width: 8; min-width: 8; height: 1; padding: 0; border: none; color: $text-muted; background: $surface; }
     .chat-copy:hover { background: $boost; }
     #chat-bar { height: auto; max-height: 7; padding: 0 1; }
@@ -3107,7 +3142,10 @@ class ChatScreen(Screen):
     .chat-confirm-hint { width: 1fr; height: 1; color: $text-muted; }
     """
 
-    BINDINGS = [Binding("escape", "back", "Back", show=False)]
+    BINDINGS = [Binding("escape", "back", "Back", show=False),
+                # Stop the boss's running turn, after asking first: the same
+                # key is a calm no-op while nothing runs.
+                Binding("ctrl+x", "stop_turn", "Stop turn", show=False)]
 
     #: How often the screen asks the server for the live turn. One second is
     #: the contract of the cockpit API; tests set ``_poll_delay`` to 0.
@@ -3177,6 +3215,23 @@ class ChatScreen(Screen):
         # The turn this screen is following was seen live at least once: a poll
         # that then finds no turn is looking at a turn that really finished.
         self._turn_seen = False
+        # The alive thinking line: the spinner's frame and the timer that moves
+        # it, so elapsed time and the step count keep ticking between polls.
+        self._spinner_index = 0
+        self._spinner_timer = None
+        # Messages typed while the boss is busy on this conversation. They are
+        # the user's, so they stay here until their turn really runs (a poll,
+        # a repaint and a rollover all leave them alone), and their rows say
+        # ``queued, runs next`` until then.
+        self._queue = []
+        self._queued_rows = []
+        # The ``stop this turn?`` row behind ctrl+x: the widget and whether its
+        # request is already in flight (one press is one request).
+        self._stop_confirm = None
+        self._stop_inflight = False
+        # Whether this screen already told the server it is being watched, so
+        # the clear on the way out is sent only when it makes sense.
+        self._viewing_reported = False
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="chat-header"):
@@ -3184,12 +3239,18 @@ class ChatScreen(Screen):
             # The model the conversation's session is pinned to, small and dim
             # beside the title (the server always answers a model name).
             yield Static(Text(""), id="chat-model")
+            # ``working`` while a turn runs here, ``idle`` otherwise: the one
+            # word that answers "is the boss busy?" without reading the log.
+            yield Static(Text(""), id="chat-badge")
             yield Static(Text(""), id="chat-keys")
         yield Static(Text(""), id="chat-usage")
-        # The live agents panel: always present, one clickable line per agent
-        # that is working (or just finished), or the single ``agents: idle``
-        # line. It never grows past four lines.
-        yield Vertical(id="chat-agents")
+        # The live agents panel: its own box, with a small heading and one
+        # clickable line per agent that is working (or just finished). The
+        # whole box is hidden while nothing runs, so an idle chat keeps the
+        # transcript's room.
+        with Vertical(id="chat-agents"):
+            yield Static(Text("Agents"), id="agents-heading")
+            yield Vertical(id="agents-lines")
         yield VerticalScroll(id="chat-log")
         yield Static(Text(""), id="chat-status")
         with Horizontal(id="chat-bar"):
@@ -3200,19 +3261,24 @@ class ChatScreen(Screen):
     async def on_mount(self) -> None:
         self._render_header()
         self._render_usage()
-        # The panel is there before the first answer arrives: ``agents: idle``
-        # is a real answer, not an empty space that might mean a bug. It is
-        # painted before the transcript is loaded, never spawned beside it, so
-        # it can never overwrite the agents the transcript brought.
+        # The panel is there before the first answer arrives; with nothing
+        # running the box keeps itself hidden, so no empty frame is painted.
         await self._apply_agents([])
         try:
             self.query_one("#chat-input", ChatTextArea).focus()
         except Exception:
             pass
+        # The server must know this chat is the one on screen: that is what
+        # keeps a finished reply from ringing the phone while a human reads it.
+        self._note_viewing()
         _spawn(self, self._load_transcript())
 
     def on_unmount(self) -> None:
         self._stop_polling()
+        self._stop_spinner()
+        # Back to the list (or another tab): this chat is no longer being
+        # watched, so a reply that lands now is worth a ping again.
+        self._clear_viewing()
 
     def on_resize(self, event) -> None:
         self._render_header()
@@ -3242,6 +3308,35 @@ class ChatScreen(Screen):
                 return model
         return _clean(str(conversation.get("model") or ""))
 
+    def _busy(self):
+        """True while this conversation runs a turn (the header badge's word).
+
+        The screen's own send state and the turn it is following are both
+        authoritative here: a message the server just accepted makes the chat
+        busy before its first poll, and a turn the server still reports keeps
+        it busy after the send that started it finished.
+        """
+        if self._sending or self._queue:
+            return True
+        turn = self._turn
+        return isinstance(turn, dict) and bool(turn.get("thinking", True))
+
+    def _render_badge(self) -> None:
+        """Paint ``working`` or ``idle`` in the header, calmly."""
+        text = "working" if self._busy() else "idle"
+        try:
+            badge = self.query_one("#chat-badge", Static)
+        except Exception:
+            return
+        try:
+            badge.update(Text(text))
+        except Exception:
+            return
+        try:
+            badge.set_classes(["working" if text == "working" else "idle"])
+        except Exception:
+            pass
+
     def _render_header(self) -> None:
         conv = self.conversation
         title = _clean(str(conv.get("title") or conv.get("id") or "conversation"))
@@ -3262,12 +3357,13 @@ class ChatScreen(Screen):
             width = 0
         # The title is the only flexible cell of the header: it is clipped to
         # what the model (#chat-model carries two cells of padding either
-        # side) and the key hint leave, so a long auto-generated title can
-        # never push them off an 80-column terminal.
+        # side), the badge and the key hint leave, so a long auto-generated
+        # title can never push them off an 80-column terminal.
         headline = sep.join(parts)
         title_width = 0
         if width > 0:
-            title_width = width - (len(model) + 4 if model else 0) - len(keys)
+            title_width = (width - (len(model) + 4 if model else 0)
+                           - len(keys) - len("working") - 2)
             if title_width > 0:
                 headline = _truncate(headline, title_width, ascii_only)
         try:
@@ -3286,6 +3382,7 @@ class ChatScreen(Screen):
             )
         except Exception:
             pass
+        self._render_badge()
 
     def _render_usage(self) -> None:
         """Re-render the thin usage strip under the header.
@@ -3614,8 +3711,9 @@ class ChatScreen(Screen):
 
         The lines are rebuilt only when what they would say changed, so a
         steady poll does not churn widgets (and a click never lands on a row
-        that is being replaced for no reason). With nothing to show the panel
-        is the one dim ``agents: idle`` line.
+        that is being replaced for no reason). The whole box -- heading, border
+        and lines -- is hidden while nothing runs: an idle chat says nothing
+        about agents instead of saying they are idle.
 
         A call that arrives while a paint is in flight (a poll and a resize,
         say) is coalesced: the running paint re-reads ``self._agents`` and
@@ -3654,19 +3752,29 @@ class ChatScreen(Screen):
             ascii_only=bool(getattr(self.app, "ascii_only", False)),
             width=self._panel_width(), seen=self._agent_seen)
         signature = tuple((row["id"], row["text"], row["dim"]) for row in rows)
-        if signature == self._agent_signature:
-            return signature
         try:
-            panel = self.query_one("#chat-agents", Vertical)
+            box = self.query_one("#chat-agents", Vertical)
+            panel = self.query_one("#agents-lines", Vertical)
         except Exception:
             # Not composed yet: the mount that follows paints it.
             return None
+        # Nothing to show: the whole box goes away (and its heading with it),
+        # so an idle conversation is only its transcript.
+        visible = any(row["agent"] is not None for row in rows)
+        try:
+            box.display = visible
+        except Exception:
+            pass
+        if signature == self._agent_signature:
+            return signature
         for child in list(panel.children):
             await _remove_widget(child)
+        if not visible:
+            return signature
         for index, row in enumerate(rows):
             if row["agent"] is None:
                 line = Static(Text(row["text"]), classes="agents-note",
-                              id="agents-idle" if index == 0 else None)
+                              id="agents-note-%d" % index)
             else:
                 line = AgentLine(row["text"], row["agent"], dim=row["dim"],
                                  id="agent-%d" % index)
@@ -3771,6 +3879,10 @@ class ChatScreen(Screen):
         await self._apply_confirm(data.get("confirm"))
         # Who is working on this conversation, as the server sees it.
         await self._apply_agents(data.get("agents"))
+        # Follow-ups typed while the boss was busy are not on the server yet:
+        # the repaint above cleared the log, so their rows are put back from
+        # the queue itself, which no repaint ever touches.
+        self._paint_queue()
         turn = data.get("turn")
         if isinstance(turn, dict) and turn.get("thinking", True):
             # Leaving the screen and coming back must not hide the turn: the
@@ -3796,15 +3908,22 @@ class ChatScreen(Screen):
 
         The card is the point of the boss conversation: a human should not have
         to find the input first. The input keeps its own handling (so a message
-        that starts with y or n still types) and the buttons keep theirs.
+        that starts with y or n still types) and the buttons keep theirs. The
+        ctrl+x confirmation answers the same two keys.
         """
-        if self._confirm_id is None or self._confirm_card is None:
-            return
         key = getattr(event, "key", "")
         if key not in ("y", "n"):
             return
         focused = getattr(self.app, "focused", None)
-        if getattr(focused, "id", "") == "chat-input":
+        in_input = getattr(focused, "id", "") == "chat-input"
+        if self._stop_confirm is not None and not in_input:
+            event.stop()
+            event.prevent_default()
+            await self._resolve_stop("stop" if key == "y" else "keep")
+            return
+        if self._confirm_id is None or self._confirm_card is None:
+            return
+        if in_input:
             return
         event.stop()
         event.prevent_default()
@@ -3935,6 +4054,12 @@ class ChatScreen(Screen):
         if widget_id == "confirm-cancel":
             await self._resolve_confirm("cancel")
             return
+        if widget_id == "stop-yes":
+            await self._resolve_stop("stop")
+            return
+        if widget_id == "stop-no":
+            await self._resolve_stop("keep")
+            return
         if isinstance(button, CopyButton):
             self._copy_message(button.copy_text, button)
 
@@ -3942,7 +4067,7 @@ class ChatScreen(Screen):
     # the outer whitespace and the control characters are dropped.
     async def _send(self, text) -> None:
         text = _clean(str(text or "")).strip()
-        if not text or self._sending:
+        if not text:
             return
         client = self.app.cockpit()
         if client is None:
@@ -3950,24 +4075,86 @@ class ChatScreen(Screen):
             self._append_row(COCKPIT_NOT_CONFIGURED, "dim")
             self._scroll_end()
             return
+        # The input is never locked while the boss works: what the user typed
+        # is either this conversation's next turn or a follow-up queued behind
+        # the one running, and a queue is never a reason to refuse a message.
+        # It is emptied here, so the next message starts from nothing (a send
+        # that fails puts the text back).
+        try:
+            self.query_one("#chat-input", ChatTextArea).text = ""
+        except Exception:
+            pass
+        if self._busy():
+            self._enqueue(text)
+            return
+        self._start_turn(text)
+
+    def _start_turn(self, text) -> None:
+        """Send one message now, as this conversation's live turn."""
         self._sending = True
         # The POST has not been accepted yet: a poll that lands now cannot see
         # this turn, and must not take that silence for "the turn is over".
         self._awaiting_send = True
         self._turn_seen = False
+        # When this turn really started, for the elapsed clock the optimistic
+        # row shows before the server's own ``started_at`` arrives.
+        self._send_started = time.time()
         # A new message replaces whatever the last copy said.
         self._set_chat_status("")
-        try:
-            self.query_one("#chat-input", ChatTextArea).disabled = True
-        except Exception:
-            pass
-        # The user row appears immediately, then a dim "thinking..." row.
+        # The user row appears immediately, then a dim, alive thinking row.
         self._turn_painted = False
         self._append_message({"role": "you", "text": text})
         thinking = self._append_row(self._thinking_text(None), "dim italic")
         self._thinking_row = thinking
+        self._start_spinner()
+        self._render_badge()
         self._scroll_end()
         _spawn(self, self._submit(text, thinking, allow_retry=True))
+
+    # -- follow-ups typed while the boss is busy ---------------------------
+
+    def _queued_text(self, text) -> str:
+        """The row one queued follow-up shows while it waits its turn."""
+        first = str(text or "").strip().splitlines()[0] if str(text or "").strip() else ""
+        return "queued, runs next: You: %s" % _clean(first)
+
+    def _enqueue(self, text) -> None:
+        """Keep a follow-up typed while busy, and say that it is queued."""
+        self._queue.append(str(text))
+        self._queued_rows.append(
+            self._append_row(self._queued_text(text), "dim"))
+        self._set_chat_status("queued, runs next")
+        self._render_badge()
+        self._scroll_end()
+
+    def _paint_queue(self) -> None:
+        """Re-paint the queued follow-ups after a repaint cleared the log.
+
+        The rows live in ``self._queue``, not in the widgets, so a poll, a
+        repaint, a live update or a rollover can never lose them.
+        """
+        self._queued_rows = []
+        for text in self._queue:
+            self._queued_rows.append(
+                self._append_row(self._queued_text(text), "dim"))
+
+    def _run_next_queued(self) -> None:
+        """Run the oldest queued follow-up, now that nothing else is running."""
+        if self._sending or not self._queue:
+            return
+        text = self._queue.pop(0)
+        self._clear_queued_rows()
+        self._start_turn(text)
+        self._paint_queue()
+
+    def _clear_queued_rows(self) -> None:
+        rows = self._queued_rows
+        self._queued_rows = []
+        for row in rows:
+            try:
+                row.remove()
+            except Exception:
+                pass
 
     async def _submit(self, text, thinking, allow_retry) -> None:
         """Ask the server to start the turn (202) and attach to it.
@@ -4004,7 +4191,7 @@ class ChatScreen(Screen):
                     # Busy: keep "thinking...", retry exactly once.
                     self._schedule_retry(text, thinking)
                     return
-            self._finish_send()
+            self._finish_send(resume=False)
             if status == 409:
                 self._replace_row(thinking, "busy: still working", "dim")
             else:
@@ -4016,7 +4203,7 @@ class ChatScreen(Screen):
             self._scroll_end()
             return
         except Exception as exc:
-            self._finish_send()
+            self._finish_send(resume=False)
             self._replace_row(
                 thinking, "error: %s - keep typing to retry" % _clean(str(exc)), "red"
             )
@@ -4061,17 +4248,54 @@ class ChatScreen(Screen):
 
     # -- the live turn ----------------------------------------------------
 
-    @staticmethod
-    def _thinking_text(turn):
-        """``thinking...`` before the first step, then ``thinking... (step N)``."""
-        step = 0
-        if isinstance(turn, dict):
-            value = turn.get("step")
-            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                step = value
-        if step > 0:
-            return "thinking... (step %d)" % step
-        return "thinking..."
+    def _thinking_text(self, turn):
+        """The alive line: ``thinking... (step N) <spinner> 12s``.
+
+        The step count is the server's, the elapsed time is measured from the
+        turn's own ``started_at`` (or from the moment this screen sent the
+        message, before the server's answer lands), and the spinner frame moves
+        with every tick, so the line never looks frozen while the boss works.
+        """
+        try:
+            ascii_only = bool(getattr(self.app, "ascii_only", False))
+        except Exception:
+            ascii_only = False
+        if not isinstance(turn, dict):
+            started = getattr(self, "_send_started", None)
+            turn = {"started_at": started} if started else {}
+        return fleet_tui_model.thinking_line(
+            turn, now=time.time(), index=self._spinner_index,
+            ascii_only=ascii_only)
+
+    def _start_spinner(self) -> None:
+        """Tick the thinking line's spinner, twice a second at most churn."""
+        if self._spinner_timer is not None:
+            return
+        try:
+            self._spinner_timer = self.set_interval(0.15, self._advance_spinner)
+        except Exception:
+            self._spinner_timer = None
+
+    def _stop_spinner(self) -> None:
+        timer = self._spinner_timer
+        self._spinner_timer = None
+        if timer is None:
+            return
+        try:
+            timer.stop()
+        except Exception:
+            pass
+
+    def _advance_spinner(self) -> None:
+        """One spinner frame: the line re-reads the turn it is painting."""
+        self._spinner_index = (self._spinner_index + 1) % len(
+            fleet_tui_model.SPINNER_FRAMES)
+        row = self._thinking_row
+        if row is None:
+            # Nothing is running: the line is gone, so the clock can stop.
+            self._stop_spinner()
+            return
+        self._replace_row(row, self._thinking_text(self._turn), "dim italic")
 
     def _attach_turn(self, turn, thinking=None) -> None:
         """Show the live turn and start polling it (idempotent)."""
@@ -4091,10 +4315,10 @@ class ChatScreen(Screen):
         # finds no turn is looking at a turn that really finished.
         self._awaiting_send = False
         self._turn_seen = True
-        try:
-            self.query_one("#chat-input", ChatTextArea).disabled = True
-        except Exception:
-            pass
+        # The input stays usable: a follow-up typed now is queued, not refused.
+        self._start_spinner()
+        self._render_badge()
+        self._note_viewing()
         self._scroll_end()
         self._start_polling()
 
@@ -4144,7 +4368,7 @@ class ChatScreen(Screen):
                 status = 0
             if status == 404:
                 self._stop_polling()
-                self._finish_send()
+                self._finish_send(resume=False)
                 self._replace_row(self._thinking_row, "error: this conversation is gone",
                                   "red")
                 self._thinking_row = None
@@ -4169,11 +4393,13 @@ class ChatScreen(Screen):
             self._turn_seen = True
             self._replace_row(self._thinking_row,
                               self._thinking_text(self._turn), "dim italic")
+            self._render_badge()
+            self._note_viewing()
             return
         if self._sending and (self._awaiting_send or not self._turn_seen):
             # Our message is not on the server yet (or it answered before the
             # send it belongs to was accepted): no turn here means nothing.
-            # The optimistic user/thinking rows stay, the input stays locked,
+            # The optimistic user/thinking rows stay, the input stays usable,
             # and only the POST's own answer or a turn seen live decides what
             # happens next -- an idle tick never finishes a send.
             return
@@ -4183,10 +4409,14 @@ class ChatScreen(Screen):
         self._turn = None
         self._turn_seen = False
         if self._sending:
-            self._finish_send()
+            # The repaint below decides when the next queued follow-up starts:
+            # it must not race the transcript it is repainting.
+            self._finish_send(resume=False)
         if not self._turn_painted:
             self._turn_painted = True
-            _spawn(self, self._render_data(data))
+            _spawn(self, self._after_turn(data))
+        else:
+            self._run_next_queued()
         if self._agents_active():
             # Agents of this conversation are still working (or fading out of
             # the panel): keep polling so the panel stays honest.
@@ -4194,14 +4424,160 @@ class ChatScreen(Screen):
         else:
             self._stop_polling()
 
-    def _finish_send(self) -> None:
+    async def _after_turn(self, data) -> None:
+        """Paint the finished turn's transcript, then run what was queued."""
+        await self._render_data(data)
+        if not self._sending:
+            self._run_next_queued()
+
+    def _finish_send(self, resume=True) -> None:
+        """The turn (or the send that started it) is over.
+
+        ``resume`` runs the oldest queued follow-up next: a message typed while
+        the boss was busy really runs, in order, as soon as this one finished.
+        A failed send passes ``resume=False`` so one error cannot drain a queue
+        into the same failure.
+        """
         self._sending = False
         # The send is over, one way or another: no poll is waiting on it.
         self._awaiting_send = False
+        if self._queue and resume:
+            self._run_next_queued()
+        elif not self._sending:
+            self._stop_spinner()
+            self._render_badge()
+
+    # ------------------------------------------------------------------
+    # Which chat the human is watching, and stopping its turn (ctrl+x)
+    # ------------------------------------------------------------------
+
+    async def _report_viewing(self, conversation_id, watching=True) -> None:
+        """Tell the server which conversation is on screen (best effort).
+
+        The answer decides whether a finished reply rings the phone: a chat
+        the human is reading never does. An older client, an older server or a
+        network hiccup simply means no such report, and the server then treats
+        the reply as unwatched.
+        """
         try:
-            self.query_one("#chat-input", ChatTextArea).disabled = False
+            client = self.app.cockpit()
+        except Exception:
+            return
+        if client is None:
+            return
+        setter = getattr(client, "set_viewing", None)
+        if not callable(setter):
+            return
+        try:
+            await asyncio.to_thread(setter, conversation_id, bool(watching))
         except Exception:
             pass
+
+    def _note_viewing(self) -> None:
+        if not self.conversation_id:
+            return
+        self._viewing_reported = True
+        _spawn(self, self._report_viewing(self.conversation_id, True))
+
+    def _clear_viewing(self) -> None:
+        if not self._viewing_reported or not self.conversation_id:
+            return
+        self._viewing_reported = False
+        _spawn(self, self._report_viewing(self.conversation_id, False))
+
+    def _turn_running(self):
+        """True while this conversation really runs a turn."""
+        if self._sending:
+            return True
+        turn = self._turn
+        return isinstance(turn, dict) and bool(turn.get("thinking", True))
+
+    def action_stop_turn(self) -> None:
+        """``ctrl+x``: stop the running turn, after one confirmation."""
+        if not self._turn_running():
+            # Idle: a calm no-op. Nothing is asked, nothing is stopped.
+            self._set_chat_status("nothing is running")
+            return
+        self._show_stop_confirm()
+
+    def _show_stop_confirm(self) -> None:
+        if self._stop_confirm is not None:
+            return
+        try:
+            log = self.query_one("#chat-log")
+        except Exception:
+            return
+        card = StopConfirmRow(id="stop-confirm")
+        log.mount(card)
+        self._stop_confirm = card
+        self._set_chat_status("stop this turn? y to stop, n to keep working")
+        self._scroll_end()
+
+    def _hide_stop_confirm(self) -> None:
+        card = self._stop_confirm
+        self._stop_confirm = None
+        if card is None:
+            return
+        try:
+            card.remove()
+        except Exception:
+            pass
+
+    async def _resolve_stop(self, decision) -> None:
+        """Answer the stop confirmation: ``stop`` or ``keep`` (cancel)."""
+        if self._stop_confirm is None or self._stop_inflight:
+            return
+        if decision != "stop":
+            # Cancelling leaves the turn exactly as it was.
+            self._hide_stop_confirm()
+            self._set_chat_status("still working")
+            return
+        client = self.app.cockpit()
+        if client is None:
+            self._hide_stop_confirm()
+            self._set_chat_status(COCKPIT_NOT_CONFIGURED, error=True)
+            return
+        stop = getattr(client, "stop_turn", None)
+        if not callable(stop):
+            self._hide_stop_confirm()
+            self._set_chat_status("stop: this server cannot stop a turn",
+                                  error=True)
+            return
+        self._stop_inflight = True
+        try:
+            await asyncio.to_thread(stop, self.conversation_id)
+        except CockpitError as exc:
+            self._hide_stop_confirm()
+            self._set_chat_status("stop: %s" % _cockpit_error_message(exc),
+                                  error=True)
+            return
+        except Exception as exc:
+            self._hide_stop_confirm()
+            self._set_chat_status("stop: %s" % _clean(str(exc)), error=True)
+            return
+        finally:
+            self._stop_inflight = False
+        self._hide_stop_confirm()
+        # The turn is over: no stale thinking line, an idle badge, and the
+        # conversation ready for the next message.
+        self._turn = None
+        self._turn_seen = False
+        self._turn_painted = True
+        self._stop_spinner()
+        self._stop_polling()
+        if self._thinking_row is not None:
+            self._replace_row(self._thinking_row, "stopped", "dim italic")
+            self._thinking_row = None
+        self._finish_send(resume=False)
+        self._render_badge()
+        self._set_chat_status("stopped this turn")
+        _spawn(self, self._reload_and_resume())
+
+    async def _reload_and_resume(self) -> None:
+        """Repaint the stopped turn's transcript, then run what was queued."""
+        await self._load_transcript()
+        if not self._sending:
+            self._run_next_queued()
 
     def _keep_typed_text(self, text) -> None:
         try:
