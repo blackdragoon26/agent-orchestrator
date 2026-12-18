@@ -596,6 +596,49 @@ def acceptance_excerpt(output, limit=1500) -> str:
     return "\n".join(kept) + "\n... (%d more failure blocks)" % remaining
 
 
+# The Textual TUI: its pilot tests are skipped (not failed) when textual is
+# not installed, so a run on such an interpreter exits 0 having tested nothing.
+FLEET_TUI_BASENAMES = ("fleet_tui.py", "test_fleet_tui.py")
+
+_NO_TEXTUAL_RE = re.compile(r"textual is not installed", re.IGNORECASE)
+_UNITTEST_SKIP_RE = re.compile(r"\bskipped=[1-9]\d*\b")
+_PYTEST_SKIP_RE = re.compile(r"\b[1-9]\d*\s+skipped\b")
+
+
+def touches_fleet_tui(paths, changed, acceptance=""):
+    """True when the task works on the Textual TUI: a declared path or a staged
+    changed path is fleet_tui.py / test_fleet_tui.py, or the acceptance command
+    runs test_fleet_tui. Such a task must not be accepted from a run whose
+    Textual pilot tests were all skipped."""
+    declared = _path_entries(paths) if isinstance(paths, str) else list(paths or ())
+    for name in declared + list(changed or ()):
+        parts = str(name).strip().rstrip("/").split("/")
+        if parts and parts[-1] in FLEET_TUI_BASENAMES:
+            return True
+    return "test_fleet_tui" in (acceptance or "")
+
+
+def skipped_textual_tests(output):
+    """True when combined acceptance output reports skipped tests: textual
+    missing by name, a unittest 'OK (skipped=N)' summary, or a pytest
+    'N skipped' summary. Only consulted for a fleet_tui task, where any skip
+    means the Textual tests (and possibly everything else) never ran."""
+    if not isinstance(output, str) or not output:
+        return False
+    return bool(_NO_TEXTUAL_RE.search(output)
+                or _UNITTEST_SKIP_RE.search(output)
+                or _PYTEST_SKIP_RE.search(output))
+
+
+def textual_skip_reason():
+    """The reject reason for an acceptance run that skipped the Textual tests
+    on a fleet_tui task."""
+    return ("acceptance skipped Textual tests on a fleet_tui task, so nothing "
+            "was verified: run the tests with ~/.local/share/fleet-tui-venv/bin/python "
+            "or another interpreter that has textual installed "
+            "(FLEET_REQUIRE_TEXTUAL=1 was set for this acceptance run)")
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Never follow redirects: urllib's default handler would re-send the
     Authorization header to whatever host the Location names."""
@@ -1763,16 +1806,19 @@ class Runner:
     # -- review leases ---------------------------------------------------------
 
     def _run_acceptance(self, attempt_id, worktree, acceptance, work_limit,
-                        acceptance_prefix=None):
+                        acceptance_prefix=None, extra_env=None):
         """Run the task's acceptance command in the review worktree: 'bash -c
         <acceptance>' (prefixed with shlex.split(acceptance_prefix) when set)
         with cwd=worktree, stdin from /dev/null, every GIT_* variable removed
-        from the environment, its own session, and the whole process group
-        killed at work_limit. Like any adapter run, it is covered by the lease:
-        heartbeats go out while it runs, a 409 kills the group and posts
-        nothing, and {"cancel": true} kills it and the outcome is still posted.
+        from the environment, extra_env laid over it, its own session, and the
+        whole process group killed at work_limit. Like any adapter run, it is
+        covered by the lease: heartbeats go out while it runs, a 409 kills the
+        group and posts nothing, and {"cancel": true} kills it and the outcome
+        is still posted.
         Returns (proc, state, exit_code, combined_output)."""
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        if extra_env:
+            env.update({k: str(v) for k, v in extra_env.items()})
         argv = ["bash", "-c", acceptance]
         if acceptance_prefix:
             argv = shlex.split(acceptance_prefix) + argv
@@ -1898,10 +1944,18 @@ class Runner:
             # output still goes to the reviewer, and the reviewer decides.
             acceptance_result = None
             acceptance = lease["acceptance"]
+            # A task on the Textual TUI is unverifiable on a python without
+            # textual: every pilot test is skipped and the run still exits 0.
+            # Ask for the skip to be fatal, and treat any skip in the output
+            # as a failed acceptance.
+            requires_textual = touches_fleet_tui(
+                lease["paths"], added + modified_or_deleted, acceptance)
             if acceptance.strip():
                 proc_a, astate, acode, aout = self._run_acceptance(
                     attempt_id, worktree, acceptance, lease["work_limit"],
-                    acceptance_prefix=acceptance_prefix)
+                    acceptance_prefix=acceptance_prefix,
+                    extra_env=({"FLEET_REQUIRE_TEXTUAL": "1"}
+                               if requires_textual else None))
                 if astate.stale:
                     # A 409 heartbeat: the attempt is no longer ours, report nothing.
                     return 0
@@ -1919,6 +1973,11 @@ class Runner:
                     reason = "acceptance timed out after %ds" % lease["work_limit"]
                 elif acode != 0:
                     reason = "acceptance failed (exit %d): %s" % (acode, acceptance_excerpt(aout))
+                elif requires_textual and skipped_textual_tests(aout):
+                    # Exit 0 with skips is not a pass here: the Textual tests
+                    # this task is about never ran. Checked on the combined
+                    # output of the whole (possibly compound) command.
+                    reason = textual_skip_reason()
                 else:
                     acceptance_result = {"code": 0,
                                          "output_tail": redact.redact(acceptance_excerpt(aout))}

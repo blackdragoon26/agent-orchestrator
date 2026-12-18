@@ -803,6 +803,100 @@ class ReviewRunnerTest(WithQueue):
         self.assertEqual(att["verdict"]["acceptance_inconclusive_reason"], "arch_mismatch")
 
 
+class FleetTuiAcceptanceGuardTest(WithQueue):
+    """A fleet_tui task is never accepted by a run that skipped the Textual
+    tests: exit 0 with 'OK (skipped=N)' is not evidence, the reviewer gets no
+    say, and the task is rejected with a reason naming the TUI venv."""
+    set_review = ReviewRunnerTest.set_review
+    review_once = ReviewRunnerTest.review_once
+
+    def setUp(self):
+        WithQueue.setUp(self)
+        self.rmark = self.tmp / "review-ran"
+        self.review = self.tmp / "review.sh"
+        self.set_review('echo \'{"verdict":"pass","reason":"fine"}\'')
+        Path(self.env["FLEET_CONFIG"]).write_text(json.dumps({"workers": [
+            {"name": "codex", "enabled": True, "worker": str(self.adapter), "review": str(self.review)},
+            {"name": "vibe", "enabled": True, "worker": str(self.adapter), "review": str(self.review)},
+        ]}))
+        self.envlog = self.tmp / "acceptance-env.txt"
+
+    def tui_candidate(self, acceptance, paths="fleet_tui.py"):
+        self.submit(paths=paths, acceptance=acceptance)
+        r = self.run_once(self.url, providers="codex")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+
+    def assert_rejected_for_skips(self):
+        t = self.review_once()
+        self.assertEqual((t["status"], t["revisions"]), ("queued", 1))
+        self.assertIn("skipped Textual tests", t["last_feedback"])
+        self.assertIn("fleet-tui-venv", t["last_feedback"])
+        self.assertFalse(self.rmark.exists())  # the reviewer never ran
+        self.assertFalse((self.tmp / "review_input.json").exists())
+
+    def test_unittest_skip_summary_rejects_a_fleet_tui_task(self):
+        # the declared path is fleet_tui.py: the exit code is 0, but every
+        # Textual pilot test was skipped, so acceptance is not a pass
+        self.set_adapter("touch fleet_tui.py")
+        self.tui_candidate('printf "Ran 219 tests in 0.03s\\n\\nOK (skipped=189)\\n"')
+        self.assert_rejected_for_skips()
+
+    def test_missing_textual_skip_rejects_a_test_fleet_tui_task(self):
+        # the acceptance command runs test_fleet_tui (no fleet_tui path is
+        # declared) and reports the skip by name
+        self.set_adapter("touch work.txt")
+        self.tui_candidate('echo "python3 -m unittest test_fleet_tui"; '
+                           'echo "skipped textual is not installed"; '
+                           'echo "Ran 1 test in 0.00s"; echo; echo OK',
+                           paths="work.txt")
+        self.assert_rejected_for_skips()
+
+    def test_compound_acceptance_fails_on_any_skip(self):
+        # several unittest invocations under one command: a skip anywhere in
+        # the combined output still fails acceptance
+        self.set_adapter("touch fleet_tui.py")
+        self.tui_candidate('printf "Ran 3 tests in 0.01s\\n\\nOK\\n"\n'
+                           'printf "Ran 219 tests in 0.03s\\n\\nOK (skipped=189)\\n"')
+        self.assert_rejected_for_skips()
+
+    def test_acceptance_gets_fleet_require_textual_and_passes_without_skips(self):
+        self.set_adapter("touch fleet_tui.py")
+        self.tui_candidate('echo "${FLEET_REQUIRE_TEXTUAL:-unset}" > "%s"\n'
+                           'printf "Ran 219 tests in 1.2s\\n\\nOK\\n"' % self.envlog)
+        t = self.review_once()
+        self.assertEqual(self.envlog.read_text().strip(), "1")
+        self.assertEqual(t["status"], "ready", t)
+        self.assertTrue(self.rmark.exists())
+        spec = json.loads((self.tmp / "review_input.json").read_text())
+        self.assertEqual(spec["acceptance_result"]["code"], 0)
+
+    def test_unrelated_task_keeps_legitimate_skips(self):
+        # not a fleet_tui task: skips stay normal and no textual demand is set
+        self.submit(acceptance='echo "${FLEET_REQUIRE_TEXTUAL:-unset}" > "%s"\n'
+                               'printf "Ran 5 tests in 0.01s\\n\\nOK (skipped=2)\\n"'
+                    % self.envlog)
+        r = self.run_once(self.url, providers="codex")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+        t = self.review_once()
+        self.assertEqual(self.envlog.read_text().strip(), "unset")
+        self.assertEqual(t["status"], "ready", t)
+        self.assertTrue(self.rmark.exists())
+
+    def test_changed_path_outside_declared_paths_is_guarded_too(self):
+        # only the staged diff touches the TUI test file, not the declared
+        # paths: still detected, still guarded
+        (self.repo / "test_fleet_tui.py").write_text("def test_pilot():\n    pass\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "tui tests")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        self.set_adapter('printf "# edited\\n" >> test_fleet_tui.py\ntouch work.txt')
+        self.tui_candidate('printf "Ran 219 tests in 0.03s\\n\\nOK (skipped=189)\\n"',
+                           paths="work.txt")
+        self.assert_rejected_for_skips()
+
+
 class HostileReviewLeaseTest(Base):
     lease = HostileQueueTest.lease
     serve = HostileQueueTest.serve
