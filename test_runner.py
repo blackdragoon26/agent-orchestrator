@@ -820,6 +820,11 @@ class FleetTuiAcceptanceGuardTest(WithQueue):
             {"name": "vibe", "enabled": True, "worker": str(self.adapter), "review": str(self.review)},
         ]}))
         self.envlog = self.tmp / "acceptance-env.txt"
+        # The runner sets FLEET_REQUIRE_TEXTUAL itself, for a fleet_tui task and
+        # for nothing else. A value inherited from the shell running this suite
+        # would leak into every acceptance subprocess, so these tests start
+        # without it and each one observes only what the runner sets.
+        self.env.pop("FLEET_REQUIRE_TEXTUAL", None)
 
     def tui_candidate(self, acceptance, paths="fleet_tui.py"):
         self.submit(paths=paths, acceptance=acceptance)

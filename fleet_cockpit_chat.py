@@ -1025,6 +1025,25 @@ class ChatEngine:
             return self.vibe
         return self.runner_factory(role)
 
+    @staticmethod
+    def _session_matches(conversation, role):
+        """True when the session on file belongs to exactly the (provider,
+        model, effort) triple ``role`` names, so it may be resumed.
+
+        A conversation that predates swappable AI recorded no provider at all:
+        its session belongs to nobody this engine can resume (agy's resume, for
+        one, raises "no agy conversation is recorded for this session" without
+        ever spawning its CLI), so a missing provider is a mismatch exactly as
+        a changed one is.
+        """
+        session_triple = (str(conversation.get("provider") or ""),
+                          str(conversation.get("model") or ""),
+                          str(conversation.get("effort") or ""))
+        wanted_triple = (str(role.get("provider") or ""),
+                         str(role.get("model") or ""),
+                         str(role.get("effort") or ""))
+        return bool(session_triple[0]) and session_triple == wanted_triple
+
     # -- the public entry point -------------------------------------------
 
     def run(self, conversation_id, text, stop=None):
@@ -1054,6 +1073,12 @@ class ChatEngine:
         output_dir = os.path.join(self.turns_dir, conversation_id, str(user_turns + 1))
         role = self.role_for(project["name"])
         runner = self.runner_for(role)
+        # A session that belongs to another provider, model or effort -- or to
+        # none at all -- is carried over to a fresh one before this message is
+        # answered: that rollover happens when the turn starts, so its notice
+        # is stored ahead of the user row it explains, not after it.
+        if role and not first and not self._session_matches(conversation, role):
+            self.store.append_message(conversation_id, "system", SWITCH_MARKER)
         # Persist the message BEFORE the first subprocess run: the transcript
         # must show what the human sent even while the boss is still working,
         # and even if the turn fails, is stopped, or rolls the session over.
@@ -1150,7 +1175,9 @@ class ChatEngine:
         rollovers = 0
         # A rollover's fresh session id lives here until its first subprocess
         # run answers: only then does the store point at it, so a rollover
-        # that fails leaves no permanent session swap and no marker row.
+        # that fails leaves no permanent session swap and no marker row. (A
+        # switch's notice is already in the transcript, ahead of the user row:
+        # it is decided when the turn starts, see run().)
         pending_session = None
         # Why that fresh session exists ("rollover", "switch", "fallback"):
         # each one leaves a different plain-words row in the transcript.
@@ -1158,32 +1185,18 @@ class ChatEngine:
         active_role = dict(role) if role else None
         transcript_note = None
         fallback_used = False
-        if role and not create:
-            # The session on file must belong to exactly the resolved triple
-            # (the role was changed since, or the previous answer came from the
-            # fallback): a new session carries the conversation on from a
-            # summary instead of resuming one started on another provider, on
-            # another model of the same provider (vibe switched from
-            # mistral-large-4-0 to deepseek-v4-1-flash-1017) or on another
-            # effort, all of which a resumed session would keep.
-            session_triple = (str(conversation.get("provider") or ""),
-                              str(conversation.get("model") or ""),
-                              str(conversation.get("effort") or ""))
-            wanted_triple = (str(role.get("provider") or ""),
-                             str(role.get("model") or ""),
-                             str(role.get("effort") or ""))
-            # A conversation that predates swappable AI recorded no provider at
-            # all: its session belongs to nobody this engine can resume (agy's
-            # resume, for one, raises "no agy conversation is recorded for this
-            # session" without ever spawning its CLI), so a missing provider
-            # rolls over exactly as a changed one does.
-            if not session_triple[0] or session_triple != wanted_triple:
-                create = True
-                pending_session = str(uuid4())
-                pending_reason = "switch"
-                prompt = self._rollover_prompt(conversation_id, project, repo,
-                                               raw_text, pieces,
-                                               is_boss=is_boss)
+        if role and not create and not self._session_matches(conversation, role):
+            # The session on file belongs to another provider, on another model
+            # of the same provider (vibe switched from mistral-large-4-0 to
+            # deepseek-v4-1-flash-1017) or on another effort, all of which a
+            # resumed session would keep: a new session carries the conversation
+            # on from a summary instead.
+            create = True
+            pending_session = str(uuid4())
+            pending_reason = "switch"
+            prompt = self._rollover_prompt(conversation_id, project, repo,
+                                           raw_text, pieces,
+                                           is_boss=is_boss)
         def finish(*args, **kwargs):
             """_result tagged with this message's provider, note and fallback."""
             kwargs.setdefault("role", active_role)
@@ -1256,15 +1269,13 @@ class ChatEngine:
                     if pending_session is not None:
                         # The fresh session really answered: now, and only now,
                         # the conversation points at it and the transcript
-                        # carries the marker row (a fallback's own plain-words
-                        # row is written when the message is stored).
+                        # carries the marker row (a switch's own row was stored
+                        # before the message, a fallback's when the message is
+                        # stored).
                         self.store.rollover_session(conversation_id, pending_session)
                         if pending_reason == "rollover":
                             self.store.append_message(conversation_id, "system",
                                                       ROLLOVER_MARKER)
-                        elif pending_reason == "switch":
-                            self.store.append_message(conversation_id, "system",
-                                                      SWITCH_MARKER)
                         session_id = pending_session
                         session_ids.append(pending_session)
                         pending_session = None
