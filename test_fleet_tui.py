@@ -9045,6 +9045,62 @@ class TestFleetTuiConfirmCard(unittest.TestCase):
 
                 asyncio.run(_run())
 
+    def test_the_status_line_names_what_is_being_confirmed(self):
+        """"y to go ahead" alone never says what goes ahead.
+
+        The card and the chat's own status line both carry the server's plain
+        words, and the answer's line still names the action it was about.
+        """
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            cockpit.add_confirm(conv["id"], self.SUMMARY)
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._mount(app, conv)
+                self.assertTrue(await _until(pilot, lambda: self._card(app)))
+                status = _widget_plain(screen.query_one("#chat-status"))
+                self.assertIn(self.SUMMARY, status)
+                self.assertIn("y to go ahead", status)
+                self.assertIn("n to cancel", status)
+                self.assertNotEqual(status.strip(),
+                                    "confirm: y to go ahead, n to cancel")
+                # the card's own summary line says the same thing
+                self.assertIn(self.SUMMARY, _widget_plain(
+                    self._card(app).query_one(".chat-confirm-summary")))
+                # ... and so does the line the answer leaves behind
+                app.set_focus(None)
+                await pilot.press("y")
+                self.assertTrue(await _until(
+                    pilot, lambda: self._card(app) is None))
+                status = _widget_plain(screen.query_one("#chat-status"))
+                self.assertIn("approved", status)
+                self.assertIn(self.SUMMARY, status)
+
+        asyncio.run(_run())
+
+    def test_a_card_without_a_summary_still_says_what_is_asked(self):
+        """The fallback is for a summary that is genuinely missing."""
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            cockpit.add_confirm(conv["id"], "")
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._mount(app, conv)
+                self.assertTrue(await _until(pilot, lambda: self._card(app)))
+                card_line = _widget_plain(
+                    self._card(app).query_one(".chat-confirm-summary"))
+                self.assertIn("an admin action", card_line)
+                status = _widget_plain(screen.query_one("#chat-status"))
+                self.assertIn("an admin action", status)
+                self.assertNotEqual(status.strip(),
+                                    "confirm: y to go ahead, n to cancel")
+
+        asyncio.run(_run())
+
     def test_y_approves_and_n_cancels(self):
         async def _run():
             cockpit = _FakeCockpit(now=2000.0)
@@ -9759,6 +9815,201 @@ class TestSettingsScreen(unittest.TestCase):
                 await pilot.press("s")
                 await pilot.pause(0.2)
                 self.assertIsInstance(app.screen, fleet_tui.ChatScreen)
+
+        asyncio.run(_run())
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiStaticClicks(unittest.TestCase):
+    """A click on a label, a notice or a hint must never kill the dashboard.
+
+    Under Textual 8.2.8 a mouse-down on a selectable ``Static`` starts a text
+    selection, and ``Screen._forward_event`` then follows it into a widget
+    whose region it cannot resolve: the click dies with ``AttributeError:
+    'NoneType' object has no attribute 'region'`` instead of doing nothing.
+    Every ``Static`` in this TUI paints a label, a banner, a hint or a click
+    target -- never text the boss selects -- so ``NoSelectStatic`` keeps that
+    path off. And if Textual fails anyway, ``FleetTuiApp.on_event`` logs the
+    failure instead of taking the app down with it.
+    """
+
+    SUMMARY = "Restart fleet-cockpit on vivobook"
+
+    @staticmethod
+    def _app(cockpit=None):
+        return fleet_tui.FleetTuiApp(
+            client=_FakeClient(),
+            projects_file="/tmp/projects.json",
+            refresh=60.0,
+            ascii_only=False,
+            clock=lambda: 2000.0,
+            cockpit_client=cockpit,
+        )
+
+    async def _open_conversations(self, pilot, app):
+        await pilot.press("v")
+        self.assertTrue(await _until(
+            pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen)))
+        await pilot.pause(0.05)
+        return app.screen
+
+    def _mount_chat(self, app, cockpit, cid="c1"):
+        conversation = _cockpit_conversation(cid, "alpha", "boss", 30.0)
+        conversation["pinned"] = True
+        cockpit.add_conversation(conversation, messages=[
+            {"role": "you", "text": "restart the cockpit", "ts": 1999.0,
+             "stopped": None, "usage": None},
+            {"role": "assistant", "text": "shall I?", "ts": 1999.5,
+             "stopped": None, "usage": None},
+        ])
+        vibe_home = tempfile.mkdtemp(prefix="static-click-")
+        self.addCleanup(shutil.rmtree, vibe_home, ignore_errors=True)
+        screen = fleet_tui.ChatScreen(conversation=conversation,
+                                      usage={"total_tokens": 1000},
+                                      context_window=100000,
+                                      vibe_home=vibe_home)
+        app.push_screen(screen)
+        return screen
+
+    @staticmethod
+    def _card(screen):
+        """The pending confirm card on this screen, or ``None``."""
+        try:
+            return screen.query_one("#confirm-card")
+        except Exception:
+            return None
+
+    def test_no_notice_label_or_hint_is_selectable(self):
+        """Every Static of this TUI is a label: none of them starts a select."""
+        for cls in (fleet_tui.NoSelectStatic,
+                    fleet_tui.NewProjectRow,
+                    fleet_tui.ProjectRow,
+                    fleet_tui.FilterTab,
+                    fleet_tui.TaskChip,
+                    fleet_tui.FooterBar,
+                    fleet_tui.GraphCanvas,
+                    fleet_tui.ConversationRow,
+                    fleet_tui.AgentLine):
+            self.assertFalse(cls.ALLOW_SELECT, cls.__name__)
+
+    def test_clicking_the_conversations_notice_does_not_crash(self):
+        async def _run():
+            # no conversations at all: the list *is* the empty-state notice
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open_conversations(pilot, app)
+                self.assertTrue(await _until(
+                    pilot, lambda: bool(screen.query("#conv-notice"))))
+                notice = screen.query_one("#conv-notice")
+                self.assertFalse(notice.allow_select)
+                self.assertIn("no conversations", _widget_plain(notice))
+                self.assertTrue(
+                    await pilot.click("#conv-notice"),
+                    "the click on the notice did not land on it")
+                await pilot.pause(0.05)
+                self.assertTrue(app.is_running)
+                self.assertIs(app.screen, screen)
+                self.assertFalse(getattr(screen, "_selecting", False))
+                # the labels beside it are click targets too, not selections
+                self.assertTrue(await pilot.click("#conv-title"))
+                self.assertTrue(await pilot.click("#conv-keys"))
+                await pilot.pause(0.05)
+                self.assertTrue(app.is_running)
+                # a repaint (r) and another click: still alive and unchanged
+                await pilot.press("r")
+                self.assertTrue(await _until(
+                    pilot, lambda: bool(screen.query("#conv-notice"))))
+                self.assertTrue(await pilot.click("#conv-notice"))
+                await pilot.pause(0.05)
+                self.assertTrue(app.is_running)
+                # and it still answers keys: esc really leaves the list
+                await pilot.press("escape")
+                self.assertTrue(await _until(
+                    pilot, lambda: app.screen is not screen))
+
+        asyncio.run(_run())
+
+    def test_clicking_the_chat_status_and_confirm_hint_does_not_crash(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._mount_chat(app, cockpit)
+                self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+                cockpit.add_confirm("c1", self.SUMMARY)
+                await screen._load_transcript()
+                self.assertTrue(await _until(
+                    pilot, lambda: bool(screen.query("#confirm-card"))))
+                await pilot.pause(0.1)
+                # (the agents box stays hidden while nothing runs, so its
+                # heading is not on screen to be clicked)
+                for selector in ("#chat-title", "#chat-model", "#chat-badge",
+                                 "#chat-keys", "#chat-usage",
+                                 ".chat-confirm-summary", ".chat-confirm-hint",
+                                 "#chat-status"):
+                    self.assertTrue(
+                        await pilot.click(selector),
+                        "the click on %s did not land on it" % selector)
+                    await pilot.pause(0.02)
+                    self.assertTrue(app.is_running, selector)
+                self.assertIs(app.screen, screen)
+                self.assertFalse(getattr(screen, "_selecting", False))
+                # the pending card is untouched by all those clicks
+                self.assertIsNotNone(self._card(screen))
+                self.assertEqual(cockpit.calls_of("resolve_confirm"), [])
+
+        asyncio.run(_run())
+
+    def test_a_mouse_error_in_event_forwarding_is_logged_not_fatal(self):
+        """Textual's own forwarding may raise: log it, never crash the TUI."""
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open_conversations(pilot, app)
+                original = fleet_tui.App.on_event
+                boom = [True]
+
+                async def failing_on_event(app_self, event):
+                    if boom[0] and isinstance(event, events.MouseEvent):
+                        boom[0] = False
+                        raise AttributeError(
+                            "'NoneType' object has no attribute 'region'")
+                    return await original(app_self, event)
+
+                event = events.MouseDown(screen, 1, 1, 0, 0, 1,
+                                         False, False, False,
+                                         screen_x=1, screen_y=1)
+                with mock.patch.object(fleet_tui.App, "on_event",
+                                       failing_on_event):
+                    with self.assertLogs("fleet_tui", level="ERROR") as caplog:
+                        await app.on_event(event)
+                self.assertTrue(
+                    any("region" in line for line in caplog.output),
+                    caplog.output)
+                # recorded, and the app is exactly where it was
+                self.assertEqual(app._mouse_errors[-1][0], "MouseDown")
+                self.assertTrue(app.is_running)
+                self.assertIs(app.screen, screen)
+                # still responsive: a key still reaches the screen
+                await pilot.press("r")
+                await pilot.pause(0.1)
+                self.assertTrue(await _until(
+                    pilot, lambda: bool(screen.query("#conv-notice"))))
+                await pilot.press("escape")
+                self.assertTrue(await _until(
+                    pilot, lambda: app.screen is not screen))
+                # a non-mouse failure is not swallowed: it still fails loudly
+                async def failing_key(app_self, event):
+                    raise RuntimeError("key dispatch broke")
+
+                with mock.patch.object(fleet_tui.App, "on_event", failing_key):
+                    with self.assertRaises(RuntimeError):
+                        await app.on_event(events.Key("x", "x"))
 
         asyncio.run(_run())
 

@@ -58,12 +58,16 @@ Public API:
   point used by ``fleet_queue_cli._cmd_tui``.
 - ``MapScreen`` -- the text-only map (``g``, and the launch splash).
 - ``SettingsScreen`` -- the AI settings (``s``): provider/model/effort per role.
+- ``NoSelectStatic`` -- the label/notice/hint ``Static`` every widget here uses
+  (``ALLOW_SELECT = False``, so clicking one never starts Textual's text
+  selection and never trips its forwarding bug).
 - ``FleetTuiApp`` -- the ``textual.app.App`` subclass.
 """
 
 import asyncio
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -85,6 +89,15 @@ import fleet_ai_config
 import fleet_tui_cache
 import fleet_tui_map
 import fleet_tui_model
+
+#: Where a swallowed-but-real TUI failure goes (mouse dispatch errors, above
+#: all): a line the process keeps running in spite of, never a silent ``pass``.
+logger = logging.getLogger("fleet_tui")
+# Nothing here configures logging, and the default last-resort handler would
+# print a caught mouse-error traceback over the dashboard. A null handler keeps
+# the record in the logging tree (so anyone who configures logging, a test's
+# ``assertLogs`` included, still sees it) and off the terminal.
+logger.addHandler(logging.NullHandler())
 
 # ``textual-image`` is strictly optional: when the package (or the terminal's
 # graphics protocol) is missing, the badge path runs silently.  Nothing here
@@ -1005,7 +1018,23 @@ async def _remove_widget(widget) -> None:
         await result
 
 
-class ProjectRow(Static):
+class NoSelectStatic(Static):
+    """A ``Static`` that is a label, not text to select.
+
+    Textual 8.2.8 starts a text selection on mouse-down over any widget whose
+    ``allow_select`` is true and then, inside ``Screen._forward_event``, walks
+    the selection into a widget whose region it cannot resolve: the click on a
+    notice or label ends in ``AttributeError: 'NoneType' object has no
+    attribute 'region'`` and the app dies.  Every ``Static`` here is a banner,
+    a status line, a hint or a clickable row -- none of it is text the boss
+    selects (messages carry their own ``copy`` button) -- so the selection path
+    is turned off and a click stays a plain click.
+    """
+
+    ALLOW_SELECT = False
+
+
+class ProjectRow(NoSelectStatic):
     """One project line in the left sidebar: the name plus an active-task badge.
 
     Rows are stable: a refresh updates them in place (never remounts), so a
@@ -1056,7 +1085,7 @@ class ProjectRow(Static):
         await self.app.set_project(self.project_name)
 
 
-class NewProjectRow(Static):
+class NewProjectRow(NoSelectStatic):
     """The clickable ``+ new project`` line at the bottom of the sidebar.
 
     A click opens the same modal the ``+`` key opens. It is not focusable:
@@ -1085,7 +1114,7 @@ class NewProjectRow(Static):
         self.app.action_new_project()
 
 
-class FilterTab(Static):
+class FilterTab(NoSelectStatic):
     """One visible filter tab in the task pane: running, recent or all.
 
     A click switches the filter at once: the app re-derives the visible rows
@@ -1160,10 +1189,10 @@ class HelpPanel(Vertical):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="help-box"):
-            yield Static(Text(""), id="help-content")
+            yield NoSelectStatic(Text(""), id="help-content")
 
 
-class TaskChip(Static):
+class TaskChip(NoSelectStatic):
     """One task row in the bottom list: a single line, never wrapped.
 
     Row layout: ``● 1 task-id  writing  worker1  5m ago`` -- state dot, the
@@ -1233,7 +1262,7 @@ class TaskChip(Static):
         await self.app.select_task(self.task_id, self.id)
 
 
-class FooterBar(Static):
+class FooterBar(NoSelectStatic):
     """The bottom key-help line.
 
     Its content depends on the screen width (it is truncated to it), so it
@@ -1254,7 +1283,7 @@ class FooterBar(Static):
                 pass
 
 
-class GraphCanvas(Static):
+class GraphCanvas(NoSelectStatic):
     """The graph area: machine boxes plus task arrows, drawn as text.
 
     This one widget owns the whole graph geometry.  It is never remounted on
@@ -2301,7 +2330,7 @@ def _spawn(owner, coro):
     return task
 
 
-class ConversationRow(Static):
+class ConversationRow(NoSelectStatic):
     """One conversation row in the list: ``<title>  <project>  <ago>  <tokens>``.
 
     A pinned (boss) conversation carries a leading star (``*`` in ASCII)
@@ -2435,8 +2464,8 @@ class ConversationsScreen(Screen):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="conv-header"):
-            yield Static(Text(""), id="conv-title")
-            yield Static(Text(""), id="conv-keys")
+            yield NoSelectStatic(Text(""), id="conv-title")
+            yield NoSelectStatic(Text(""), id="conv-keys")
         yield VerticalScroll(id="conv-list")
 
     async def on_mount(self) -> None:
@@ -2532,7 +2561,8 @@ class ConversationsScreen(Screen):
     async def _show_notice(self, text) -> None:
         try:
             container = self.query_one("#conv-list")
-            notice = Static(Text(_clean(text), style="dim"), id="conv-notice")
+            notice = NoSelectStatic(Text(_clean(text), style="dim"),
+                                    id="conv-notice")
             result = container.mount(notice)
             if result is not None:
                 await result
@@ -2692,10 +2722,10 @@ class NewConversationScreen(Screen):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="newconv-root"):
-            yield Static(Text(""), id="newconv-project")
+            yield NoSelectStatic(Text(""), id="newconv-project")
             yield ChatTextArea(id="newconv-input",
                                placeholder="first message, enter to send")
-            yield Static(Text(""), id="newconv-error")
+            yield NoSelectStatic(Text(""), id="newconv-error")
 
     async def on_mount(self) -> None:
         client = self.app.cockpit()
@@ -2826,11 +2856,11 @@ class NewProjectScreen(Screen):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="newproj-root"):
-            yield Static(Text("new project"), id="newproj-title")
+            yield NoSelectStatic(Text("new project"), id="newproj-title")
             yield Input(placeholder="project name (required)", id="newproj-name")
             yield Input(placeholder="github url (optional)", id="newproj-url")
-            yield Static(Text("enter: create   esc: cancel"), id="newproj-hint")
-            yield Static(Text(""), id="newproj-error")
+            yield NoSelectStatic(Text("enter: create   esc: cancel"), id="newproj-hint")
+            yield NoSelectStatic(Text(""), id="newproj-error")
             create = Button("create", id="newproj-create")
             # Never take focus: the name field keeps it, so Enter still submits
             # and a second click works after an inline error.
@@ -3006,9 +3036,25 @@ class ChatMessage(Horizontal):
         self.add_class("chat-block")
 
     def compose(self) -> ComposeResult:
-        yield Static(Text(_clean(self.row_text), style=self.row_style),
-                     classes="chat-msg")
+        yield NoSelectStatic(
+            Text(_clean(self.row_text), style=self.row_style),
+            classes="chat-msg")
         yield CopyButton(self.copy_text)
+
+
+def _confirm_summary_text(confirm):
+    """The plain-words action of a pending confirm, never an empty line.
+
+    Every place that shows or announces a confirmation (the card, the chat
+    status line, the answer's own line) reads it through here, so none of them
+    can degrade into a bare ``y to go ahead, n to cancel`` that never says what
+    is being asked. The fallback is only for a server answer that really
+    carries no summary at all.
+    """
+    text = ""
+    if isinstance(confirm, dict):
+        text = _clean(str(confirm.get("summary") or "")).strip()
+    return text or "an admin action"
 
 
 class ConfirmCard(Vertical):
@@ -3029,11 +3075,12 @@ class ConfirmCard(Vertical):
 
     def summary(self):
         """The one plain-words line the human reads before deciding."""
-        return _clean(str(self.confirm.get("summary") or "confirm?"))
+        return _confirm_summary_text(self.confirm)
 
     def compose(self) -> ComposeResult:
-        yield Static(Text("confirm: %s" % self.summary(), style="bold"),
-                     classes="chat-confirm-summary")
+        yield NoSelectStatic(
+            Text("confirm: %s" % self.summary(), style="bold"),
+            classes="chat-confirm-summary")
         with Horizontal(classes="chat-confirm-buttons"):
             # The brackets are escaped for Content's markup parser, so the
             # button really reads "[y] Go ahead" and not "Go ahead".
@@ -3045,10 +3092,10 @@ class ConfirmCard(Vertical):
             cancel.can_focus = False
             yield go
             yield cancel
-        yield Static(Text("[y] go ahead   [n] cancel"), classes="chat-confirm-hint")
+        yield NoSelectStatic(Text("[y] go ahead   [n] cancel"), classes="chat-confirm-hint")
 
 
-class AgentLine(Static):
+class AgentLine(NoSelectStatic):
     """One clickable line of the chat's live agents panel.
 
     It carries the agent dict the server answered with, so a press opens
@@ -3085,8 +3132,8 @@ class StopConfirmRow(Vertical):
     """
 
     def compose(self) -> ComposeResult:
-        yield Static(Text("stop the boss's current turn?"),
-                     classes="stop-confirm-text")
+        yield NoSelectStatic(Text("stop the boss's current turn?"),
+                             classes="stop-confirm-text")
         with Horizontal(classes="stop-confirm-buttons"):
             yield Button("stop turn", id="stop-yes", variant="warning")
             yield Button("keep working", id="stop-no")
@@ -3184,11 +3231,13 @@ class ChatScreen(Screen):
         # The last ``usage`` object the server answered with ({} until one lands).
         self._usage_data = {}
         # The boss conversation's pending plain-words card: the id the server
-        # knows, the widget it is painted in, and the (id, summary) signature
-        # that keeps a re-render from stacking a second copy.
+        # knows, the widget it is painted in, the (id, summary) signature
+        # that keeps a re-render from stacking a second copy, and the plain
+        # words it asks about (the status line repeats them).
         self._confirm_id = None
         self._confirm_card = None
         self._confirm_signature = None
+        self._confirm_summary = ""
         self._confirm_inflight = False
         self._messages = []
         # The live agents panel: the agents of the last answer, the signature
@@ -3235,24 +3284,24 @@ class ChatScreen(Screen):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="chat-header"):
-            yield Static(Text(""), id="chat-title")
+            yield NoSelectStatic(Text(""), id="chat-title")
             # The model the conversation's session is pinned to, small and dim
             # beside the title (the server always answers a model name).
-            yield Static(Text(""), id="chat-model")
+            yield NoSelectStatic(Text(""), id="chat-model")
             # ``working`` while a turn runs here, ``idle`` otherwise: the one
             # word that answers "is the boss busy?" without reading the log.
-            yield Static(Text(""), id="chat-badge")
-            yield Static(Text(""), id="chat-keys")
-        yield Static(Text(""), id="chat-usage")
+            yield NoSelectStatic(Text(""), id="chat-badge")
+            yield NoSelectStatic(Text(""), id="chat-keys")
+        yield NoSelectStatic(Text(""), id="chat-usage")
         # The live agents panel: its own box, with a small heading and one
         # clickable line per agent that is working (or just finished). The
         # whole box is hidden while nothing runs, so an idle chat keeps the
         # transcript's room.
         with Vertical(id="chat-agents"):
-            yield Static(Text("Agents"), id="agents-heading")
+            yield NoSelectStatic(Text("Agents"), id="agents-heading")
             yield Vertical(id="agents-lines")
         yield VerticalScroll(id="chat-log")
-        yield Static(Text(""), id="chat-status")
+        yield NoSelectStatic(Text(""), id="chat-status")
         with Horizontal(id="chat-bar"):
             yield ChatTextArea(id="chat-input",
                                placeholder="message the agent, enter to send")
@@ -3591,7 +3640,7 @@ class ChatScreen(Screen):
             log = self.query_one("#chat-log")
         except Exception:
             return None
-        row = Static(Text(_clean(text), style=style), classes="chat-msg")
+        row = NoSelectStatic(Text(_clean(text), style=style), classes="chat-msg")
         result = log.mount(row)
         if result is not None:
             # fire-and-forget: the row paints on the next frame either way
@@ -3644,6 +3693,18 @@ class ChatScreen(Screen):
                                style="bold red" if error else "dim"))
         except Exception:
             pass
+
+    def _set_confirm_status(self, text, summary=None, error=False) -> None:
+        """Announce a confirm outcome, still naming the action it was about.
+
+        ``confirm: approved`` on its own never says what was approved, so the
+        summary the card showed travels with the answer.
+        """
+        line = "confirm: %s" % _clean(str(text or ""))
+        summary = _clean(str(summary or "")) or self._confirm_summary
+        if summary:
+            line = "%s - %s" % (line, summary)
+        self._set_chat_status(line, error=error)
 
     def _copy_message(self, text, button=None) -> None:
         """Copy one message's raw text via OSC 52 and say so on this screen.
@@ -3773,8 +3834,8 @@ class ChatScreen(Screen):
             return signature
         for index, row in enumerate(rows):
             if row["agent"] is None:
-                line = Static(Text(row["text"]), classes="agents-note",
-                              id="agents-note-%d" % index)
+                line = NoSelectStatic(Text(row["text"]), classes="agents-note",
+                                      id="agents-note-%d" % index)
             else:
                 line = AgentLine(row["text"], row["agent"], dim=row["dim"],
                                  id="agent-%d" % index)
@@ -3969,7 +4030,11 @@ class ChatScreen(Screen):
         self._confirm_card = card
         self._confirm_id = signature[0]
         self._confirm_signature = signature
-        self._set_chat_status("confirm: y to go ahead, n to cancel")
+        self._confirm_summary = card.summary()
+        # The status line names the action too: "y to go ahead" alone never
+        # tells the boss what they are agreeing to.
+        self._set_chat_status("confirm: %s (y to go ahead, n to cancel)"
+                              % self._confirm_summary)
         self._scroll_end()
 
     async def _clear_confirm_card(self):
@@ -3983,6 +4048,7 @@ class ChatScreen(Screen):
         self._confirm_card = None
         self._confirm_id = None
         self._confirm_signature = None
+        self._confirm_summary = ""
         if card is None:
             return
         try:
@@ -3997,6 +4063,9 @@ class ChatScreen(Screen):
         is dropped here, not sent, so it can never come back as a 409 banner.
         """
         confirm_id = self._confirm_id
+        # Captured before the card comes down: the answer's own line names the
+        # action it was about, even though the card (and its summary) is gone.
+        summary = self._confirm_summary
         if not confirm_id or self._confirm_inflight:
             return
         client = self.app.cockpit()
@@ -4016,17 +4085,19 @@ class ChatScreen(Screen):
             if status == 409:
                 # Already answered (or expired): the card is stale, drop it.
                 await self._clear_confirm_card()
-            self._set_chat_status("confirm: %s" % _cockpit_error_message(exc),
-                                  error=True)
+            self._set_confirm_status(_cockpit_error_message(exc), summary=summary,
+                                     error=True)
             return
         except Exception as exc:
-            self._set_chat_status("confirm: %s" % _clean(str(exc)), error=True)
+            self._set_confirm_status(_clean(str(exc)), summary=summary, error=True)
             return
         finally:
             self._confirm_inflight = False
         await self._clear_confirm_card()
-        self._set_chat_status("confirm: %s"
-                              % ("approved" if decision == "approve" else "cancelled"))
+        # The answer still names the action: "approved" alone would leave the
+        # boss guessing what just went ahead.
+        self._set_confirm_status(
+            "approved" if decision == "approve" else "cancelled", summary=summary)
         # The turn is still running the action: keep the live step line going.
         self._start_polling()
 
@@ -4659,11 +4730,11 @@ class AgentLogScreen(Screen):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="agent-log-header"):
-            yield Static(Text(""), id="agent-log-title")
-            yield Static(Text(""), id="agent-log-keys")
+            yield NoSelectStatic(Text(""), id="agent-log-title")
+            yield NoSelectStatic(Text(""), id="agent-log-keys")
         with VerticalScroll(id="agent-log-body"):
-            yield Static(Text(""), id="agent-log-text")
-        yield Static(Text(""), id="agent-log-status")
+            yield NoSelectStatic(Text(""), id="agent-log-text")
+        yield NoSelectStatic(Text(""), id="agent-log-status")
 
     def on_mount(self) -> None:
         self._render_header()
@@ -4848,10 +4919,10 @@ class LogScreen(Screen):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="log-header"):
-            yield Static(Text(""), id="log-title")
-            yield Static(Text(""), id="log-keys")
+            yield NoSelectStatic(Text(""), id="log-title")
+            yield NoSelectStatic(Text(""), id="log-keys")
         with VerticalScroll(id="log-body"):
-            yield Static(Text(self.log_text or "(empty log)"), id="log-text")
+            yield NoSelectStatic(Text(self.log_text or "(empty log)"), id="log-text")
 
     def on_mount(self) -> None:
         self._render_header()
@@ -4909,12 +4980,14 @@ class NoteScreen(Screen):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="note-root"):
-            yield Static(Text("note + requeue: %s" % _clean(self.task_id)), id="note-task")
+            yield NoSelectStatic(
+                Text("note + requeue: %s" % _clean(self.task_id)),
+                id="note-task")
             yield Input(
                 placeholder="note for the requeued task, enter to prepare",
                 id="note-input",
             )
-            yield Static(Text(""), id="note-error")
+            yield NoSelectStatic(Text(""), id="note-error")
 
     async def on_mount(self) -> None:
         try:
@@ -5057,7 +5130,7 @@ class MapScreen(Screen):
         self._frame_obj = None
 
     def compose(self) -> ComposeResult:
-        yield Static(Text(""), id="map-body")
+        yield NoSelectStatic(Text(""), id="map-body")
 
     def on_mount(self) -> None:
         self._paint()
@@ -5296,11 +5369,11 @@ class SettingsScreen(Screen):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="settings-root"):
-            yield Static(Text(""), id="settings-scope")
-            yield Static(Text(""), id="settings-head")
-            yield Static(Text(""), id="settings-body")
-            yield Static(Text(""), id="settings-hint")
-            yield Static(Text(""), id="settings-status")
+            yield NoSelectStatic(Text(""), id="settings-scope")
+            yield NoSelectStatic(Text(""), id="settings-head")
+            yield NoSelectStatic(Text(""), id="settings-body")
+            yield NoSelectStatic(Text(""), id="settings-hint")
+            yield NoSelectStatic(Text(""), id="settings-status")
 
     async def on_mount(self) -> None:
         self._repaint()
@@ -5826,6 +5899,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self.apply_fn = apply_fn
         self.log_reader = log_reader
         self.clock = clock
+        # Mouse dispatches that failed inside Textual's own forwarding: each is
+        # logged and the app keeps running (``on_event`` never lets one kill
+        # the dashboard), and the pairs stay here for a postmortem.
+        self._mouse_errors = []
         # Local snapshot cache (``fleet_tui_cache``): an explicit directory
         # wins, else ``$FLEET_TUI_CACHE_DIR``, else ``~/.cache/fleet-tui``.
         self._cache_dir_override = cache_dir
@@ -6053,19 +6130,19 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     def compose(self) -> ComposeResult:
         with Vertical(id="root"):
             with Horizontal(id="top-bar"):
-                yield Static(Text(" fleet "), id="brand")
-                yield Static(Text(""), id="summary")
+                yield NoSelectStatic(Text(" fleet "), id="brand")
+                yield NoSelectStatic(Text(""), id="summary")
             with Vertical(id="frame"):
                 with Horizontal(id="mid"):
                     yield Sidebar(id="sidebar")
                     yield GraphCanvas(id="graph")
                     with Vertical(id="details"):
                         with VerticalScroll(id="detail-scroll"):
-                            yield Static(Text(""), id="detail-content")
+                            yield NoSelectStatic(Text(""), id="detail-content")
                 # The selected task's one info line, on its own full-width
                 # strip: writer, reviewer, tokens and work folder stay readable
                 # instead of being clipped inside the 38-column details box.
-                yield Static(Text(""), id="task-info")
+                yield NoSelectStatic(Text(""), id="task-info")
                 with Vertical(id="task-panel"):
                     # The three visible state-filter tabs: a click (or ``f``)
                     # switches the filter and repaints the rows at once.
@@ -6073,8 +6150,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                         for name in FILTER_CYCLE:
                             yield FilterTab(name, id="ftab-" + name)
                     yield VerticalScroll(id="task-list")
-            yield Static(Text(""), id="metrics", classes="hidden")
-            yield Static(Text(""), id="status")
+            yield NoSelectStatic(Text(""), id="metrics", classes="hidden")
+            yield NoSelectStatic(Text(""), id="status")
             yield FooterBar(Text(""), id="footer")
 
     async def on_mount(self) -> None:
@@ -6159,7 +6236,45 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                     self._abort_pending_action()
                 except Exception:
                     self._pending_action = None
-        await super().on_event(event)
+        try:
+            await super().on_event(event)
+        except Exception as exc:
+            # Textual 8.2.8's own mouse forwarding can fail inside code that
+            # knows nothing about this app (``Screen._forward_event`` walking a
+            # selection into a widget whose region is already gone raises
+            # ``AttributeError: 'NoneType' object has no attribute 'region'``).
+            # A mouse event must never kill the dashboard: it is logged with its
+            # traceback and the app keeps running. Everything else (a key, a
+            # message) still fails loudly, as it should.
+            if not isinstance(event, events.MouseEvent):
+                raise
+            self._log_mouse_error(event, exc)
+
+    def _log_mouse_error(self, event, exc) -> None:
+        """Log one failed mouse dispatch and drop the selection that broke it.
+
+        The selection Textual had mid-flight when the dispatch failed is what
+        keeps failing, so it is cleared here: the next click starts from a
+        clean state instead of repeating the same traceback. The app and the
+        current screen stay exactly as they were.
+        """
+        name = type(event).__name__
+        try:
+            self._mouse_errors.append((name, str(exc)))
+        except Exception:
+            pass
+        logger.error("fleet tui: %s dispatch failed: %s", name, exc,
+                     exc_info=True)
+        try:
+            screen = self.screen
+        except Exception:
+            return
+        if getattr(screen, "_selecting", False):
+            try:
+                screen._selecting = False
+                screen._select_state = None
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Cockpit (conversations, ``c``)
@@ -6967,7 +7082,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         if finished:
             text = Text("last finished", style="#64748b")
             if heading is None:
-                heading = Static(text, id="last-finished")
+                heading = NoSelectStatic(text, id="last-finished")
                 anchor = None
                 for child in container.children:
                     anchor = child
