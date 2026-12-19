@@ -396,5 +396,39 @@ class SessionAccountingTest(unittest.TestCase):
             self.store.add_usage(self.conversation["id"], 1, session_tokens="lots")
 
 
+
+class SessionProviderTest(unittest.TestCase):
+    """The triple a conversation's session really runs on, planner included."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.store = CockpitStore(self.tmp / "home")
+        self.store.add_project("sandbox", str(self.tmp), None, "local")
+        self.conversation = self.store.create_conversation("sandbox", "session-1")
+
+    def test_a_planner_triple_is_recorded_and_read_back(self):
+        self.store.set_session_provider(self.conversation["id"], "claude",
+                                        model="opus", effort="high")
+        again = CockpitStore(self.tmp / "home").get_conversation(
+            self.conversation["id"])
+        self.assertEqual((again["provider"], again["model"], again["effort"]),
+                         ("claude", "opus", "high"))
+        self.assertFalse(again.get("fallback"))
+
+    def test_switching_back_to_neon_clears_the_fallback_flag(self):
+        self.store.set_session_provider(self.conversation["id"], "vibe",
+                                        model="mistral-large-4-0",
+                                        effort="high", fallback=True)
+        self.assertIs(self.store.get_conversation(
+            self.conversation["id"]).get("fallback"), True)
+        self.store.set_session_provider(self.conversation["id"], "antigravity",
+                                        model="Gemini Neon (High)", effort="high")
+        entry = self.store.get_conversation(self.conversation["id"])
+        self.assertEqual(entry["provider"], "antigravity")
+        self.assertFalse(entry.get("fallback"))
+
+
 if __name__ == "__main__":
     unittest.main()

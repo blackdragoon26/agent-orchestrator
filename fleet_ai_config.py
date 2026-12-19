@@ -141,12 +141,16 @@ DEFAULT_CATALOG = {
             },
         },
     },
+    # Claude Code is a planner and a critic, never a writer: ``sonnet`` and
+    # ``opus`` may serve a project's ``boss`` conversation (a read-only planner
+    # chat with the human), every Claude model reviews, and none of them is
+    # ever offered to the ``worker``.
     "claude": {
         "label": "Claude Code (claude)",
         "models": {
             "sonnet": {
                 "context_window": 200000,
-                "roles": ["critic"],
+                "roles": ["boss", "critic"],
                 "efforts": ["low", "medium", "high", "max"],
                 "supports_effort_flag": True,
             },
@@ -158,7 +162,7 @@ DEFAULT_CATALOG = {
             },
             "opus": {
                 "context_window": 200000,
-                "roles": ["critic"],
+                "roles": ["boss", "critic"],
                 "efforts": ["low", "medium", "high", "max"],
                 "supports_effort_flag": True,
             },
@@ -169,7 +173,8 @@ DEFAULT_CATALOG = {
 # What a fresh install starts on: proven on vivobook (see the round 2 scout).
 # The worker runs DeepSeek through the same Mistral/Vibe plan as everything
 # else, so there is no separate DeepSeek key to hold. Claude is the critic only
-# and stays light.
+# by default and stays light; a project may also put its read-only planner
+# boss on Claude (a per-project override), never the admin boss.
 DEFAULT_SETTINGS = {
     "boss": {"provider": "antigravity", "model": "Gemini Neon (High)",
              "effort": "high"},
@@ -197,6 +202,41 @@ def short_provider(name):
         if full == canonical:
             return short
     return canonical
+
+
+# The providers that only ever plan and read in the cockpit: they may answer a
+# *project's* boss conversation (the human talks a design through with them),
+# and they never run the pinned admin boss, which keeps its admin powers on
+# Neon through agy (see ``admin_boss_role``).
+READ_ONLY_PLANNER_PROVIDERS = ("claude",)
+#: The pinned admin boss conversation's own role. A per-project override that
+#: selects a read-only planner for the boss role never moves it.
+ADMIN_BOSS = {"provider": "antigravity", "model": "Gemini Neon (High)",
+              "effort": "high"}
+
+
+def is_read_only_planner(provider):
+    """True when one provider only ever plans/reads in a project conversation."""
+    return short_provider(provider) in READ_ONLY_PLANNER_PROVIDERS
+
+
+def admin_boss_role(role, catalog=None):
+    """The boss triple the pinned admin conversation runs, from any resolved one.
+
+    A project override may put the boss role on a read-only planner (Claude),
+    which is what a project's planner conversation wants. The pinned admin boss
+    -- the ``★`` conversation in ``agent-orchestrator`` -- keeps its admin
+    powers, and those live on Neon through ``agy``: a planner there would be a
+    boss that cannot act at all. Every role that can act is returned unchanged,
+    so this is a no-op for the providers the admin boss normally runs on.
+    """
+    if not isinstance(role, dict) or not is_read_only_planner(role.get("provider")):
+        return role
+    catalog = load_catalog() if catalog is None else catalog
+    try:
+        return validate_role(ADMIN_BOSS, "boss", catalog)
+    except SettingsError:
+        return dict(ADMIN_BOSS)
 
 
 def default_settings():

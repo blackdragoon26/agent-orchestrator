@@ -1004,3 +1004,88 @@ class RoleTripleSwitchTest(EngineFixture):
                          ("vibe", "mistral-large-4-0"))
         self.assertIs(stored["fallback"], True)
         self.assertIn("Mistral", [m["text"] for m in self.messages(conversation)][1])
+
+
+class ReadOnlyPlannerTest(unittest.TestCase):
+    """A project's planner boss, and the admin boss that never becomes one."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="planner-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.store = CockpitStore(self.tmp / "home")
+        self.store.add_project("sandbox", str(self.repo), None, "local")
+        self.store.add_project("agent-orchestrator", str(self.repo), None, "local")
+        self.mistral = FakeVibe([finished("from mistral"), finished("from mistral")])
+        self.claude = FakeVibe([finished("planned it"), finished("planned it")])
+        self.claude.provider = "claude"
+        self.claude.read_only = True
+
+    def engine(self, roles, fallback=None):
+        """A chat whose boss role comes from ``roles`` per project."""
+
+        def factory(chosen):
+            return self.claude if chosen["provider"] == "claude" else self.mistral
+
+        return ChatEngine(
+            store=self.store, vibe=self.mistral,
+            turns_dir=str(self.tmp / "turns"),
+            preamble=lambda name, repo, is_boss=False: "CODING %s" % name,
+            plan_preamble=lambda name, repo: "PLANNING %s" % name,
+            config=ChatConfig(), board=TurnBoard(), clock=FakeClock(),
+            resolve=lambda project: roles.get(project),
+            runner_factory=factory, fallback=fallback)
+
+    def conversation(self, project="sandbox", pinned=False):
+        return self.store.create_conversation(project, "session-1", pinned=pinned)
+
+    def test_a_planner_conversation_gets_the_planner_header(self):
+        conversation = self.conversation()
+        self.engine({"sandbox": {"provider": "claude", "model": "sonnet",
+                                 "effort": "medium"}}).run(conversation["id"], "plan")
+        prompt = self.claude.calls[0]["prompt"]
+        self.assertIn("PLANNING sandbox", prompt)
+        self.assertNotIn("CODING", prompt)
+        self.assertEqual([call["kind"] for call in self.claude.calls], ["create"])
+
+    def test_any_other_provider_keeps_the_coding_header(self):
+        conversation = self.conversation()
+        self.engine({"sandbox": {"provider": "antigravity",
+                                 "model": "Gemini Neon (High)",
+                                 "effort": "high"}}).run(conversation["id"], "queue")
+        self.assertIn("CODING sandbox", self.mistral.calls[0]["prompt"])
+        self.assertEqual(self.claude.calls, [])
+
+    def test_the_pinned_admin_boss_is_never_a_planner(self):
+        conversation = self.conversation(project="agent-orchestrator", pinned=True)
+        planner = {"provider": "claude", "model": "opus", "effort": "high"}
+        self.engine({"agent-orchestrator": dict(planner)}).run(
+            conversation["id"], "admin work")
+        # the admin boss answered on Neon through agy, on the coding header
+        self.assertEqual(self.claude.calls, [])
+        self.assertEqual(len(self.mistral.calls), 1)
+        self.assertIn("CODING agent-orchestrator", self.mistral.calls[0]["prompt"])
+        stored = self.store.get_conversation(conversation["id"])
+        self.assertEqual((stored["provider"], stored["model"]),
+                         ("antigravity", "Gemini Neon (High)"))
+
+    def test_the_header_chooser_ignores_the_planner_for_the_admin_boss(self):
+        engine = self.engine({})
+        planner = {"provider": "claude", "model": "sonnet", "effort": "medium"}
+        self.assertEqual(engine._header("p", "/repo", False, planner), "PLANNING p")
+        self.assertEqual(engine._header("p", "/repo", True, planner), "CODING p")
+        self.assertEqual(engine._header("p", "/repo", False, None), "CODING p")
+
+    def test_without_a_plan_header_a_planner_keeps_the_coding_one(self):
+        engine = self.engine({"sandbox": {"provider": "claude", "model": "sonnet",
+                                          "effort": "medium"}})
+        engine.plan_preamble = None
+        conversation = self.conversation()
+        engine.run(conversation["id"], "plan")
+        self.assertIn("CODING sandbox", self.claude.calls[0]["prompt"])
+
+
+if __name__ == "__main__":
+    unittest.main()

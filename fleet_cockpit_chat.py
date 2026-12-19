@@ -37,7 +37,8 @@ import threading
 import time
 from uuid import uuid4
 
-from fleet_ai_config import fallback_note, runaway_tokens_for
+from fleet_ai_config import (admin_boss_role, fallback_note,
+                            is_read_only_planner, runaway_tokens_for)
 from fleet_cockpit_store import atomic_write_bytes, counter, user_turn_count
 from fleet_cockpit_vibe import (CHUNK_STOP_REASONS, ConfirmWaits,
                                 ProviderUnavailableError, cached_usage,
@@ -971,6 +972,11 @@ class ChatEngine:
     has the ``fleet-admin`` helper on its PATH). ``board`` is the live step
     registry the HTTP side reads.
 
+    ``plan_preamble(project_name, repo)`` is the header a read-only planner
+    conversation gets (a project whose boss role is Claude): the same project
+    context without the queue-submission instructions. The pinned admin boss
+    never gets it -- ``admin_boss_role`` keeps that conversation on Neon.
+
     Swappable AI: ``resolve(project_name)`` answers the ``boss`` role's
     ``{"provider", "model", "effort"}`` for this message and
     ``runner_factory(role)`` builds the runner that serves it, so a settings
@@ -984,12 +990,17 @@ class ChatEngine:
 
     def __init__(self, store, vibe, turns_dir, preamble=None, config=None,
                  board=None, clock=time.time, waits=None, resolve=None,
-                 runner_factory=None, fallback=None):
+                 runner_factory=None, fallback=None, plan_preamble=None):
         self.store = store
         self.vibe = vibe
         self.turns_dir = str(turns_dir)
         self.preamble = (preamble if preamble is not None
                          else (lambda name, repo, is_boss=False: ""))
+        # The read-only planner's header (``plan_preamble(project, repo)``): a
+        # project conversation whose boss role is a planner gets this framing
+        # instead of the coding/queue-submission one, which tells an agent to
+        # call fleet-submit -- a helper a read-only planner does not have.
+        self.plan_preamble = plan_preamble
         self.config = config if config is not None else ChatConfig()
         self.board = board if board is not None else TurnBoard()
         self._clock = clock
@@ -1002,6 +1013,20 @@ class ChatEngine:
         self.waits = waits if waits is not None else ConfirmWaits(clock=clock)
 
     # -- which provider answers this message -------------------------------
+
+    def _header(self, project_name, repo, is_boss=False, role=None):
+        """The context header a conversation starts (or rolls) its session with.
+
+        A project conversation whose boss role is a read-only planner gets the
+        planner framing: it may read the repository and talk the design through,
+        and it is never told to submit queued work it cannot submit. The pinned
+        admin boss never reaches that branch -- ``admin_boss_role`` keeps it on
+        a provider that can act.
+        """
+        if (not is_boss and self.plan_preamble is not None and role
+                and is_read_only_planner(role.get("provider"))):
+            return self.plan_preamble(project_name, repo)
+        return self.preamble(project_name, repo, is_boss=is_boss)
 
     def role_for(self, project_name):
         """The boss role for this project, or None when the server handed the
@@ -1067,12 +1092,17 @@ class ChatEngine:
         user_turns = user_turn_count(conversation)
         first = user_turns == 0
         is_boss = bool(conversation.get("pinned"))
-        header = (self.preamble(project["name"], repo, is_boss=is_boss)
+        role = self.role_for(project["name"])
+        if is_boss and role is not None:
+            # The pinned admin boss keeps its Neon role whatever a project
+            # override says the boss runs on: a read-only planner there would be
+            # a boss with no admin powers at all.
+            role = admin_boss_role(role)
+        runner = self.runner_for(role)
+        header = (self._header(project["name"], repo, is_boss, role)
                   if first else "")
         prompt = (header + "\n\n" + text) if header else text
         output_dir = os.path.join(self.turns_dir, conversation_id, str(user_turns + 1))
-        role = self.role_for(project["name"])
-        runner = self.runner_for(role)
         # A session that belongs to another provider, model or effort -- or to
         # none at all -- is carried over to a fresh one before this message is
         # answered: that rollover happens when the turn starts, so its notice
@@ -1234,7 +1264,9 @@ class ChatEngine:
                 pending_session = str(uuid4())
                 pending_reason = "rollover"
                 prompt = self._rollover_prompt(conversation_id, project, repo,
-                                               raw_text, pieces, is_boss=is_boss)
+                                               raw_text, pieces,
+                                               is_boss=is_boss,
+                                               answering=active_role)
             iterations += 1
             # Every subprocess run gets its own directory: a run that times out
             # (or dies before writing) can never leave an export.json behind
@@ -1310,7 +1342,9 @@ class ChatEngine:
                 pending_session = str(uuid4())
                 pending_reason = "fallback"
                 prompt = self._rollover_prompt(conversation_id, project, repo,
-                                               raw_text, pieces, is_boss=is_boss)
+                                               raw_text, pieces,
+                                               is_boss=is_boss,
+                                               answering=active_role)
                 continue
             create = False
             # A run that streamed nothing may still have made steps (a
@@ -1363,7 +1397,8 @@ class ChatEngine:
                     pending_reason = "rollover"
                     prompt = self._rollover_prompt(conversation_id, project,
                                                    repo, raw_text, pieces,
-                                                   is_boss=is_boss)
+                                                   is_boss=is_boss,
+                                                   answering=active_role)
                     continue
                 return finish(
                     pieces, usage, tokens, session_ids, stopped=True,
@@ -1431,7 +1466,7 @@ class ChatEngine:
         sys.stderr.flush()
 
     def _rollover_prompt(self, conversation_id, project, repo, raw_text, pieces,
-                         is_boss=False):
+                         is_boss=False, answering=None):
         """The one prompt a fresh session receives: preamble + the carried-over
         summary (including the partial pieces of this turn so far) + the raw
         user message. Never a bare ``continue``, never a wrapped prompt."""
@@ -1456,7 +1491,7 @@ class ChatEngine:
         if partial:
             history.append({"role": "assistant", "text": partial})
         summary = build_summary(history, cfg.summary_messages, cfg.summary_chars)
-        header = self.preamble(project["name"], repo, is_boss=is_boss)
+        header = self._header(project["name"], repo, is_boss, answering)
         parts = []
         if header:
             parts.append(header)

@@ -70,6 +70,9 @@ from fleet_cockpit_store import (
     validate_project_name,
 )
 from fleet_cockpit_agy import AgyRunner, AgySessions
+from fleet_cockpit_claude import (DEFAULT_EFFORT as CLAUDE_DEFAULT_EFFORT,
+                                  DEFAULT_MODEL as CLAUDE_DEFAULT_MODEL,
+                                  ClaudeRunner, ClaudeSessions)
 from fleet_cockpit_vibe import (ConfirmWaits, ProviderUnavailableError,
                                 SessionEnvMixin, VibeFailure, VibeRunner, tail)
 import fleet_ai_config
@@ -77,6 +80,7 @@ import fleet_cockpit_chat
 import redact
 
 AGY_SESSIONS_NAME = "agy_sessions.json"
+CLAUDE_SESSIONS_NAME = "claude_sessions.json"
 MAX_BODY = 1024 * 1024
 DRAIN_CAP = 16 * 1024 * 1024
 MAX_MESSAGE_CHARS = 20000
@@ -517,6 +521,31 @@ def build_preamble(project_name, repo, is_boss=False):
     lines.append("As soon as fleet-submit prints the task id, report that id to "
                  "the user and stop.")
     return "\n".join(lines[:15])
+
+
+def build_plan_preamble(project_name, repo):
+    """The header a read-only planner conversation starts its session with.
+
+    Claude answering a project conversation plans: it may read and search the
+    repository, and it has no ``fleet-submit``, no admin helper and no way to
+    edit anything. The header says exactly that instead of handing it the
+    queue-submission template a coding conversation gets. At most ~10 lines.
+    """
+    usable = bool(repo) and os.path.isdir(repo)
+    lines = [
+        "Project: %s" % project_name,
+        "Repository: %s" % (repo or "(none)"),
+        "Branch: %s" % (git_branch(repo) if usable else "unknown"),
+        "You are in a read-only planning conversation with the human: read and "
+        "search the repository (Read, Glob, Grep) and think the design through "
+        "with them.",
+        "You cannot edit files, run commands, queue tasks or push anything, and "
+        "no admin action exists here.",
+        "Answer with the plan, the trade-offs and the questions worth settling "
+        "before any code is written; the human decides what gets built and "
+        "queues it.",
+    ]
+    return "\n".join(lines[:10])
 
 
 def _boss_preamble(project_name, repo):
@@ -2363,6 +2392,15 @@ def active_ai(state, conversation):
         role = state.role_for("boss", conversation.get("project"))
     except Exception:
         return {"provider": stored_provider, "model": stored_model, "effort": ""}
+    if conversation.get("pinned"):
+        # The pinned admin boss keeps Neon whatever a project override says the
+        # boss runs on: the engine protects the turn, and the header says the
+        # same thing instead of naming a planner that will never answer it.
+        try:
+            catalog = state.ai_catalog()
+        except Exception:
+            catalog = None
+        role = fleet_ai_config.admin_boss_role(role, catalog)
     effort = role.get("effort") or ""
     if conversation.get("fallback"):
         return {"provider": stored_provider or role["provider"],
@@ -4092,6 +4130,9 @@ def main(argv=None):
     parser.add_argument("--agy-cmd", default="agy",
                         help="agy (Antigravity) command as an argv prefix, for the "
                              "boss role when it runs on the agy provider")
+    parser.add_argument("--claude-cmd", default="claude",
+                        help="claude (Claude Code) command as an argv prefix, for "
+                             "a project's read-only planner boss")
     parser.add_argument("--ai-home", default="",
                         help="directory holding ai_settings.json and the optional "
                              "ai_catalog.json (default: --home)")
@@ -4237,10 +4278,12 @@ def main(argv=None):
     # must never leak into a coding-only session.
     turn_environ = {key: value for key, value in os.environ.items()
                     if not key.startswith("FLEET_ADMIN_")}
+    submit_bin = ""
     if os.path.isdir(vibe_home):
         helper = install_fleet_submit(vibe_home)
         if helper is not None:
             bin_dir = os.path.dirname(helper)
+            submit_bin = bin_dir
             turn_environ["PATH"] = bin_dir + os.pathsep + turn_environ.get("PATH", "")
     if args.queue and submit_token and args.queue_submit_token:
         submit_env["FLEET_QUEUE_URL"] = str(args.queue)
@@ -4304,6 +4347,16 @@ def main(argv=None):
     submit_env["FLEET_AI_MODULE"] = os.path.dirname(
         os.path.abspath(fleet_ai_config.__file__))
     agy_sessions = AgySessions(os.path.join(ai_home, AGY_SESSIONS_NAME))
+    claude_sessions = ClaudeSessions(os.path.join(ai_home, CLAUDE_SESSIONS_NAME))
+    # A Claude project conversation is a read-only planner: its child gets the
+    # operator's own environment -- their own Anthropic login included, nothing
+    # invented, no API key forced in -- minus the cockpit's admin and submit
+    # wiring, and with the fleet-submit and admin-helper directories dropped
+    # from PATH. It is never handed a FLEET_ADMIN_*/FLEET_SUBMIT_* variable:
+    # those belong to the boss conversation alone.
+    claude_environ = {key: value for key, value in turn_environ.items()
+                      if not key.startswith(("FLEET_ADMIN_", "FLEET_SUBMIT_"))}
+    claude_strip_dirs = [item for item in (submit_bin, admin_bin) if item]
     # Filled in once the sockets are bound (see admin_env below): the box is
     # shared by every runner this server builds, including the per-turn ones.
     admin_box = {}
@@ -4337,10 +4390,28 @@ def main(argv=None):
             submit_env=submit_env, admin_env=admin_env_now,
             admin_bin=admin_bin)
 
+    def claude_runner(provider, model, effort):
+        """Claude Code as a project's read-only planner.
+
+        No submit wiring and no admin environment: the adapter refuses both, so
+        a project conversation cannot queue work, edit a file or reach the
+        cockpit's admin side even if a settings row asked it to.
+        """
+        catalog = current_catalog()
+        return ClaudeRunner(
+            args.claude_cmd, model or CLAUDE_DEFAULT_MODEL,
+            effort=effort or CLAUDE_DEFAULT_EFFORT,
+            turn_timeout=args.turn_timeout,
+            supports_effort=fleet_ai_config.supports_effort_flag(
+                catalog, provider, model),
+            sessions=claude_sessions, environ=claude_environ,
+            strip_dirs=claude_strip_dirs)
+
     # Keyed by the catalog's provider name: "antigravity" is what the catalog
     # and every runner say, "agy" is only the CLI's own name.
     runners = {fleet_ai_config.canonical_provider("vibe"): vibe_runner,
-               fleet_ai_config.canonical_provider("agy"): agy_runner}
+               fleet_ai_config.canonical_provider("agy"): agy_runner,
+               fleet_ai_config.canonical_provider("claude"): claude_runner}
     vibe = vibe_runner("vibe", args.model, "")
     active_turns = TurnBoard(
         os.path.join(home, ACTIVE_TURNS_NAME),
@@ -4383,7 +4454,9 @@ def main(argv=None):
     # Built from the state, so a turn resolves the boss role and picks its
     # runner per message (and falls back to Mistral when it must).
     state.chat = ChatEngine(store=store, vibe=vibe, turns_dir=turns_dir,
-                            preamble=build_preamble, config=chat_config,
+                            preamble=build_preamble,
+                            plan_preamble=build_plan_preamble,
+                            config=chat_config,
                             board=active_turns, waits=confirm_waits,
                             resolve=lambda project: state.role_for("boss", project),
                             runner_factory=state.runner_for,

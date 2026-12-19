@@ -3384,10 +3384,15 @@ class AISettingsHTTPTest(unittest.TestCase):
         neon = doc["catalog"]["antigravity"]["models"]["Gemini Neon (High)"]
         self.assertFalse(neon["supports_effort_flag"])
         self.assertIn("boss", neon["roles"])
-        # claude is a critic only: it is never offered to the boss or worker
+        # claude plans (sonnet/opus) and reviews (every model); it is never a
+        # worker, and its effort levels are the CLI's own
         sonnet = doc["catalog"]["claude"]["models"]["sonnet"]
-        self.assertEqual(sonnet["roles"], ["critic"])
+        self.assertEqual(sonnet["roles"], ["boss", "critic"])
         self.assertEqual(sonnet["efforts"], ["low", "medium", "high", "max"])
+        self.assertEqual(doc["catalog"]["claude"]["models"]["opus"]["roles"],
+                         ["boss", "critic"])
+        self.assertEqual(doc["catalog"]["claude"]["models"]["haiku"]["roles"],
+                         ["critic"])
         # a GET never writes a settings file
         self.assertFalse(self.settings_file.exists())
 
@@ -3452,6 +3457,33 @@ class AISettingsHTTPTest(unittest.TestCase):
         self.assertEqual(status, 200, doc)
         self.assertEqual(doc["projects"], {})
         self.assertEqual(doc["effective"]["aiproj"]["critic"], self.SHIPPED["critic"])
+
+    def test_a_project_puts_its_boss_on_claude_and_the_admin_boss_stays_on_neon(
+            self):
+        s = self.srv
+        status, doc = self.put({"scope": "project", "project": "aiproj",
+                                "roles": {"boss": {"provider": "claude",
+                                                   "model": "opus",
+                                                   "effort": "high"}}})
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc["effective"]["aiproj"]["boss"],
+                         {"provider": "claude", "model": "opus",
+                          "effort": "high"})
+        # the global default never moved: the admin boss keeps its Neon role
+        self.assertEqual(doc["effective"]["global"]["boss"], self.SHIPPED["boss"])
+        # and the other roles of that project still follow the global ones
+        self.assertEqual(doc["effective"]["aiproj"]["worker"],
+                         self.SHIPPED["worker"])
+        # the pinned (admin) conversation's header names no planner: it runs on
+        # Neon through agy whatever the project it lives in says.
+        conversations = s.call("GET", "/v1/conversations",
+                               token=s.chat)[1]["conversations"]
+        pinned = [c for c in conversations if c.get("pinned")]
+        self.assertEqual(len(pinned), 1)
+        self.assertEqual(pinned[0]["ai"]["provider"], "antigravity")
+        # both token scopes reach the two settings routes, an unknown one never
+        self.assertEqual(s.call("GET", "/v1/settings/ai", token=s.actions)[0], 200)
+        self.assertEqual(s.call("GET", "/v1/settings/ai", token="nobody")[0], 401)
 
     def test_a_whole_document_put_replaces_both_scopes(self):
         status, doc = self.put({"defaults": self.SHIPPED,

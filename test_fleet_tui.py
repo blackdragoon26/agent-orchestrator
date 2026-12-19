@@ -9501,6 +9501,92 @@ class TestSettingsScreen(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_claude_is_selectable_as_the_boss_with_models_and_effort(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                # boss: antigravity -> vibe -> claude (the catalog's own order)
+                await pilot.press("right")
+                await pilot.press("right")
+                self.assertEqual(screen._draft["boss"]["provider"], "claude")
+                self.assertEqual(screen._draft["boss"]["model"], "sonnet")
+                self.assertIn("claude", screen.body_text())
+                # the model column offers Claude's planner models: sonnet, opus
+                await pilot.press("tab")
+                self.assertEqual(screen.selection(), ("boss", "model"))
+                await pilot.press("right")
+                self.assertEqual(screen._draft["boss"]["model"], "opus")
+                # the effort column offers the levels the CLI really takes
+                await pilot.press("tab")
+                self.assertEqual(screen.selection(), ("boss", "effort"))
+                # the effort the row already had is one Claude takes, so it
+                # survives the provider change and cycles the CLI's own levels
+                self.assertEqual(screen._draft["boss"]["effort"], "high")
+                for expected in ("max", "low"):
+                    await pilot.press("right")
+                    self.assertEqual(screen._draft["boss"]["effort"], expected)
+                await pilot.press("left")
+                await pilot.press("left")  # back to high, the one to save
+                # nothing is written before Enter
+                self.assertEqual(cockpit.calls_of("put_ai_settings"), [])
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: "saved" in screen.status_text()),
+                    screen.status_text(),
+                )
+                roles, scope, project = cockpit.calls_of("put_ai_settings")[0][1]
+                self.assertEqual((scope, project), ("global", None))
+                self.assertEqual(roles["boss"],
+                                 {"provider": "claude", "model": "opus",
+                                  "effort": "high"})
+                self.assertEqual(cockpit.ai_defaults["boss"]["provider"], "claude")
+
+        asyncio.run(_run())
+
+    def test_a_project_puts_its_boss_on_claude_while_the_admin_boss_stays_on_neon(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0, projects=[
+                {"name": "sandbox", "repo": "sandbox", "url": None, "kind": "git",
+                 "ready": True, "conversations": 0},
+            ])
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                await pilot.press("t")  # global -> sandbox (the only project)
+                self.assertEqual(screen._scope, "sandbox")
+                self.assertIn("sandbox (project)",
+                              self._text(screen, "#settings-scope"))
+                await pilot.press("right")
+                await pilot.press("right")  # boss -> claude
+                self.assertEqual(screen._draft["boss"]["provider"], "claude")
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: "saved" in screen.status_text()),
+                    screen.status_text(),
+                )
+                roles, scope, project = cockpit.calls_of("put_ai_settings")[-1][1]
+                self.assertEqual((scope, project), ("project", "sandbox"))
+                self.assertEqual(roles, {"boss": {"provider": "claude",
+                                                 "model": "sonnet",
+                                                 "effort": "high"}})
+                self.assertEqual(cockpit.ai_projects["sandbox"]["boss"]["provider"],
+                                 "claude")
+                # the global boss -- the admin conversation's own role -- is Neon
+                self.assertEqual(cockpit.ai_defaults["boss"]["provider"],
+                                 "antigravity")
+                self.assertEqual(
+                    cockpit.ai_settings_view()["effective"]["global"]["boss"]["provider"],
+                    "antigravity")
+                self.assertEqual(
+                    cockpit.ai_settings_view()["effective"]["sandbox"]["boss"]["provider"],
+                    "claude")
+
+        asyncio.run(_run())
+
     def test_a_role_is_only_offered_models_that_declare_it(self):
         async def _run():
             cockpit = _FakeCockpit(now=2000.0)

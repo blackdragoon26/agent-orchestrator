@@ -168,12 +168,29 @@ class CatalogTest(unittest.TestCase):
             resolved = ai.validate_role(ai.FALLBACK, role, catalog)
             self.assertEqual(resolved["model"], "mistral-large-4-0")
 
-    def test_claude_is_a_critic_only(self):
+    def test_claude_plans_and_reviews_but_never_writes(self):
         catalog = ai.load_catalog()
         self.assertEqual(ai.models_for(catalog, "claude", "worker"), [])
-        self.assertEqual(ai.models_for(catalog, "claude", "boss"), [])
+        # a project may put its planner boss on Claude: sonnet and opus only
+        self.assertEqual(ai.models_for(catalog, "claude", "boss"),
+                         ["sonnet", "opus"])
         self.assertEqual(ai.models_for(catalog, "claude", "critic"),
                          ["sonnet", "haiku", "opus"])
+        # the boss row carries the effort levels the CLI really takes
+        for model in ("sonnet", "opus"):
+            self.assertEqual(ai.efforts_for(catalog, "claude", model),
+                             ["low", "medium", "high", "max"])
+            self.assertTrue(ai.supports_effort_flag(catalog, "claude", model))
+            resolved = ai.validate_role({"provider": "claude", "model": model,
+                                         "effort": "high"}, "boss", catalog)
+            self.assertEqual(resolved, {"provider": "claude", "model": model,
+                                        "effort": "high"})
+        # haiku stays light: it is a critic, never a planner
+        with self.assertRaises(ai.SettingsError):
+            ai.validate_role({"provider": "claude", "model": "haiku"}, "boss", catalog)
+        # and no Claude model may ever be the worker
+        with self.assertRaises(ai.SettingsError):
+            ai.validate_role({"provider": "claude", "model": "opus"}, "worker", catalog)
 
     def test_gemini_models_take_no_effort_flag(self):
         catalog = ai.load_catalog()
@@ -408,6 +425,61 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual(ai.short_provider("agy"), "agy")
         self.assertEqual(ai.short_provider("vibe"), "vibe")
         self.assertEqual(ai.short_provider("claude"), "claude")
+
+
+
+class ReadOnlyPlannerTest(unittest.TestCase):
+    """Claude is a project's planner; the pinned admin boss stays on Neon."""
+
+    def test_claude_is_the_one_read_only_planner(self):
+        self.assertTrue(ai.is_read_only_planner("claude"))
+        for acting in ("antigravity", "agy", "vibe"):
+            self.assertFalse(ai.is_read_only_planner(acting), acting)
+        self.assertEqual(ai.READ_ONLY_PLANNER_PROVIDERS, ("claude",))
+
+    def test_the_admin_boss_never_runs_on_a_planner(self):
+        catalog = ai.load_catalog()
+        planner = {"provider": "claude", "model": "opus", "effort": "high"}
+        self.assertEqual(ai.admin_boss_role(planner, catalog), ai.ADMIN_BOSS)
+        self.assertEqual(ai.admin_boss_role(planner, catalog)["provider"],
+                         "antigravity")
+        self.assertEqual(ai.admin_boss_role(planner, catalog)["model"],
+                         "Gemini Neon (High)")
+        # a provider that can act is left exactly as it was
+        for acting in ({"provider": "antigravity", "model": "Gemini Neon (High)",
+                        "effort": "high"},
+                       {"provider": "vibe", "model": "mistral-large-4-0",
+                        "effort": "high"}):
+            self.assertEqual(ai.admin_boss_role(acting, catalog), acting)
+        self.assertIsNone(ai.admin_boss_role(None, catalog))
+
+    def test_a_project_puts_its_own_boss_on_claude_and_leaves_the_rest(self):
+        tmp = tempfile.TemporaryDirectory(prefix="aiplan-")
+        self.addCleanup(tmp.cleanup)
+        catalog = ai.load_catalog()
+        settings = ai.default_settings()
+        settings["projects"] = {"sandbox": {"boss": {
+            "provider": "claude", "model": "opus", "effort": "high"}}}
+        settings = ai.save_settings(tmp.name, settings, catalog)
+        self.assertEqual(
+            ai.resolve_role(settings, "boss", project="sandbox", catalog=catalog),
+            {"provider": "claude", "model": "opus", "effort": "high"})
+        # the global boss -- and so the admin project -- is still Neon
+        self.assertEqual(
+            ai.resolve_role(settings, "boss", project="agent-orchestrator",
+                            catalog=catalog),
+            ai.DEFAULT_SETTINGS["boss"])
+        self.assertEqual(ai.resolve_role(settings, "boss", catalog=catalog),
+                         ai.DEFAULT_SETTINGS["boss"])
+        # the admin conversation's own role is protected from the override
+        override = ai.resolve_role(settings, "boss", project="sandbox",
+                                   catalog=catalog)
+        self.assertEqual(ai.admin_boss_role(override, catalog),
+                         ai.DEFAULT_SETTINGS["boss"])
+        # the worker and critic of that project are untouched too
+        self.assertEqual(
+            ai.resolve_role(settings, "worker", project="sandbox", catalog=catalog),
+            ai.DEFAULT_SETTINGS["worker"])
 
 
 if __name__ == "__main__":

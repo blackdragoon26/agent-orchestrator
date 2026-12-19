@@ -5308,7 +5308,11 @@ class SettingsScreen(Screen):
     left/right cycles the value under the cursor, Tab moves between the
     provider, model and effort cells, and a model that cannot serve the role
     (a Claude model for the worker, say) is never offered: every list comes
-    from the catalog, per role.
+    from the catalog, per role.  ``boss`` follows the same rule, so a project
+    may put its own planner conversation on Claude (``sonnet``/``opus`` with
+    their effort levels) without touching the global row -- the pinned admin
+    boss keeps the global Neon role, and a planner is never offered to
+    ``worker``.
 
     Nothing is written before ``enter``: the draft (never the stored settings)
     is put through ``PUT /v1/settings/ai`` off the UI thread, so the screen

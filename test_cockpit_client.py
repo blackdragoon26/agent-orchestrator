@@ -798,6 +798,37 @@ class CockpitClientSettingsTest(unittest.TestCase):
                                     project="aiproj")
         self.assertEqual(self.client.get_ai_settings()["projects"], {})
 
+    def test_a_project_puts_its_boss_on_claude_and_the_global_one_stays_on_neon(
+            self):
+        doc = self.client.put_ai_settings(
+            {"boss": {"provider": "claude", "model": "opus", "effort": "high"}},
+            scope="project", project="aiproj")
+        self.assertEqual(doc["effective"]["aiproj"]["boss"],
+                         {"provider": "claude", "model": "opus", "effort": "high"})
+        # the global boss -- the admin conversation's own role -- is untouched
+        self.assertEqual(doc["defaults"]["boss"], doc["effective"]["global"]["boss"])
+        self.assertEqual(doc["effective"]["global"]["boss"]["provider"],
+                         "antigravity")
+        # the catalog the screen offers from: claude plans (sonnet/opus) with
+        # the CLI's own effort levels, and still reviews
+        sonnet = doc["catalog"]["claude"]["models"]["sonnet"]
+        self.assertEqual(sonnet["roles"], ["boss", "critic"])
+        self.assertEqual(sonnet["efforts"], ["low", "medium", "high", "max"])
+        self.assertEqual(doc["catalog"]["claude"]["models"]["opus"]["roles"],
+                         ["boss", "critic"])
+        # the same save is refused for the worker: claude never writes code
+        with self.assertRaises(CockpitError) as caught:
+            self.client.put_ai_settings(
+                {"worker": {"provider": "claude", "model": "sonnet",
+                            "effort": "medium"}},
+                scope="project", project="aiproj")
+        self.assertEqual(caught.exception.status, 400)
+        # and the project reset drops the planner again
+        doc = self.client.put_ai_settings({"boss": None}, scope="project",
+                                          project="aiproj")
+        self.assertEqual(doc["effective"]["aiproj"]["boss"]["provider"],
+                         "antigravity")
+
     def test_an_unknown_provider_is_a_readable_400_and_writes_nothing(self):
         with self.assertRaises(CockpitError) as caught:
             self.client.put_ai_settings(

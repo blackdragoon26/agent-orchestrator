@@ -430,5 +430,103 @@ class FallbackNoteTest(unittest.TestCase):
         self.assertTrue(note.endswith("worker."))
 
 
+
+class ClaudePlannerFallbackTest(EngineCase):
+    """Claude as a project's planner: switching to it and falling back from it."""
+
+    CLAUDE_ROLE = {"provider": "claude", "model": "opus", "effort": "high"}
+
+    def planner(self, results, provider="claude", model="opus"):
+        runner = FakeVibe(results)
+        runner.provider = provider
+        runner.model = model
+        return runner
+
+    def engine_for(self, runners, role, fallback=None):
+        def factory(chosen):
+            return runners[chosen["provider"]]
+
+        return ChatEngine(
+            store=self.store, vibe=runners.get("vibe"), turns_dir=str(self.turns),
+            preamble=lambda name, repo, is_boss=False: "PREAMBLE %s" % name,
+            config=ChatConfig(), board=self.board, clock=self.clock,
+            resolve=lambda project: dict(role),
+            runner_factory=factory, fallback=fallback)
+
+    def test_a_project_on_claude_runs_on_claude(self):
+        conversation = self.store.create_conversation("proj", "session-1")
+        claude = self.planner([finished("planned it")])
+        vibe = self.planner([finished("from mistral")], provider="vibe",
+                            model="mistral-large-4-0")
+        self.engine_for({"claude": claude, "vibe": vibe},
+                        self.CLAUDE_ROLE).run(conversation["id"], "design it")
+        self.assertEqual([call["kind"] for call in claude.calls], ["create"])
+        self.assertEqual(vibe.calls, [])
+        stored = self.store.get_conversation(conversation["id"])
+        self.assertEqual((stored["provider"], stored["model"], stored["effort"]),
+                         ("claude", "opus", "high"))
+        self.assertNotIn(SWITCH_MARKER, self.texts(conversation))
+
+    def test_an_unavailable_planner_falls_back_to_mistral_with_the_real_reason(self):
+        conversation = self.store.create_conversation("proj", "session-1")
+        claude = self.planner([ProviderUnavailableError("claude", "signed out",
+                                                        raw="auth failed")])
+        vibe = self.planner([finished("answered by mistral")], provider="vibe",
+                            model="mistral-large-4-0")
+        self.engine_for({"claude": claude, "vibe": vibe}, self.CLAUDE_ROLE,
+                        fallback=FALLBACK_ROLE).run(conversation["id"], "design it")
+        self.assertEqual([message["role"] for message in self.messages(conversation)],
+                         ["user", "system", "assistant"])
+        note = self.messages(conversation)[1]["text"]
+        self.assertIn("claude", note)
+        self.assertIn("signed out", note)
+        self.assertIn("Mistral", note)
+        self.assertEqual(self.messages(conversation)[2]["text"], "answered by mistral")
+        # the fallback answers from a fresh session of its own
+        self.assertEqual([call["kind"] for call in vibe.calls], ["create"])
+        stored = self.store.get_conversation(conversation["id"])
+        self.assertEqual(stored["provider"], "vibe")
+        self.assertIs(stored.get("fallback"), True)
+
+    def test_switching_a_project_from_neon_to_claude_starts_a_fresh_session(self):
+        conversation = self.store.create_conversation("proj", "session-1")
+        agy = self.planner([finished("from gemini")], provider="antigravity",
+                           model="Gemini Neon (High)")
+        claude = self.planner([finished("planned it")])
+        vibe = self.planner([finished("from mistral")], provider="vibe",
+                            model="mistral-large-4-0")
+        runners = {"antigravity": agy, "claude": claude, "vibe": vibe}
+        self.engine_for(runners, {"provider": "antigravity",
+                                  "model": "Gemini Neon (High)",
+                                  "effort": "high"}).run(conversation["id"], "first")
+        self.engine_for(runners, self.CLAUDE_ROLE).run(conversation["id"], "second")
+        # the agy session is left behind; Claude opens its own and carries on
+        self.assertEqual([call["kind"] for call in agy.calls], ["create"])
+        self.assertEqual([call["kind"] for call in claude.calls], ["create"])
+        self.assertIn("second", claude.calls[0]["prompt"])
+        self.assertIn("first", claude.calls[0]["prompt"])  # the carried summary
+        # the switch notice is written ahead of the user row it explains
+        roles = [message["role"] for message in self.messages(conversation)]
+        self.assertEqual(roles, ["user", "assistant", "system", "user", "assistant"])
+        self.assertEqual(self.messages(conversation)[2]["text"], SWITCH_MARKER)
+        self.assertEqual(self.messages(conversation)[3]["text"], "second")
+        self.assertEqual(self.store.get_conversation(conversation["id"])["provider"],
+                         "claude")
+
+    def test_a_planner_that_is_down_and_a_fallback_that_is_down_is_an_error(self):
+        from fleet_cockpit_vibe import VibeFailure
+        conversation = self.store.create_conversation("proj", "session-1")
+        claude = self.planner([ProviderUnavailableError("claude", "down")])
+        vibe = self.planner([VibeFailure("mistral is down too")], provider="vibe",
+                            model="mistral-large-4-0")
+        with self.assertRaises(VibeFailure):
+            self.engine_for({"claude": claude, "vibe": vibe}, self.CLAUDE_ROLE,
+                            fallback=FALLBACK_ROLE).run(conversation["id"], "hello")
+        self.assertEqual(len(claude.calls) + len(vibe.calls), 2)
+        # nothing was answered, but what the human said is never dropped
+        self.assertEqual([message["role"] for message in self.messages(conversation)],
+                         ["user"])
+
+
 if __name__ == "__main__":
     unittest.main()
