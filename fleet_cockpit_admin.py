@@ -168,6 +168,16 @@ _ATTRIBUTION_LINE = re.compile(
 #: ``privacy_scan.sh``'s count line: "0 hits" or "3 hit(s):".
 _SCAN_COUNT = re.compile(r"^(\d+)\s+hits?\b")
 
+#: Where an activation records itself: one 0600 file in the executor's home,
+#: written before anything is paused. It is what refuses a second activation of
+#: the same commit -- a duplicate card, a repeated poll, or the next cockpit the
+#: activation itself restarted -- because memory alone does not survive that
+#: restart. An ``in-flight`` marker older than the stale window belongs to a
+#: helper that died, so it stops blocking the retry a human needs.
+ACTIVATION_STATE_DIR = ".fleet-admin"
+ACTIVATION_STATE_FILE = "activation.json"
+ACTIVATION_STALE_AFTER = 1800.0
+
 _MAX_OUTPUT = 20000
 _SHA = re.compile(r"[0-9a-f]{7,40}")
 #: A rev a push may name as its base: a branch, a tag, ``origin/main`` or a
@@ -175,6 +185,25 @@ _SHA = re.compile(r"[0-9a-f]{7,40}")
 _REV = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}")
 _TASK_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _REPO_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+
+
+def short_sha(sha):
+    """The 7-character name an activation's backups carry.
+
+    Always seven characters, whether the caller passed ``9a93386`` or the whole
+    forty: two backups of one commit under two names is exactly the split this
+    prevents.
+    """
+    return str(sha or "").strip().lower()[:7]
+
+
+def same_sha(left, right):
+    """True when two shas name the same commit; either may be short."""
+    left = str(left or "").strip().lower()
+    right = str(right or "").strip().lower()
+    if not (_SHA.fullmatch(left) and _SHA.fullmatch(right)):
+        return False
+    return left.startswith(right) or right.startswith(left)
 
 
 class AdminError(Exception):
@@ -1194,8 +1223,10 @@ class ConfirmBoard:
         """Take the execution slot of an approved confirmation, exactly once.
 
         Returns ``(entry, True)`` for the caller that must run it and
-        ``(entry, False)`` for every other poller, so a card approved once is
-        never executed twice (two helper polls racing on approval).
+        ``(entry, False)`` for every other caller, so a card approved once is
+        never executed twice (the approval's own thread and a helper's poll can
+        both arrive here). The claimed card reads ``running`` until
+        :meth:`finish` records what actually happened.
         """
         conversation_id = str(conversation_id)
         with self._lock:
@@ -1204,6 +1235,7 @@ class ConfirmBoard:
                 raise AdminError(404, "unknown or expired confirmation")
             if entry["status"] == "approved" and not entry["claimed"]:
                 entry["claimed"] = True
+                entry["status"] = "running"
                 return dict(entry), True
             return dict(entry), False
 
@@ -1436,6 +1468,14 @@ class AdminExecutor:
         self.queue_token_file = str(queue_token_file or "")
         self.machines_url = str(machines_url or "")
         self.probe_machines = probe_machines
+        # One activation at a time, remembered in this process and on disk: a
+        # duplicate card, a repeated poll or the cockpit the activation itself
+        # restarted all read the same marker.
+        self._activation_lock = threading.Lock()
+        self._activation_marker = {}
+        self.activation_state_dir = os.path.join(self.home, ACTIVATION_STATE_DIR)
+        self.activation_state_path = os.path.join(self.activation_state_dir,
+                                                  ACTIVATION_STATE_FILE)
 
     # -- commands ---------------------------------------------------------
 
@@ -1509,6 +1549,93 @@ class AdminExecutor:
             raise AdminError(502, "%s failed (exit %d): %s"
                              % (what, result.returncode, result.text()[-400:]))
         return result.text()
+
+    # -- the activation marker ----------------------------------------------
+
+    def activation_marker(self):
+        """The last activation recorded: ``{"sha", "short", "state", ...}``.
+
+        Read from the 0600 file in this executor's home -- the marker outlives
+        the cockpit restart the activation performs -- and from memory when no
+        file is there (a dry run writes none, and neither does a home that is
+        not writable).
+        """
+        marker = {}
+        if not self.dry_run:
+            try:
+                with open(self.activation_state_path, encoding="utf-8") as handle:
+                    marker = json.load(handle)
+            except (OSError, ValueError):
+                marker = {}
+        if not isinstance(marker, dict):
+            marker = {}
+        if marker:
+            return marker
+        with self._activation_lock:
+            return dict(self._activation_marker)
+
+    def record_activation(self, sha, state):
+        """Record one activation as ``in-flight`` or ``applied``, best effort.
+
+        The marker is a guard, never a reason to fail: a home directory that
+        cannot be written leaves the in-process record, which still refuses
+        every duplicate the running server could hear about.
+        """
+        marker = {"sha": str(sha or ""), "short": short_sha(sha),
+                  "state": str(state), "updated": time.time()}
+        with self._activation_lock:
+            self._activation_marker = dict(marker)
+        if self.dry_run:
+            return marker
+        temp = ""
+        try:
+            os.makedirs(self.activation_state_dir, mode=0o700, exist_ok=True)
+            handle, temp = tempfile.mkstemp(prefix=".activation-",
+                                            dir=self.activation_state_dir)
+            with os.fdopen(handle, "w", encoding="utf-8") as opened:
+                json.dump(marker, opened, sort_keys=True)
+            os.chmod(temp, 0o600)
+            os.replace(temp, self.activation_state_path)
+            os.chmod(self.activation_state_path, 0o600)
+        except OSError:
+            if temp:
+                _remove(temp)
+        return marker
+
+    def forget_activation(self):
+        """Drop the marker: the activation failed before it swapped a tree."""
+        with self._activation_lock:
+            self._activation_marker = {}
+        if self.dry_run:
+            return
+        try:
+            os.unlink(self.activation_state_path)
+        except OSError:
+            pass
+
+    def _refuse_duplicate_activation(self, sha):
+        """Refuse a second activation of a commit that is running or done.
+
+        Both a short and a full sha are answered the same way: the marker's sha
+        and the requested one are compared as prefixes of one another, so
+        ``9a93386`` and ``9a93386299ed...`` are the same activation.
+        """
+        marker = self.activation_marker()
+        recorded = str(marker.get("sha") or "")
+        if not recorded or not same_sha(recorded, sha):
+            return
+        name = short_sha(recorded)
+        state = str(marker.get("state") or "")
+        if state == "applied":
+            raise AdminError(409, "activation of %s was already applied: every "
+                                  "tree is at %s, so there is nothing to do"
+                             % (name, name))
+        if state == "in-flight":
+            updated = float(marker.get("updated") or 0.0)
+            if updated and time.time() - updated > ACTIVATION_STALE_AFTER:
+                return
+            raise AdminError(409, "an activation of %s is already in flight; "
+                                  "wait for it to finish" % name)
 
     # -- the detached helper ------------------------------------------------
 
@@ -1965,11 +2092,20 @@ class AdminExecutor:
         cockpit restart, the machines check, the resumes and the final runner
         check run in a detached helper that waits for this answer to go out,
         so a runner can never be left permanently paused by a restart that
-        killed its own requester. A step that fails before the first tree swap
-        resumes what Phase 1 paused, so a failed backup never strands the whole
-        fleet in the paused state either.
+        killed its own requester. That helper resumes every runner in a
+        ``finally``: a failing machines check cannot strand the fleet either.
+
+        One commit is activated once. The activation records itself before a
+        runner is paused, so a duplicate card, a repeated poll and the next
+        cockpit all refuse the same sha -- short or whole -- instead of
+        swapping the trees twice. A step that fails before the first tree swap
+        releases that record and resumes what Phase 1 paused.
         """
-        sha = detail["sha"]
+        sha = str(detail["sha"] or "").strip().lower()
+        # One commit is activated once: a duplicate card, a repeated poll or the
+        # next cockpit refuses here, before a runner is even paused.
+        self._refuse_duplicate_activation(sha)
+        self.record_activation(sha, "in-flight")
         lines = []
         tail = []
         paused = []
@@ -2011,9 +2147,17 @@ class AdminExecutor:
                 if result.text():
                     lines.append("  " + result.text())
         except AdminError as error:
-            if swapping or not paused:
+            if swapping:
+                # Half exchanged: the marker stays, so this commit is not
+                # activated a second time over the top of a broken swap.
+                raise
+            self.forget_activation()
+            if not paused:
                 raise
             raise self._resume_after_failure(error, paused) from error
+        # Every tree is at this commit now: record it before the helper is even
+        # handed off, so a failed hand-off is still a completed activation.
+        self.record_activation(sha, "applied")
         line = self._defer("activate", deferred_script(
             self._deferred_payload(tail)), "the cockpit restart")
         lines.append("== 6..8: cockpit restart, machines check, resumes and the "
@@ -2108,11 +2252,15 @@ def activation_steps(sha, home=None):
     """
     if not _SHA.fullmatch(str(sha or "")):
         raise AdminError(400, "activate needs a sha")
+    sha = str(sha).strip().lower()
+    # Every backup of one commit carries the same seven characters, whatever
+    # length the caller passed: one activation, one set of ``.pre-`` files.
+    tag = short_sha(sha)
     home = os.path.expanduser(str(home or "~"))
     tree = os.path.join(home, "fleet-run")
-    backup = "%s.pre-%s" % (tree, sha)
+    backup = "%s.pre-%s" % (tree, tag)
     remote_tree = "~/fleet-run"
-    remote_backup = "%s.pre-%s" % (remote_tree, sha)
+    remote_backup = "%s.pre-%s" % (remote_tree, tag)
     steps = [Step(0, "pre-flight: every runner online, healthy and idle",
                   ops_action="preflight")]
     for runner in ACTIVATION_RUNNERS:
@@ -2126,7 +2274,7 @@ def activation_steps(sha, home=None):
                                 % (remote_backup, remote_tree, remote_backup)]))
     steps.append(Step(2, "online sqlite backup of queue.db on worker1",
                       host="oracle-worker-1",
-                      argv=["python3", "-c", _QUEUE_BACKUP_SCRIPT, sha]))
+                      argv=["python3", "-c", _QUEUE_BACKUP_SCRIPT, tag]))
     for host in ACTIVATION_HOSTS:
         fetch = ["git", "-C", remote_tree, "fetch", "-q", "origin"]
         checkout = ["git", "-C", remote_tree, "checkout", "-q", "--detach", sha]
@@ -2178,7 +2326,9 @@ def activation_steps(sha, home=None):
 #: place atomically, then an integrity check on the copy.
 _QUEUE_BACKUP_SCRIPT = r"""
 import os, sqlite3, sys, tempfile
-tag = sys.argv[1]
+# Always the seven-character name, even if a caller hands over the whole sha:
+# one commit has one set of backups.
+tag = sys.argv[1].strip().lower()[:7]
 base = os.path.join(os.path.expanduser('~'), '.fleet-queue')
 
 
@@ -2266,6 +2416,11 @@ import urllib.request
 PAYLOAD = json.loads(__PAYLOAD__)
 POLL = 1.0
 ACTIVE = ("active", "activating", "reloading")
+#: Every resume is retried a few times with a short backoff: this helper is
+#: restarting the queue's own host, so one call can land while fleet-queue is
+#: still coming back. Nothing here may leave a runner paused.
+RESUME_RETRIES = 3
+RESUME_BACKOFF = 2.0
 
 
 def log(message):
@@ -2396,21 +2551,111 @@ def runners(step):
 HANDLERS = {"machines": machines, "resume": resume, "runners": runners}
 
 
-def main():
-    time.sleep(float(PAYLOAD.get("delay") or 0.0))
-    for step in PAYLOAD.get("steps") or []:
-        action = str(step.get("do") or "")
-        if action == "restart":
-            restart(str(step.get("service") or ""))
-            log("restarted %s" % step.get("service"))
-        elif action == "wait_active":
-            log("%s: %s" % (step.get("service"),
-                            wait_active(str(step.get("service") or ""))))
-        elif action in HANDLERS:
-            HANDLERS[action](step)
+def resume_with_retries(step):
+    '''Resume one runner, retried a few times; answers whether it worked.
+
+    A resume can land while fleet-queue is still restarting or busy, so one
+    refused call is not the answer: it is retried with a short backoff, and the
+    outcome -- never an exception -- is what this returns.
+    '''
+    runner = str(step.get("runner") or "")
+    last = ""
+    for attempt in range(1, RESUME_RETRIES + 1):
+        try:
+            resume(step)
+        except SystemExit as error:
+            last = str(error.code or "")
+        except Exception as error:      # a refused or unreadable answer, too
+            last = str(getattr(error, "reason", "") or error)
         else:
-            raise SystemExit("unknown helper step %r" % action)
-    log("done")
+            return True
+        log("resume %s: attempt %d/%d failed: %s"
+            % (runner, attempt, RESUME_RETRIES, last))
+        if attempt < RESUME_RETRIES:
+            time.sleep(RESUME_BACKOFF)
+    log("resume %s: FAILED after %d attempts: %s"
+        % (runner, RESUME_RETRIES, last))
+    return False
+
+
+def run_step(step):
+    '''One helper step. Raises SystemExit when the step itself fails.'''
+    action = str(step.get("do") or "")
+    log("step: %s" % action)
+    if action == "restart":
+        restart(str(step.get("service") or ""))
+        log("restarted %s" % step.get("service"))
+    elif action == "wait_active":
+        log("%s: %s" % (step.get("service"),
+                        wait_active(str(step.get("service") or ""))))
+    elif action in HANDLERS:
+        HANDLERS[action](step)
+    else:
+        raise SystemExit("unknown helper step %r" % action)
+
+
+def main():
+    '''The tail: the cockpit restart and check, then every runner, always.
+
+    The pre-resume steps run inside a ``try`` whose ``finally`` resumes every
+    runner in the payload: a cockpit that will not restart, a queue ap that
+    answers 200 instead of 401 or a machines check that hangs can delay this
+    helper, but none of them can leave the fleet paused. The resumes happen
+    before the final runner check, and the exit code says whether everything
+    came back.
+    '''
+    time.sleep(float(PAYLOAD.get("delay") or 0.0))
+    before, resumes, after = [], [], []
+    for step in PAYLOAD.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        action = str(step.get("do") or "")
+        if action == "resume":
+            resumes.append(step)
+        elif action == "runners":
+            after.append(step)
+        else:
+            before.append(step)
+    failures = []
+    try:
+        for step in before:
+            try:
+                run_step(step)
+            except SystemExit as error:
+                failures.append("%s: %s" % (step.get("do"), error.code))
+                log("step %s failed: %s -- continuing to the resumes"
+                    % (step.get("do"), error.code))
+            except Exception as error:      # a broken step is not a dead helper
+                failures.append("%s: %s" % (step.get("do"), error))
+                log("step %s failed: %s -- continuing to the resumes"
+                    % (step.get("do"), error))
+    finally:
+        # The whole point of the helper: every runner comes back, whatever the
+        # steps above did.
+        resumed = []
+        stuck = []
+        for step in resumes:
+            if resume_with_retries(step):
+                resumed.append(str(step.get("runner") or ""))
+            else:
+                stuck.append(str(step.get("runner") or ""))
+        log("resumes: %s" % (", ".join(resumed) or "nothing to resume"))
+        if stuck:
+            failures.append("could not resume %s" % ", ".join(stuck))
+            log("resumes: STILL PAUSED %s" % ", ".join(stuck))
+        for step in after:
+            try:
+                run_step(step)
+            except SystemExit as error:
+                failures.append("%s: %s" % (step.get("do"), error.code))
+                log("step %s failed: %s" % (step.get("do"), error.code))
+            except Exception as error:      # the resumes are already done
+                failures.append("%s: %s" % (step.get("do"), error))
+                log("step %s failed: %s" % (step.get("do"), error))
+    if failures:
+        log("done with problems: %s" % "; ".join(failures))
+        return 1
+    log("done: every runner resumed")
     return 0
 
 
@@ -2445,13 +2690,23 @@ Usage:
   fleet-admin restart --service fleet-cockpit
   fleet-admin activate --sha SHA
   fleet-admin remote --host oracle-worker-1|oracle-main-fleet --command "..."
+  fleet-admin wait --confirm-id ID [--wait N | --no-wait]
 
 Read-only verbs answer immediately. A risky verb makes the cockpit show a
-plain-words y/n card to the human, announces it on their phone, and waits for
-it (up to 3600 s): on y this prints the real output of what ran, on n or a
-timeout it prints "Cancelled by user" and nothing was executed. The token it
-presents is the per-conversation one in $FLEET_ADMIN_TOKEN; it is never
-printed.
+plain-words y/n card to the human and announces it on their phone; this
+helper looks for the answer only briefly (CONFIRM_WAIT seconds, capped to
+CONFIRM_MAX_WAIT) instead of blocking one tool call for an hour. On y it
+prints the real output of what ran, on n -- or a card that expired -- it
+prints "Cancelled by user" and nothing was executed. If the human has not
+answered yet it prints the card's confirm id and exits 3: ask again later
+with `fleet-admin wait --confirm-id ID`, one short look at a time.
+`--no-wait` returns after a single look; `--wait N` sets the window (capped).
+The token it presents is the per-conversation one in $FLEET_ADMIN_TOKEN; it 
+is never printed.
+
+Exit status: 0 the action ran (its output is on stdout), 1 cancelled or
+nothing ran, 2 the cockpit refused the request, 3 the card is still pending
+(its id is on stdout).
 """
 import argparse
 import json
@@ -2461,12 +2716,16 @@ import time
 import urllib.error
 import urllib.request
 
-#: How long the human has to answer, and how often the card is re-read. One
-#: poll request has its own short socket budget: a stalled cockpit must never
-#: tie a single socket up for the whole hour the card may stay open.
-CONFIRM_WAIT = 3600.0
+#: How long one tool call looks for the human's answer, how long that window
+#: may ever be, and how often the card is re-read. A card is the human
+#: thinking, so nothing here waits an hour inside one tool call: the helper
+#: returns the card's id and looks again when it is asked. One poll request
+#: has its own short socket budget, and a stalled cockpit must never tie a
+#: single socket up for the whole window.
+CONFIRM_WAIT = 120.0
+CONFIRM_MAX_WAIT = 180.0
 POLL = 0.5
-POLL_TIMEOUT = 30.0
+POLL_TIMEOUT = 15.0
 
 
 def fail(message, code=2):
@@ -2500,9 +2759,58 @@ def request(url, token, path, body=None, timeout=30.0):
                             % getattr(error, "reason", error)}
 
 
+def pending(confirm_id, summary=""):
+    """Nothing ran yet: name the card so the next call can look again.
+
+    Exit 3 is the difference between "the human said no" and "the human has
+    not answered": the caller keeps the id instead of blocking for an hour.
+    """
+    sys.stdout.write("still pending: confirm_id=%s%s\n"
+                     % (confirm_id, (" -- " + summary) if summary else ""))
+    sys.stdout.write("nothing ran; ask the human and look again with "
+                     "`fleet-admin wait --confirm-id %s`\n" % confirm_id)
+    sys.stdout.flush()
+    return 3
+
+
+def wait_for_card(url, token, confirm_id, window):
+    """Read one card for at most ``window`` seconds, then answer.
+
+    Every look is one short request; a stalled or restarting cockpit is not an
+    answer, so it is looked at again until the window is over -- never past it.
+    """
+    deadline = time.time() + max(0.0, float(window))
+    while True:
+        status, doc = request(url, token, "/v1/admin/pending/" + confirm_id,
+                              timeout=POLL_TIMEOUT)
+        state = ""
+        if status == 0 or status >= 500:
+            # A stalled cockpit is not an answer: the card is still pending.
+            state = "pending"
+        elif status == 404:
+            # Unknown or expired: the card is gone and nothing ran.
+            sys.stdout.write("Cancelled by user\n")
+            return 1
+        elif status != 200:
+            fail(str(doc.get("error") or "the cockpit refused the poll"))
+        else:
+            state = str(doc.get("status") or "")
+            if state == "done":
+                sys.stdout.write(str(doc.get("output") or "") + "\n")
+                return 0
+            if state == "failed":
+                fail(str(doc.get("error") or "the action failed"))
+            if state in ("cancelled", "expired"):
+                sys.stdout.write("Cancelled by user\n")
+                return 1
+        if time.time() >= deadline:
+            return pending(confirm_id)
+        time.sleep(POLL)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="fleet-admin", add_help=True)
-    parser.add_argument("action")
+    parser.add_argument("action", nargs="?", default=None)
     parser.add_argument("--task", default=None)
     parser.add_argument("--repo", default=None)
     parser.add_argument("--sha", default=None)
@@ -2512,6 +2820,9 @@ def main(argv=None):
     parser.add_argument("--user", default=None)
     parser.add_argument("--command", default=None)
     parser.add_argument("--message", default=None)
+    parser.add_argument("--wait", default=None)
+    parser.add_argument("--no-wait", action="store_true", dest="no_wait")
+    parser.add_argument("--confirm-id", default=None, dest="confirm_id")
     args = parser.parse_args(argv)
 
     url = os.environ.get("FLEET_ADMIN_URL", "").strip().rstrip("/")
@@ -2519,6 +2830,27 @@ def main(argv=None):
     conversation = os.environ.get("FLEET_ADMIN_CONVERSATION", "").strip()
     if not url or not token or not conversation:
         fail("not running inside the boss conversation")
+
+    if args.no_wait:
+        window = 0.0
+    elif args.wait is None:
+        window = CONFIRM_WAIT
+    else:
+        try:
+            window = float(str(args.wait).strip())
+        except ValueError:
+            fail("--wait needs a number of seconds")
+        if window < 0.0:
+            fail("--wait needs a number of seconds")
+    window = min(float(window), CONFIRM_MAX_WAIT)
+
+    confirm_id = str(args.confirm_id or "").strip()
+    if confirm_id:
+        # Looking at a card that is already on the board: no new card, no
+        # second request for the action, one short poll at a time.
+        return wait_for_card(url, token, confirm_id, window)
+    if args.action in (None, "wait", "poll"):
+        fail("wait needs --confirm-id CONFIRM_ID")
 
     detail = {}
     for key in ("task", "repo", "sha", "branch", "service", "host", "user",
@@ -2537,35 +2869,10 @@ def main(argv=None):
     confirm_id = str(confirm.get("id") or "")
     if not confirm_id:
         fail("the cockpit answered without a confirmation id")
-    sys.stdout.write("waiting for your y/n: %s\n" % confirm.get("summary", "confirm"))
+    summary = str(confirm.get("summary") or "confirm")
+    sys.stdout.write("waiting for your y/n: %s\n" % summary)
     sys.stdout.flush()
-    deadline = time.time() + CONFIRM_WAIT
-    while time.time() < deadline:
-        status, doc = request(url, token, "/v1/admin/pending/" + confirm_id,
-                              timeout=POLL_TIMEOUT)
-        if status == 0 or status >= 500:
-            # A stalled or restarting cockpit is not an answer: the card is
-            # still pending, so keep polling until the wait itself is over.
-            time.sleep(POLL)
-            continue
-        if status == 404:
-            # Unknown or expired: the card is gone and nothing ran.
-            sys.stdout.write("Cancelled by user\n")
-            return 1
-        if status != 200:
-            fail(str(doc.get("error") or "the cockpit refused the poll"))
-        state = str(doc.get("status") or "")
-        if state == "done":
-            sys.stdout.write(str(doc.get("output") or "") + "\n")
-            return 0
-        if state == "failed":
-            fail(str(doc.get("error") or "the action failed"))
-        if state in ("cancelled", "expired"):
-            sys.stdout.write("Cancelled by user\n")
-            return 1
-        time.sleep(POLL)
-    sys.stdout.write("Cancelled by user (no answer in %ds)\n" % int(CONFIRM_WAIT))
-    return 1
+    return wait_for_card(url, token, confirm_id, window)
 
 
 if __name__ == "__main__":

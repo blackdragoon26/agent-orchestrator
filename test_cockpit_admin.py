@@ -12,6 +12,7 @@ stub of the cockpit's own two admin routes.
 """
 
 import ast
+import atexit
 import base64
 import contextlib
 import hashlib
@@ -278,7 +279,20 @@ class FakeOps(admin.AdminOps):
         return True
 
 
+def temp_home():
+    """A throwaway home for one executor, removed when the run ends.
+
+    An activation records itself in its own home (``.fleet-admin/activation``
+    ``.json``), so every executor gets a private one: no test writes into the
+    real home, and one test's activation never refuses the next test's.
+    """
+    path = tempfile.mkdtemp(prefix="fleet-admin-home-")
+    atexit.register(shutil.rmtree, path, True)
+    return path
+
+
 def executor(ops=None, run=None, spawn=None, **kwargs):
+    kwargs.setdefault("home", temp_home())
     return admin.AdminExecutor(ops=ops if ops is not None else FakeOps(),
                                run=run if run is not None else FakeRunner(),
                                spawn=spawn if spawn is not None else FakeSpawn(),
@@ -515,6 +529,19 @@ class TestHardRules(unittest.TestCase):
         self.assertEqual(admin.check_action("activate", {"sha": SHA}),
                          ("risky", {"sha": SHA}))
 
+    def test_activate_takes_a_short_sha_and_canonicalises_both_forms(self):
+        # Accept short 7+ and the whole forty; compare them as one commit.
+        self.assertEqual(admin.check_action("activate", {"sha": SHA[:7]}),
+                         ("risky", {"sha": SHA[:7]}))
+        with self.assertRaises(admin.AdminError):
+            admin.check_action("activate", {"sha": SHA[:6]})
+        self.assertEqual(admin.short_sha(SHA), SHA[:7])
+        self.assertEqual(admin.short_sha(SHA[:7]), SHA[:7])
+        self.assertTrue(admin.same_sha(SHA, SHA[:7]))
+        self.assertTrue(admin.same_sha(SHA[:7].upper(), SHA))
+        self.assertFalse(admin.same_sha(SHA, "0" * 7))
+        self.assertFalse(admin.same_sha("", SHA))
+
     def test_a_safe_logs_may_name_only_the_three_services(self):
         self.assertEqual(admin.check_action("logs", {"service": "fleet-queue"}),
                          ("safe", {"service": "fleet-queue"}))
@@ -734,14 +761,20 @@ class TestConfirmCardWait(unittest.TestCase):
         self.assertFalse(waits.waiting("c1"))
         self.assertEqual(waits.paused("c1"), 3600.0)
 
-    def test_the_installed_helper_waits_an_hour_with_a_short_poll_socket(self):
+    def test_a_card_is_never_waited_on_inside_one_hour_long_tool_call(self):
         numbers = script_constants()
-        self.assertEqual(numbers["CONFIRM_WAIT"], 3600.0)
-        self.assertEqual(numbers["CONFIRM_WAIT"], admin.DEFAULT_CONFIRM_TTL)
-        # one poll never holds a socket for anything like the whole wait
+        # A card may stay open an hour -- that is the human thinking -- but one
+        # call of the helper looks for the answer only briefly, and no window a
+        # caller can ask for goes past the safe bound.
+        self.assertEqual(admin.DEFAULT_CONFIRM_TTL, 3600.0)
+        self.assertLessEqual(numbers["CONFIRM_WAIT"], 180.0)
+        self.assertLessEqual(numbers["CONFIRM_MAX_WAIT"], 180.0)
+        self.assertLessEqual(numbers["CONFIRM_WAIT"], numbers["CONFIRM_MAX_WAIT"])
+        self.assertLess(numbers["CONFIRM_WAIT"], admin.DEFAULT_CONFIRM_TTL)
+        # one poll never holds a socket for anything like the whole window
         self.assertGreaterEqual(numbers["POLL_TIMEOUT"], 1.0)
         self.assertLessEqual(numbers["POLL_TIMEOUT"], 60.0)
-        self.assertLess(numbers["POLL_TIMEOUT"], numbers["CONFIRM_WAIT"])
+        self.assertLessEqual(numbers["POLL_TIMEOUT"], numbers["CONFIRM_WAIT"])
         self.assertLessEqual(numbers["POLL"], 5.0)
         self.assertIn("timeout=POLL_TIMEOUT", admin.FLEET_ADMIN_SCRIPT)
 
@@ -1010,6 +1043,7 @@ class _PollStub:
     def __init__(self, answers):
         self.answers = list(answers)
         self.polls = 0
+        self.posts = 0
         stub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -1027,6 +1061,7 @@ class _PollStub:
             def do_POST(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 self.rfile.read(length)
+                stub.posts += 1
                 self._answer(202, {"ok": False, "status": "pending",
                                    "confirm": {"id": "c0ffee",
                                                "summary": "Restart the thing"}})
@@ -1054,30 +1089,90 @@ class _PollStub:
 
 
 class TestHelperPolling(unittest.TestCase):
-    """The helper's wait loop: the whole hour, in short poll requests."""
+    """The helper's wait: short looks at a card, never one hour-long call."""
 
     def setUp(self):
         self.module = helper_module()
 
-    def run_helper(self, stub, confirm_wait=1.0, poll=0.05):
+    def run_helper(self, stub, confirm_wait=1.0, poll=0.05, args=None):
         self.module["CONFIRM_WAIT"] = float(confirm_wait)
         self.module["POLL"] = float(poll)
         out, err = io.StringIO(), io.StringIO()
+        argv = list(args or ["restart", "--service", "fleet-cockpit"])
         with fake_env(FLEET_ADMIN_URL=stub.url,
                       FLEET_ADMIN_TOKEN="t0ken-" + "e" * 20,
                       FLEET_ADMIN_CONVERSATION="c-boss"), \
                 contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err):
-            code = self.module["main"](["restart", "--service", "fleet-cockpit"])
+            try:
+                code = self.module["main"](argv)
+            except SystemExit as stopped:      # a refusal, in the helper's own terms
+                code = stopped.code
         return code, out.getvalue(), err.getvalue()
 
-    def test_a_card_nobody_answers_times_out_and_runs_nothing(self):
+    def test_a_card_nobody_answers_is_reported_pending_not_cancelled(self):
         stub = _PollStub([(200, {"confirm": "c0ffee", "status": "pending"})])
         self.addCleanup(stub.close)
         code, out, err = self.run_helper(stub, confirm_wait=1.0)
-        self.assertEqual(code, 1, err)
-        self.assertIn("Cancelled by user (no answer in 1s)", out)
-        self.assertGreater(stub.polls, 1)  # it kept asking, it did not hang
+        # 3, not 1: nobody said no, so nothing was cancelled and the human can
+        # answer the very same card later
+        self.assertEqual(code, 3, err)
+        self.assertIn("still pending: confirm_id=c0ffee", out)
+        self.assertIn("fleet-admin wait --confirm-id c0ffee", out)
+        self.assertNotIn("Cancelled by user", out)
+        self.assertGreater(stub.polls, 1)  # it kept looking, then it stopped
+
+    def test_no_wait_looks_once_and_names_the_card(self):
+        stub = _PollStub([(200, {"confirm": "c0ffee", "status": "pending"})])
+        self.addCleanup(stub.close)
+        code, out, err = self.run_helper(stub, confirm_wait=60.0,
+                                         args=["restart", "--service",
+                                               "fleet-cockpit", "--no-wait"])
+        self.assertEqual(code, 3, err)
+        self.assertEqual(stub.polls, 1)   # one look, no waiting at all
+        self.assertIn("confirm_id=c0ffee", out)
+
+    def test_an_existing_confirm_id_is_looked_at_without_asking_again(self):
+        stub = _PollStub([(200, {"confirm": "c0ffee", "status": "done",
+                                 "output": "fleet-cockpit: active"})])
+        self.addCleanup(stub.close)
+        code, out, err = self.run_helper(stub, args=["wait", "--confirm-id",
+                                                     "c0ffee"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("fleet-cockpit: active", out)
+        # no second card and no second action: the call only reads the board
+        self.assertEqual(stub.posts, 0)
+        self.assertEqual(stub.polls, 1)
+
+    def test_the_window_a_caller_asks_for_is_capped(self):
+        stub = _PollStub([(200, {"confirm": "c0ffee", "status": "pending"})])
+        self.addCleanup(stub.close)
+        self.module["CONFIRM_MAX_WAIT"] = 0.0   # the cap, shrunk for the test
+        started = time.time()
+        code, out, err = self.run_helper(stub, args=["restart", "--service",
+                                                     "fleet-cockpit",
+                                                     "--wait", "3600"])
+        self.assertEqual(code, 3, err)
+        self.assertEqual(stub.polls, 1)         # the hour was cut to nothing
+        self.assertLess(time.time() - started, 10.0)
+        self.assertIn("confirm_id=c0ffee", out)
+
+    def test_a_wait_that_is_not_a_number_is_refused(self):
+        stub = _PollStub([(200, {"confirm": "c0ffee", "status": "pending"})])
+        self.addCleanup(stub.close)
+        code, out, err = self.run_helper(stub, args=["restart", "--service",
+                                                     "fleet-cockpit",
+                                                     "--wait", "soon"])
+        self.assertEqual(code, 2)
+        self.assertIn("--wait needs a number of seconds", err)
+        self.assertEqual(stub.polls, 0)
+
+    def test_waiting_without_a_card_is_refused(self):
+        stub = _PollStub([(200, {"confirm": "c0ffee", "status": "pending"})])
+        self.addCleanup(stub.close)
+        code, out, err = self.run_helper(stub, args=["wait"])
+        self.assertEqual(code, 2)
+        self.assertIn("wait needs --confirm-id", err)
 
     def test_a_stalled_cockpit_is_retried_rather_than_failed(self):
         stub = _PollStub([(503, {"error": "busy"}),
@@ -1731,9 +1826,10 @@ class TestActivation(unittest.TestCase):
         self.assertEqual(len(local), 1)
         argv = local[0].argv
         self.assertEqual(argv[:2], ["sh", "-c"])
-        self.assertIn("test -e /home/op/fleet-run.pre-%s" % SHA, argv[2])
+        self.assertIn("test -e /home/op/fleet-run.pre-%s" % SHA[:7], argv[2])
         self.assertIn("|| cp -a /home/op/fleet-run /home/op/fleet-run.pre-%s"
-                      % SHA, argv[2])
+                      % SHA[:7], argv[2])
+        self.assertNotIn(SHA, argv[2])  # the long name is never a backup name
         # the same shape the two remote hosts use: an existing backup is kept
         remote = [step for step in steps if step.phase == 2
                   and step.host == "oracle-worker-1"
@@ -1838,6 +1934,177 @@ class TestActivation(unittest.TestCase):
             self.assertNotIn("fleet@oracle-worker-1", lowered)
 
 
+class TestActivationGuard(unittest.TestCase):
+    """One commit is activated once.
+
+    The marker lives in the executor's own home (a throwaway here), so these
+    tests drive the very file the server writes: a duplicate card, a repeated
+    poll and the cockpit the activation restarted all read it.
+    """
+
+    def mark(self, worker, sha, state, updated=None):
+        os.makedirs(worker.activation_state_dir, mode=0o700, exist_ok=True)
+        with open(worker.activation_state_path, "w", encoding="utf-8") as handle:
+            json.dump({"sha": sha, "short": sha[:7], "state": state,
+                       "updated": time.time() if updated is None else updated},
+                      handle)
+        os.chmod(worker.activation_state_path, 0o600)
+
+    def test_the_same_sha_is_never_activated_twice(self):
+        ops, run, spawn = FakeOps(), FakeRunner(), FakeSpawn()
+        worker = executor(ops=ops, run=run, spawn=spawn)
+        worker.run_risky("activate", {"sha": SHA})
+        calls, commands = list(ops.calls), list(run.calls)
+        scripts = len(spawn.scripts)
+        with self.assertRaises(admin.AdminError) as caught:
+            worker.run_risky("activate", {"sha": SHA})
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn("already applied", caught.exception.message)
+        self.assertIn(SHA[:7], caught.exception.message)
+        # nothing paused, nothing swapped, no second helper
+        self.assertEqual(ops.calls, calls)
+        self.assertEqual(run.calls, commands)
+        self.assertEqual(len(spawn.scripts), scripts)
+
+    def test_a_short_sha_is_the_same_activation_as_the_whole_one(self):
+        worker = executor()
+        worker.run_risky("activate", {"sha": SHA})
+        with self.assertRaises(admin.AdminError) as caught:
+            worker.run_risky("activate", {"sha": SHA[:7]})
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn("already applied", caught.exception.message)
+        # ... and the other way round, with the marker holding the short form
+        other = executor()
+        self.mark(other, SHA[:7], "applied")
+        with self.assertRaises(admin.AdminError) as caught:
+            other.run_risky("activate", {"sha": SHA})
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_a_second_executor_on_the_same_home_refuses_the_same_sha(self):
+        # This is the cockpit the activation restarted: the memory is gone, the
+        # marker in the home is not.
+        first = executor()
+        first.run_risky("activate", {"sha": SHA})
+        second = executor(home=first.home)
+        with self.assertRaises(admin.AdminError) as caught:
+            second.run_risky("activate", {"sha": SHA})
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_an_activation_already_in_flight_refuses_a_second_card(self):
+        marker_home = executor().home
+        worker = executor(home=marker_home)
+        self.mark(worker, SHA, "in-flight")
+        ops, run, spawn = FakeOps(), FakeRunner(), FakeSpawn()
+        worker = executor(ops=ops, run=run, spawn=spawn, home=marker_home)
+        with self.assertRaises(admin.AdminError) as caught:
+            worker.run_risky("activate", {"sha": SHA[:7]})
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn("already in flight", caught.exception.message)
+        self.assertEqual(ops.calls, [])      # nothing was even paused
+        self.assertEqual(run.calls, [])
+        self.assertEqual(spawn.scripts, [])
+
+    def test_a_stale_in_flight_marker_does_not_block_the_retry(self):
+        # A helper that died before it finished must not lock the commit out
+        # for good: past the window, the human's retry is allowed through.
+        marker_home = executor().home
+        self.mark(executor(home=marker_home), SHA, "in-flight",
+                  updated=time.time() - admin.ACTIVATION_STALE_AFTER - 1.0)
+        spawn = FakeSpawn()
+        out = executor(spawn=spawn, home=marker_home).run_risky(
+            "activate", {"sha": SHA})
+        self.assertIn("handed to a detached helper", out)
+        self.assertEqual(len(spawn.scripts), 1)
+
+    def test_another_commit_is_never_blocked_by_this_one(self):
+        marker_home = executor().home
+        self.mark(executor(home=marker_home), "b" * 40, "applied")
+        spawn = FakeSpawn()
+        out = executor(spawn=spawn, home=marker_home).run_risky(
+            "activate", {"sha": SHA})
+        self.assertIn("handed to a detached helper", out)
+        self.assertEqual(len(spawn.scripts), 1)
+
+    def test_a_failed_preflight_releases_the_marker(self):
+        class Busy(admin.AdminOps):
+            def runners(self):
+                return "vivobook online health=ok task=t-busy"
+
+            def preflight(self):
+                raise admin.AdminError(409, "pre-flight failed: vivobook still "
+                                            "has task t-busy")
+
+            def pause(self, runner):
+                raise AssertionError("nothing may pause after a failed preflight")
+
+        worker = executor(ops=Busy())
+        with self.assertRaises(admin.AdminError) as caught:
+            worker.run_risky("activate", {"sha": SHA})
+        self.assertEqual(caught.exception.status, 409)
+        # nothing ran, so nothing is recorded: the human can fix it and retry
+        self.assertFalse(os.path.exists(worker.activation_state_path))
+        self.assertEqual(worker.activation_marker(), {})
+        spawn = FakeSpawn()
+        out = executor(spawn=spawn, home=worker.home).run_risky(
+            "activate", {"sha": SHA})
+        self.assertIn("handed to a detached helper", out)
+
+    def test_the_marker_is_private_and_holds_no_secret(self):
+        worker = executor()
+        worker.run_risky("activate", {"sha": SHA})
+        self.assertEqual(stat.S_IMODE(
+            os.stat(worker.activation_state_dir).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(
+            os.stat(worker.activation_state_path).st_mode), 0o600)
+        with open(worker.activation_state_path, encoding="utf-8") as handle:
+            text = handle.read()
+        marker = json.loads(text)
+        self.assertEqual(marker["sha"], SHA)
+        self.assertEqual(marker["short"], SHA[:7])
+        self.assertEqual(marker["state"], "applied")
+        # a marker is a name and a state, never a command or a token
+        for word in ("token", "Authorization", "systemctl", "ssh", "sudo"):
+            self.assertNotIn(word, text)
+
+
+class TestActivationBackupNames(unittest.TestCase):
+    """Every backup of one commit carries the same seven characters."""
+
+    FULL = "9a93386299ed0f2f4b7d2b0a5a4a1b2c3d4e5f60"
+
+    def backups(self, sha, home="/home/op"):
+        """The tree backups -- the ones whose argv *is* a backup command.
+
+        The queue db's own step carries the backup script's source as one argv
+        element, so it is tested by its tag argument instead.
+        """
+        return [step for step in admin.activation_steps(sha, home)
+                if any(".pre-" in arg for arg in step.argv)
+                and admin._QUEUE_BACKUP_SCRIPT not in step.argv]
+
+    def test_a_whole_sha_never_names_a_backup(self):
+        steps = self.backups(self.FULL)
+        self.assertTrue(steps)
+        for step in steps:
+            for arg in step.argv:
+                if ".pre-" in arg:
+                    self.assertIn(".pre-" + self.FULL[:7], arg)
+                    self.assertNotIn(self.FULL, arg)
+
+    def test_the_short_and_the_whole_sha_build_the_same_backups(self):
+        short = [step.argv for step in self.backups(self.FULL[:7])]
+        whole = [step.argv for step in self.backups(self.FULL)]
+        self.assertEqual(short, whole)
+
+    def test_the_queue_backup_is_given_the_short_sha(self):
+        steps = [step for step in admin.activation_steps(self.FULL, "/home/op")
+                 if any(arg == admin._QUEUE_BACKUP_SCRIPT for arg in step.argv)]
+        self.assertEqual(len(steps), 1)
+        argv = steps[0].argv
+        self.assertEqual(argv[-1], self.FULL[:7])
+        self.assertNotIn(self.FULL, argv)
+
+
 class TestDeferredScript(unittest.TestCase):
     """The deferred helper's PAYLOAD is a python literal holding valid json."""
 
@@ -1867,6 +2134,198 @@ class TestDeferredScript(unittest.TestCase):
                          {"delay": 0.0, "steps": self.STEPS})
         self.assertEqual(sorted(namespace["HANDLERS"]),
                          ["machines", "resume", "runners"])
+
+
+class TestDeferredProgram(unittest.TestCase):
+    """The helper always resumes every runner, whatever happened before.
+
+    The program is exec'd as a module (never run as ``__main__``), its own
+    ``get``/``post``/``systemctl`` are replaced by recorders, and its backoff is
+    zero: what is asserted is the order of the resumes and the fact that they
+    happen at all, never a real service or a real socket.
+    """
+
+    RUNNERS = ("vivobook", "worker1", "oracle-main")
+
+    def setUp(self):
+        self.token_file = os.path.join(tempfile.mkdtemp(prefix="deferred-"),
+                                       "tokens.json")
+        self.addCleanup(shutil.rmtree, os.path.dirname(self.token_file), True)
+        with open(self.token_file, "w", encoding="utf-8") as handle:
+            handle.write("queue-token\n")
+        os.chmod(self.token_file, 0o600)
+
+    def steps(self):
+        steps = [{"do": "restart", "service": "fleet-cockpit"},
+                 {"do": "wait_active", "service": "fleet-cockpit"},
+                 {"do": "machines", "url": "http://127.0.0.1:9/v1/machines"}]
+        for runner in self.RUNNERS:
+            steps.append({"do": "resume", "runner": runner,
+                          "url": "http://127.0.0.1:9/",
+                          "token_file": self.token_file})
+        steps.append({"do": "runners", "url": "http://127.0.0.1:9/",
+                      "token_file": self.token_file})
+        return steps
+
+    def program(self, machines_status=401, restart_ok=True, post_answers=None):
+        """Exec the helper and wire its four outside calls to recorders."""
+        script = admin.deferred_script(self.steps(), delay=0)
+        namespace = {"__name__": "fleet_deferred_helper"}
+        exec(compile(script, "deferred", "exec"), namespace)
+        namespace["RESUME_BACKOFF"] = 0.0
+        self.posted = []
+        self.machines = 0
+        answers = list(post_answers or [])
+        proc = admin.CommandResult(0 if restart_ok else 1, "active", "boom")
+
+        def fake_systemctl(*args):
+            return proc
+
+        healthy = json.dumps([
+            {"runner": runner, "online": True, "paused": False,
+             "health": {"ok": True}, "task_id": None}
+            for runner in self.RUNNERS]).encode("utf-8")
+
+        def fake_get(url, token="", timeout=15):
+            if "/v1/runners" in url:      # the final "everyone is back" check
+                return 200, healthy
+            self.machines += 1
+            return machines_status, b""
+
+        def fake_post(url, token, body, timeout=30):
+            self.posted.append(body.get("runner") if isinstance(body, dict) else body)
+            if answers:
+                return answers.pop(0)
+            return 200, b""
+
+        class FakeTime:
+            """No real sleeping: the backoff and the restart wait are asserted,
+            not endured."""
+
+            @staticmethod
+            def sleep(_seconds):
+                return None
+
+            @staticmethod
+            def time():
+                return time.time()
+
+        namespace["systemctl"] = fake_systemctl
+        namespace["get"] = fake_get
+        namespace["post"] = fake_post
+        namespace["time"] = FakeTime
+        namespace["POLL"] = 0.0
+        out = io.StringIO()
+
+        def run():
+            with contextlib.redirect_stdout(out):
+                return namespace["main"]()
+
+        return run, out
+
+    def test_every_runner_is_resumed_when_the_machines_check_fails(self):
+        run, out = self.program(machines_status=200)   # 200, not the 401 it needs
+        code = run()
+        self.assertEqual(self.posted, list(self.RUNNERS))
+        self.assertEqual(code, 1)                      # a failure was reported
+        self.assertIn("machines", out.getvalue())
+        self.assertIn("resumes: vivobook, worker1, oracle-main", out.getvalue())
+
+    def test_every_runner_is_resumed_when_the_cockpit_will_not_restart(self):
+        run, out = self.program(restart_ok=False)
+        code = run()
+        self.assertEqual(self.posted, list(self.RUNNERS))
+        self.assertEqual(code, 1)
+        self.assertIn("step restart failed", out.getvalue())
+        self.assertIn("resumes: vivobook, worker1, oracle-main", out.getvalue())
+
+    def test_a_healthy_tail_resumes_once_and_says_so(self):
+        run, out = self.program()
+        code = run()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.posted, list(self.RUNNERS))
+        self.assertIn("done: every runner resumed", out.getvalue())
+
+    def test_a_busy_queue_is_retried_before_a_runner_is_called_paused(self):
+        # worker1 answers 503 twice, then accepts the resume.
+        run, out = self.program(post_answers=[(200, b""), (503, b""), (503, b""),
+                                              (204, b""), (200, b"")])
+        code = run()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.posted,
+                         ["vivobook", "worker1", "worker1", "worker1",
+                          "oracle-main"])
+        self.assertIn("resume worker1: attempt 1/3 failed", out.getvalue())
+
+    def test_one_runner_that_never_comes_back_does_not_hide_the_others(self):
+        # worker1 refuses every attempt: the other two are still resumed and the
+        # failure is named in the log, not raised over them.
+        run, out = self.program(post_answers=[(200, b""), (503, b""), (503, b""),
+                                              (503, b""), (200, b"")])
+        code = run()
+        self.assertEqual(code, 1)
+        self.assertIn("oracle-main", self.posted)
+        self.assertIn("resumes: vivobook, oracle-main", out.getvalue())
+        self.assertIn("STILL PAUSED worker1", out.getvalue())
+
+
+class TestDetachedSpawn(unittest.TestCase):
+    """The helper outlives the request, its socket and even the cockpit."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="detached-home-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+
+    def spawn_with(self, launcher):
+        worker = admin.AdminExecutor(ops=FakeOps(), run=FakeRunner(),
+                                     home=self.home)
+        started = []
+
+        class FakePopen:
+            def __init__(self, argv, **kwargs):
+                started.append((list(argv), kwargs))
+
+        real_popen = admin.subprocess.Popen
+        real_which = admin.shutil.which
+        admin.subprocess.Popen = FakePopen
+        admin.shutil.which = lambda name: launcher
+        try:
+            result = worker.spawn("print('hi')\n", "fleet-deferred-activate-abcd1234")
+        finally:
+            admin.subprocess.Popen = real_popen
+            admin.shutil.which = real_which
+        return result, started
+
+    def test_the_helper_is_its_own_session_with_its_output_in_a_log(self):
+        result, started = self.spawn_with(None)
+        self.assertTrue(result.ok, result.text())
+        self.assertEqual(len(started), 1)
+        argv, kwargs = started[0]
+        # its own session: a boss turn timeout, a closed socket or a killed
+        # process group cannot take the tail with it
+        self.assertIs(kwargs["start_new_session"], True)
+        self.assertIs(kwargs["close_fds"], True)
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["stdout"], kwargs["stderr"])
+        self.assertTrue(kwargs["stdout"].name.endswith("deferred.log"))
+        # the script and its directory are private, and it runs under python
+        self.assertTrue(os.path.basename(argv[0]).startswith("python"), argv[0])
+        path = argv[1]
+        self.assertTrue(os.path.basename(path) == "deferred.py")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(path)).st_mode),
+                         0o700)
+        self.assertIn("deferred.log", result.text())
+
+    def test_systemd_run_gives_it_a_transient_unit_of_its_own(self):
+        # systemd-run --user puts the helper outside the cockpit's cgroup, so
+        # restarting fleet-cockpit cannot kill the helper restarting it.
+        result, started = self.spawn_with("/usr/bin/systemd-run")
+        self.assertTrue(result.ok, result.text())
+        argv, _kwargs = started[0]
+        self.assertEqual(argv[:5], ["/usr/bin/systemd-run", "--user", "--collect",
+                                    "--quiet", "--unit"])
+        self.assertEqual(argv[5], "fleet-deferred-activate-abcd1234.service")
 
 
 class TestQueueBackupScript(unittest.TestCase):
@@ -1917,6 +2376,21 @@ class TestQueueBackupScript(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("already present, kept", proc.stdout)
         self.assertEqual(os.stat(path).st_mtime_ns, before)
+
+    def test_a_whole_sha_is_still_stored_under_the_short_name(self):
+        # The script shortens whatever tag it is handed, so the queue db and the
+        # token file can never split into a short and a long backup.
+        env = dict(os.environ, HOME=self.home)
+        proc = subprocess.run([sys.executable, "-c", admin._QUEUE_BACKUP_SCRIPT,
+                               SHA], capture_output=True, text=True,
+                              env=env, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("integrity_check = ok", proc.stdout)
+        for name in ("queue.db", "tokens.json"):
+            self.assertTrue(os.path.exists(
+                os.path.join(self.queue, "%s.pre-%s" % (name, SHA[:7]))))
+            self.assertFalse(os.path.exists(
+                os.path.join(self.queue, "%s.pre-%s" % (name, SHA))))
 
 
 class TestDryRun(unittest.TestCase):
@@ -2030,9 +2504,10 @@ class TestInstalledHelper(unittest.TestCase):
             self.assertEqual(handle.read(), admin.FLEET_ADMIN_SCRIPT)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
 
-        # a helper the previous cockpit left behind (a 600 s wait) is replaced
-        stale = admin.FLEET_ADMIN_SCRIPT.replace("CONFIRM_WAIT = 3600.0",
-                                                 "CONFIRM_WAIT = 600.0")
+        # a helper the previous cockpit left behind (the old hour-long wait)
+        # is replaced by this build's short one
+        stale = admin.FLEET_ADMIN_SCRIPT.replace("CONFIRM_WAIT = 120.0",
+                                                 "CONFIRM_WAIT = 3600.0")
         self.assertNotEqual(stale, admin.FLEET_ADMIN_SCRIPT)
         with open(path, "w", encoding="utf-8") as handle:
             handle.write(stale)
@@ -2041,7 +2516,7 @@ class TestInstalledHelper(unittest.TestCase):
         with open(path, encoding="utf-8") as handle:
             refreshed = handle.read()
         self.assertEqual(refreshed, admin.FLEET_ADMIN_SCRIPT)
-        self.assertIn("CONFIRM_WAIT = 3600.0", refreshed)
+        self.assertIn("CONFIRM_WAIT = 120.0", refreshed)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
 
         # ... and a helper that is already this build's is left alone

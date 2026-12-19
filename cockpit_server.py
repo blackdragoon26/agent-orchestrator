@@ -531,9 +531,10 @@ def _boss_preamble(project_name, repo):
         "Admin work goes through fleet-admin: status, runners, machines, logs "
         "(read-only, answered at once), and apply, push, restart, activate, "
         "remote (risky).",
-        "A risky fleet-admin call shows the human a plain-words y/n card and "
-        "waits; tell them what you asked for in one short sentence, then wait "
-        "for the answer. Never retry a cancelled action.",
+        "A risky fleet-admin call shows the human a plain-words y/n card; tell "
+        "them what you asked for in one short sentence. It waits only briefly, "
+        "so if it says the card is still pending, ask again later with "
+        "fleet-admin wait --confirm-id ID. Never retry a cancelled action.",
         "Hard rules, refused in code: never Myprod; only agent-orchestrator is "
         "ever pushed (never bpfilter, hami or upstream repos); never force "
         "push; never sudo; never ~/.ssh, /etc, /boot, /mnt/backup; oracle-main "
@@ -3356,8 +3357,66 @@ def conversation_confirm(handler, body, role, groups):
         entry = state.confirms.resolve(conversation["id"], confirm_id, decision)
     except AdminError as error:
         raise HttpError(error.status, error.message)
+    if decision == "approve" and state.admin_executor is not None:
+        # The human's y is the whole gate: the approved action starts here, on
+        # its own thread, so it runs whether or not anybody ever polls the
+        # card. The claim inside makes a second starter a no-op.
+        _start_admin_execution(state, conversation["id"], confirm_id)
     handler._reply(200, {"ok": True, "status": entry["status"],
                          "confirm": state.confirms.pending(conversation["id"])})
+
+
+def _finish_admin(state, conversation_id, confirm_id, status, output=None,
+                  error=None):
+    """Record an executed card's outcome; a card already pruned is fine."""
+    try:
+        state.confirms.finish(conversation_id, confirm_id, status, output, error)
+    except AdminError:
+        pass
+
+
+def _execute_approved_admin(state, conversation_id, confirm_id):
+    """Claim one approved card and run it -- exactly once, whoever asked.
+
+    The claim is the single gate: the approval route starts this on its own
+    thread the moment the human answers, and a poll of the same card finds it
+    already claimed and only reads its state. Two starters, one execution.
+    """
+    try:
+        entry, mine = state.confirms.claim(conversation_id, confirm_id)
+    except AdminError:
+        return
+    if not mine:
+        return
+    try:
+        output = state.admin_executor.run_risky(entry["kind"], entry["details"])
+    except AdminError as error:
+        _finish_admin(state, conversation_id, confirm_id, "failed", None,
+                      error.message)
+    except Exception:
+        sys.stderr.write("cockpit_server: admin action failed\n")
+        sys.stderr.flush()
+        _finish_admin(state, conversation_id, confirm_id, "failed", None,
+                      "internal error")
+    else:
+        _finish_admin(state, conversation_id, confirm_id, "done", output)
+
+
+def _start_admin_execution(state, conversation_id, confirm_id):
+    """Run an approved card in the background, off the request's own thread.
+
+    A long action (an activation restarts three machines) must never be one
+    long HTTP request: the answer goes out at once and the card's state is
+    what the helper reads.
+    """
+    if state.admin_executor is None:
+        return None
+    thread = threading.Thread(target=_execute_approved_admin,
+                              args=(state, conversation_id, confirm_id),
+                              name="fleet-admin-%s" % str(confirm_id)[:8],
+                              daemon=True)
+    thread.start()
+    return thread
 
 
 @route("POST", "/v1/admin/run", r"/v1/admin/run", {"admin"})
@@ -3397,26 +3456,15 @@ def admin_pending(handler, body, role, groups):
     except AdminError as error:
         raise HttpError(error.status, error.message)
     if status["status"] == "approved":
-        # Approval is the only gate to execution, and it runs exactly once:
-        # the first poller claims the slot, the rest read its outcome.
-        entry, mine = state.confirms.claim(conversation["id"], groups[0])
-        if mine:
-            try:
-                output = state.admin_executor.run_risky(entry["kind"],
-                                                        entry["details"])
-            except AdminError as error:
-                status = state.confirms.finish(conversation["id"], groups[0],
-                                               "failed", None, error.message)
-            except Exception:
-                sys.stderr.write("cockpit_server: admin action failed\n")
-                sys.stderr.flush()
-                status = state.confirms.finish(conversation["id"], groups[0],
-                                               "failed", None, "internal error")
-            else:
-                status = state.confirms.finish(conversation["id"], groups[0],
-                                               "done", output)
-        else:
+        # An approved card nobody has claimed yet (the approver's own thread is
+        # a moment behind, or the card was approved by an older server): the
+        # action starts here, on its own thread, and this request only reads
+        # the card. Nothing is executed twice: the claim is single-use.
+        _start_admin_execution(state, conversation["id"], groups[0])
+        try:
             status = state.confirms.status(conversation["id"], groups[0])
+        except AdminError as error:
+            raise HttpError(error.status, error.message)
     handler._reply(200, {"confirm": status["id"], "status": status["status"],
                          "summary": status["summary"],
                          "output": status.get("output"),

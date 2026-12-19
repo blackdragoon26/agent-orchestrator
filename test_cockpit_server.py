@@ -3979,6 +3979,24 @@ class TestAdminBoss(unittest.TestCase):
             body["detail"] = detail
         return self.srv.call("POST", "/v1/admin/run", token=token, body=body)
 
+    def wait_for_card(self, token, confirm_id, wanted="done", timeout=30.0):
+        """Poll one card until it settles; an approval runs off its own thread.
+
+        The server starts an approved action in the background (never inside
+        the request that approved it), so a test -- like the helper -- looks at
+        the card a few times instead of blocking on the answer.
+        """
+        deadline = time.time() + timeout
+        doc = {}
+        while time.time() < deadline:
+            status, doc = self.srv.call("GET", "/v1/admin/pending/" + confirm_id,
+                                        token=token)
+            self.assertEqual(status, 200, doc)
+            if doc.get("status") in (wanted, "failed"):
+                return doc
+            time.sleep(0.05)
+        self.fail("card %s never reached %r: %r" % (confirm_id, wanted, doc))
+
     # -- the boundary ------------------------------------------------------
 
     def test_a_coding_conversation_gets_no_admin_helper_or_preamble(self):
@@ -4061,8 +4079,7 @@ class TestAdminBoss(unittest.TestCase):
         self.assertEqual(status, 200, doc)
         self.assertEqual(doc["status"], "approved")
         self.assertIsNone(doc["confirm"])
-        status, doc = self.srv.call("GET", "/v1/admin/pending/" + card["id"], token=token)
-        self.assertEqual((status, doc["status"]), (200, "done"))
+        doc = self.wait_for_card(token, card["id"])
         self.assertIn("fleet-cockpit: restart handed to a detached helper",
                       doc["output"])
         self.assertIn("would run: detached helper", doc["output"])
@@ -4227,6 +4244,225 @@ class TestAdminBoss(unittest.TestCase):
                                   body={"confirm_id": card["id"],
                                         "decision": "cancel"})
         self.assertEqual(status, 404)
+
+
+class _AdminRouteHarness:
+    """A server state and a handler: enough for the two admin card routes.
+
+    The route functions are called directly, so these tests see the exact
+    moment a card is approved and can hold the action open -- something the
+    HTTP harness cannot do without a second client polling.
+    """
+
+    class _Store:
+        def __init__(self, conversation):
+            self.conversation = conversation
+
+        def get_conversation(self, conversation_id):
+            if conversation_id != self.conversation["id"]:
+                raise KeyError(conversation_id)
+            return dict(self.conversation)
+
+    def __init__(self, executor, conversation_id="c-boss", pinned=True):
+        state = SimpleNamespace()
+        state.confirms = cockpit_server.ConfirmBoard()
+        state.admin_executor = executor
+        state.store = self._Store({"id": conversation_id, "pinned": pinned})
+        self.state = state
+        self.conversation_id = conversation_id
+        self.handler = SimpleNamespace()
+        self.handler.server = SimpleNamespace(state=state)
+        self.handler._admin_conversation = conversation_id
+        self.handler.replies = []
+        self.handler._reply = lambda status, doc: self.handler.replies.append(
+            (status, doc))
+
+    def prepare(self, kind="restart",
+                summary="Restart fleet-cockpit on vivobook", details=None):
+        return self.state.confirms.prepare(
+            self.conversation_id, kind, summary,
+            details if details is not None else {"service": "fleet-cockpit"})
+
+    def answer(self, confirm_id, decision):
+        try:
+            cockpit_server.conversation_confirm(
+                self.handler, {"confirm_id": confirm_id, "decision": decision},
+                "chat", (self.conversation_id,))
+        except cockpit_server.HttpError as error:
+            self.handler.replies.append((error.status,
+                                         {"error": error.message}))
+        return self.handler.replies[-1]
+
+    def poll(self, confirm_id):
+        try:
+            cockpit_server.admin_pending(self.handler, None, "admin",
+                                         (confirm_id,))
+        except cockpit_server.HttpError as error:
+            self.handler.replies.append((error.status,
+                                         {"error": error.message}))
+        return self.handler.replies[-1]
+
+    def status(self, confirm_id):
+        return self.state.confirms.status(self.conversation_id, confirm_id)
+
+
+class _RecordingExecutor:
+    """An executor whose one action the test can hold open.
+
+    ``gate`` is the test's hand on the action: while it is unset the action is
+    still running, which is what lets a test prove the approval request itself
+    returned instead of blocking for the outcome.
+    """
+
+    def __init__(self, output="ran it", error=None, gate=None):
+        self.calls = []
+        self.output = output
+        self.error = error
+        self.gate = gate
+        self.started = threading.Event()
+        self.running = False
+        self.finished = threading.Event()
+
+    def run_risky(self, kind, details):
+        self.calls.append((kind, dict(details or {})))
+        self.running = True
+        self.started.set()
+        try:
+            if self.gate is not None:
+                self.gate.wait(30.0)
+            if self.error is not None:
+                raise self.error
+            return self.output
+        finally:
+            self.running = False
+            self.finished.set()
+
+
+class TestAdminCardExecution(unittest.TestCase):
+    """Approving a card runs it at once, on its own thread, exactly once."""
+
+    def wait_for(self, harness, confirm_id, wanted="done", timeout=20.0):
+        deadline = time.time() + timeout
+        view = {}
+        while time.time() < deadline:
+            view = harness.status(confirm_id)
+            if view["status"] in (wanted, "failed"):
+                return view
+            time.sleep(0.01)
+        self.fail("card %s never reached %r: %r" % (confirm_id, wanted, view))
+
+    def test_approval_runs_the_action_with_nobody_polling_the_card(self):
+        gate = threading.Event()
+        executor = _RecordingExecutor(output="fleet-cockpit: active", gate=gate)
+        harness = _AdminRouteHarness(executor)
+        card = harness.prepare()
+        status, doc = harness.answer(card["id"], "approve")
+        self.assertEqual((status, doc["status"]), (200, "approved"))
+        # no client ever asked /v1/admin/pending -- the action runs anyway
+        self.assertTrue(executor.started.wait(20.0))
+        self.assertEqual(len(executor.calls), 1)
+        gate.set()
+        view = self.wait_for(harness, card["id"])
+        self.assertEqual(view["status"], "done")
+        self.assertEqual(view["output"], "fleet-cockpit: active")
+
+    def test_the_approval_request_is_answered_before_the_action_finishes(self):
+        gate = threading.Event()
+        executor = _RecordingExecutor(gate=gate)
+        harness = _AdminRouteHarness(executor)
+        card = harness.prepare()
+        started = time.time()
+        harness.answer(card["id"], "approve")
+        self.assertLess(time.time() - started, 10.0)
+        self.assertTrue(executor.started.wait(20.0))
+        self.assertTrue(executor.running)     # held open, and already answered
+        gate.set()
+        self.wait_for(harness, card["id"])
+
+    def test_polls_only_read_an_approved_card_and_never_run_it_twice(self):
+        gate = threading.Event()
+        executor = _RecordingExecutor(gate=gate)
+        harness = _AdminRouteHarness(executor)
+        card = harness.prepare()
+        harness.answer(card["id"], "approve")
+        self.assertTrue(executor.started.wait(20.0))
+        for _ in range(3):
+            status, doc = harness.poll(card["id"])
+            self.assertEqual(status, 200)
+            self.assertIn(doc["status"], ("approved", "running"))
+        self.assertEqual(len(executor.calls), 1)
+        gate.set()
+        self.wait_for(harness, card["id"])
+        status, doc = harness.poll(card["id"])
+        self.assertEqual((status, doc["status"]), (200, "done"))
+        self.assertEqual(doc["output"], "ran it")
+        self.assertEqual(len(executor.calls), 1)
+
+    def test_a_poll_still_runs_an_approved_card_nobody_claimed(self):
+        # An approved card whose approver is gone (an older server, a restart
+        # between the y and the claim) is still executed by the poll that finds
+        # it -- once.
+        executor = _RecordingExecutor(output="still runs it")
+        harness = _AdminRouteHarness(executor)
+        card = harness.prepare()
+        harness.state.confirms.resolve(harness.conversation_id, card["id"],
+                                       "approve")
+        status, _doc = harness.poll(card["id"])
+        self.assertEqual(status, 200)
+        self.assertEqual(len(executor.calls), 1)
+        view = self.wait_for(harness, card["id"])
+        self.assertEqual(view["output"], "still runs it")
+        for _ in range(3):
+            harness.poll(card["id"])
+        self.assertEqual(len(executor.calls), 1)
+
+    def test_two_approvers_of_one_card_run_it_once(self):
+        gate = threading.Event()
+        executor = _RecordingExecutor(gate=gate)
+        harness = _AdminRouteHarness(executor)
+        card = harness.prepare()
+        harness.answer(card["id"], "approve")
+        self.assertTrue(executor.started.wait(20.0))
+        # a second y for the same card is a 409, and a poll changes nothing
+        status, _doc = harness.answer(card["id"], "approve")
+        self.assertEqual(status, 409)
+        harness.poll(card["id"])
+        self.assertEqual(len(executor.calls), 1)
+        gate.set()
+        self.wait_for(harness, card["id"])
+
+    def test_a_failing_action_is_recorded_as_failed_not_raised(self):
+        executor = _RecordingExecutor(
+            error=cockpit_server.AdminError(502, "the queue is down"))
+        harness = _AdminRouteHarness(executor)
+        card = harness.prepare()
+        harness.answer(card["id"], "approve")
+        view = self.wait_for(harness, card["id"], wanted="failed")
+        self.assertEqual(view["status"], "failed")
+        self.assertEqual(view["error"], "the queue is down")
+        status, doc = harness.poll(card["id"])
+        self.assertEqual(doc["status"], "failed")
+
+    def test_a_cancelled_card_is_never_executed(self):
+        executor = _RecordingExecutor()
+        harness = _AdminRouteHarness(executor)
+        card = harness.prepare()
+        status, doc = harness.answer(card["id"], "cancel")
+        self.assertEqual((status, doc["status"]), (200, "cancelled"))
+        time.sleep(0.05)
+        self.assertEqual(executor.calls, [])
+        status, doc = harness.poll(card["id"])
+        self.assertEqual(doc["status"], "cancelled")
+        self.assertIsNone(doc["output"])
+        self.assertEqual(executor.calls, [])
+
+    def test_the_anonymous_executor_starts_nothing(self):
+        harness = _AdminRouteHarness(None)
+        card = harness.prepare()
+        status, doc = harness.answer(card["id"], "approve")
+        self.assertEqual((status, doc["status"]), (200, "approved"))
+        time.sleep(0.05)
+        self.assertEqual(harness.status(card["id"])["status"], "approved")
 
 
 class _AdminQueue:
