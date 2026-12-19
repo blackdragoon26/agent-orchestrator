@@ -1396,7 +1396,7 @@ class TestAgentsPanel(unittest.TestCase):
 
     def test_one_line_carries_every_field(self):
         line = model.agent_line(self._agent(
-            role="boss", provider="antigravity", model="Gemini 4 Neon (High)",
+            role="boss", provider="antigravity", model="Gemini Neon (High)",
             activity="bash: fleet-submit", steps=4))
         self.assertEqual(
             line, "\u25cf boss agy/Neon/high @vivobook bash: fleet-submit step 4")
@@ -1423,7 +1423,7 @@ class TestAgentsPanel(unittest.TestCase):
         self.assertEqual(model.short_provider("something-long"), "someth")
         self.assertEqual(model.short_provider(None), "")
         # the family, not the vendor: 'Neon', and 'sonnet' out of a claude id
-        self.assertEqual(model.short_model("Gemini 4 Neon (High)"), "Neon")
+        self.assertEqual(model.short_model("Gemini Neon (High)"), "Neon")
         self.assertEqual(model.short_model("claude-sonnet-4-6"), "sonnet")
         self.assertEqual(model.short_model("deepseek-v4-1-flash-1017"), "deepseek")
         self.assertEqual(model.short_model("mistral-large-4-0"), "mistral")
@@ -1474,7 +1474,7 @@ class TestAgentsPanel(unittest.TestCase):
 
     def test_a_panel_line_never_exceeds_its_width(self):
         agents = [self._agent("turn:x", role="boss", provider="antigravity",
-                              model="Gemini 4 Neon (High)",
+                              model="Gemini Neon (High)",
                               activity="bash: fleet-submit --all --to main")]
         for ascii_only in (False, True):
             for width in range(1, 13):
@@ -1533,7 +1533,7 @@ class TestAgentsPanel(unittest.TestCase):
     def test_every_line_fits_eighty_columns_and_narrow_widths(self):
         agents = [self._agent(
             "a", role="boss", provider="antigravity",
-            model="Gemini 4 Neon (High)", machine="oracle-main",
+            model="Gemini Neon (High)", machine="oracle-main",
             activity="bash: fleet-submit --project neon-boss --role review",
             steps=123)]
         for width in (78, 38, 20):

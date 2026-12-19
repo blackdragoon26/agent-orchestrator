@@ -1381,20 +1381,20 @@ class ProviderAliasTest(unittest.TestCase):
         s = self.make()
         s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="x",
                  acceptance="true",
-                 ai={"worker": {"provider": "agy", "model": "Gemini 4 Neon (High)",
+                 ai={"worker": {"provider": "agy", "model": "Gemini Neon (High)",
                                 "effort": "high"}})
         lease = s.lease_work("gpu", ["antigravity"])
         self.assertIsNotNone(lease, "an agy pin never matched an antigravity runner")
         self.assertEqual(lease["provider"], "antigravity")
         self.assertEqual(lease["ai"]["worker"]["provider"], "antigravity")
-        self.assertEqual(lease["ai"]["worker"]["model"], "Gemini 4 Neon (High)")
+        self.assertEqual(lease["ai"]["worker"]["model"], "Gemini Neon (High)")
         self.assertEqual(lease["fallback_note"], "")
 
     def test_an_agy_pin_is_stored_in_the_canonical_form(self):
         s = self.make()
         s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="x",
                  acceptance="true",
-                 ai={"critic": {"provider": "agy", "model": "Gemini 4 Neon (High)"}})
+                 ai={"critic": {"provider": "agy", "model": "Gemini Neon (High)"}})
         self.assertEqual(s.get_task("x")["ai"]["critic"]["provider"], "antigravity")
 
 
@@ -1476,7 +1476,7 @@ class FallbackNoteTest(unittest.TestCase):
         s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="x",
                  acceptance="true",
                  ai={"worker": {"provider": "antigravity",
-                                "model": "Gemini 4 Neon (High)"},
+                                "model": "Gemini Neon (High)"},
                      "critic": {"provider": "claude", "model": "sonnet"}})
         # bench antigravity so the worker falls back to Mistral
         s.submit(project="sandbox", base_sha=SHA, task="victim", task_id="victim",

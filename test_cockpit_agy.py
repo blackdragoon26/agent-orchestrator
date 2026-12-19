@@ -61,7 +61,7 @@ def emit(payload):
 
 
 emit({"event": "init", "conversation_id": conversation,
-      "init": {"model": "Gemini 4 Neon (High)"}})
+      "init": {"model": "Gemini Neon (High)"}})
 emit({"event": "step_update", "step_update": {
     "conversation_id": conversation, "step_index": 0, "state": "DONE",
     "step_type": "user_input"}})
@@ -113,7 +113,7 @@ class AgyFixture(unittest.TestCase):
     def runner(self, **kwargs):
         sessions = kwargs.pop("sessions", None) or AgySessions(
             str(self.tmp / "sessions.json"))
-        options = {"model": "Gemini 4 Neon (High)", "effort": "high",
+        options = {"model": "Gemini Neon (High)", "effort": "high",
                    "turn_timeout": 30, "supports_effort": False,
                    "sessions": sessions, "environ": self.env(**kwargs.pop("env", {}))}
         options.update(kwargs)
@@ -134,7 +134,7 @@ class ArgvTest(AgyFixture):
         self.assertIn("--output-format", argv)
         self.assertIn("stream-json", argv)
         self.assertIn("--model", argv)
-        self.assertIn("Gemini 4 Neon (High)", argv)
+        self.assertIn("Gemini Neon (High)", argv)
         self.assertIn("--print=hello", argv)
         self.assertIn("--print-timeout", argv)
         self.assertIn("90s", argv)
@@ -148,7 +148,7 @@ class ArgvTest(AgyFixture):
     def test_resume_passes_the_conversation_and_keeps_the_model(self):
         argv = self.runner(supports_effort=True).build_resume_argv("more", "conv-9")
         self.assertEqual(argv[argv.index("--conversation") + 1], "conv-9")
-        self.assertEqual(argv[argv.index("--model") + 1], "Gemini 4 Neon (High)")
+        self.assertEqual(argv[argv.index("--model") + 1], "Gemini Neon (High)")
         self.assertIn("--print=more", argv)
 
     def test_a_sub_second_time_limit_is_never_zero_seconds(self):
@@ -200,7 +200,7 @@ class StreamTest(AgyFixture):
         self.assertEqual(second[second.index("--conversation") + 1], "conv-0001")
         self.assertIn("--print=second", second)
         # the mapping survives a restart: a fresh runner reads the same file
-        again = AgyRunner(str(self.agy), "Gemini 4 Neon (High)",
+        again = AgyRunner(str(self.agy), "Gemini Neon (High)",
                           sessions=AgySessions(str(self.tmp / "sessions.json")),
                           environ=self.env())
         again.resume("sess-1", str(self.workdir), "third", str(self.output))
@@ -231,7 +231,7 @@ class StreamTest(AgyFixture):
                 "sess-1", str(self.workdir), "go", str(self.output))
 
     def test_a_missing_cli_is_provider_unavailable(self):
-        runner = AgyRunner(str(self.tmp / "nope" / "agy"), "Gemini 4 Neon (High)",
+        runner = AgyRunner(str(self.tmp / "nope" / "agy"), "Gemini Neon (High)",
                            environ=self.env())
         with self.assertRaises(ProviderUnavailableError) as caught:
             runner.create("sess-1", str(self.workdir), "go", str(self.output))
@@ -416,7 +416,7 @@ class EngineFixture(unittest.TestCase):
         self.store = CockpitStore(self.tmp / "home")
         self.store.add_project("proj", str(self.repo), None, "local")
         self.conversation = self.store.create_conversation(
-            "proj", "session-1", provider="agy", model="Gemini 4 Neon (High)")
+            "proj", "session-1", provider="agy", model="Gemini Neon (High)")
 
     def engine(self, runners, role, fallback=None, config=None):
         def factory(chosen):
@@ -441,7 +441,7 @@ class FallbackTest(EngineFixture):
         vibe = FakeRunner(results=[TurnResult("answered by mistral", False,
                                               usage(), steps=1)], provider="vibe")
         engine = self.engine({"agy": agy, "vibe": vibe},
-                             {"provider": "agy", "model": "Gemini 4 Neon (High)",
+                             {"provider": "agy", "model": "Gemini Neon (High)",
                               "effort": "high"},
                              fallback={"provider": "vibe",
                                        "model": "mistral-large-4-0",
@@ -469,7 +469,7 @@ class FallbackTest(EngineFixture):
         agy = FakeRunner(error=ProviderUnavailableError("agy", "down"))
         vibe = FakeRunner(error=VibeFailure("mistral is down too"))
         engine = self.engine({"agy": agy, "vibe": vibe},
-                             {"provider": "agy", "model": "Gemini 4 Neon (High)",
+                             {"provider": "agy", "model": "Gemini Neon (High)",
                               "effort": "high"},
                              fallback={"provider": "vibe",
                                        "model": "mistral-large-4-0",
@@ -485,7 +485,7 @@ class FallbackTest(EngineFixture):
     def test_without_a_fallback_the_error_stands(self):
         agy = FakeRunner(error=ProviderUnavailableError("agy", "down"))
         engine = self.engine({"agy": agy}, {"provider": "agy",
-                                            "model": "Gemini 4 Neon (High)",
+                                            "model": "Gemini Neon (High)",
                                             "effort": "high"})
         with self.assertRaises(ProviderUnavailableError):
             engine.run(self.conversation["id"], "hello")
@@ -497,7 +497,7 @@ class DispatchTest(EngineFixture):
         vibe = FakeRunner(results=[TurnResult("from mistral", False, usage(), steps=1)],
                           provider="vibe")
         engine = self.engine({"agy": agy, "vibe": vibe},
-                             {"provider": "agy", "model": "Gemini 4 Neon (High)",
+                             {"provider": "agy", "model": "Gemini Neon (High)",
                               "effort": "high"})
         engine.run(self.conversation["id"], "first")
         # the boss now runs on vibe: the next message starts a fresh session
@@ -522,7 +522,7 @@ class DispatchTest(EngineFixture):
         agy = FakeRunner(results=[TurnResult("one", False, usage(), steps=1),
                                   TurnResult("two", False, usage(), steps=1)])
         engine = self.engine({"agy": agy}, {"provider": "agy",
-                                            "model": "Gemini 4 Neon (High)",
+                                            "model": "Gemini Neon (High)",
                                             "effort": "high"})
         engine.run(self.conversation["id"], "first")
         engine.run(self.conversation["id"], "second")
@@ -535,7 +535,7 @@ class DispatchTest(EngineFixture):
             TurnResult("part two", False, usage(50), steps=1),
         ])
         engine = self.engine({"agy": agy}, {"provider": "agy",
-                                            "model": "Gemini 4 Neon (High)",
+                                            "model": "Gemini Neon (High)",
                                             "effort": "high"})
         engine.run(self.conversation["id"], "a long job")
         self.assertEqual([call["kind"] for call in agy.calls], ["create", "resume"])
@@ -552,7 +552,7 @@ class DispatchTest(EngineFixture):
             for _ in range(20)])
         config = ChatConfig(runaway_tokens=100, runaway_seconds=3600)
         engine = self.engine({"agy": agy}, {"provider": "agy",
-                                            "model": "Gemini 4 Neon (High)",
+                                            "model": "Gemini Neon (High)",
                                             "effort": "high"}, config=config)
         engine.run(self.conversation["id"], "run away")
         self.assertLessEqual(len(agy.calls), 3)

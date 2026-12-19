@@ -49,7 +49,7 @@ class RunawayBudgetTest(unittest.TestCase):
         self.assertEqual(ai.runaway_tokens_for(long_context, catalog), 4194304)
         # the short-provider alias resolves too
         self.assertEqual(ai.runaway_tokens_for(
-            {"provider": "agy", "model": "Gemini 4 Neon (High)"}, catalog), 4194304)
+            {"provider": "agy", "model": "Gemini Neon (High)"}, catalog), 4194304)
         # a 200k model is under the floor
         self.assertEqual(ai.runaway_tokens_for(
             {"provider": "claude", "model": "sonnet"}, catalog), 2000000)
@@ -113,7 +113,7 @@ class CatalogTest(unittest.TestCase):
         # ("antigravity"); "agy" is the CLI's own name and an accepted alias
         self.assertEqual(settings["defaults"]["boss"],
                          {"provider": "antigravity",
-                          "model": "Gemini 4 Neon (High)", "effort": "high"})
+                          "model": "Gemini Neon (High)", "effort": "high"})
         self.assertEqual(settings["defaults"]["worker"],
                          {"provider": "vibe",
                           "model": "deepseek-v4-1-flash-1017", "effort": "high"})
@@ -127,8 +127,8 @@ class CatalogTest(unittest.TestCase):
         missing one would leave the bar at ``?`` for a model we do know."""
         catalog = ai.load_catalog()
         expected = {
-            "antigravity": {"Gemini 4 Neon (High)": 1048576,
-                            "Gemini 4 Neon (XHigh)": 1048576,
+            "antigravity": {"Gemini Neon (High)": 1048576,
+                            "Gemini Neon (XHigh)": 1048576,
                             "Gemini 4 Carbon (High)": 1048576,
                             "Gemini 4 Hydrogen (High)": 1048576,
                             "Orchestrator (Neon)": 1048576},
@@ -151,10 +151,10 @@ class CatalogTest(unittest.TestCase):
 
     def test_context_window_follows_the_short_provider_name(self):
         catalog = ai.load_catalog()
-        self.assertEqual(ai.context_window(catalog, "agy", "Gemini 4 Neon (High)"),
+        self.assertEqual(ai.context_window(catalog, "agy", "Gemini Neon (High)"),
                          1048576)
         self.assertEqual(ai.context_window(catalog, "antigravity",
-                                           "Gemini 4 Neon (High)"), 1048576)
+                                           "Gemini Neon (High)"), 1048576)
         # unknown provider/model: zero, which the server reports as null
         self.assertEqual(ai.context_window(catalog, "vibe", "nope"), 0)
         self.assertEqual(ai.context_window(catalog, "nope", "nope"), 0)
@@ -178,11 +178,11 @@ class CatalogTest(unittest.TestCase):
     def test_gemini_models_take_no_effort_flag(self):
         catalog = ai.load_catalog()
         self.assertFalse(ai.supports_effort_flag(
-            catalog, "agy", "Gemini 4 Neon (High)"))
+            catalog, "agy", "Gemini Neon (High)"))
         self.assertTrue(ai.supports_effort_flag(
             catalog, "vibe", "deepseek-v4-1-flash-1017"))
         self.assertTrue(ai.supports_effort_flag(catalog, "claude", "sonnet"))
-        self.assertEqual(ai.efforts_for(catalog, "agy", "Gemini 4 Neon (High)"),
+        self.assertEqual(ai.efforts_for(catalog, "agy", "Gemini Neon (High)"),
                          ["high"])
         self.assertEqual(ai.context_window(catalog, "vibe", "mistral-large-4-0"),
                          1048576)
@@ -264,7 +264,7 @@ class ValidationTest(unittest.TestCase):
 
     def test_a_model_that_locks_its_effort_rejects_another(self):
         with self.assertRaises(ai.SettingsError):
-            ai.validate_role({"provider": "agy", "model": "Gemini 4 Neon (High)",
+            ai.validate_role({"provider": "agy", "model": "Gemini Neon (High)",
                               "effort": "low"}, "boss", self.catalog)
 
 

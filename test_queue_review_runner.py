@@ -166,7 +166,7 @@ class ReviewOnlyProviderLeaseTest(unittest.TestCase):
             store = self._store(tmp)
             store.submit("demo", SHA, "task", task_id="t1",
                          ai={"worker": {"provider": "antigravity",
-                                        "model": "Gemini 4 Neon (High)"}})
+                                        "model": "Gemini Neon (High)"}})
             first = store.lease_work("gpu", ["antigravity"])
             self.assertEqual(first["provider"], "antigravity")
             store.report_placement_failure(first["attempt_id"], "gpu",

@@ -2705,7 +2705,7 @@ class TestConversationUsage(unittest.TestCase):
     #: may only serve the critic role, so claude's window is checked through
     #: ``conversation_usage`` directly (see the test below).
     BOSS = {
-        "antigravity": ("Gemini 4 Neon (High)", 1048576),
+        "antigravity": ("Gemini Neon (High)", 1048576),
         "vibe": ("mistral-medium-latest", 262144),
     }
 
@@ -2759,7 +2759,7 @@ class TestConversationUsage(unittest.TestCase):
 
     def test_the_usage_object_has_exactly_the_documented_shape(self):
         base, store, _state = self._server()
-        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        conv = self._turn(store, "antigravity", "Gemini Neon (High)")
         usage, _doc = self._usage(base, conv["id"])
         self.assertEqual(set(usage), {"total_tokens", "session_tokens",
                                       "context_tokens", "context_window",
@@ -2769,7 +2769,7 @@ class TestConversationUsage(unittest.TestCase):
         self.assertEqual(usage["context_tokens"], 50000)
         self.assertEqual(usage["context_window"], 1048576)
         self.assertEqual(usage["provider"], "antigravity")
-        self.assertEqual(usage["model"], "Gemini 4 Neon (High)")
+        self.assertEqual(usage["model"], "Gemini Neon (High)")
         # none of the three CLIs exposes a remaining figure: every provider is
         # honestly None (the client renders "not available"), never a guess
         self.assertEqual(usage["quotas"], {"agy": None, "vibe": None,
@@ -2812,7 +2812,7 @@ class TestConversationUsage(unittest.TestCase):
 
     def test_a_rollover_keeps_the_total_and_resets_the_session(self):
         base, store, _state = self._server()
-        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        conv = self._turn(store, "antigravity", "Gemini Neon (High)")
         usage, _doc = self._usage(base, conv["id"])
         self.assertEqual((usage["total_tokens"], usage["session_tokens"],
                           usage["context_tokens"]), (50100, 50100, 50000))
@@ -2835,7 +2835,7 @@ class TestConversationUsage(unittest.TestCase):
         # session is unknowable, so the old session's input tokens must not be
         # served as the current context fullness.
         base, store, _state = self._server()
-        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        conv = self._turn(store, "antigravity", "Gemini Neon (High)")
         store.rollover_session(conv["id"], "sess-2")
         usage, _doc = self._usage(base, conv["id"])
         self.assertEqual(usage["total_tokens"], 50100)
@@ -2884,7 +2884,7 @@ class TestConversationUsage(unittest.TestCase):
 
         base, store, state = self._server(quota_provider=probe)
         state.quota_cache_seconds = 60.0
-        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        conv = self._turn(store, "antigravity", "Gemini Neon (High)")
         usage, _doc = self._usage(base, conv["id"])
         self.assertEqual(usage["quotas"], {"agy": "68%", "vibe": "12 requests left",
                                            "claude": None})
@@ -2924,7 +2924,7 @@ class TestConversationUsage(unittest.TestCase):
         base, store, state = self._server(quota_provider=probe)
         state.quota_clock = clock
         state.quota_cache_seconds = 30.0
-        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        conv = self._turn(store, "antigravity", "Gemini Neon (High)")
         usage, _doc = self._usage(base, conv["id"])
         self.assertEqual(usage["quotas"], {"agy": "68%", "vibe": None,
                                            "claude": None})
@@ -3010,10 +3010,10 @@ class TestConversationUsage(unittest.TestCase):
         session.mkdir(parents=True)
         (session / "meta.json").write_text(json.dumps({"context_tokens": 123456}))
         base, store, state = self._server(boss="vibe", vibe_home=str(home))
-        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        conv = self._turn(store, "antigravity", "Gemini Neon (High)")
         usage = cockpit_server.conversation_usage(
             state, conv, store.read_messages(conv["id"]),
-            {"provider": "antigravity", "model": "Gemini 4 Neon (High)",
+            {"provider": "antigravity", "model": "Gemini Neon (High)",
              "effort": "high"})
         # the agy conversation's own turn answers, not the vibe session's file
         self.assertEqual(usage["context_tokens"], 50000)
@@ -3044,7 +3044,7 @@ class TestConversationUsage(unittest.TestCase):
 
     def test_a_record_without_a_total_falls_back_to_the_transcripts_usage(self):
         base, store, state = self._server()
-        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        conv = self._turn(store, "antigravity", "Gemini Neon (High)")
         entry = store.get_conversation(conv["id"])
         entry = dict(entry, total_tokens=0)
         usage = cockpit_server.conversation_usage(
@@ -3055,7 +3055,7 @@ class TestConversationUsage(unittest.TestCase):
 
     def test_a_mid_session_notice_is_not_a_fresh_session_boundary(self):
         base, store, _state = self._server()
-        conv = self._turn(store, "antigravity", "Gemini 4 Neon (High)")
+        conv = self._turn(store, "antigravity", "Gemini Neon (High)")
         store.append_message(conv["id"], "system",
                              "provider agy is unavailable - switched to Mistral")
         store.append_message(conv["id"], "assistant", "carried on",
@@ -3322,7 +3322,7 @@ class AISettingsHTTPTest(unittest.TestCase):
     """
 
     SHIPPED = {
-        "boss": {"provider": "antigravity", "model": "Gemini 4 Neon (High)",
+        "boss": {"provider": "antigravity", "model": "Gemini Neon (High)",
                  "effort": "high"},
         "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017",
                    "effort": "high"},
@@ -3381,7 +3381,7 @@ class AISettingsHTTPTest(unittest.TestCase):
         # name and is accepted as an alias), and the Gemini names carry their
         # effort inside the model, so the CLI takes no flag
         self.assertEqual(set(doc["catalog"]), {"antigravity", "vibe", "claude"})
-        neon = doc["catalog"]["antigravity"]["models"]["Gemini 4 Neon (High)"]
+        neon = doc["catalog"]["antigravity"]["models"]["Gemini Neon (High)"]
         self.assertFalse(neon["supports_effort_flag"])
         self.assertIn("boss", neon["roles"])
         # claude is a critic only: it is never offered to the boss or worker
@@ -3599,7 +3599,7 @@ class ActiveAiTest(unittest.TestCase):
 
     def test_a_settings_change_moves_the_header_of_the_pinned_boss(self):
         conversation = {"project": "p", "provider": "antigravity",
-                        "model": "Gemini 4 Neon (High)", "pinned": True}
+                        "model": "Gemini Neon (High)", "pinned": True}
         state = self.State({"provider": "vibe", "model": "zai-glm-5-3",
                             "effort": "high"})
         self.assertEqual(cockpit_server.active_ai(state, conversation),
@@ -3612,7 +3612,7 @@ class ActiveAiTest(unittest.TestCase):
         conversation = {"project": "p", "provider": "vibe",
                         "model": "mistral-large-4-0", "fallback": True}
         state = self.State({"provider": "antigravity",
-                            "model": "Gemini 4 Neon (High)", "effort": "high"})
+                            "model": "Gemini Neon (High)", "effort": "high"})
         self.assertEqual(cockpit_server.active_ai(state, conversation),
                          {"provider": "vibe", "model": "mistral-large-4-0",
                           "effort": "high"})
@@ -3751,7 +3751,7 @@ class FleetSubmitScriptAITest(_FleetSubmitHarness):
         settings = self.home / "ai_settings.json"
         settings.write_text(json.dumps({"defaults": {
             "boss": {"provider": "antigravity",
-                     "model": "Gemini 4 Neon (High)", "effort": "high"},
+                     "model": "Gemini Neon (High)", "effort": "high"},
             "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017",
                        "effort": "high"},
             "critic": {"provider": "claude", "model": "sonnet", "effort": "medium"},

@@ -604,7 +604,7 @@ class AntigravityEffortTest(unittest.TestCase):
         return json.loads(dump.read_text(encoding="utf-8"))
 
     def test_a_gemini_model_is_never_handed_an_effort_flag(self):
-        for model in ("Gemini 4 Neon (High)", "Gemini 4 Carbon (High)",
+        for model in ("Gemini Neon (High)", "Gemini 4 Carbon (High)",
                       "Gemini 4 Hydrogen (High)", "Orchestrator (Neon)"):
             for adapter in self.ADAPTERS:
                 with self.subTest(adapter=adapter, model=model):
@@ -638,7 +638,7 @@ class AntigravityEffortTest(unittest.TestCase):
     def test_orch_effort_flag_one_forces_the_flag_on(self):
         for adapter in self.ADAPTERS:
             with self.subTest(adapter=adapter):
-                argv = self.argv_for(adapter, {"ORCH_AGY_MODEL": "Gemini 4 Neon (High)",
+                argv = self.argv_for(adapter, {"ORCH_AGY_MODEL": "Gemini Neon (High)",
                                                "ORCH_AGY_EFFORT": "high",
                                                "ORCH_EFFORT_FLAG": "1"})
                 self.assertIn("--effort", argv)

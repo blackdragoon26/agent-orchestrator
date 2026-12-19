@@ -4681,7 +4681,7 @@ class TestFleetTuiChatUsage(unittest.TestCase):
                 # SettingsScreen saved a new boss role: the chat re-reads once,
                 # so the bar follows the model that now answers (a 1M window)
                 cockpit.set_usage(conv["id"], dict(self.USAGE, provider="agy",
-                                                   model="Gemini 4 Neon (High)",
+                                                   model="Gemini Neon (High)",
                                                    context_window=1048576))
                 app.boss_settings_changed()
                 self.assertTrue(await _until(
@@ -4716,7 +4716,7 @@ class TestFleetTuiChatUsage(unittest.TestCase):
                     and "3%" in self._usage_strip_text(app)))
                 # the server will answer on agy, whose window is 1M
                 cockpit.set_usage(conv["id"], dict(self.USAGE, provider="agy",
-                                                   model="Gemini 4 Neon (High)",
+                                                   model="Gemini Neon (High)",
                                                    context_window=1048576))
                 app.push_screen(fleet_tui.SettingsScreen())
                 self.assertTrue(await _until(
@@ -5282,7 +5282,7 @@ class TestFleetTuiChatAgents(unittest.TestCase):
             cockpit.add_conversation(conv, messages=[])
             cockpit.add_agents("c2", [
                 self._agent("turn:c2", role="boss", provider="antigravity",
-                            model="Gemini 4 Neon (High)", activity="bash: fleet-submit",
+                            model="Gemini Neon (High)", activity="bash: fleet-submit",
                             steps=4),
                 self._agent("attempt:worker_9", role="worker", provider="claude",
                             model="sonnet", effort="medium", machine="worker1",
@@ -5461,7 +5461,7 @@ class TestFleetTuiChatAgents(unittest.TestCase):
             cockpit.add_conversation(conv, messages=[])
             cockpit.add_agents("c8", [
                 self._agent("turn:c8", role="boss", provider="antigravity",
-                            model="Gemini 4 Neon (High)",
+                            model="Gemini Neon (High)",
                             activity="bash: fleet-submit --project neon-boss",
                             steps=12),
                 self._agent("sub:1", role="subagent", provider="claude",
@@ -5574,7 +5574,7 @@ class TestFleetTuiChatAgents(unittest.TestCase):
             cockpit.add_conversation(conv, messages=[])
             cockpit.add_agents("c21", [self._agent("turn:c21", role="boss",
                                                    provider="antigravity",
-                                                   model="Gemini 4 Neon (High)",
+                                                   model="Gemini Neon (High)",
                                                    activity="thinking")])
             app = self._app(cockpit)
             async with app.run_test(size=(100, 30)) as pilot:
@@ -9394,7 +9394,7 @@ class TestSettingsScreen(unittest.TestCase):
                 # the shipped defaults, as the catalog names them (the
                 # provider is "antigravity", the name runners advertise)
                 self.assertIn("antigravity", body)
-                self.assertIn("Gemini 4 Neon (High)", body)
+                self.assertIn("Gemini Neon (High)", body)
                 self.assertIn("deepseek-v4-1-flash-1017", body)
                 self.assertIn("sonnet", body)
                 self.assertIn("global (default)", self._text(screen, "#settings-scope"))
@@ -9674,7 +9674,7 @@ class TestSettingsScreen(unittest.TestCase):
             cockpit.add_conversation(_cockpit_conversation(
                 "c-boss", "alpha", "boss", 60.0, model="mistral-large-4",
                 ai={"provider": "antigravity",
-                    "model": "Gemini 4 Neon (High)", "effort": "high"}))
+                    "model": "Gemini Neon (High)", "effort": "high"}))
             app = self._app(cockpit)
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
@@ -9727,7 +9727,7 @@ class TestSettingsScreen(unittest.TestCase):
                 for role in ("boss", "worker", "critic"):
                     self.assertIn(role, painted)
                 body = screen.body_text()
-                self.assertIn("Gemini 4 Neon (High)", body)
+                self.assertIn("Gemini Neon (High)", body)
                 self.assertIn("sonnet", body)
                 for line in body.splitlines():
                     self.assertLessEqual(len(line), 80, line)

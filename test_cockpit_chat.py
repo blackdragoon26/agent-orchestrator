@@ -975,10 +975,10 @@ class RoleTripleSwitchTest(EngineFixture):
 
     def test_a_provider_switch_still_starts_a_fresh_session(self):
         self.current = {"provider": "antigravity",
-                        "model": "Gemini 4 Neon (High)", "effort": "high"}
+                        "model": "Gemini Neon (High)", "effort": "high"}
         engine, vibe = self.engine_with_roles([finished("first"), finished("second")])
         conversation = self.store.create_conversation(
-            "proj", "session-1", model="Gemini 4 Neon (High)",
+            "proj", "session-1", model="Gemini Neon (High)",
             provider="antigravity")
         engine.run(conversation["id"], "one")
         self.current = {"provider": "vibe", "model": "mistral-large-4-0",

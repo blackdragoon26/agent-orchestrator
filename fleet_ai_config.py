@@ -74,13 +74,13 @@ DEFAULT_CATALOG = {
     "antigravity": {
         "label": "Antigravity (agy)",
         "models": {
-            "Gemini 4 Neon (High)": {
+            "Gemini Neon (High)": {
                 "context_window": 1048576,
                 "roles": ["boss", "worker", "critic"],
                 "efforts": ["high"],
                 "supports_effort_flag": False,
             },
-            "Gemini 4 Neon (XHigh)": {
+            "Gemini Neon (XHigh)": {
                 "context_window": 1048576,
                 "roles": ["boss", "worker", "critic"],
                 "efforts": ["xhigh"],
@@ -171,7 +171,7 @@ DEFAULT_CATALOG = {
 # else, so there is no separate DeepSeek key to hold. Claude is the critic only
 # and stays light.
 DEFAULT_SETTINGS = {
-    "boss": {"provider": "antigravity", "model": "Gemini 4 Neon (High)",
+    "boss": {"provider": "antigravity", "model": "Gemini Neon (High)",
              "effort": "high"},
     "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017", "effort": "high"},
     "critic": {"provider": "claude", "model": "sonnet", "effort": "medium"},

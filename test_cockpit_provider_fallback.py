@@ -31,7 +31,7 @@ from fleet_cockpit_chat import SWITCH_MARKER, ChatConfig, ChatEngine, TurnBoard
 from fleet_cockpit_store import CockpitStore
 from fleet_cockpit_vibe import ProviderUnavailableError, TurnResult
 
-BOSS_ROLE = {"provider": "antigravity", "model": "Gemini 4 Neon (High)",
+BOSS_ROLE = {"provider": "antigravity", "model": "Gemini Neon (High)",
              "effort": "high"}
 FALLBACK_ROLE = {"provider": "vibe", "model": "mistral-large-4-0",
                  "effort": "high"}
@@ -218,10 +218,10 @@ class LegacyConversationTest(EngineCase):
     def test_a_matching_triple_still_resumes(self):
         conversation = self.store.create_conversation(
             "proj", "session-1", provider="antigravity",
-            model="Gemini 4 Neon (High)")
+            model="Gemini Neon (High)")
         self.store.append_message(conversation["id"], "user", "hello")
         self.store.set_session_provider(conversation["id"], "antigravity",
-                                        model="Gemini 4 Neon (High)",
+                                        model="Gemini Neon (High)",
                                         effort="high")
         runner = FakeVibe([finished("still here")])
         self.engine(runner, role=BOSS_ROLE).run(conversation["id"], "again")
@@ -273,14 +273,14 @@ class StoreMigrationTest(EngineCase):
     def test_a_known_provider_is_never_overwritten(self):
         conversation = self.store.create_conversation(
             "proj", "session-1", provider="antigravity",
-            model="Gemini 4 Neon (High)")
+            model="Gemini Neon (High)")
         self.store.append_message(conversation["id"], "user", "hi")
         before = (self.home / "conversations.json").read_text()
         writes = self.count_writes()
 
         loaded = self.store.get_conversation(conversation["id"])
         self.assertEqual(loaded["provider"], "antigravity")
-        self.assertEqual(loaded["model"], "Gemini 4 Neon (High)")
+        self.assertEqual(loaded["model"], "Gemini Neon (High)")
         self.assertEqual(writes, [])
         self.assertEqual((self.home / "conversations.json").read_text(), before)
 
@@ -320,7 +320,7 @@ class ProviderFailureTest(EngineCase):
     def conversation(self):
         return self.store.create_conversation(
             "proj", "session-1", provider="antigravity",
-            model="Gemini 4 Neon (High)")
+            model="Gemini Neon (High)")
 
     def test_the_real_reason_reaches_the_log_redacted_and_the_note(self):
         conversation = self.conversation()

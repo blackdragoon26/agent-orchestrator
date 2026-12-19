@@ -132,13 +132,13 @@ class BoardActivityTest(BoardFixture):
 
     def test_the_identity_of_the_turn_is_kept_and_exposed(self):
         self.board.start("c1", role="boss", provider="antigravity",
-                         model="Gemini 4 Neon (High)", effort="high",
+                         model="Gemini Neon (High)", effort="high",
                          machine="vivobook")
         agent = self.board.agents("c1")[0]
         self.assertEqual(agent["id"], "turn:c1")
         self.assertEqual(agent["role"], "boss")
         self.assertEqual(agent["provider"], "antigravity")
-        self.assertEqual(agent["model"], "Gemini 4 Neon (High)")
+        self.assertEqual(agent["model"], "Gemini Neon (High)")
         self.assertEqual(agent["effort"], "high")
         self.assertEqual(agent["machine"], "vivobook")
         self.assertEqual(agent["status"], "running")

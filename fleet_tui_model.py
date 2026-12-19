@@ -1666,7 +1666,7 @@ _MODEL_VENDOR_PREFIXES = frozenset({"claude", "anthropic", "openai", "google"})
 def short_model(model):
     """The compact model name: the family, without the effort suffix.
 
-    ``Gemini 4 Neon (High)`` -> ``Neon``, ``claude-sonnet-4-6`` -> ``sonnet``,
+    ``Gemini Neon (High)`` -> ``Neon``, ``claude-sonnet-4-6`` -> ``sonnet``,
     ``deepseek-v4-1-flash-1017`` -> ``deepseek``, ``mistral-large-4-0`` ->
     ``mistral``. The panel has one line per agent, so the model is a hint, not
     the whole identifier.

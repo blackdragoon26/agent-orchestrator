@@ -793,7 +793,7 @@ class SwappableAIServerTest(ServerTest):
 
     def test_an_agy_pin_matches_the_antigravity_runner(self):
         self.submit(ai={"worker": {"provider": "agy",
-                                   "model": "Gemini 4 Neon (High)",
+                                   "model": "Gemini Neon (High)",
                                    "effort": "high"}})
         code, work = self.srv.call("POST", "/v1/lease", self.VM,
                                    {"providers": ["antigravity"]})
