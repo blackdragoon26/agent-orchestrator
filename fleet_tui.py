@@ -3198,6 +3198,11 @@ class ChatScreen(Screen):
     #: the contract of the cockpit API; tests set ``_poll_delay`` to 0.
     POLL_INTERVAL = 1.0
 
+    #: The class the live ``thinking...`` row carries. Every path that
+    #: repaints it (a spinner tick, a poll, a step change) finds that one row
+    #: through this class, so a long turn can never grow a second line.
+    THINKING_CLASS = "chat-thinking"
+
     def __init__(self, conversation=None, usage=None, context_window=None,
                  quotas=None, vibe_home=None, agent_clock=None,
                  agent_fade_seconds=None, **kwargs):
@@ -3635,12 +3640,12 @@ class ChatScreen(Screen):
             return (text, "dim italic")
         return (text, None)
 
-    def _append_row(self, text, style=None):
+    def _append_row(self, text, style=None, classes="chat-msg"):
         try:
             log = self.query_one("#chat-log")
         except Exception:
             return None
-        row = NoSelectStatic(Text(_clean(text), style=style), classes="chat-msg")
+        row = NoSelectStatic(Text(_clean(text), style=style), classes=classes)
         result = log.mount(row)
         if result is not None:
             # fire-and-forget: the row paints on the next frame either way
@@ -3673,8 +3678,9 @@ class ChatScreen(Screen):
                 row.remove()
             except Exception:
                 pass
-        self._append_message(message)
         self._thinking_row = None
+        self._stop_spinner()
+        self._append_message(message)
         self._scroll_end()
 
     def _set_chat_status(self, text, error=False) -> None:
@@ -3734,6 +3740,89 @@ class ChatScreen(Screen):
             row.update(Text(_clean(text), style=style))
         except Exception:
             pass
+
+    # ------------------------------------------------------------------
+    # The one live thinking line
+    # ------------------------------------------------------------------
+
+    def _thinking_rows(self):
+        """Every live ``thinking...`` row the log still paints (normally one)."""
+        try:
+            children = list(self.query_one("#chat-log").children)
+        except Exception:
+            return []
+        rows = []
+        for child in children:
+            try:
+                if child.has_class(self.THINKING_CLASS):
+                    rows.append(child)
+            except Exception:
+                continue
+        return rows
+
+    def _show_thinking(self, text, row=None) -> None:
+        """Paint the live ``thinking...`` line: one row, updated in place.
+
+        A long turn is repainted on every spinner tick, on every poll and on
+        every step change, and all three land here: they rewrite the row the
+        screen already remembers instead of mounting a new line, so the chat
+        log keeps exactly one live line however long the turn runs. A row the
+        screen no longer remembers (one an interrupted repaint left behind) is
+        taken down here rather than stacking under the new line.
+        """
+        current = row if row is not None else self._thinking_row
+        live = self._thinking_rows()
+        if current is not None and all(other is not current for other in live):
+            # The row we were handed already left the log (a repaint took it
+            # down): paint the one that is really there, never a second line.
+            current = live[0] if live else None
+        for stray in live:
+            if stray is current:
+                continue
+            try:
+                stray.remove()
+            except Exception:
+                pass
+        if current is None:
+            current = self._append_row(
+                text, "dim italic",
+                classes="chat-msg %s" % self.THINKING_CLASS)
+        else:
+            self._replace_row(current, text, "dim italic")
+        self._thinking_row = current
+
+    def _retire_thinking(self, text, style=None, row=None) -> None:
+        """Turn the live line into a fixed row: the turn's own outcome.
+
+        The row stays in the log (an error, a ``busy`` notice, ``stopped``),
+        but it stops being the live line: it loses the class and the screen
+        forgets it, so the next turn neither rewrites nor removes it.
+        """
+        current = self._thinking_row if row is None else row
+        self._thinking_row = None
+        self._stop_spinner()
+        if current is None:
+            self._append_row(text, style)
+            return
+        try:
+            current.remove_class(self.THINKING_CLASS)
+        except Exception:
+            pass
+        self._replace_row(current, text, style)
+
+    def _clear_thinking(self) -> None:
+        """Take the live line down: the turn is over (or gone for good)."""
+        current = self._thinking_row
+        self._thinking_row = None
+        self._stop_spinner()
+        rows = self._thinking_rows()
+        if current is not None and all(row is not current for row in rows):
+            rows.append(current)
+        for thinking in rows:
+            try:
+                thinking.remove()
+            except Exception:
+                pass
 
     def _scroll_end(self) -> None:
         try:
@@ -3889,13 +3978,24 @@ class ChatScreen(Screen):
     async def _render_data(self, data) -> None:
         """Clear the log and paint one whole conversation answer, then attach
         to its live turn (if the server is still working on it)."""
+        # The live line is part of what is being repainted: forget it (and its
+        # clock) first, so no tick rewrites the row that is going away. The
+        # turn attached at the bottom of this method paints it again.
+        self._thinking_row = None
+        self._stop_spinner()
         try:
             log = self.query_one("#chat-log")
-            for child in list(log.children):
-                await _remove_widget(child)
         except Exception:
-            pass
-        self._thinking_row = None
+            log = None
+        if log is not None:
+            # One row that is already on its way out must not stop the rest of
+            # the log from being cleared: a half-cleared log would stack a
+            # second copy of the transcript under the first.
+            for child in list(log.children):
+                try:
+                    await _remove_widget(child)
+                except Exception:
+                    pass
         data = data or {}
         messages = data.get("messages") or []
         self._messages = [dict(m) for m in messages if isinstance(m, dict)]
@@ -4175,8 +4275,8 @@ class ChatScreen(Screen):
         # The user row appears immediately, then a dim, alive thinking row.
         self._turn_painted = False
         self._append_message({"role": "you", "text": text})
-        thinking = self._append_row(self._thinking_text(None), "dim italic")
-        self._thinking_row = thinking
+        self._show_thinking(self._thinking_text(None))
+        thinking = self._thinking_row
         self._start_spinner()
         self._render_badge()
         self._scroll_end()
@@ -4264,10 +4364,11 @@ class ChatScreen(Screen):
                     return
             self._finish_send(resume=False)
             if status == 409:
-                self._replace_row(thinking, "busy: still working", "dim")
+                self._retire_thinking("busy: still working", "dim", row=thinking)
             else:
-                self._replace_row(
-                    thinking, "error: %s - keep typing to retry" % message, "red"
+                self._retire_thinking(
+                    "error: %s - keep typing to retry" % message, "red",
+                    row=thinking
                 )
                 self._keep_typed_text(text)
             self.app._set_status("cockpit: %s" % message)
@@ -4275,8 +4376,9 @@ class ChatScreen(Screen):
             return
         except Exception as exc:
             self._finish_send(resume=False)
-            self._replace_row(
-                thinking, "error: %s - keep typing to retry" % _clean(str(exc)), "red"
+            self._retire_thinking(
+                "error: %s - keep typing to retry" % _clean(str(exc)), "red",
+                row=thinking
             )
             self._keep_typed_text(text)
             self.app._set_status("cockpit: %s" % (exc,))
@@ -4361,12 +4463,11 @@ class ChatScreen(Screen):
         """One spinner frame: the line re-reads the turn it is painting."""
         self._spinner_index = (self._spinner_index + 1) % len(
             fleet_tui_model.SPINNER_FRAMES)
-        row = self._thinking_row
-        if row is None:
+        if self._thinking_row is None:
             # Nothing is running: the line is gone, so the clock can stop.
             self._stop_spinner()
             return
-        self._replace_row(row, self._thinking_text(self._turn), "dim italic")
+        self._show_thinking(self._thinking_text(self._turn))
 
     def _attach_turn(self, turn, thinking=None) -> None:
         """Show the live turn and start polling it (idempotent)."""
@@ -4374,13 +4475,9 @@ class ChatScreen(Screen):
         # Its reply is not painted yet: the poll that sees the turn end paints
         # the transcript, and only that one does.
         self._turn_painted = False
-        row = thinking if thinking is not None else self._thinking_row
-        text = self._thinking_text(self._turn)
-        if row is None:
-            row = self._append_row(text, "dim italic")
-        else:
-            self._replace_row(row, text, "dim italic")
-        self._thinking_row = row
+        # The send's own optimistic row is adopted, never duplicated: an
+        # attached turn rewrites the one line already in the log.
+        self._show_thinking(self._thinking_text(self._turn), row=thinking)
         self._sending = True
         # The server named this turn, so it exists: from here on a poll that
         # finds no turn is looking at a turn that really finished.
@@ -4440,9 +4537,7 @@ class ChatScreen(Screen):
             if status == 404:
                 self._stop_polling()
                 self._finish_send(resume=False)
-                self._replace_row(self._thinking_row, "error: this conversation is gone",
-                                  "red")
-                self._thinking_row = None
+                self._retire_thinking("error: this conversation is gone", "red")
             # Any other failure keeps the line as it is and retries.
             return
         except Exception:
@@ -4462,8 +4557,7 @@ class ChatScreen(Screen):
         if isinstance(turn, dict) and turn.get("thinking", True):
             self._turn = dict(turn)
             self._turn_seen = True
-            self._replace_row(self._thinking_row,
-                              self._thinking_text(self._turn), "dim italic")
+            self._show_thinking(self._thinking_text(self._turn))
             self._render_badge()
             self._note_viewing()
             return
@@ -4479,6 +4573,9 @@ class ChatScreen(Screen):
         # pump, which a timer callback must not block on.
         self._turn = None
         self._turn_seen = False
+        # The reply has landed: the live line goes now, not one repaint later,
+        # so no stale "thinking..." row is ever left over the transcript.
+        self._clear_thinking()
         if self._sending:
             # The repaint below decides when the next queued follow-up starts:
             # it must not race the transcript it is repainting.
@@ -4636,9 +4733,7 @@ class ChatScreen(Screen):
         self._turn_painted = True
         self._stop_spinner()
         self._stop_polling()
-        if self._thinking_row is not None:
-            self._replace_row(self._thinking_row, "stopped", "dim italic")
-            self._thinking_row = None
+        self._retire_thinking("stopped", "dim italic")
         self._finish_send(resume=False)
         self._render_badge()
         self._set_chat_status("stopped this turn")

@@ -3142,8 +3142,16 @@ class _FakeCockpit:
         entry = self.turns.get(str(conversation_id))
         if entry is None:
             return None
-        return {"thinking": True, "step": entry["step"], "started_at": self.now,
+        view = {"thinking": True, "step": entry["step"], "started_at": self.now,
                 "updated": self.now}
+        started = entry.get("started_at")
+        if started is not None:
+            # A test that wants to watch the elapsed clock move pins the
+            # turn's own start: the live line then counts from it, tick after
+            # tick, exactly as it does against a real server's clock.
+            view["started_at"] = started
+            view["elapsed"] = max(0.0, self.now - started)
+        return view
 
     def _finish_turn(self, cid, text, conv=None, reply_text=None):
         conv = self.conversations.get(cid) if conv is None else conv
@@ -5188,6 +5196,78 @@ class TestFleetTuiChatPolish(unittest.TestCase):
                 cockpit.turn_gate.set()
                 self.assertTrue(await _until(
                     pilot, lambda: self._thinking_rows(app) == []))
+                self.assertIsNone(screen._spinner_timer)
+
+        asyncio.run(_run())
+
+    def test_a_long_turn_keeps_one_thinking_line_and_takes_it_down_at_the_reply(
+        self,
+    ):
+        """Minutes of ticks and steps keep ONE line, which really moves.
+
+        The spinner timer, the one-second poll and every step the server
+        reports all repaint the live line. Each of them must land on the same
+        row: the log grows no new row, the one ``thinking...`` line shows the
+        new step and the new elapsed time, and the line is gone the moment the
+        reply arrives -- leaving no stale thinking row in the transcript.
+        """
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(110, 34)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                screen._poll_delay = 0.02
+                app.push_screen(screen)
+                await self._busy_chat(pilot, cockpit, screen, text="long ask")
+                self.assertTrue(await _until(
+                    pilot, lambda: any("(step " in line
+                                       for line in self._thinking_rows(app))))
+                # The turn started at NOW: from here the fake's clock moves on,
+                # so every tick is another minute of elapsed time on the line.
+                cockpit.turns["c1"]["started_at"] = self.NOW
+                rows = len(_chat_lines(app))
+                first_row = screen._thinking_row
+                self.assertIsNotNone(first_row)
+                seen = []
+                for minute in range(1, 7):
+                    cockpit.now = self.NOW + minute * 60
+                    # the spinner timer's own callback: one elapsed-time tick
+                    screen._advance_spinner()
+                    await pilot.pause(0.05)
+                    expected = "%dm00s" % minute
+                    self.assertTrue(await _until(
+                        pilot, lambda: [line for line in self._thinking_rows(app)
+                                        if expected in line] != [], timeout=1.0))
+                    shown = self._thinking_rows(app)
+                    self.assertEqual(len(shown), 1, shown)
+                    line = shown[0]
+                    seen.append(line)
+                    # one line, in place: the log itself grew no row at all
+                    self.assertEqual(len(_chat_lines(app)), rows, line)
+                    self.assertIn("thinking...", line)
+                    self.assertIn("(step ", line)
+                # every tick rewrote the same row: six distinct contents, and
+                # the very widget the turn started with is still the one shown
+                self.assertEqual(len(set(seen)), len(seen), seen)
+                self.assertIs(screen._thinking_row, first_row)
+                self.assertEqual(len(self._thinking_rows(app)), 1)
+                self.assertIn("6m00s", self._thinking_rows(app)[0])
+                # the reply lands: the live line goes now, and only the
+                # conversation stays
+                cockpit.turn_gate.set()
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: "pong: long ask" in "\n".join(_chat_lines(app))))
+                self.assertEqual(self._thinking_rows(app), [])
+                lines = _chat_lines(app)
+                self.assertFalse(
+                    any(line.startswith("thinking...") for line in lines), lines)
+                self.assertIn("You: long ask", lines)
+                self.assertIn("pong: long ask", lines)
+                self.assertLess(lines.index("You: long ask"),
+                                lines.index("pong: long ask"))
+                self.assertIsNone(screen._thinking_row)
                 self.assertIsNone(screen._spinner_timer)
 
         asyncio.run(_run())
