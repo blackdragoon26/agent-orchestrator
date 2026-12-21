@@ -1487,7 +1487,9 @@ def usage_head(tokens_used=None, context_tokens=None, context_window=None,
     ``tokens:`` is the conversation's own spend (cumulative, across sessions).
     The bar divides the *current session's* context by the active model's real
     window, both from real sources; when either is unknown the bar is all
-    ``?`` with ``?%`` -- a made-up ``0%`` or ``100%`` would be a lie.
+    ``?`` with ``?%``. A ``0%`` is only ever painted for a session that really
+    holds nothing -- the fresh one a rollover just started -- never for a
+    figure nobody knows.
     """
     pct = percent(context_tokens, context_window)
     if pct is None:
@@ -1692,8 +1694,14 @@ def session_context_tokens(conversation=None, messages=None, vibe_home=None):
     session ``meta.json`` of this conversation's current session id when the
     host has it. The session files are keyed by *session* id, and after a
     rollover they describe a session that is gone, so they answer only the
-    conversation's first session (``session_generation`` 0). ``None`` when no
-    figure exists -- which the bar paints as ``?``.
+    conversation's first session (``session_generation`` 0).
+
+    A fresh-session marker row with no turn of its own yet answers ``0``: the
+    session really is empty, so the strip paints ``0%`` over an empty bar
+    instead of ``?%``, which read as "nobody knows" while the server knew. The
+    other direction is unchanged: ``None`` still means "no real source knows",
+    which is the transcript-less record and the rolled-over record whose new
+    session has not been seen at all.
     """
     conversation = conversation if isinstance(conversation, dict) else {}
     generation = _number(conversation.get("session_generation")) or 0
@@ -1708,6 +1716,10 @@ def session_context_tokens(conversation=None, messages=None, vibe_home=None):
         meta_tokens = read_vibe_session_tokens(session_id, vibe_home=vibe_home)
         if meta_tokens is not None:
             return meta_tokens
+    if any(_fresh_session_row(message) for message in list(messages or [])):
+        # The marker row proves a fresh session exists and that it has spent
+        # nothing yet: an empty window is a real figure.
+        return 0
     return None
 
 

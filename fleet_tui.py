@@ -269,6 +269,27 @@ def _positive_int(value):
     return int(number)
 
 
+def _non_negative_int(value):
+    """``value`` as a non-negative ``int``, or ``None`` when it is not one.
+
+    A session's context size really can be ``0``: a fresh session (a rollover,
+    a switch of provider) starts holding nothing, and the strip must paint
+    ``0%`` for it instead of ``?%`` -- an empty window is a figure, not an
+    unknown one. So unlike :func:`_positive_int` this keeps ``0`` and rejects
+    only what is not a figure at all: ``None``, a bool, a negative number, NaN
+    and infinity.
+    """
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")) or number < 0:
+        return None
+    return int(number)
+
+
 def _truncate(text, width, ascii_only=False):
     """Clip ``text`` to ``width`` cells, ending with an ellipsis when clipped."""
     text = str(text)
@@ -3819,9 +3840,13 @@ class ChatScreen(Screen):
             if tokens is None:
                 tokens = self._usage_tokens(conv)
         if "context_tokens" in payload:
-            context_tokens = _positive_int(payload.get("context_tokens"))
+            # A fresh session's real context is 0, and 0 is a figure: the
+            # strip paints "0%" over an empty bar instead of "?%" over a bar
+            # nobody can read. Only a value that is not a figure at all (the
+            # server's own null, a nonsense value) stays unknown.
+            context_tokens = _non_negative_int(payload.get("context_tokens"))
         else:
-            context_tokens = _positive_int(override.get("context_tokens"))
+            context_tokens = _non_negative_int(override.get("context_tokens"))
             if context_tokens is None:
                 context_tokens = fleet_tui_model.session_context_tokens(
                     conv, self._messages, vibe_home=self._vibe_home
@@ -4254,6 +4279,16 @@ class ChatScreen(Screen):
         # turn attached at the bottom of this method paints it again.
         self._thinking_row = None
         self._stop_spinner()
+        # The pending card lives in the same log, so the repaint below takes its
+        # widget with the rest. Forgetting only the widget would leave the
+        # signature saying it is mounted: the server's own answer, applied at
+        # the end of this method, would then skip re-mounting and a pending card
+        # would vanish from a chat that still waits on it. Dropping the whole
+        # state means the card is painted again from that same answer.
+        self._confirm_card = None
+        self._confirm_signature = None
+        self._confirm_id = None
+        self._confirm_summary = ""
         try:
             log = self.query_one("#chat-log")
         except Exception:

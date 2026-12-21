@@ -1071,7 +1071,7 @@ class ChatEngine:
 
     # -- the public entry point -------------------------------------------
 
-    def run(self, conversation_id, text, stop=None):
+    def run(self, conversation_id, text, stop=None, finish_board=True):
         """Run one user message. Returns a TurnRun; raises ChatError when the
         project repo is not available and VibeFailure when the very first
         subprocess run fails before producing anything.
@@ -1081,7 +1081,17 @@ class ChatEngine:
         transcript through a failure, a stop, a repaint and a session rollover.
         ``stop`` is the caller's stop request (a ``threading.Event``, or any
         object with ``is_set()``): it ends the turn between steps and kills the
-        run it is waiting on."""
+        run it is waiting on.
+
+        Everything this message produced -- the assistant reply, the usage
+        counters, the session the conversation now points at -- is in the store
+        BEFORE the turn leaves the board, so a reader that sees no live turn
+        always sees the final transcript. ``finish_board=False`` is for a
+        caller that still has its own writes to make after the engine returns
+        (the server's asynchronous turn, which records the tasks the session
+        submitted and, on failure, the note that answers it): that caller ends
+        the turn itself, in its own ``finally:``, once nothing is left to
+        store."""
         conversation = self.store.get_conversation(conversation_id)
         project = self.store.get_project(conversation["project"])
         repo = project.get("repo")
@@ -1125,6 +1135,7 @@ class ChatEngine:
             machine=local_machine(),
         )
         failed = True
+        reply = ""
         try:
             # ``text`` travels separately from ``prompt``: a rollover rebuilds
             # one clean prompt from the raw message, so the preamble and the
@@ -1132,39 +1143,52 @@ class ChatEngine:
             run = self._drive(conversation, project, repo, prompt, text,
                               output_dir, started, create=first, is_boss=is_boss,
                               role=role, runner=runner, stop=stop)
+            reply = run.reply
+            if run.rollovers and not reply.strip():
+                # A rollover whose fresh session answered nothing would leave
+                # its marker row as the transcript's last word: the message that
+                # started the fresh session must still be answered, so a plain
+                # note stands in for the answer nobody got.
+                reply = FAILED_NOTE % {
+                    "reason": "the fresh session produced no answer"}
+            # The user row is already in the transcript (written at turn start);
+            # a multi-chunk message is still exactly one user row, and the
+            # answer follows it.
+            if run.note:
+                # A fallback or a provider switch is the user's business: one
+                # plain system row, before the answer it explains, never inside
+                # it.
+                self.store.append_message(conversation_id, "system", run.note)
+            message, _entry = self.store.append_message(
+                conversation_id, "assistant", reply, stopped=run.stopped,
+                usage=run.usage)
+            if run.tokens:
+                # session_tokens takes only the part of the spend that belongs
+                # to the session still current at the end of the message: a
+                # rollover must never charge the fresh session with the old
+                # one's spend.
+                self.store.add_usage(conversation_id, run.tokens,
+                                     session_tokens=run.session_spend)
+            if run.role:
+                # Which provider, model and effort the conversation's session
+                # really runs on now: the header and GET
+                # /v1/conversations/{id} read this, so a fallback is visible
+                # instead of guessed at, and the next message knows whether the
+                # stored session still matches the resolved triple.
+                self.store.set_session_provider(conversation_id,
+                                                run.role["provider"],
+                                                model=run.role.get("model"),
+                                                effort=run.role.get("effort"),
+                                                fallback=run.fallback)
             failed = False
         finally:
             # A turn that raised ends failed, one that answered ends done: the
             # panel says which, and both stay readable for the fade window.
-            self.board.finish(conversation_id,
-                              status="failed" if failed else "done")
-        # The user row is already in the transcript (written at turn start); a
-        # multi-chunk message is still exactly one user row, and the answer
-        # follows it.
-        if run.note:
-            # A fallback or a provider switch is the user's business: one plain
-            # system row, before the answer it explains, never inside it.
-            self.store.append_message(conversation_id, "system", run.note)
-        message, _entry = self.store.append_message(
-            conversation_id, "assistant", run.reply, stopped=run.stopped,
-            usage=run.usage)
-        if run.tokens:
-            # session_tokens takes only the part of the spend that belongs to
-            # the session still current at the end of the message: a rollover
-            # must never charge the fresh session with the old one's spend.
-            self.store.add_usage(conversation_id, run.tokens,
-                                 session_tokens=run.session_spend)
-        if run.role:
-            # Which provider, model and effort the conversation's session really
-            # runs on now: the header and GET /v1/conversations/{id} read this,
-            # so a fallback is visible instead of guessed at, and the next
-            # message knows whether the stored session still matches the
-            # resolved triple.
-            self.store.set_session_provider(conversation_id,
-                                            run.role["provider"],
-                                            model=run.role.get("model"),
-                                            effort=run.role.get("effort"),
-                                            fallback=run.fallback)
+            # Every write above already landed, so no reader can catch the board
+            # without the transcript it announces.
+            if finish_board:
+                self.board.finish(conversation_id,
+                                  status="failed" if failed else "done")
         return TurnRun(message, run.session_ids, run.sessions_used,
                        run.iterations, run.rollovers)
 

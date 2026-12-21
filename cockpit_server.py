@@ -3414,7 +3414,7 @@ def add_local_project(state, name):
         return project, created
 
 
-def run_turn(state, conversation, text, stop=None):
+def run_turn(state, conversation, text, stop=None, finish_board=True):
     """Run one user message for the conversation through the chat engine and
     store it (the exact text the caller sent; the preamble is never stored)
     plus the assistant reply. Returns the assistant message dict.
@@ -3425,9 +3425,17 @@ def run_turn(state, conversation, text, stop=None):
     ends the turn between steps (killing the run it is waiting on) and stores
     the reply it got so far. The user's own message is stored at the start of
     the turn, so it survives a failure, a stop and a rollover alike. A missing
-    repo is a 409."""
+    repo is a 409.
+
+    ``finish_board`` is passed straight to the engine: the asynchronous turn
+    passes False, because it still has the submit spool to drain and (on
+    failure) the note that answers the message to store, and only then may the
+    conversation leave the board. Every caller that has nothing left to write
+    keeps the default, so its turn ends inside the engine exactly as before.
+    """
     store = state.store
-    run = state.chat_engine().run(conversation["id"], text, stop=stop)
+    run = state.chat_engine().run(conversation["id"], text, stop=stop,
+                                  finish_board=finish_board)
     # Tasks a session submitted through fleet-submit during this turn are
     # recorded on the conversation that created them (newest last). A message
     # that rolled its session over may have submitted from either session.
@@ -3450,24 +3458,37 @@ def _async_turn(state, conversation_id, text, lock, stop=None, auto=None):
     here, where the reply and the presence report are both in hand. An ``auto``
     turn (the boss watcher's) is the exception: it sends its own single summary
     line instead, so the same turn never rings twice.
+
+    The conversation leaves the board in this function's ``finally:``, never
+    inside the engine: the submit spool still has to be drained into the
+    conversation's task list, and a failed turn still has to store the note
+    that answers it, so a poll that sees no live turn must find every one of
+    those writes already done -- otherwise it paints the pre-reply transcript
+    (still ending at a fresh-session marker, ``session_tokens`` still 0), stops
+    polling, and the reply the turn really produced is never shown.
     """
     message = None
     stopped = False
+    status = None
     try:
         conversation = state.store.get_conversation(conversation_id)
-        message = run_turn(state, conversation, text, stop=stop)
+        message = run_turn(state, conversation, text, stop=stop,
+                           finish_board=False)
         stopped = bool(stop is not None and stop.is_set())
     except (ProviderUnavailableError, VibeFailure, ChatError, HttpError) as error:
         _store_turn_failure(state, conversation_id, error.message)
+        status = "failed"
     except StoreError:
         _store_turn_failure(state, conversation_id, "internal error")
+        status = "failed"
     except Exception:
         sys.stderr.write("cockpit_server: asynchronous turn failed\n")
         sys.stderr.flush()
         _store_turn_failure(state, conversation_id, "internal error")
+        status = "failed"
     finally:
         state.active_turns.finish(conversation_id,
-                                  status="stopped" if stopped else None)
+                                  status="stopped" if stopped else status)
         state.end_stop_signal(conversation_id)
         try:
             lock.release()
@@ -3902,6 +3923,15 @@ def post_message(handler, body, role, groups):
 @route("GET", "/v1/conversations/{id}", r"/v1/conversations/([^/]+)", {"chat", "actions"})
 def get_conversation(handler, body, role, groups):
     state = handler.server.state
+    # The live turn is read FIRST, and deliberately: a turn leaves the board
+    # only after the reply, the usage counters and the session it produced are
+    # all in the store (see ChatEngine.run and _async_turn), so a ``turn`` of
+    # None proves the store already holds the finished answer. Reading the turn
+    # last would let a turn finish while the queue reads below are in flight,
+    # and answer stale pre-reply messages and a stale ``session_tokens`` with
+    # turn=None -- exactly the poll that paints the pre-reply screen, stops
+    # polling and goes idle without ever showing the reply.
+    turn = state.active_turns.view(groups[0])
     conversation = state.store.get_conversation(groups[0])
     messages = state.store.read_messages(groups[0])
     # The boss's pending plain-words card, or None. It lives on the server, so
@@ -3931,7 +3961,7 @@ def get_conversation(handler, body, role, groups):
                          # and worker/critic attempts it submitted.
                          "agents": conversation_agents(state, conversation,
                                                        docs=docs),
-                         "turn": state.active_turns.view(groups[0]),
+                         "turn": turn,
                          "confirm": confirm})
 
 
