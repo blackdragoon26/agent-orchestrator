@@ -121,6 +121,13 @@ SERVICE_LOG_LINES = 50
 #: The push rendezvous on worker-1 and the checkout the queue db lives in.
 AO_PUSH = "~/ao-push"
 PUSH_STAGING_PREFIX = "/tmp/fleet-push-"
+#: Where the operator's own checkout of a pushed project may live under their
+#: home: the cockpit's project root, then the runner's plain fallback folder.
+#: ``fleet-submit`` stamps a task's ``base_sha`` from the ``HEAD`` of one of
+#: these, so a push has to advance them too.
+PROJECT_ROOTS = ("cockpit-projects", "fleet-projects")
+#: The runner's own project list, naming each checkout with a ``path``.
+PROJECT_LISTS = (".fleet-runner/projects.json",)
 
 #: AI attribution that must never appear in a commit message or a patch.
 ATTRIBUTION = (
@@ -724,6 +731,51 @@ def _check_repo(name):
         raise AdminDenied("refused: only %s is pushed from the cockpit"
                           % PUSH_REPO)
     return name
+
+
+def _brief(result):
+    """One short line from a failed command: never its whole output."""
+    lines = [line.strip() for line in (result.text() or "").splitlines()
+             if line.strip()]
+    if lines:
+        return lines[-1][:160]
+    return "exit %d" % result.returncode
+
+
+def _project_paths(path, home, name):
+    """The checkout paths a ``projects.json`` names for ``name``.
+
+    Read the way the runner reads it: a relative path resolves against the
+    file's own folder, and ``~`` means the caller's home. Anything unreadable,
+    malformed or naming another project yields no path rather than an error --
+    a missing project list must never block a push that already succeeded.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as stream:
+            doc = json.load(stream)
+    except (OSError, ValueError):
+        return []
+    entries = doc.get("projects") if isinstance(doc, dict) else None
+    if not isinstance(entries, list):
+        return []
+    folder = os.path.dirname(os.path.abspath(path))
+    paths = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("name") != name:
+            continue
+        raw = entry.get("path")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        text = raw.strip()
+        if text == "~":
+            paths.append(home)
+        elif text.startswith("~/"):
+            paths.append(os.path.join(home, text[2:]))
+        elif os.path.isabs(text):
+            paths.append(text)
+        else:
+            paths.append(os.path.join(folder, text))
+    return paths
 
 
 def _check_apply(detail):
@@ -1444,7 +1496,7 @@ class AdminExecutor:
                  repo_root="", base_sha="", home=None, timeout=600.0,
                  poll_interval=DEFAULT_POLL_INTERVAL, spawn=None,
                  queue_url="", queue_token_file="", machines_url="",
-                 probe_machines=None):
+                 probe_machines=None, projects_path=""):
         self.ops = ops if ops is not None else AdminOps()
         self._run_command = run if run is not None else self._subprocess
         self.dry_run = bool(dry_run)
@@ -1456,6 +1508,9 @@ class AdminExecutor:
         # own home is what a ``~`` means, not the process's.
         self.repo_root = str(repo_root or "")
         self.base_sha = str(base_sha or "")
+        # The cockpit's project list: the push fast-forwards the checkouts it
+        # names, because ``fleet-submit`` stamps ``base_sha`` from one of them.
+        self.projects_path = str(projects_path or "")
         self.timeout = float(timeout)
         self.poll_interval = float(poll_interval)
         # The detached spawn (a restart of the cockpit must outlive the request
@@ -1863,8 +1918,14 @@ class AdminExecutor:
         timestamp, so the sha that landed in ``~/ao-push`` never matched the
         one that was scanned and the verification below failed every time. A
         bundle carries the objects themselves, so HEAD arrives unchanged.
+
+        Once main is pushed, :meth:`_sync_after_push` advances what the push
+        left behind: the admin repo's ``origin/main`` and the cockpit's own
+        checkout of the project, which is where ``fleet-submit`` reads the
+        ``base_sha`` of the next task.
         """
-        repo = self.repo_path(detail.get("repo") or PUSH_REPO)
+        name = detail.get("repo") or PUSH_REPO
+        repo = self.repo_path(name)
         host = detail.get("host") or "oracle-worker-1"
         if not self.privacy_scan:
             raise AdminDenied("refused: pushing without the privacy scan")
@@ -1908,6 +1969,12 @@ class AdminExecutor:
                                  % (lines[-1][:7], tree[:7]))
             self._require(self._remote_built(
                 host, "git -C %s push origin HEAD:main" % AO_PUSH), "the push")
+            try:
+                sync = self._sync_after_push(repo, name, head)
+            except (AdminError, OSError) as error:
+                # The push has already landed: a stale local base is a warning,
+                # never a reason to report it as a failure.
+                sync = ["base sync: warning: %s" % error]
         finally:
             _remove(bundle)
             try:
@@ -1919,7 +1986,129 @@ class AdminExecutor:
             "base: %s" % base,
             "push: %s -> main on %s" % (head[:7], host),
             "tree: %s" % tree[:7],
-        ])
+        ] + sync)
+
+    def _sync_after_push(self, repo, name, head):
+        """Advance the local refs the push left at the previous commit.
+
+        ``git push origin HEAD:main`` publishes the commit through worker-1 but
+        touches nothing here: the admin repo's ``origin/main`` and the
+        cockpit's own checkout of the project both still name the commit
+        before it, so ``fleet-submit`` would stamp the next task with a stale
+        ``base_sha`` and its patch would fail to apply.
+
+        Every step is a fast-forward of a local ref or a clean working tree:
+        never ``reset --hard``, never a forced push, never a discarded change.
+        A checkout with uncommitted work, one that has diverged, or a step that
+        simply fails is skipped with a warning line, because the push itself
+        has already succeeded and must never be reported as a failure.
+        """
+        if self.dry_run:
+            return ["base sync: dry run: nothing advanced"]
+        lines = []
+        moved = self._local(["git", "-C", repo, "update-ref",
+                             "refs/remotes/origin/main", head])
+        if moved.ok:
+            lines.append("base sync: %s origin/main -> %s" % (repo, head[:7]))
+        else:
+            lines.append("base sync: warning: %s origin/main not advanced (%s)"
+                         % (repo, _brief(moved)))
+        for checkout in self._project_checkouts(name, repo):
+            lines.append(self._sync_checkout(checkout, repo, head))
+        return lines
+
+    def _project_checkouts(self, name, repo):
+        """Every existing local checkout of ``name`` that is not ``repo``.
+
+        The cockpit's project list is read from ``self.projects_path`` when it
+        is configured and from ``projects.json`` in this executor's home, plus
+        the runner's own list and the ``<home>/<project root>/<name>`` folders
+        the cockpit and the runner keep checkouts in. Paths are compared by
+        realpath, so a symlinked list entry never makes the same checkout sync
+        twice and ``repo`` itself is never touched.
+        """
+        seen = {os.path.realpath(repo)}
+        files = []
+        if self.projects_path:
+            files.append(self.home_path(self.projects_path))
+        files.append(os.path.join(self.home, "projects.json"))
+        files.extend(os.path.join(self.home, path) for path in PROJECT_LISTS)
+        candidates = []
+        for path in files:
+            candidates.extend(_project_paths(path, self.home, name))
+        candidates.extend(os.path.join(self.home, root, name)
+                          for root in PROJECT_ROOTS)
+        checkouts = []
+        for candidate in candidates:
+            real = os.path.realpath(self.home_path(candidate))
+            if real in seen or not os.path.isdir(real):
+                continue
+            if not os.path.exists(os.path.join(real, ".git")):
+                continue
+            seen.add(real)
+            checkouts.append(real)
+        return checkouts
+
+    def _sync_checkout(self, checkout, repo, head):
+        """Fast-forward one cockpit checkout to ``head``; returns its line."""
+        short = head[:7]
+        status = self._local(["git", "-C", checkout, "status", "--porcelain"])
+        if not status.ok:
+            return "base sync: warning: %s not advanced (%s)" % (checkout,
+                                                                 _brief(status))
+        if (status.text() or "").strip():
+            # The operator's work in progress is never traded for a tidy base.
+            return ("base sync: warning: %s has uncommitted changes, "
+                    "left untouched" % checkout)
+        fetched = self._fetch_head(checkout, repo)
+        if not fetched.ok:
+            return "base sync: warning: %s cannot fetch %s (%s)" % (
+                checkout, repo, _brief(fetched))
+        if not self._local(["git", "-C", checkout, "cat-file", "-e",
+                            "%s^{commit}" % head]).ok:
+            return "base sync: warning: %s does not have %s" % (checkout, short)
+        current = self._local(["git", "-C", checkout, "rev-parse", "HEAD"])
+        current = (current.text() or "").strip() if current.ok else ""
+        if current == head:
+            return "base sync: %s already at %s" % (checkout, short)
+        branch = self._local(["git", "-C", checkout, "symbolic-ref", "-q",
+                              "--short", "HEAD"])
+        branch = (branch.text() or "").strip() if branch.ok else ""
+        if not self._local(["git", "-C", checkout, "merge-base", "--is-ancestor",
+                            current or "HEAD", head]).ok:
+            return ("base sync: warning: %s has diverged from %s, left untouched"
+                    % (checkout, short))
+        if branch:
+            step = self._local(["git", "-C", checkout, "merge", "--ff-only", head])
+            how = "on %s" % branch
+        else:
+            step = self._local(["git", "-C", checkout, "checkout", "-q",
+                                "--detach", head])
+            how = "detached"
+        if not step.ok:
+            return "base sync: warning: %s not advanced (%s)" % (checkout,
+                                                                 _brief(step))
+        return "base sync: %s -> %s (%s)" % (checkout, short, how)
+
+    def _fetch_head(self, checkout, repo):
+        """Carry ``head`` into ``checkout`` from the local admin ``repo``.
+
+        The source is a ref of the admin repo -- its ``origin/main``, which
+        :meth:`_sync_after_push` has just moved to ``head`` -- so the fetch is
+        offline and lands the exact scanned commit. It also updates the
+        checkout's own ``refs/remotes/origin/main`` to ``head``, which is what
+        the next ``fleet-submit`` reads. ``HEAD`` is the fallback for a repo
+        whose tracking ref could not be advanced.
+        """
+        failed = None
+        for source in ("+refs/remotes/origin/main:refs/remotes/origin/main",
+                       "+HEAD:refs/remotes/origin/main"):
+            result = self._local(["git", "-C", checkout, "fetch", "-q",
+                                  "--no-tags", repo, source])
+            if result.ok:
+                return result
+            failed = result
+        return failed
 
     def privacy_scan_command(self, repo, rev="HEAD"):
         return ["bash", self.privacy_scan, repo, rev]

@@ -1699,6 +1699,205 @@ class TestPushExactSha(unittest.TestCase):
         self.assertFalse(os.path.exists(self.staging))
 
 
+class TestPushBaseSync(unittest.TestCase):
+    """A push advances every local ref ``fleet-submit`` reads its base from.
+
+    Real git throughout: a bare origin, an admin repo two commits ahead of it
+    and the cockpit's own checkout of the same project still behind both. Only
+    the ssh hop and the final push are answered here, so the ref update, the
+    fetch out of the local admin repo and the fast-forward really run.
+    """
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="admin-sync-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith("GIT_")}
+        self.env.update(HOME=self.root, GIT_CONFIG_NOSYSTEM="1",
+                        GIT_TERMINAL_PROMPT="0")
+        self.repo = os.path.join(self.root, admin.PUSH_REPO)
+        self.origin = os.path.join(self.root, "origin.git")
+        self.ao_push = os.path.join(self.root, "ao-push")
+        self.scan = os.path.join(self.root, "scan.sh")
+        self.staged = []
+        self.pushes = []
+        self.addCleanup(self.tidy)
+        with open(self.scan, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\necho '0 hits'\n")
+        os.chmod(self.scan, 0o700)
+        self.git(["init", "-q", "-b", "main", self.repo], self.root)
+        self.commit("chore: seed")
+        self.seed = self.rev(self.repo)
+        self.git(["clone", "-q", "--bare", self.repo, self.origin], self.root)
+        self.git(["-C", self.repo, "remote", "add", "origin", self.origin],
+                 self.root)
+        self.git(["-C", self.repo, "fetch", "-q", "origin"], self.root)
+        self.commit("feat: one")
+        self.commit("feat: two")
+        self.git(["clone", "-q", self.origin, self.ao_push], self.root)
+
+    def tidy(self):
+        for path in self.staged:
+            if os.path.exists(path):
+                os.unlink(path)
+
+    def git(self, argv, cwd):
+        proc = subprocess.run(["git"] + list(argv), cwd=cwd, capture_output=True,
+                              text=True, env=self.env, timeout=120)
+        self.assertEqual(proc.returncode, 0,
+                         "%s: %s" % (" ".join(argv), proc.stderr))
+        return proc.stdout
+
+    def rev(self, path, rev="HEAD"):
+        return self.git(["-C", path, "rev-parse", rev], self.root).strip()
+
+    def commit(self, message, path=None):
+        """One real commit as the fleet identity, signed off, adding a file."""
+        path = path or self.repo
+        name = message.split(": ")[-1].replace(" ", "-") + ".txt"
+        with open(os.path.join(path, name), "w", encoding="utf-8") as handle:
+            handle.write(message + "\n")
+        self.git(["-C", path, "add", "-A"], self.root)
+        self.git(["-C", path, "-c", "user.name=" + admin.COMMIT_NAME,
+                  "-c", "user.email=" + admin.COMMIT_EMAIL,
+                  "commit", "-q", "-s", "-m", message], self.root)
+        return self.rev(path)
+
+    def checkout(self, detach=False, path=None):
+        """The cockpit's own checkout of the project, as the runner keeps it."""
+        path = path or os.path.join(self.root, "fleet-projects", admin.PUSH_REPO)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.git(["clone", "-q", self.origin, path], self.root)
+        if detach:
+            self.git(["-C", path, "checkout", "-q", "--detach", self.seed],
+                     self.root)
+        return os.path.realpath(path)
+
+    def projects(self, *paths):
+        """The cockpit's project list, naming the checkouts under test."""
+        with open(os.path.join(self.root, "projects.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump({"projects": [{"name": admin.PUSH_REPO, "path": path}
+                                    for path in paths]}, handle)
+
+    def runner(self, argv, timeout=None):
+        """The local half runs; the ssh hop runs as ``sh -c`` with this HOME."""
+        if argv[0] == "scp":
+            staging = argv[-1].split(":", 1)[-1]
+            self.staged.append(staging)
+            shutil.copyfile(argv[-2], staging)
+            return admin.CommandResult(0, "")
+        if argv[0] == "ssh":
+            command = argv[2]
+            if "push origin HEAD:main" in command:
+                self.pushes.append(command)
+                return admin.CommandResult(0, "pushed\n")
+            proc = subprocess.run(["sh", "-c", command], capture_output=True,
+                                  text=True, env=self.env, cwd=self.root,
+                                  timeout=120)
+            return admin.CommandResult(proc.returncode, proc.stdout, proc.stderr)
+        proc = subprocess.run(list(argv), capture_output=True, text=True,
+                              env=self.env, cwd=self.root, timeout=120)
+        return admin.CommandResult(proc.returncode, proc.stdout, proc.stderr)
+
+    def push(self):
+        worker = admin.AdminExecutor(ops=FakeOps(), run=self.runner,
+                                     privacy_scan=self.scan,
+                                     repo_root=self.root, home=self.root)
+        return worker.run_risky("push", {})
+
+    def test_the_admin_repos_origin_main_advances_to_head(self):
+        head = self.rev(self.repo)
+        self.assertEqual(self.rev(self.repo, "refs/remotes/origin/main"),
+                         self.seed)
+        out = self.push()
+        self.assertEqual(self.rev(self.repo, "refs/remotes/origin/main"), head)
+        self.assertIn("base sync: %s origin/main -> %s"
+                      % (self.repo, head[:7]), out)
+        self.assertEqual(self.pushes, ["git -C ~/ao-push push origin HEAD:main"])
+
+    def test_a_detached_project_checkout_is_fast_forwarded(self):
+        head = self.rev(self.repo)
+        checkout = self.checkout(detach=True)
+        self.assertEqual(self.rev(checkout), self.seed)
+        out = self.push()
+        self.assertEqual(self.rev(checkout), head)
+        self.assertEqual(self.rev(checkout, "refs/remotes/origin/main"), head)
+        self.assertIn("base sync: %s -> %s (detached)" % (checkout, head[:7]),
+                      out)
+        # a fast-forward, never a rewrite: the old commit is still an ancestor
+        self.git(["-C", checkout, "merge-base", "--is-ancestor", self.seed,
+                  "HEAD"], self.root)
+
+    def test_a_branch_project_checkout_is_fast_forwarded(self):
+        head = self.rev(self.repo)
+        self.projects(os.path.join(self.root, "fleet-projects",
+                                   admin.PUSH_REPO))
+        checkout = self.checkout()
+        self.assertEqual(self.git(["-C", checkout, "rev-parse", "--abbrev-ref",
+                                   "HEAD"], self.root).strip(), "main")
+        out = self.push()
+        self.assertEqual(self.rev(checkout), head)
+        self.assertEqual(self.rev(checkout, "refs/remotes/origin/main"), head)
+        self.assertIn("base sync: %s -> %s (on main)" % (checkout, head[:7]), out)
+
+    def test_a_dirty_project_checkout_is_skipped_and_keeps_its_edits(self):
+        checkout = self.checkout()
+        notes = os.path.join(checkout, "seed.txt")
+        with open(notes, "a", encoding="utf-8") as handle:
+            handle.write("work in progress\n")
+        out = self.push()
+        # the push landed and the operator's own edit is still there
+        self.assertEqual(self.pushes, ["git -C ~/ao-push push origin HEAD:main"])
+        self.assertEqual(self.rev(checkout), self.seed)
+        with open(notes, encoding="utf-8") as handle:
+            self.assertIn("work in progress", handle.read())
+        self.assertIn("push: %s -> main on oracle-worker-1"
+                      % self.rev(self.repo)[:7], out)
+        self.assertIn("base sync: warning: %s has uncommitted changes" % checkout,
+                      out)
+
+    def test_a_diverged_project_checkout_is_skipped_without_rewriting(self):
+        checkout = self.checkout()
+        local = self.commit("feat: local only", path=checkout)
+        out = self.push()
+        self.assertEqual(self.pushes, ["git -C ~/ao-push push origin HEAD:main"])
+        self.assertEqual(self.rev(checkout), local)
+        self.assertTrue(os.path.exists(os.path.join(checkout, "local-only.txt")))
+        self.assertIn("base sync: warning: %s has diverged" % checkout, out)
+
+    def test_a_configured_project_list_names_the_checkout_to_sync(self):
+        head = self.rev(self.repo)
+        checkout = self.checkout(
+            path=os.path.join(self.root, "other", admin.PUSH_REPO))
+        os.makedirs(os.path.join(self.root, "config"))
+        with open(os.path.join(self.root, "config", "runner.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump({"projects": [
+                {"name": admin.PUSH_REPO,
+                 "path": os.path.join("..", "other", admin.PUSH_REPO)}]}, handle)
+        worker = admin.AdminExecutor(ops=FakeOps(), run=self.runner,
+                                    privacy_scan=self.scan,
+                                    repo_root=self.root, home=self.root,
+                                    projects_path="~/config/runner.json")
+        out = worker.run_risky("push", {})
+        self.assertEqual(self.rev(checkout), head)
+        self.assertIn("base sync: %s -> %s (on main)" % (checkout, head[:7]), out)
+
+    def test_the_admin_repo_itself_and_duplicates_are_never_synced(self):
+        checkout = self.checkout()
+        folder = os.path.dirname(checkout)
+        self.projects(self.repo, checkout,
+                      os.path.join(folder, "..", "fleet-projects",
+                                   admin.PUSH_REPO))
+        out = self.push()
+        lines = [line for line in out.splitlines()
+                 if line.startswith("base sync: %s ->" % checkout)]
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn("base sync: %s ->" % os.path.realpath(self.repo), out)
+        self.assertNotIn("has uncommitted changes", out)
+
+
 class TestRestartExecution(unittest.TestCase):
     """``fleet-cockpit``'s restart is handed to a helper that outlives us."""
 
