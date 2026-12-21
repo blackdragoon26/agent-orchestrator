@@ -1198,6 +1198,196 @@ def thinking_line(turn=None, now=None, index=0, ascii_only=False):
     return "%s %s" % (line, frame)
 
 
+# ---------------------------------------------------------------------------
+# The chat's queue: messages typed while a turn is already running
+# ---------------------------------------------------------------------------
+
+#: The one word every waiting message is labelled with, in the panel heading
+#: and in the chat's status line, so "is it queued or lost?" has one answer.
+QUEUED_LABEL = "queued"
+
+#: The panel's own key hint, shown in the heading when the width allows it.
+QUEUE_HINT = "ctrl+o edit, ctrl+g cancel"
+
+
+def chat_queue_item(text, item_id, editing=False):
+    """One queued message: its slot id, its own text, and whether it is open.
+
+    The id is the slot's stable name: a message keeps it while it waits, so an
+    edit or a cancel that arrives late (the message already went out) can be
+    recognised as stale instead of hitting whichever message is at that index
+    by then.
+    """
+    return {
+        "id": item_id,
+        "text": str(text if text is not None else ""),
+        "editing": bool(editing),
+    }
+
+
+def chat_queue_add(queue, text, item_id):
+    """Append one message to the end of the line; return the item it made."""
+    item = chat_queue_item(text, item_id)
+    queue.append(item)
+    return item
+
+
+def chat_queue_index(queue, item_id):
+    """The place of ``item_id`` in the line, or -1 when it is not queued."""
+    for index, item in enumerate(queue or []):
+        if isinstance(item, dict) and item.get("id") == item_id:
+            return index
+    return -1
+
+
+def chat_queue_find(queue, item_id):
+    """The queued item with ``item_id``, or ``None`` when it is gone."""
+    index = chat_queue_index(queue, item_id)
+    return queue[index] if index >= 0 else None
+
+
+def chat_queue_head(queue):
+    """The message at the front of the line, ``None`` when nothing waits."""
+    queue = queue or []
+    return queue[0] if queue else None
+
+
+def chat_queue_paused(queue):
+    """True while the front of the line is being edited (dispatch waits)."""
+    head = chat_queue_head(queue)
+    return bool(isinstance(head, dict) and head.get("editing"))
+
+
+def chat_queue_next(queue):
+    """The message dispatch may send now, or ``None`` when nothing may go.
+
+    The oldest message goes first; one whose text is open in the editor is
+    paused, because sending it now would send half-edited text out from under
+    the user. The line is strictly FIFO, so nothing overtakes a paused head:
+    the whole queue waits for it to be saved or cancelled.
+    """
+    head = chat_queue_head(queue)
+    if not isinstance(head, dict) or head.get("editing"):
+        return None
+    return head
+
+
+def chat_queue_take(queue):
+    """Dequeue the message ``chat_queue_next`` allows, or ``None`` while paused."""
+    if chat_queue_next(queue) is None:
+        return None
+    return queue.pop(0)
+
+
+def chat_queue_begin_edit(queue, item_id):
+    """Open one queued message for editing (it pauses the dispatch)."""
+    item = chat_queue_find(queue, item_id)
+    if item is None:
+        return None
+    item["editing"] = True
+    return item
+
+
+def chat_queue_save_edit(queue, item_id, text):
+    """Store edited text back into its slot and unpause it.
+
+    An emptied slot is a removal, not a blank message: nothing empty is ever
+    sent. Returns the saved item, or ``None`` when the message is no longer
+    queued (it already went out) or its slot was emptied.
+    """
+    index = chat_queue_index(queue, item_id)
+    if index < 0:
+        return None
+    value = str(text if text is not None else "").strip()
+    if not value:
+        queue.pop(index)
+        return None
+    item = queue[index]
+    item["text"] = value
+    item["editing"] = False
+    return item
+
+
+def chat_queue_cancel_edit(queue, item_id):
+    """Stop editing one message, keeping its text as it was typed first."""
+    item = chat_queue_find(queue, item_id)
+    if item is None:
+        return None
+    item["editing"] = False
+    return item
+
+
+def chat_queue_remove(queue, item_id):
+    """Drop one waiting message from the line; ``None`` when it is gone."""
+    index = chat_queue_index(queue, item_id)
+    if index < 0:
+        return None
+    return queue.pop(index)
+
+
+def chat_queue_heading(queue, width=0, ascii_only=False):
+    """The panel's own line: that these are queued, how many, and the keys.
+
+    An empty line means there is nothing to show, so the panel collapses
+    instead of painting an empty frame.
+    """
+    count = len(queue or [])
+    if count <= 0:
+        return ""
+    if count == 1:
+        line = "%s (1 message)" % QUEUED_LABEL
+    else:
+        line = "%s (%d messages, in order)" % (QUEUED_LABEL, count)
+    width = _width(width)
+    if width and len(line) + 2 + len(QUEUE_HINT) <= width:
+        line = "%s  %s" % (line, QUEUE_HINT)
+    return _clip(line, width, ascii_only) if width else line
+
+
+def chat_queue_row_text(item, position=1, width=0, ascii_only=False):
+    """One queued message's row: its place in the line, then its own first line."""
+    item = item if isinstance(item, dict) else {}
+    text = str(item.get("text") or "").strip()
+    first = text.splitlines()[0].strip() if text else ""
+    try:
+        number = int(position)
+    except (TypeError, ValueError):
+        number = 1
+    line = "%d. %s" % (max(1, number), first or "(empty)")
+    if item.get("editing"):
+        line = "%s  (editing: enter saves)" % line
+    return _clip(line, _width(width), ascii_only) if _width(width) else line
+
+
+def chat_queue_lines(queue, width=0, ascii_only=False):
+    """The whole queued panel as plain lines; ``[]`` when nothing waits."""
+    heading = chat_queue_heading(queue, width, ascii_only)
+    if not heading:
+        return []
+    lines = [heading]
+    for position, item in enumerate(queue or [], start=1):
+        lines.append(chat_queue_row_text(item, position, width, ascii_only))
+    return lines
+
+
+def chat_queue_status(queue):
+    """What the chat's status line says once a message is queued."""
+    count = len(queue or [])
+    if count <= 0:
+        return ""
+    if count == 1:
+        return "queued, runs next"
+    return "queued, %d waiting, run in order" % count
+
+
+def _width(value):
+    """``value`` as a non-negative column count (0 when it is not a number)."""
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
 def quota_cell(provider, value):
     """One provider's quota cell: ``agy 68%``, or ``""`` for no figure.
 

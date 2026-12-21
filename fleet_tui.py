@@ -2681,6 +2681,15 @@ class ChatTextArea(TextArea):
                 event.prevent_default()
                 stop()
                 return
+        if event.key in ("ctrl+o", "ctrl+g"):
+            # The queue keys are screen decisions too: editing or dropping a
+            # waiting message must never depend on where the cursor sits.
+            queue_key = getattr(self.screen, "handle_queue_key", None)
+            if callable(queue_key):
+                event.stop()
+                event.prevent_default()
+                queue_key(event.key)
+                return
         # A pending confirm card takes a bare y/n, but only while this input is
         # empty: someone typing "yes, but move it to src/" must keep typing.
         screen = self.screen
@@ -3139,6 +3148,112 @@ class StopConfirmRow(Vertical):
             yield Button("keep working", id="stop-no")
 
 
+def _queue_int(value, fallback=0):
+    """``value`` as an int, falling back instead of raising on bad input."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return int(fallback)
+
+
+class QueuedMessageRow(Horizontal):
+    """One waiting message: its place in the line, its text and two actions.
+
+    ``edit`` loads the message into the chat input (and turns into ``save``
+    while it is there); ``cancel`` drops it. Neither button takes focus: the
+    chat input keeps the keyboard, so the ctrl+o/ctrl+g shortcuts and typing
+    keep working while the strip is up. Both carry the message's slot id, so a
+    press always names the one message it was painted for -- an edit or a
+    cancel that arrives after that message went out is recognised as stale
+    instead of hitting whichever message sits at that spot by then.
+    """
+
+    def __init__(self, item, position=1, width=0, ascii_only=False, **kwargs):
+        super().__init__(**kwargs)
+        self.item = dict(item or {})
+        self.position = max(1, _queue_int(position, 1))
+        self.width = max(0, _queue_int(width, 0))
+        self.ascii_only = bool(ascii_only)
+        self.signature = self._signature()
+        self.add_class("chat-queued-row")
+        if self.item.get("editing"):
+            self.add_class("editing")
+
+    def item_id(self):
+        """The slot id of the message this row stands for."""
+        return self.item.get("id")
+
+    def _signature(self):
+        """What this row currently paints (a repaint that changes nothing is free)."""
+        return (self.position, bool(self.item.get("editing")),
+                str(self.item.get("text") or ""), self.width)
+
+    def _line_text(self):
+        return fleet_tui_model.chat_queue_row_text(
+            self.item, self.position, self.width, self.ascii_only)
+
+    def compose(self) -> ComposeResult:
+        yield NoSelectStatic(Text(self._line_text()), classes="chat-queued-text")
+        editing = bool(self.item.get("editing"))
+        edit = Button("save" if editing else "edit", classes="chat-queued-edit")
+        edit.can_focus = False
+        edit.queue_action = "edit"
+        edit.queue_item_id = self.item.get("id")
+        cancel = Button("cancel", classes="chat-queued-cancel")
+        cancel.can_focus = False
+        cancel.queue_action = "cancel"
+        cancel.queue_item_id = self.item.get("id")
+        yield edit
+        yield cancel
+
+    def update_row(self, item, position=1, width=0, ascii_only=False) -> None:
+        """Repaint this row in place (never remounts, so the line keeps its order)."""
+        self.item = dict(item or {})
+        self.position = max(1, _queue_int(position, 1))
+        self.width = max(0, _queue_int(width, 0))
+        self.ascii_only = bool(ascii_only)
+        editing = bool(self.item.get("editing"))
+        try:
+            self.set_class(editing, "editing")
+        except Exception:
+            pass
+        signature = self._signature()
+        if signature == self.signature:
+            return
+        try:
+            self.query_one(".chat-queued-text", NoSelectStatic).update(
+                Text(self._line_text()))
+            for button in self.query(Button):
+                button.queue_item_id = self.item.get("id")
+                if "chat-queued-edit" in getattr(button, "classes", set()):
+                    button.label = "save" if editing else "edit"
+        except Exception:
+            # Not composed yet: the compose above paints the same text, and the
+            # next paint tries again.
+            return
+        self.signature = signature
+
+
+class QueuedPanel(Vertical):
+    """The ``queued`` strip between the transcript and the input.
+
+    It says ``queued``, how many messages wait and, on each row, that
+    message's place in the line, so what was typed mid-turn is visibly waiting
+    rather than sent, dropped or reordered. It collapses to nothing the moment
+    the queue is empty, so an idle chat keeps the transcript's room.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.add_class("chat-queued-panel")
+        # Hidden until a message really is queued: no empty frame is painted.
+        self.display = False
+
+    def compose(self) -> ComposeResult:
+        yield NoSelectStatic(Text(""), classes="chat-queued-heading")
+        yield Vertical(classes="chat-queued-rows")
+
+
 class ChatScreen(Screen):
     """One conversation: the transcript plus a multi-line input.
 
@@ -3171,6 +3286,14 @@ class ChatScreen(Screen):
     .chat-agent:hover { background: $boost; }
     .chat-agent-done { color: $text-muted; text-style: dim; }
     #chat-log { height: 1fr; padding: 0 1; }
+    #chat-queue { height: auto; max-height: 8; padding: 0 1; margin: 0 1; border: round $panel; }
+    .chat-queued-heading { height: 1; color: $text-muted; text-style: bold; }
+    .chat-queued-rows { height: auto; }
+    .chat-queued-row { height: 1; width: 1fr; }
+    .chat-queued-text { width: 1fr; height: 1; }
+    .chat-queued-edit, .chat-queued-cancel { width: auto; min-width: 6; height: 1; padding: 0 1; border: none; background: $surface; color: $text-muted; }
+    .chat-queued-edit:hover, .chat-queued-cancel:hover { background: $boost; }
+    .chat-queued-row.editing .chat-queued-text { color: $warning; }
     #chat-status { height: 1; padding: 0 1; color: $text-muted; }
     #stop-confirm { width: 1fr; height: auto; border: round $warning; padding: 0 1; margin: 0 0 1 0; }
     .stop-confirm-text { width: 1fr; height: auto; }
@@ -3192,7 +3315,13 @@ class ChatScreen(Screen):
     BINDINGS = [Binding("escape", "back", "Back", show=False),
                 # Stop the boss's running turn, after asking first: the same
                 # key is a calm no-op while nothing runs.
-                Binding("ctrl+x", "stop_turn", "Stop turn", show=False)]
+                Binding("ctrl+x", "stop_turn", "Stop turn", show=False),
+                # The queue: ctrl+o edits the oldest waiting message (and saves
+                # the one already open), ctrl+g abandons that edit or drops the
+                # message. Both are calm no-ops while nothing is queued. The
+                # input hands them here, so none of them ever edits the text.
+                Binding("ctrl+o", "edit_queued", "Edit queued", show=False),
+                Binding("ctrl+g", "cancel_queued", "Cancel queued", show=False)]
 
     #: How often the screen asks the server for the live turn. One second is
     #: the contract of the cockpit API; tests set ``_poll_delay`` to 0.
@@ -3205,7 +3334,7 @@ class ChatScreen(Screen):
 
     def __init__(self, conversation=None, usage=None, context_window=None,
                  quotas=None, vibe_home=None, agent_clock=None,
-                 agent_fade_seconds=None, **kwargs):
+                 agent_fade_seconds=None, queues=None, **kwargs):
         super().__init__(**kwargs)
         self.conversation = dict(conversation or {})
         self.conversation_id = str(self.conversation.get("id") or "")
@@ -3273,12 +3402,26 @@ class ChatScreen(Screen):
         # it, so elapsed time and the step count keep ticking between polls.
         self._spinner_index = 0
         self._spinner_timer = None
-        # Messages typed while the boss is busy on this conversation. They are
-        # the user's, so they stay here until their turn really runs (a poll,
-        # a repaint and a rollover all leave them alone), and their rows say
-        # ``queued, runs next`` until then.
-        self._queue = []
+        # Messages typed while this conversation is already running a turn.
+        # They are the user's, so they stay here until their turn really runs
+        # (a poll, a repaint and a rollover all leave them alone), and their
+        # rows say ``queued`` until then. ``queues`` is the app's own store,
+        # keyed by conversation id: leaving the chat and coming back finds the
+        # same line still waiting, and two chats never share one.
+        self._queue_stores = queues if isinstance(queues, dict) else {}
+        self._queue_key = self.conversation_id
+        if self._queue_key:
+            self._queue = self._queue_stores.setdefault(self._queue_key, [])
+        else:
+            self._queue = []
+        # The next slot id (never reused, so a late edit or cancel names the
+        # message it was meant for), the item open in the input editor, the
+        # draft that editor took the input from, and the mounted rows.
+        self._queue_seq = 0
+        self._queue_edit_id = None
+        self._queue_edit_draft = ""
         self._queued_rows = []
+        self._queue_panel_rows = {}
         # The ``stop this turn?`` row behind ctrl+x: the widget and whether its
         # request is already in flight (one press is one request).
         self._stop_confirm = None
@@ -3306,6 +3449,9 @@ class ChatScreen(Screen):
             yield NoSelectStatic(Text("Agents"), id="agents-heading")
             yield Vertical(id="agents-lines")
         yield VerticalScroll(id="chat-log")
+        # What waits behind this turn: its own ``queued`` strip, right under
+        # the transcript and just above the input, collapsed while empty.
+        yield QueuedPanel(id="chat-queue")
         yield NoSelectStatic(Text(""), id="chat-status")
         with Horizontal(id="chat-bar"):
             yield ChatTextArea(id="chat-input",
@@ -3318,6 +3464,9 @@ class ChatScreen(Screen):
         # The panel is there before the first answer arrives; with nothing
         # running the box keeps itself hidden, so no empty frame is painted.
         await self._apply_agents([])
+        # A line that came back with this chat (messages queued before the
+        # screen was closed) is painted before the transcript lands.
+        self._paint_queue()
         try:
             self.query_one("#chat-input", ChatTextArea).focus()
         except Exception:
@@ -3330,6 +3479,15 @@ class ChatScreen(Screen):
     def on_unmount(self) -> None:
         self._stop_polling()
         self._stop_spinner()
+        # The editor belonged to this screen: a message it had open is not
+        # paused forever, and a line that is empty leaves no key behind.
+        for item in self._queue:
+            if isinstance(item, dict):
+                item["editing"] = False
+        if self._queue_key and not self._queue:
+            self._queue_stores.pop(self._queue_key, None)
+        self._queue_edit_id = None
+        self._queue_edit_draft = ""
         # Back to the list (or another tab): this chat is no longer being
         # watched, so a reply that lands now is worth a ping again.
         self._clear_viewing()
@@ -3340,6 +3498,8 @@ class ChatScreen(Screen):
         # The panel's lines are clipped to the terminal width: a resize
         # repaints them from the agents already in hand.
         self._agent_signature = None
+        # The queued rows are clipped the same way, from the queue in hand.
+        self._paint_queue_panel()
         _spawn(self, self._apply_agents(self._agents))
 
     # ------------------------------------------------------------------
@@ -3974,6 +4134,10 @@ class ChatScreen(Screen):
             self._append_row("error: %s" % _clean(str(exc)), "red")
             return
         await self._render_data(data)
+        # A line that came back with this chat (messages queued before the
+        # screen was closed) runs now that the transcript is in place: queued
+        # is never lost, and it is never sent to another conversation.
+        self._resume_queue()
 
     async def _render_data(self, data) -> None:
         """Clear the log and paint one whole conversation answer, then attach
@@ -4050,6 +4214,9 @@ class ChatScreen(Screen):
             # server is the source of truth for it.
             self._attach_turn(turn)
         else:
+            # The server reports no live turn: the one this screen was
+            # following is over, exactly as a poll without a turn means it.
+            self._turn = None
             self._turn_painted = True
             if self._sending:
                 # The turn we were showing is gone and nothing replaced it.
@@ -4212,6 +4379,14 @@ class ChatScreen(Screen):
     async def on_button_pressed(self, event) -> None:
         button = getattr(event, "button", None)
         widget_id = getattr(button, "id", None)
+        queue_action = getattr(button, "queue_action", None)
+        if queue_action == "edit":
+            # `edit` (and `save` while the message is open) of one queued row.
+            self._activate_queue_edit(getattr(button, "queue_item_id", None))
+            return
+        if queue_action == "cancel":
+            self._cancel_queued(getattr(button, "queue_item_id", None))
+            return
         if widget_id == "chat-send":
             try:
                 value = self.query_one("#chat-input", ChatTextArea).text
@@ -4237,8 +4412,21 @@ class ChatScreen(Screen):
     # Each user message keeps every line it was typed (or pasted) with: only
     # the outer whitespace and the control characters are dropped.
     async def _send(self, text) -> None:
+        """Enter in the input: send it, or queue it behind the turn running now.
+
+        An idle chat sends at once. A chat that is mid-turn (or that already
+        has messages waiting) keeps the message instead: it is appended to this
+        conversation's FIFO line and runs as its own turn when the running one
+        ends. Nothing is interrupted, nothing is dropped, and an empty input is
+        still ignored.
+        """
         text = _clean(str(text or "")).strip()
         if not text:
+            return
+        if self._queue_edit_id is not None:
+            # The input is a queued message's editor: Enter saves it back into
+            # its own slot instead of sending a second message.
+            self._save_queue_edit(text)
             return
         client = self.app.cockpit()
         if client is None:
@@ -4284,39 +4472,26 @@ class ChatScreen(Screen):
 
     # -- follow-ups typed while the boss is busy ---------------------------
 
-    def _queued_text(self, text) -> str:
-        """The row one queued follow-up shows while it waits its turn."""
-        first = str(text or "").strip().splitlines()[0] if str(text or "").strip() else ""
+    def _queued_text(self, item) -> str:
+        """The transcript row one waiting follow-up keeps while it waits.
+
+        It holds the message's place in the log, right where it was typed; the
+        strip above the input (``_paint_queue_panel``) is where it can be
+        edited or dropped.
+        """
+        text = item.get("text") if isinstance(item, dict) else item
+        text = str(text or "")
+        first = text.strip().splitlines()[0] if text.strip() else ""
         return "queued, runs next: You: %s" % _clean(first)
 
     def _enqueue(self, text) -> None:
         """Keep a follow-up typed while busy, and say that it is queued."""
-        self._queue.append(str(text))
-        self._queued_rows.append(
-            self._append_row(self._queued_text(text), "dim"))
-        self._set_chat_status("queued, runs next")
+        self._queue_seq += 1
+        fleet_tui_model.chat_queue_add(self._queue, text, self._queue_seq)
+        self._paint_queue()
+        self._set_chat_status(fleet_tui_model.chat_queue_status(self._queue))
         self._render_badge()
         self._scroll_end()
-
-    def _paint_queue(self) -> None:
-        """Re-paint the queued follow-ups after a repaint cleared the log.
-
-        The rows live in ``self._queue``, not in the widgets, so a poll, a
-        repaint, a live update or a rollover can never lose them.
-        """
-        self._queued_rows = []
-        for text in self._queue:
-            self._queued_rows.append(
-                self._append_row(self._queued_text(text), "dim"))
-
-    def _run_next_queued(self) -> None:
-        """Run the oldest queued follow-up, now that nothing else is running."""
-        if self._sending or not self._queue:
-            return
-        text = self._queue.pop(0)
-        self._clear_queued_rows()
-        self._start_turn(text)
-        self._paint_queue()
 
     def _clear_queued_rows(self) -> None:
         rows = self._queued_rows
@@ -4326,6 +4501,256 @@ class ChatScreen(Screen):
                 row.remove()
             except Exception:
                 pass
+
+    def _paint_queue(self) -> None:
+        """Re-paint the queued follow-ups, in the log and in the strip.
+
+        The rows live in ``self._queue``, not in the widgets, so a poll, a
+        repaint, a live update or a rollover can never lose them.
+        """
+        self._clear_queued_rows()
+        for item in self._queue:
+            self._queued_rows.append(
+                self._append_row(self._queued_text(item), "dim"))
+        self._paint_queue_panel()
+
+    def _paint_queue_panel(self) -> None:
+        """Paint the ``queued`` strip: one editable row per waiting message.
+
+        Rows are reconciled, never rebuilt wholesale: a row that is still
+        queued is repainted in place, so the line keeps the order it will run
+        in and a click never lands on a widget that just vanished.
+        """
+        try:
+            panel = self.query_one("#chat-queue", QueuedPanel)
+            rows = panel.query_one(".chat-queued-rows")
+            heading = panel.query_one(".chat-queued-heading", Static)
+        except Exception:
+            return
+        # The strip's own text cells: the terminal minus its margin, border
+        # and padding, so a row never wraps under its own buttons.
+        width = max(0, self._panel_width() - 4)
+        ascii_only = bool(getattr(self.app, "ascii_only", False))
+        # Nothing waiting means no strip at all: it collapses instead of
+        # painting an empty frame over the transcript.
+        try:
+            panel.display = bool(self._queue)
+        except Exception:
+            pass
+        try:
+            heading.update(Text(fleet_tui_model.chat_queue_heading(
+                self._queue, width, ascii_only)))
+        except Exception:
+            pass
+        wanted = {}
+        for position, item in enumerate(self._queue, start=1):
+            if isinstance(item, dict):
+                wanted[item.get("id")] = (item, position)
+        # Rows whose message was dispatched, cancelled or never existed go now.
+        for key in list(self._queue_panel_rows):
+            if key in wanted:
+                continue
+            row = self._queue_panel_rows.pop(key)
+            try:
+                row.remove()
+            except Exception:
+                pass
+        for key, (item, position) in wanted.items():
+            row = self._queue_panel_rows.get(key)
+            if row is not None:
+                row.update_row(item, position, width, ascii_only)
+                continue
+            row = QueuedMessageRow(item, position, width, ascii_only)
+            self._queue_panel_rows[key] = row
+            try:
+                rows.mount(row)
+            except Exception:
+                self._queue_panel_rows.pop(key, None)
+
+    def _dispatch_paused(self) -> bool:
+        """True while the queue must not dispatch on its own.
+
+        An open editor pauses the whole line, not just its own message: the
+        input is that message's editor, so a turn starting behind it would
+        send a second message while the user is in the middle of the first.
+        """
+        return self._queue_edit_id is not None
+
+    def _run_next_queued(self) -> None:
+        """Run the oldest queued follow-up, now that nothing else is running.
+
+        One message per turn, in FIFO order: nothing is merged and nothing is
+        dispatched twice. A paused line (a message open in the editor) waits
+        for that edit to be saved or cancelled, so half-edited text is never
+        sent out from under the user.
+        """
+        if self._sending or self._dispatch_paused():
+            return
+        item = fleet_tui_model.chat_queue_take(self._queue)
+        if item is None:
+            return
+        text = str(item.get("text") or "")
+        self._start_turn(text)
+        self._paint_queue()
+
+    def _resume_queue(self) -> None:
+        """Repaint the line, then run the oldest message if nothing is in the way.
+
+        A conversation that is still mid-turn keeps its line waiting: the
+        running turn's own end is what releases it, never a repaint.
+        """
+        self._paint_queue()
+        self._render_badge()
+        if self._turn_running():
+            return
+        self._run_next_queued()
+
+    # -- editing and cancelling a waiting message --------------------------
+
+    def _queue_input_text(self) -> str:
+        try:
+            return str(self.query_one("#chat-input", ChatTextArea).text or "")
+        except Exception:
+            return ""
+
+    def _set_queue_input_text(self, text) -> None:
+        try:
+            self.query_one("#chat-input", ChatTextArea).text = str(text or "")
+        except Exception:
+            pass
+
+    def _begin_queue_edit(self, item_id=None) -> None:
+        """Load one waiting message into the input, pausing its own dispatch.
+
+        ``item_id`` is the slot a row's ``edit`` button was painted for; with
+        no id the oldest waiting message is opened (the ctrl+o shortcut).
+        """
+        if self._queue_edit_id is not None:
+            self._set_chat_status(
+                "already editing a queued message: enter saves, ctrl+g cancels")
+            return
+        if item_id is None:
+            head = fleet_tui_model.chat_queue_head(self._queue)
+            item_id = head.get("id") if isinstance(head, dict) else None
+        if item_id is None:
+            self._set_chat_status("nothing is queued")
+            return
+        item = fleet_tui_model.chat_queue_begin_edit(self._queue, item_id)
+        if item is None:
+            # It went out (or was cancelled) while the press travelled: a slow
+            # press is a calm no-op, never an edit of another message.
+            self._set_chat_status("that message already went out")
+            self._paint_queue()
+            return
+        self._queue_edit_id = item.get("id")
+        # The input becomes this message's editor: whatever was typed there
+        # first is kept, and put back when the edit ends.
+        self._queue_edit_draft = self._queue_input_text()
+        self._set_queue_input_text(str(item.get("text") or ""))
+        position = fleet_tui_model.chat_queue_index(self._queue, self._queue_edit_id) + 1
+        self._paint_queue()
+        self._set_chat_status(
+            "editing queued %d of %d: enter saves, ctrl+g cancels"
+            % (max(1, position), len(self._queue)))
+        try:
+            self.query_one("#chat-input", ChatTextArea).focus()
+        except Exception:
+            pass
+
+    def _end_queue_edit(self) -> None:
+        """Close the editor and hand the input back to the user's own draft."""
+        self._queue_edit_id = None
+        draft = self._queue_edit_draft
+        self._queue_edit_draft = ""
+        self._set_queue_input_text(draft)
+
+    def _save_queue_edit(self, text) -> None:
+        """Store the editor's text back into its queued slot.
+
+        Enter in the editor (and ctrl+o again) saves; it never sends a second
+        message while a queued one is open.
+        """
+        item_id = self._queue_edit_id
+        if item_id is None:
+            return
+        value = _clean(str(text or "")).strip()
+        if fleet_tui_model.chat_queue_find(self._queue, item_id) is None:
+            # It went out while it was open: nothing to save. Its text is what
+            # the user typed, so it stays in the input rather than vanishing.
+            self._queue_edit_id = None
+            self._queue_edit_draft = ""
+            self._set_chat_status("that message already went out")
+            self._resume_queue()
+            return
+        if not value:
+            # An emptied slot is a cancel, not a blank message.
+            fleet_tui_model.chat_queue_remove(self._queue, item_id)
+            self._end_queue_edit()
+            self._set_chat_status("dropped an empty queued message")
+            self._resume_queue()
+            return
+        fleet_tui_model.chat_queue_save_edit(self._queue, item_id, value)
+        self._end_queue_edit()
+        self._set_chat_status("saved the queued message")
+        self._resume_queue()
+
+    def _cancel_queued(self, item_id=None) -> None:
+        """Drop one waiting message (the ``cancel`` button, or ctrl+g)."""
+        if item_id is None:
+            head = fleet_tui_model.chat_queue_head(self._queue)
+            item_id = head.get("id") if isinstance(head, dict) else None
+        if item_id is None:
+            self._set_chat_status("nothing is queued")
+            return
+        removed = fleet_tui_model.chat_queue_remove(self._queue, item_id)
+        if removed is None:
+            # A cancel that arrives after the message went out is a calm
+            # no-op: it never crashes and never sends anything twice.
+            self._set_chat_status("that message already went out")
+            self._paint_queue()
+            return
+        if item_id == self._queue_edit_id:
+            self._end_queue_edit()
+        self._set_chat_status("dropped a queued message")
+        self._resume_queue()
+
+    def action_edit_queued(self) -> None:
+        """ctrl+o: edit the oldest waiting message, or save the one open."""
+        if self._queue_edit_id is not None:
+            self._save_queue_edit(self._queue_input_text())
+            return
+        self._begin_queue_edit()
+
+    def _activate_queue_edit(self, item_id) -> None:
+        """A row's ``edit``/``save`` button: open that message, or save it."""
+        if item_id is not None and item_id == self._queue_edit_id:
+            self._save_queue_edit(self._queue_input_text())
+            return
+        self._begin_queue_edit(item_id)
+
+    def action_cancel_queued(self) -> None:
+        """ctrl+g: abandon the open edit, else drop the oldest waiting message."""
+        if self._queue_edit_id is not None:
+            fleet_tui_model.chat_queue_cancel_edit(self._queue, self._queue_edit_id)
+            self._end_queue_edit()
+            self._set_chat_status("edit cancelled, still queued")
+            self._resume_queue()
+            return
+        self._cancel_queued()
+
+    def handle_queue_key(self, key):
+        """Consume a queue key typed in the input; True when it was consumed.
+
+        The same two keys also exist as screen bindings, so they work when the
+        focus sits on one of the strip's buttons instead.
+        """
+        if key == "ctrl+o":
+            self.action_edit_queued()
+            return True
+        if key == "ctrl+g":
+            self.action_cancel_queued()
+            return True
+        return False
 
     async def _submit(self, text, thinking, allow_retry) -> None:
         """Ask the server to start the turn (202) and attach to it.
@@ -4362,7 +4787,7 @@ class ChatScreen(Screen):
                     # Busy: keep "thinking...", retry exactly once.
                     self._schedule_retry(text, thinking)
                     return
-            self._finish_send(resume=False)
+            self._finish_send()
             if status == 409:
                 self._retire_thinking("busy: still working", "dim", row=thinking)
             else:
@@ -4375,7 +4800,7 @@ class ChatScreen(Screen):
             self._scroll_end()
             return
         except Exception as exc:
-            self._finish_send(resume=False)
+            self._finish_send()
             self._retire_thinking(
                 "error: %s - keep typing to retry" % _clean(str(exc)), "red",
                 row=thinking
@@ -4404,10 +4829,13 @@ class ChatScreen(Screen):
             self._usage_data = usage
         self._render_usage()
         self._finish_send()
-        try:
-            self.query_one("#chat-input", ChatTextArea).text = ""
-        except Exception:
-            pass
+        if self._queue_edit_id is None:
+            # The input is this send's own text unless another queued message
+            # is open in the editor: that editor is never cleared from here.
+            try:
+                self.query_one("#chat-input", ChatTextArea).text = ""
+            except Exception:
+                pass
         if isinstance(turn, dict):
             self._attach_turn(turn, thinking)
             return
@@ -4416,6 +4844,9 @@ class ChatScreen(Screen):
             # transient "thinking..." row becomes the message block (with its
             # own copy button).
             self._replace_with_message(thinking, message)
+            # That turn is already over, so the oldest queued follow-up runs
+            # now, in order, as its own turn.
+            self._resume_queue()
             return
         self._attach_turn({"thinking": True, "step": 0}, thinking)
 
@@ -4536,7 +4967,7 @@ class ChatScreen(Screen):
                 status = 0
             if status == 404:
                 self._stop_polling()
-                self._finish_send(resume=False)
+                self._finish_send()
                 self._retire_thinking("error: this conversation is gone", "red")
             # Any other failure keeps the line as it is and retries.
             return
@@ -4579,7 +5010,7 @@ class ChatScreen(Screen):
         if self._sending:
             # The repaint below decides when the next queued follow-up starts:
             # it must not race the transcript it is repainting.
-            self._finish_send(resume=False)
+            self._finish_send()
         if not self._turn_painted:
             self._turn_painted = True
             _spawn(self, self._after_turn(data))
@@ -4598,22 +5029,20 @@ class ChatScreen(Screen):
         if not self._sending:
             self._run_next_queued()
 
-    def _finish_send(self, resume=True) -> None:
-        """The turn (or the send that started it) is over.
+    def _finish_send(self) -> None:
+        """The send in flight is over: nothing is pending and the line waits.
 
-        ``resume`` runs the oldest queued follow-up next: a message typed while
-        the boss was busy really runs, in order, as soon as this one finished.
-        A failed send passes ``resume=False`` so one error cannot drain a queue
-        into the same failure.
+        A queued follow-up is never released here. Only a turn's own end
+        releases it (``_poll_once`` -> ``_after_turn`` -> ``_run_next_queued``,
+        and the stop path), so posting a message can never start the next one
+        while the turn it just started is still running: one turn at a time,
+        strictly in FIFO order.
         """
         self._sending = False
         # The send is over, one way or another: no poll is waiting on it.
         self._awaiting_send = False
-        if self._queue and resume:
-            self._run_next_queued()
-        elif not self._sending:
-            self._stop_spinner()
-            self._render_badge()
+        self._stop_spinner()
+        self._render_badge()
 
     # ------------------------------------------------------------------
     # Which chat the human is watching, and stopping its turn (ctrl+x)
@@ -4734,7 +5163,7 @@ class ChatScreen(Screen):
         self._stop_spinner()
         self._stop_polling()
         self._retire_thinking("stopped", "dim italic")
-        self._finish_send(resume=False)
+        self._finish_send()
         self._render_badge()
         self._set_chat_status("stopped this turn")
         _spawn(self, self._reload_and_resume())
@@ -4746,6 +5175,10 @@ class ChatScreen(Screen):
             self._run_next_queued()
 
     def _keep_typed_text(self, text) -> None:
+        if self._queue_edit_id is not None:
+            # The input is a queued message's editor: a failed send of another
+            # message never overwrites what is being edited there.
+            return
         try:
             self.query_one("#chat-input", ChatTextArea).text = text
         except Exception:
@@ -6044,6 +6477,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # Sampled only when new runner data is applied, never per animation
         # tick: 8 real readings, not 8 copies of one frame.
         self._map_history = {}
+        # The chat queues, one FIFO line per conversation id: owned here (not
+        # by a screen) so messages typed mid-turn survive leaving the chat and
+        # coming back, and so two chats can never share or cross-dispatch one.
+        self._chat_queues = {}
         self._frame = 0
         self._apply_result = None
         # Two-step apply confirmation: (task_id, armed_at) or None, plus the
@@ -6433,8 +6870,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         )
 
     def open_chat(self, conversation) -> None:
-        """Push the chat screen for one conversation."""
-        self.push_screen(ChatScreen(conversation=conversation))
+        """Push the chat screen for one conversation.
+
+        The screen gets the app's queue store, so a follow-up queued behind a
+        running turn is still waiting when the chat is opened again.
+        """
+        self.push_screen(ChatScreen(conversation=conversation,
+                                    queues=self._chat_queues))
 
     def _map_state(self):
         """The map picture's data, from the raw payloads already in hand.
