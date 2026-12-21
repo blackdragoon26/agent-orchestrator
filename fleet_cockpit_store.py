@@ -25,6 +25,16 @@ ROLES = ("user", "assistant", "system")
 # How many task ids a conversation keeps (newest last); the chat screen shows
 # at most the last 5, the cap only bounds the file.
 TASK_IDS_MAX = 100
+# The autonomous boss watcher's own small document under home: quiet mode, the
+# day its counter belongs to, the tasks it already handled, its last summary
+# and the day it last warned about the daily cap. Written atomically by
+# write path only, and read back validated field by field.
+BOSS_AUTO_NAME = "boss-auto.json"
+# How many task ids the watcher remembers: the oldest entries are forgotten
+# first, so the document cannot grow without bound on a long-lived server.
+BOSS_AUTO_SEEN_MAX = 2000
+BOSS_AUTO_SUMMARY_MAX = 300
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 # The provider every conversation from before swappable AI really ran on: only
 # vibe existed then, so backfilling it is a record, never a guess.
 LEGACY_PROVIDER = "vibe"
@@ -87,6 +97,62 @@ def counter(entry, key):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return 0
     return int(value)
+
+
+def boss_auto_default():
+    """The auto-boss watcher's state before anything was written.
+
+    Quiet off, no day, no count, nothing seen and no summary: the watcher seeds
+    ``seen`` from the queue on its first tick, so a fresh deploy never fires.
+    """
+    return {"quiet": False, "day": "", "daily_count": 0, "seen": {},
+            "last_summary": "", "cap_notified_day": ""}
+
+
+def _boss_auto_day(value):
+    """A ``YYYY-MM-DD`` day string, or "" for anything else."""
+    if isinstance(value, str) and (not value or _DAY.fullmatch(value)):
+        return value
+    return ""
+
+
+def _boss_auto_seen(value):
+    """Only ``{task id: status}`` pairs the watcher itself writes survive."""
+    pairs = {}
+    if isinstance(value, dict):
+        for task_id, status in value.items():
+            if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
+                continue
+            if not isinstance(status, str) or not status:
+                continue
+            pairs[task_id] = status[:32]
+    if len(pairs) > BOSS_AUTO_SEEN_MAX:
+        pairs = dict(list(pairs.items())[-BOSS_AUTO_SEEN_MAX:])
+    return pairs
+
+
+def normalize_boss_auto(raw):
+    """A validated auto-boss state document; a wrong shape reads as default.
+
+    Nothing here can raise: the document is this server's own, so a field of an
+    unexpected shape (a hand-edited file, an older version) is dropped instead
+    of being trusted or crashing the watcher's next tick.
+    """
+    doc = boss_auto_default()
+    if not isinstance(raw, dict):
+        return doc
+    quiet = raw.get("quiet")
+    doc["quiet"] = quiet if isinstance(quiet, bool) else False
+    doc["day"] = _boss_auto_day(raw.get("day"))
+    doc["cap_notified_day"] = _boss_auto_day(raw.get("cap_notified_day"))
+    count = raw.get("daily_count")
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        doc["daily_count"] = count
+    summary = raw.get("last_summary")
+    if isinstance(summary, str):
+        doc["last_summary"] = " ".join(summary.split())[:BOSS_AUTO_SUMMARY_MAX]
+    doc["seen"] = _boss_auto_seen(raw.get("seen"))
+    return doc
 
 
 def backfill_provider(conversations):
@@ -199,6 +265,7 @@ class CockpitStore:
         self.projects_path = os.path.join(self.home, "projects.json")
         self.conversations_path = os.path.join(self.home, "conversations.json")
         self.conversations_dir = os.path.join(self.home, "conversations")
+        self.boss_auto_path = os.path.join(self.home, BOSS_AUTO_NAME)
         _secure_dir(self.home)
         _secure_dir(self.conversations_dir)
 
@@ -243,6 +310,65 @@ class CockpitStore:
             ]}
             self._save(self.projects_path, doc)
             return len(doc["projects"])
+
+    # -- the auto-boss watcher's state --------------------------------------
+
+    def load_boss_auto(self):
+        """The persisted auto-boss state, or None when it was never written.
+
+        None is what the watcher seeds from (it reads the queue once and
+        records it), so "never written" must stay distinguishable from "written
+        with nothing seen". A file that exists but is not the document we wrote
+        raises :class:`CorruptState`, exactly like projects.json.
+        """
+        with self._lock:
+            if not os.path.exists(self.boss_auto_path):
+                return None
+            try:
+                with open(self.boss_auto_path, "r", encoding="utf-8") as handle:
+                    doc = json.load(handle)
+            except (OSError, UnicodeDecodeError, ValueError) as error:
+                raise CorruptState("%s is corrupt: %s"
+                                   % (BOSS_AUTO_NAME, error))
+            if not isinstance(doc, dict):
+                raise CorruptState("%s has no object" % BOSS_AUTO_NAME)
+            return normalize_boss_auto(doc)
+
+    def boss_auto_state(self):
+        """The persisted auto-boss state with every absent field at default."""
+        doc = self.load_boss_auto()
+        return boss_auto_default() if doc is None else doc
+
+    def save_boss_auto(self, state):
+        """Persist the whole auto-boss state atomically (0600); returns it.
+
+        The document is validated before anything is written -- ``quiet`` a
+        bool, ``daily_count`` a non-negative int, ``seen`` an object -- so a
+        caller can never leave a shape on disk the watcher would then have to
+        guess at.
+        """
+        if not isinstance(state, dict):
+            raise ValueError("boss auto state must be an object")
+        quiet = state.get("quiet", False)
+        if not isinstance(quiet, bool):
+            raise ValueError("quiet must be true or false")
+        count = state.get("daily_count", 0)
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError("daily_count must be a non-negative integer")
+        seen = state.get("seen", {})
+        if seen is not None and not isinstance(seen, dict):
+            raise ValueError("seen must be an object")
+        doc = normalize_boss_auto(state)
+        with self._lock:
+            self._save(self.boss_auto_path, doc)
+            return dict(doc)
+
+    def update_boss_auto(self, **fields):
+        """Merge ``fields`` into the persisted auto-boss state, atomically."""
+        with self._lock:
+            merged = self.boss_auto_state()
+            merged.update(fields)
+            return self.save_boss_auto(merged)
 
     # -- projects -----------------------------------------------------------
 

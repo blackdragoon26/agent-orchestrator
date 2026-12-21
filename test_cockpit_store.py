@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 from fleet_cockpit_store import (
+    BOSS_AUTO_SEEN_MAX,
     CorruptState,
     ProjectConflict,
     UnknownConversation,
@@ -428,6 +429,103 @@ class SessionProviderTest(unittest.TestCase):
         entry = self.store.get_conversation(self.conversation["id"])
         self.assertEqual(entry["provider"], "antigravity")
         self.assertFalse(entry.get("fallback"))
+
+
+class BossAutoStateTest(unittest.TestCase):
+    """The auto-boss watcher's own document: defaults, round trip, validation.
+
+    The watcher persists quiet mode, the day its counter belongs to, the tasks
+    it already handled, its last summary and the day it last warned about the
+    cap. "Never written" has to stay distinguishable from "written with nothing
+    seen", because the first is what seeds the queue snapshot on deploy.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.store = CockpitStore(self.tmp / "home")
+        self.home = Path(self.store.home)
+
+    def test_never_written_reads_as_none_and_as_the_defaults(self):
+        self.assertIsNone(self.store.load_boss_auto())
+        self.assertEqual(self.store.boss_auto_state(), {
+            "quiet": False, "day": "", "daily_count": 0, "seen": {},
+            "last_summary": "", "cap_notified_day": ""})
+        # reading never creates the file (a fresh store stays clean)
+        self.assertFalse((self.home / "boss-auto.json").exists())
+
+    def test_round_trip_is_private_atomic_and_capped(self):
+        doc = self.store.save_boss_auto({
+            "quiet": True, "day": "2024-05-01", "daily_count": 3,
+            "seen": {"t_a": "ready", "t_b": "rejected"},
+            "last_summary": "[auto] t_a ready: applied the patch",
+            "cap_notified_day": "2024-04-30"})
+        self.assertTrue(doc["quiet"])
+        path = self.home / "boss-auto.json"
+        self.assertTrue(path.exists())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertFalse([name for name in os.listdir(self.home) if ".tmp." in name])
+        reopened = CockpitStore(self.tmp / "home").load_boss_auto()
+        self.assertEqual(reopened, doc)
+        # the seen map is bounded: the oldest ids are forgotten first
+        many = {"t_%d" % number: "ready" for number in range(3000)}
+        saved = self.store.save_boss_auto({"seen": many})
+        self.assertEqual(len(saved["seen"]), BOSS_AUTO_SEEN_MAX)
+        self.assertIn("t_2999", saved["seen"])
+        self.assertNotIn("t_0", saved["seen"])
+
+    def test_update_merges_one_field_and_keeps_the_rest(self):
+        self.store.save_boss_auto({"day": "2024-05-01", "daily_count": 2,
+                                   "seen": {"t_a": "ready"},
+                                   "last_summary": "first"})
+        updated = self.store.update_boss_auto(quiet=True)
+        self.assertTrue(updated["quiet"])
+        self.assertEqual((updated["daily_count"], updated["seen"]),
+                         (2, {"t_a": "ready"}))
+        self.assertEqual(updated["last_summary"], "first")
+        updated = self.store.update_boss_auto(last_summary="[auto] t_a ready: done")
+        self.assertEqual(updated["last_summary"], "[auto] t_a ready: done")
+        self.assertTrue(updated["quiet"])
+
+    def test_a_wrong_shape_is_refused_before_it_reaches_the_disk(self):
+        with self.assertRaises(ValueError):
+            self.store.save_boss_auto("not a document")
+        with self.assertRaises(ValueError):
+            self.store.save_boss_auto({"quiet": "yes"})
+        with self.assertRaises(ValueError):
+            self.store.save_boss_auto({"daily_count": -1})
+        with self.assertRaises(ValueError):
+            self.store.save_boss_auto({"daily_count": True})
+        with self.assertRaises(ValueError):
+            self.store.save_boss_auto({"seen": ["t_a"]})
+        self.assertFalse((self.home / "boss-auto.json").exists())
+
+    def test_a_hand_edited_field_reads_as_its_default(self):
+        path = self.home / "boss-auto.json"
+        path.write_text(json.dumps({"quiet": "yes", "day": "yesterday",
+                                    "daily_count": "many",
+                                    "seen": {"t_a": "ready", "../x": "ready", "t_c": 5},
+                                    "last_summary": "  two\nlines  ",
+                                    "cap_notified_day": 5}))
+        os.chmod(path, 0o600)
+        doc = self.store.load_boss_auto()
+        self.assertFalse(doc["quiet"])
+        self.assertEqual(doc["day"], "")
+        self.assertEqual(doc["daily_count"], 0)
+        self.assertEqual(doc["cap_notified_day"], "")
+        self.assertEqual(doc["seen"], {"t_a": "ready"})
+        self.assertEqual(doc["last_summary"], "two lines")
+
+    def test_corrupt_state_is_never_silently_emptied(self):
+        path = self.home / "boss-auto.json"
+        path.write_text("{not json")
+        os.chmod(path, 0o600)
+        with self.assertRaises(CorruptState):
+            self.store.load_boss_auto()
+        path.write_text(json.dumps(["not", "an", "object"]))
+        with self.assertRaises(CorruptState):
+            self.store.load_boss_auto()
 
 
 if __name__ == "__main__":

@@ -59,6 +59,7 @@ from fleet_cockpit_admin import (
 )
 from fleet_cockpit_pending import PendingStore, is_pending_id
 from fleet_cockpit_store import (
+    BOSS_AUTO_SEEN_MAX,
     CorruptState,
     ProjectConflict,
     StoreError,
@@ -66,6 +67,7 @@ from fleet_cockpit_store import (
     UnknownProject,
     CockpitStore,
     atomic_write_bytes,
+    boss_auto_default,
     load_runner_projects,
     validate_project_name,
 )
@@ -2047,6 +2049,455 @@ class Viewers:
         return [key for key in keys if self.viewing(key)]
 
 
+# -- the autonomous boss watcher ---------------------------------------------
+#
+# A background watcher polls the shared queue and, the moment a task moves into
+# ``ready``, ``rejected`` or ``escalated``, starts one turn in the pinned ``★``
+# boss conversation naming that task. It is a *message*, not a shortcut: the
+# turn runs in the same conversation, under the same fleet-admin helper and
+# behind the same y/n confirmation cards a human's message gets, so every risky
+# action still needs the human's ``y``. Two rules keep it calm -- one turn at a
+# time (never while the boss conversation is busy), and at most one task per
+# tick, oldest first, with the rest of a burst left pending.
+#
+#: The task states the watcher reacts to, and the one-line message each starts.
+BOSS_AUTO_PROMPTS = {
+    "ready": "[auto] %s is ready, handle it (verify, apply/test/push/activate "
+             "with the usual confirmation cards).",
+    "rejected": "[auto] %s is rejected, investigate why it failed and requeue a "
+                "fixed task if appropriate.",
+    "escalated": "[auto] %s is escalated, investigate why it escalated and "
+                 "handle or requeue if appropriate.",
+}
+#: How many auto boss turns one day may start before the watcher stands down.
+BOSS_AUTO_DEFAULT_CAP = 10
+#: How much of a finished auto turn's answer rides along in its summary line.
+BOSS_AUTO_SUMMARY_CHARS = 200
+
+
+def one_line(text):
+    """Whitespace-collapsed text (the summary line is always one line)."""
+    return " ".join(str(text or "").split())
+
+
+def boss_auto_summary(auto, message, stopped=False):
+    """One concise line about a finished auto turn: what the phone shows."""
+    auto = auto if isinstance(auto, dict) else {}
+    task_id = str(auto.get("task_id") or "?")
+    status = str(auto.get("status") or "?")
+    if stopped:
+        detail = "stopped"
+    else:
+        text = (message or {}).get("text") if isinstance(message, dict) else ""
+        detail = chat_reply_headline(text) or "no reply"
+    return one_line("[auto] %s %s: %s" % (task_id, status, detail))[
+        :BOSS_AUTO_SUMMARY_CHARS]
+
+
+def start_boss_auto_turn(state, conversation, task_id, status, text):
+    """Start one auto turn in the pinned boss conversation; True when it ran.
+
+    It goes through the same 409-busy path a human's message takes, so a live
+    turn (human or auto) or an unanswered confirmation card is never overtaken.
+    The turn carries ``auto=``, which is what keeps the generic chat-reply ping
+    from firing a second time and what lets the watcher record the summary.
+    """
+    conversation_id = str((conversation or {}).get("id") or "")
+    if not conversation_id:
+        return False
+    try:
+        start_async_turn(state, conversation_id, text,
+                         auto={"conversation": conversation_id,
+                               "task_id": str(task_id), "status": str(status)})
+    except HttpError:
+        # A busy conversation is the "skip this tick" answer, never an error.
+        return False
+    return True
+
+
+def finish_boss_auto_turn(state, auto, message, stopped=False):
+    """Close one auto turn through the watcher that started it."""
+    watcher = getattr(state, "boss_auto", None)
+    if watcher is None:
+        return ""
+    try:
+        return watcher.finish_turn(auto, message, stopped=stopped)
+    except Exception:
+        # A finished turn may never be failed by its own bookkeeping.
+        return ""
+
+
+class BossAutoWatcher:
+    """The autonomous boss: one task transition, one boss turn, at a time.
+
+    ``tick()`` is the whole behaviour and is callable on its own (tests drive it
+    directly); ``start()`` only puts it on a timer, and only when the caller
+    opted in with a positive interval *and* the queue is wired -- so a server
+    built directly, by a test or by an embedder, never polls anything on its
+    own. The CLI is what turns it on in the real service.
+
+    The single-turn rule is enforced twice: ``self._in_flight`` under
+    ``self._lock`` (one watcher pass at a time) and the boss conversation's own
+    state (a live turn of any kind, or a pending confirmation card). A busy
+    tick changes nothing, so every pending task is looked at again later.
+    """
+
+    def __init__(self, state, interval=0.0, daily_cap=BOSS_AUTO_DEFAULT_CAP,
+                 clock=time.time, day=None, dispatch=None):
+        self.state = state
+        self.store = getattr(state, "store", None)
+        self.interval = max(0.0, float(interval or 0.0))
+        self.daily_cap = max(1, int(daily_cap or BOSS_AUTO_DEFAULT_CAP))
+        self._clock = clock
+        # The local calendar day the daily cap counts in (the operator's own
+        # clock: "ten turns a day" means their day, not UTC's).
+        self._day = day if day is not None else self._local_day
+        self._dispatch = dispatch
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._thread = None
+        self._in_flight = False
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def enabled(self):
+        """True when a tick would really look at the queue."""
+        return self.interval > 0 and getattr(self.state, "queue_actions", None) is not None
+
+    def start(self):
+        """Start the polling thread (idempotent; a no-op while disabled)."""
+        if not self.enabled():
+            return None
+        if self._thread is not None and self._thread.is_alive():
+            return self._thread
+        self._stop.clear()
+        thread = threading.Thread(target=self._loop, name="cockpit-boss-auto",
+                                  daemon=True)
+        self._thread = thread
+        thread.start()
+        return thread
+
+    def stop(self, timeout=5.0):
+        """Ask the thread to finish and wait for it (idempotent)."""
+        self._stop.set()
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout)
+
+    def _loop(self):
+        # ``wait`` first: the first poll happens one interval after startup,
+        # never in the middle of a server's own startup work.
+        while not self._stop.wait(self.interval):
+            try:
+                self.tick()
+            except Exception:
+                sys.stderr.write("cockpit_server: boss watcher tick failed\n")
+                sys.stderr.flush()
+
+    def _local_day(self):
+        return time.strftime("%Y-%m-%d", time.localtime(self._clock()))
+
+    def _today(self):
+        try:
+            return str(self._day() or "")
+        except Exception:
+            return self._local_day()
+
+    # -- the switch --------------------------------------------------------
+
+    def status(self):
+        """The status the badge and ``GET /v1/boss/auto`` report."""
+        doc = self._doc()
+        day = self._today()
+        count = int(doc["daily_count"]) if doc["day"] == day else 0
+        return {"enabled": self.enabled(), "quiet": bool(doc["quiet"]),
+                "daily_count": count, "daily_cap": self.daily_cap,
+                "day": day, "in_flight": bool(self._in_flight),
+                "last_summary": doc["last_summary"]}
+
+    def set_quiet(self, quiet):
+        """Turn quiet mode on or off (persisted); returns the new status."""
+        if not isinstance(quiet, bool):
+            raise ValueError("quiet must be true or false")
+        self.store.update_boss_auto(quiet=quiet)
+        return self.status()
+
+    # -- one pass ----------------------------------------------------------
+
+    def tick(self):
+        """One pass over the queue; the task id it started a turn for, or None."""
+        with self._lock:
+            if self._in_flight:
+                return None
+            snapshot = self._snapshot()
+            if snapshot is None:
+                # An unreachable queue says nothing about a task's state: never
+                # seed and never fire on a guess.
+                return None
+            doc = self._doc_or_none()
+            if doc is None:
+                self._seed(snapshot)
+                return None
+            day = self._today()
+            if doc["day"] != day:
+                # A new day: the cap starts over (and may warn once again).
+                doc["day"] = day
+                doc["daily_count"] = 0
+            transitions = self._transitions(snapshot, doc["seen"])
+            if not transitions:
+                self._remember(doc, snapshot)
+                self._write(doc)
+                return None
+            if doc["quiet"]:
+                # Quiet: no auto turn, and nothing marked as handled -- the
+                # burst waits, untouched, for the human to turn quiet off.
+                self._write(doc)
+                return None
+            conversation = self._boss_conversation()
+            if conversation is None:
+                return None
+            if self._busy(conversation):
+                # Leave everything pending; not one task is marked seen.
+                self._write(doc)
+                return None
+            if doc["daily_count"] >= self.daily_cap:
+                if doc["cap_notified_day"] != day:
+                    doc["cap_notified_day"] = day
+                    self._write(doc)
+                    self._notify(BOSS_AUTO_CAP_NOTE % {
+                        "count": doc["daily_count"], "cap": self.daily_cap})
+                    return None
+                self._write(doc)
+                return None
+            task_id, status = transitions[0]
+            self._in_flight = True
+            started = self._start(conversation, task_id, status)
+            if not started:
+                self._in_flight = False
+                self._write(doc)
+                return None
+            # Only the task that really started is handled; the rest of a burst
+            # keeps its previous entry, so the next tick sees it again.
+            doc["daily_count"] = int(doc["daily_count"]) + 1
+            self._remember(doc, snapshot, started=task_id, status=status)
+            self._write(doc)
+            return task_id
+
+    def finish_turn(self, auto, message, stopped=False):
+        """Close one auto turn: persist its summary, then ring the phone once.
+
+        The summary is written before the alert is attempted and whether or not
+        ntfy is configured, so a missing or broken phone can never cost the
+        operator the record of what the turn answered. Nothing in here can
+        raise into the turn that just finished, and the in-flight guard is
+        cleared either way.
+        """
+        auto = dict(auto or {})
+        try:
+            summary = boss_auto_summary(auto, message, stopped=stopped)
+        except Exception:
+            summary = ""
+        if summary:
+            try:
+                self.store.update_boss_auto(last_summary=summary)
+            except Exception:
+                pass
+        with self._lock:
+            self._in_flight = False
+        if summary:
+            self._notify(summary, auto)
+        return summary
+
+    # -- pieces ------------------------------------------------------------
+
+    def _doc(self):
+        """The persisted state, or its defaults when it was never written."""
+        try:
+            doc = self.store.load_boss_auto()
+        except Exception:
+            doc = None
+        return boss_auto_default() if doc is None else doc
+
+    def _doc_or_none(self):
+        """The persisted state, or None when it was never written (seed me)."""
+        try:
+            return self.store.load_boss_auto()
+        except Exception:
+            # A corrupt document is rewritten from the queue's current state
+            # instead of stopping the watcher for good.
+            return None
+
+    def _write(self, doc):
+        """Persist the fields a tick owns -- never ``quiet`` or the summary.
+
+        The quiet switch is the human's (an HTTP PUT may land mid-tick) and
+        ``last_summary`` belongs to the turn that just finished, so a tick
+        writes back only what it actually decided, merged into whatever the
+        store holds at that moment.
+        """
+        self.store.update_boss_auto(day=doc["day"],
+                                    daily_count=doc["daily_count"],
+                                    seen=doc["seen"],
+                                    cap_notified_day=doc["cap_notified_day"])
+
+    def _snapshot(self):
+        """The queue's tasks, or None when it could not be read."""
+        queue = getattr(self.state, "queue_actions", None)
+        if queue is None:
+            return None
+        try:
+            tasks = queue.list_tasks()
+        except Exception:
+            return None
+        return [task for task in tasks if isinstance(task, dict)]
+
+    def _seed(self, snapshot):
+        """Remember the queue exactly as it is now: a deploy never fires."""
+        doc = boss_auto_default()
+        doc["day"] = self._today()
+        seen = {}
+        for task in snapshot:
+            task_id = _auto_task_id(task)
+            if task_id:
+                seen[task_id] = _auto_task_status(task)
+        doc["seen"] = seen
+        self._write(doc)
+
+    def _transitions(self, snapshot, seen):
+        """Every actionable move, oldest first: [(task id, status), ...]."""
+        found = []
+        for task in snapshot:
+            task_id = _auto_task_id(task)
+            if not task_id:
+                continue
+            status = _auto_task_status(task)
+            if status not in BOSS_AUTO_PROMPTS:
+                continue
+            if seen.get(task_id) == status:
+                continue
+            found.append((_auto_task_created(task), task_id, status))
+        found.sort(key=lambda entry: (entry[0], entry[1]))
+        return [(task_id, status) for _created, task_id, status in found]
+
+    def _remember(self, doc, snapshot, started=None, status=None):
+        """Record the passive states, plus the one task this tick handled.
+
+        An actionable task that was *not* started -- a burst's leftovers, a
+        quiet period, a busy conversation -- keeps its previous entry, so the
+        next tick still reads it as an unhandled transition.
+        """
+        seen = doc["seen"]
+        for task in snapshot:
+            task_id = _auto_task_id(task)
+            if not task_id:
+                continue
+            current = _auto_task_status(task)
+            if current in BOSS_AUTO_PROMPTS:
+                if task_id == started and current == status:
+                    seen[task_id] = current
+                continue
+            seen[task_id] = current
+        if len(seen) > BOSS_AUTO_SEEN_MAX:
+            seen = dict(list(seen.items())[-BOSS_AUTO_SEEN_MAX:])
+        doc["seen"] = seen
+
+    def _boss_conversation(self):
+        """The pinned ``★`` boss conversation, created when it is missing."""
+        store = self.store
+        try:
+            conversation = store.pinned_conversation()
+        except Exception:
+            return None
+        if conversation is not None:
+            return conversation
+        try:
+            ensure_boss_conversation(store, default_model(self.state),
+                                     boss_provider(self.state))
+        except Exception:
+            return None
+        try:
+            return store.pinned_conversation()
+        except Exception:
+            return None
+
+    def _busy(self, conversation):
+        """True while the boss conversation must not be given another turn."""
+        conversation_id = str((conversation or {}).get("id") or "")
+        if not conversation_id:
+            return True
+        turns = getattr(self.state, "active_turns", None)
+        if turns is not None:
+            try:
+                if turns.get(conversation_id) is not None:
+                    return True
+            except Exception:
+                return True
+        confirms = getattr(self.state, "confirms", None)
+        if confirms is not None:
+            try:
+                if confirms.pending(conversation_id) is not None:
+                    return True
+            except Exception:
+                return True
+        return False
+
+    def _start(self, conversation, task_id, status):
+        """Start one auto turn; False when it did not start."""
+        text = BOSS_AUTO_PROMPTS[status] % task_id
+        dispatch = self._dispatch
+        try:
+            if dispatch is not None:
+                return bool(dispatch(conversation, task_id, status, text))
+            return bool(start_boss_auto_turn(self.state, conversation, task_id,
+                                             status, text))
+        except Exception:
+            return False
+
+    def _notify(self, summary, auto=None):
+        """Hand one line to the phone publisher; never raises."""
+        notify = getattr(self.state, "chat_notify", None)
+        summary = one_line(summary)
+        if notify is None or not summary:
+            return False
+        payload = {"summary": summary, "kind": "boss auto"}
+        conversation_id = str((auto or {}).get("conversation") or "")
+        if conversation_id:
+            payload["conversation"] = conversation_id
+        try:
+            notify(payload)
+        except Exception:
+            # A phone may never fail, delay or change the turn it describes.
+            return False
+        return True
+
+
+BOSS_AUTO_CAP_NOTE = ("[auto] daily cap reached: %(count)d/%(cap)d auto turns "
+                      "today, standing down until tomorrow")
+
+
+def _auto_task_id(task):
+    """A queue task's id, or "" when it has none worth acting on."""
+    task_id = (task or {}).get("id")
+    if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
+        return ""
+    return task_id
+
+
+def _auto_task_status(task):
+    """A queue task's status as a short lowercase word ("" when unknown)."""
+    status = (task or {}).get("status")
+    return status.strip().lower()[:32] if isinstance(status, str) else ""
+
+
+def _auto_task_created(task):
+    """A queue task's creation stamp for the oldest-first order (0 when none)."""
+    created = (task or {}).get("created")
+    if isinstance(created, bool) or not isinstance(created, (int, float)):
+        return 0.0
+    return float(created)
+
+
 # -- state -------------------------------------------------------------------
 
 
@@ -2061,7 +2512,8 @@ class CockpitState:
                  chat=None, active_turns=None, chat_config=None, confirms=None,
                  admins=None, admin_executor=None, ai_home=None, runners=None,
                  fallback_role=None, vibe_home=None, quota_provider=None,
-                 viewers=None, chat_notify=None):
+                 viewers=None, chat_notify=None, boss_auto=None,
+                 boss_daily_cap=BOSS_AUTO_DEFAULT_CAP):
         self.store = store
         self.vibe = vibe
         self.projects_root = projects_root
@@ -2139,6 +2591,14 @@ class CockpitState:
         # confirm card's own publisher (never None in a real server; a test
         # leaves it None and nothing is ever sent).
         self.chat_notify = chat_notify
+        # The autonomous boss watcher. Off unless somebody opts in: an interval
+        # of 0 (the default) means a server built directly -- by a test, by an
+        # embedder -- never polls the queue on its own; the CLI passes
+        # --boss-watch-interval (60 s), which is what turns it on in the real
+        # service. ``tick()`` stays callable on its own either way.
+        self.boss_auto = (boss_auto if boss_auto is not None
+                          else BossAutoWatcher(self, interval=0.0,
+                                               daily_cap=boss_daily_cap))
         # The stop request of every conversation that runs a turn: a turn the
         # human stopped ends between steps, and its thread frees the lock.
         self._stops_guard = threading.Lock()
@@ -2831,14 +3291,16 @@ def run_turn(state, conversation, text, stop=None):
     return run.message
 
 
-def _async_turn(state, conversation_id, text, lock, stop=None):
+def _async_turn(state, conversation_id, text, lock, stop=None, auto=None):
     """Body of an asynchronous turn: run it, record a plain-English failure
     message when it cannot finish, then clear the live turn and free the
     conversation. Never raises into the request thread that started it.
 
     A turn that answered pings the operator's phone when that conversation is
     not on anybody's screen (see :func:`announce_chat_reply`); that is decided
-    here, where the reply and the presence report are both in hand.
+    here, where the reply and the presence report are both in hand. An ``auto``
+    turn (the boss watcher's) is the exception: it sends its own single summary
+    line instead, so the same turn never rings twice.
     """
     message = None
     stopped = False
@@ -2862,7 +3324,9 @@ def _async_turn(state, conversation_id, text, lock, stop=None):
             lock.release()
         except RuntimeError:
             pass
-    if isinstance(message, dict) and not stopped:
+    if auto is not None:
+        finish_boss_auto_turn(state, auto, message, stopped=stopped)
+    elif isinstance(message, dict) and not stopped:
         announce_chat_reply(state, conversation_id, message)
 
 
@@ -2876,9 +3340,13 @@ def _store_turn_failure(state, conversation_id, reason):
         pass
 
 
-def start_async_turn(state, conversation_id, text):
+def start_async_turn(state, conversation_id, text, auto=None):
     """Start one user message in a background thread and answer 202 straight
     away, so a long multi-step turn never hits a client HTTP timeout.
+
+    ``auto`` marks the boss watcher's own turn (``{"conversation", "task_id",
+    "status"}``): it runs through exactly the same path, guardrails and cards,
+    and only its phone summary differs.
 
     Raises HttpError(409, "busy") — carrying the live ``turn`` — while the
     conversation already runs a turn, and the usual 404 for an unknown id."""
@@ -2907,7 +3375,7 @@ def start_async_turn(state, conversation_id, text):
             machine=fleet_cockpit_chat.local_machine())
         signal = state.begin_stop_signal(conversation_id)
         thread = threading.Thread(target=_async_turn,
-                                  args=(state, conversation_id, text, lock, signal),
+                                  args=(state, conversation_id, text, lock, signal, auto),
                                   name="cockpit-turn", daemon=True)
         thread.start()
     except BaseException:
@@ -3042,6 +3510,29 @@ def put_ai_settings(handler, body, role, groups):
     CockpitState.update_ai_settings); answers with the new view, 400 on an
     unknown provider/model/role/effort."""
     handler._reply(200, handler.server.state.update_ai_settings(body))
+
+
+@route("GET", "/v1/boss/auto", r"/v1/boss/auto", {"chat", "actions"})
+def get_boss_auto(handler, body, role, groups):
+    """The autonomous boss watcher's status: the TUI badge's six figures."""
+    handler._reply(200, handler.server.state.boss_auto.status())
+
+
+@route("PUT", "/v1/boss/auto", r"/v1/boss/auto", {"actions"})
+def put_boss_auto(handler, body, role, groups):
+    """Turn the watcher's quiet mode on or off, persistently.
+
+    ``quiet`` is the only key: the switch is either on or off, and nothing here
+    can start a turn. The role is ``actions`` alone -- the same token the task
+    actions need -- so a chat-only client can read the badge but never turn the
+    autonomous boss loose (or mute it)."""
+    error = require_keys(body, {"quiet"}, {"quiet"})
+    if error:
+        raise HttpError(400, error)
+    quiet = body["quiet"]
+    if not isinstance(quiet, bool):
+        raise HttpError(400, "quiet must be true or false")
+    handler._reply(200, handler.server.state.boss_auto.set_quiet(quiet))
 
 
 @route("GET", "/v1/projects", r"/v1/projects", {"chat", "actions"})
@@ -3783,12 +4274,31 @@ class CockpitHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address, handler, state, token_entries, client_timeout,
-                 request_deadline):
+                 request_deadline, boss_watch_interval=0.0):
         self.state = state
         self.token_entries = token_entries
         self.client_timeout = client_timeout
         self.request_deadline = request_deadline
+        # The autonomous boss watcher is off unless the caller opts in with a
+        # positive interval: a server built directly (a test, an embedder)
+        # never spawns a thread and never polls the queue by itself. The CLI
+        # passes --boss-watch-interval (60 s), so the real service runs it.
+        self.boss_watch_interval = max(0.0, float(boss_watch_interval or 0.0))
         super().__init__(address, handler)
+        watcher = getattr(state, "boss_auto", None)
+        if watcher is not None and self.boss_watch_interval > 0:
+            watcher.interval = self.boss_watch_interval
+            watcher.start()
+
+    def server_close(self):
+        super().server_close()
+        # The polling thread is this server's: closing the server stops it.
+        watcher = getattr(getattr(self, "state", None), "boss_auto", None)
+        if watcher is not None:
+            try:
+                watcher.stop()
+            except Exception:
+                pass
 
     def handle_error(self, request, client_address):
         # Tracebacks can contain request data (paths, headers); never print them.
@@ -4184,6 +4694,14 @@ def main(argv=None):
     parser.add_argument("--request-deadline", type=float, default=60.0,
                         help="total seconds from accepting a connection to the end of "
                              "reading its request, on top of the per-read timeout")
+    parser.add_argument("--boss-watch-interval", type=float, default=60.0,
+                        help="seconds between the autonomous boss watcher's queue "
+                             "polls; the watcher starts one boss turn when a task "
+                             "moves into ready/rejected/escalated. 0 (or a negative "
+                             "value) turns it off entirely (default 60)")
+    parser.add_argument("--boss-daily-cap", type=int, default=10,
+                        help="how many auto boss turns one day may start before the "
+                             "watcher stands down until tomorrow (default 10)")
     args = parser.parse_args(argv)
 
     if args.client_timeout <= 0:
@@ -4198,6 +4716,8 @@ def main(argv=None):
         fail("--confirm-ttl must be positive")
     if args.admin_timeout <= 0:
         fail("--admin-timeout must be positive")
+    if args.boss_daily_cap < 1:
+        fail("--boss-daily-cap must be positive")
     try:
         chat_config = ChatConfig(runaway_tokens=args.runaway_tokens,
                                  runaway_seconds=args.runaway_seconds,
@@ -4449,7 +4969,11 @@ def main(argv=None):
                          fallback_role=fleet_ai_config.FALLBACK,
                          # The vibe home every turn runs with: where the usage
                          # strip reads the current session's real context from.
-                         vibe_home=vibe_home, chat_notify=chat_ping)
+                         vibe_home=vibe_home, chat_notify=chat_ping,
+                         # The autonomous boss watcher, on the interval the
+                         # operator asked for; the server starts the thread
+                         # once its sockets are bound.
+                         boss_daily_cap=args.boss_daily_cap)
     live_state["state"] = state
     # Built from the state, so a turn resolves the boss role and picks its
     # runner per message (and falls back to Mistral when it must).
@@ -4545,7 +5069,11 @@ def main(argv=None):
 
     admin_box["fn"] = admin_env
     servers = [CockpitHTTPServer((host, args.port), Handler, state, token_entries,
-                                 args.client_timeout, args.request_deadline)
+                                 args.client_timeout, args.request_deadline,
+                                 # The real service is what enables the
+                                 # watcher; a server built anywhere else stays
+                                 # off unless its caller passes an interval.
+                                 boss_watch_interval=args.boss_watch_interval)
                for host in hosts]
     for server in servers:
         sys.stdout.write("listening on http://%s:%d\n"

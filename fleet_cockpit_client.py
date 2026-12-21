@@ -284,6 +284,38 @@ class CockpitClient:
                               "watching": bool(watching)},
                              timeout=self._timeout)
 
+    # -- the autonomous boss watcher -----------------------------------------
+
+    def boss_auto_status(self):
+        """GET /v1/boss/auto -> {"enabled", "quiet", "daily_count",
+        "daily_cap", "day", "in_flight", "last_summary"}.
+
+        What the dashboard's badge reads: whether the watcher runs, whether
+        quiet mode is on, how much of today's cap is spent and the one-line
+        summary of the last auto turn.
+        """
+        doc = self._request("GET", "/v1/boss/auto")
+        if not isinstance(doc, dict):
+            raise CockpitError(0, self._clean(
+                "malformed answer from GET /v1/boss/auto"))
+        return doc
+
+    def set_boss_auto_quiet(self, quiet):
+        """PUT /v1/boss/auto {"quiet": bool} -> the new status dict.
+
+        Quiet mode is the human's own switch: while it is on the watcher starts
+        no auto turn and marks no task as handled, so the tasks that moved wait
+        for it to be turned off. The write needs the ``actions`` role, so a
+        chat-only token is a 403 (CockpitError).
+        """
+        if not isinstance(quiet, bool):
+            raise ValueError("quiet must be true or false")
+        doc = self._request("PUT", "/v1/boss/auto", {"quiet": quiet})
+        if not isinstance(doc, dict):
+            raise CockpitError(0, self._clean(
+                "malformed answer from PUT /v1/boss/auto"))
+        return doc
+
     # -- AI settings (which provider/model/effort each role runs on) ----------
 
     def get_ai_settings(self):

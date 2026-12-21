@@ -858,5 +858,52 @@ class CockpitClientSettingsTest(unittest.TestCase):
             self.assertNotIn("not-a-token", str(caught.exception))
 
 
+class CockpitClientBossAutoTest(unittest.TestCase):
+    """``boss_auto_status`` / ``set_boss_auto_quiet`` through the client.
+
+    The read is the chat role's (the badge), the write the actions role's (the
+    switch), and a chat token trying to write is a readable 403.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.srv = Cockpit(Path(cls._tmp.name) / "auto", queue_url=None, remotes=())
+        cls.srv.wait_listening()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls._tmp.cleanup()
+
+    def client_for(self, token, name):
+        path = self.srv.tmp / ("boss-auto-%s.token" % name)
+        path.write_text(token + "\n")
+        os.chmod(path, 0o600)
+        return CockpitClient(self.srv.base, str(path))
+
+    def test_the_status_is_the_badge_shape(self):
+        client = self.client_for(self.srv.chat, "chat")
+        status = client.boss_auto_status()
+        self.assertEqual(set(status), {"enabled", "quiet", "daily_count",
+                                       "daily_cap", "day", "in_flight",
+                                       "last_summary"})
+        self.assertFalse(status["quiet"])
+        self.assertEqual(status["daily_cap"], 10)
+
+    def test_the_quiet_switch_needs_the_actions_role_and_round_trips(self):
+        chat = self.client_for(self.srv.chat, "chat")
+        actions = self.client_for(self.srv.actions, "actions")
+        with self.assertRaises(CockpitError) as caught:
+            chat.set_boss_auto_quiet(True)
+        self.assertEqual(caught.exception.status, 403)
+        self.assertFalse(chat.boss_auto_status()["quiet"])
+        self.assertTrue(actions.set_boss_auto_quiet(True)["quiet"])
+        self.assertTrue(chat.boss_auto_status()["quiet"])
+        self.assertFalse(actions.set_boss_auto_quiet(False)["quiet"])
+        with self.assertRaises(ValueError):
+            actions.set_boss_auto_quiet("yes")
+
+
 if __name__ == "__main__":
     unittest.main()

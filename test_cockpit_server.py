@@ -685,6 +685,10 @@ class Cockpit:
                 "--queue-submit-token", str(self.queue_token_file),
                 "--queue-actions-token", str(self.queue_actions_file),
                 "--turn-timeout", str(turn_timeout),
+                # The autonomous boss watcher is a real service feature; these
+                # tests only ever count queue requests, so it is pinned off here
+                # and driven explicitly by test_cockpit_autoboss instead.
+                "--boss-watch-interval", "0",
                 "--git-identity", "Test Runner <runner@example.com>"]
         if request_deadline is not None:
             argv += ["--request-deadline", str(request_deadline)]
@@ -1990,6 +1994,11 @@ class StartupTest(unittest.TestCase):
             # validated write, both behind the chat/actions token.
             ("GET", "/v1/settings/ai"),
             ("PUT", "/v1/settings/ai"),
+            # The autonomous boss watcher: the status the TUI badge reads, and
+            # the quiet switch (actions role only), covered by
+            # BossAutoHTTPTest.
+            ("GET", "/v1/boss/auto"),
+            ("PUT", "/v1/boss/auto"),
             # ctrl+x: stop the turn a conversation runs, and the presence
             # report that keeps a watched chat from ringing a phone. Both are
             # behind the chat/actions token (covered by TestStopTurn and
@@ -4917,6 +4926,70 @@ class TestConversationAgents(unittest.TestCase):
             self.assertEqual(got["agents"][0]["status"], "done")
         finally:
             srv.stop()
+
+
+class BossAutoHTTPTest(unittest.TestCase):
+    """``GET``/``PUT /v1/boss/auto``: the badge's status and the quiet switch."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.srv = Cockpit(Path(cls._tmp.name) / "auto", queue_url=None, remotes=())
+        cls.srv.wait_listening()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls._tmp.cleanup()
+
+    def test_status_has_the_vetted_shape(self):
+        status, doc = self.srv.call("GET", "/v1/boss/auto", token=self.srv.chat)
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(set(doc), {"enabled", "quiet", "daily_count", "daily_cap",
+                                    "day", "in_flight", "last_summary"})
+        self.assertFalse(doc["enabled"])       # --boss-watch-interval 0
+        self.assertFalse(doc["quiet"])
+        self.assertEqual(doc["daily_count"], 0)
+        self.assertEqual(doc["daily_cap"], 10)
+        self.assertFalse(doc["in_flight"])
+        self.assertEqual(doc["last_summary"], "")
+
+    def test_quiet_is_written_by_the_actions_role_and_persists(self):
+        s = self.srv
+        status, doc = s.call("PUT", "/v1/boss/auto", token=s.actions,
+                             body={"quiet": True})
+        self.assertEqual(status, 200, doc)
+        self.assertTrue(doc["quiet"])
+        self.assertEqual(set(doc), {"enabled", "quiet", "daily_count", "daily_cap",
+                                    "day", "in_flight", "last_summary"})
+        # the chat role reads the switch but can never throw it
+        self.assertTrue(s.call("GET", "/v1/boss/auto", token=s.chat)[1]["quiet"])
+        status, doc = s.call("PUT", "/v1/boss/auto", token=s.chat,
+                             body={"quiet": False})
+        self.assertEqual(status, 403, doc)
+        self.assertTrue(s.call("GET", "/v1/boss/auto", token=s.chat)[1]["quiet"])
+        # and the switch really persists (it is the server's, not the client's)
+        path = Path(s.home) / "boss-auto.json"
+        self.assertTrue(path.exists())
+        self.assertTrue(json.loads(path.read_text())["quiet"])
+        status, doc = s.call("PUT", "/v1/boss/auto", token=s.actions,
+                             body={"quiet": False})
+        self.assertEqual((status, doc["quiet"]), (200, False))
+
+    def test_only_a_boolean_quiet_and_no_other_key(self):
+        s = self.srv
+        self.assertEqual(s.call("PUT", "/v1/boss/auto", token=s.actions,
+                                body={"quiet": "yes"})[0], 400)
+        self.assertEqual(s.call("PUT", "/v1/boss/auto", token=s.actions,
+                                body={"quiet": 1})[0], 400)
+        self.assertEqual(s.call("PUT", "/v1/boss/auto", token=s.actions,
+                                body={"quiet": True, "chat": "x"})[0], 400)
+        self.assertEqual(s.call("PUT", "/v1/boss/auto", token=s.actions,
+                                body={})[0], 400)
+        # a read is a GET: the path takes one verb per answer
+        self.assertEqual(s.call("POST", "/v1/boss/auto", token=s.actions,
+                                body={"quiet": True})[0], 405)
+        self.assertEqual(s.call("GET", "/v1/boss/auto")[0], 401)
 
 
 if __name__ == "__main__":

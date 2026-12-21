@@ -5888,6 +5888,7 @@ class FleetTuiApp(App):
 #top-bar { height: 1; }
 #brand { width: auto; height: 1; padding: 0 1; color: $text-muted; }
 #summary { width: 1fr; height: 1; color: $text-muted; }
+#boss-auto { width: auto; height: 1; color: $text-muted; }
 #frame { height: 1fr; min-height: 3; border: solid $surface-lighten-2; }
 #mid { height: 1fr; min-height: 3; }
 #metrics { height: auto; max-height: 8; padding: 0 1; color: $text-muted; }
@@ -5946,6 +5947,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         Binding("g", "open_map", "Map", show=False),
         Binding("s", "open_settings", "Settings", show=False),
         Binding("a", "apply_ready", "Apply", show=False),
+        # The autonomous boss watcher's quiet switch: ``Q`` (shift+q) so ``q``
+        # keeps quitting; the compact badge next to the top summary line shows
+        # the state and today's spend.
+        Binding("Q", "toggle_boss_quiet", "Auto quiet", show=False),
         Binding("enter", "show_logs", "Logs", show=False),
         Binding("?", "toggle_help", "Help", show=False),
         Binding("question_mark", "toggle_help", "Help", show=False),
@@ -6093,6 +6098,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._cockpit_client_ready = cockpit_client is not None
         self._cockpit_url = str(cockpit_url or "")
         self._cockpit_token_file = cockpit_token_file
+        # The autonomous boss watcher's compact badge (`AUTO 2/10` /
+        # `QUIET 2/10`): its last status dict, None while it is unknown (no
+        # cockpit, an older server, or a client that cannot answer), plus the
+        # text last painted so an unchanged badge is not repainted.
+        self._boss_auto = None
+        self._boss_auto_rendered = None
         # The two-press pending (c/r/e on a task, P/U on a machine):
         # {"kind": "task"|"machine", "key", "task_id"/"runner", "action",
         # "pending", "summary", "armed_at"} or None. Armed by a prepare
@@ -6231,6 +6242,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             with Horizontal(id="top-bar"):
                 yield NoSelectStatic(Text(" fleet "), id="brand")
                 yield NoSelectStatic(Text(""), id="summary")
+                # The auto boss badge: `AUTO 2/10` / `QUIET 2/10` while the
+                # cockpit answers; empty (zero cells) otherwise.
+                yield NoSelectStatic(Text(""), id="boss-auto")
             with Vertical(id="frame"):
                 with Horizontal(id="mid"):
                     yield Sidebar(id="sidebar")
@@ -6620,6 +6634,69 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             width = 0
         status.update(Text(_truncate(self._status_text, width, self.ascii_only)))
 
+    # ------------------------------------------------------------------
+    # The autonomous boss watcher's badge and quiet switch
+    # ------------------------------------------------------------------
+
+    def boss_auto_badge_text(self) -> str:
+        """The compact badge text: ``AUTO 2/10`` / ``QUIET 2/10`` (or "").
+
+        Empty while the status is unknown -- no cockpit configured, an older
+        server, or a client whose call failed -- so the badge never claims a
+        state it was not told.
+        """
+        doc = self._boss_auto
+        if not isinstance(doc, dict):
+            return ""
+        label = "QUIET" if doc.get("quiet") else "AUTO"
+        try:
+            count = int(doc.get("daily_count") or 0)
+            cap = int(doc.get("daily_cap") or 0)
+        except (TypeError, ValueError):
+            return label
+        return "%s %d/%d" % (label, count, cap) if cap > 0 else label
+
+    def _render_boss_auto(self) -> None:
+        """Paint the badge into ``#boss-auto`` (memoized: no repaint spam)."""
+        try:
+            widget = self.query_one("#boss-auto", Static)
+        except Exception:
+            return
+        text = self.boss_auto_badge_text()
+        if text == self._boss_auto_rendered:
+            return
+        self._boss_auto_rendered = text
+        try:
+            widget.update(Text(text))
+        except Exception:
+            self._boss_auto_rendered = None
+
+    def action_toggle_boss_quiet(self) -> None:
+        """``Q``: turn the watcher's quiet mode on or off, with a status line.
+
+        The switch is the server's (persisted there), so this only asks, off
+        the UI thread like every other cockpit call; a client without the call,
+        or one that refuses it, says so on the status line and changes nothing.
+        """
+        doc = self._boss_auto if isinstance(self._boss_auto, dict) else {}
+        want = not bool(doc.get("quiet"))
+        _spawn(self, self._toggle_boss_quiet(want, doc))
+
+    async def _toggle_boss_quiet(self, want, doc) -> None:
+        client = self.cockpit()
+        setter = getattr(client, "set_boss_auto_quiet", None)
+        if not callable(setter):
+            self._set_status("auto quiet: no cockpit")
+            return
+        try:
+            result = await asyncio.to_thread(setter, want)
+        except Exception as exc:
+            self._set_status("auto quiet: %s" % _cockpit_error_message(exc))
+            return
+        self._boss_auto = result if isinstance(result, dict) else dict(doc, quiet=want)
+        self._render_boss_auto()
+        self._set_status("auto boss quiet: %s" % ("on" if want else "off"))
+
     async def _rebuild(self) -> None:
         """Await one full refresh (fetch + apply) that started at or after this
         call, so a caller that just changed the client data sees fresh data.
@@ -6688,8 +6765,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                     projects = list(value or [])
         if errors:
             # A failed client call leaves the last good data (and the last
-            # good snapshot) untouched; the UI marks the age stale.
-            return {"errors": errors, "cache_ok": True}
+            # good snapshot) untouched; the UI marks the age stale.  The auto
+            # boss badge is read here too: it is the cockpit's own status, so
+            # a broken queue client never blanks it.
+            return {"errors": errors, "cache_ok": True,
+                    "boss_auto": self._fetch_boss_auto()}
         if not projects:
             projects = self._read_projects_file()
         # The applied ledger is read once per refresh, here in the worker
@@ -6718,10 +6798,32 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "errors": [],
             "cache_ok": cache_ok,
             "applied_ids": applied_ids,
+            "boss_auto": self._fetch_boss_auto(),
         }
+
+    def _fetch_boss_auto(self):
+        """The autonomous boss watcher's status, best effort (never raises).
+
+        Runs in the worker thread like every other network call. A client
+        without the call (an older server, a test double) or one that fails
+        simply means the badge stays dark: the dashboard's own refresh is never
+        failed by it.
+        """
+        client = self.cockpit()
+        status = getattr(client, "boss_auto_status", None)
+        if not callable(status):
+            return None
+        try:
+            doc = status()
+        except Exception:
+            return None
+        return doc if isinstance(doc, dict) else None
 
     async def _apply_payload(self, payload) -> None:
         """UI thread: apply a finished fetch payload to the widgets."""
+        boss_auto = payload.get("boss_auto")
+        if boss_auto is not None or "boss_auto" in payload:
+            self._boss_auto = boss_auto if isinstance(boss_auto, dict) else None
         errors = payload.get("errors") or []
         if errors:
             # Keep the last good data and the old timestamp; only the age
@@ -6729,6 +6831,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             self._updated_stale = True
             self._set_status("refresh error: " + "; ".join(errors))
             self._render_summary()
+            self._render_boss_auto()
             self._render_footer()
             return
         self._tasks_raw = list(payload.get("tasks") or [])
@@ -6892,6 +6995,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._render_metrics()
         # The active tab is part of the same paint as the rows it filters.
         self._render_filter_tabs()
+        # The auto boss badge reads today's spend, so it repaints with the rows.
+        self._render_boss_auto()
         # Every input of the footer (filter, screen width) can change here.
         self._render_footer()
 
@@ -8399,6 +8504,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "         skips it at launch)",
             "  p      cycle project (sidebar is primary)",
             "  a      apply ready task (press twice)",
+            "  Q      auto boss quiet on/off (badge: AUTO/QUIET n/cap)",
             "  enter  log tail in DETAILS",
             "  q      quit",
             "  click  machine box / arrow / row -> DETAILS",
