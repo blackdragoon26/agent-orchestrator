@@ -83,6 +83,13 @@ import redact
 
 AGY_SESSIONS_NAME = "agy_sessions.json"
 CLAUDE_SESSIONS_NAME = "claude_sessions.json"
+#: Where the detached activation helper leaves the note the restarted cockpit
+#: owes every chat the drain refused (0600, removed once delivered).
+ACTIVATION_NOTICES_NAME = "activation_notices.json"
+#: What a chat is told while an activation is waiting for the live turns to
+#: finish. Plain words: nothing was killed, the chat only has to ask again.
+ACTIVATION_DRAINING_MESSAGE = ("fleet update in progress — restarting once live "
+                               "chats finish; try again in a moment")
 MAX_BODY = 1024 * 1024
 DRAIN_CAP = 16 * 1024 * 1024
 MAX_MESSAGE_CHARS = 20000
@@ -1914,6 +1921,52 @@ class QueueAdminOps(AdminOps):
             raise AdminError(409, "pre-flight failed: " + "; ".join(problems))
         return True
 
+    # -- the activation drain ----------------------------------------------
+    #
+    # An activation restarts this very server, so it waits for the chats that
+    # are answering right now instead of cutting them off. The turn board is
+    # the only honest answer to "is somebody live", and the store is the only
+    # honest answer to "is this the boss conversation".
+
+    def live_turns(self):
+        """Every live turn, named the way a human reads it.
+
+        ``pinned`` and ``role`` are what the drain uses to leave the boss turn
+        alone: it is the turn that asked for the activation, so it cannot
+        finish before the activation's own answer does.
+        """
+        board = getattr(self._state, "active_turns", None)
+        if board is None:
+            return []
+        turns = []
+        for conversation_id, entry in board.snapshot().items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                conversation = self._state.store.get_conversation(str(conversation_id))
+            except (StoreError, KeyError):
+                # A conversation deleted mid-turn is still live; it just has no
+                # project or title left to name it by.
+                conversation = {}
+            turns.append({
+                "conversation_id": str(conversation_id),
+                "pinned": bool(conversation.get("pinned")),
+                "project": str(conversation.get("project") or ""),
+                "title": str(conversation.get("title") or ""),
+                "started_at": entry.get("started_at"),
+                "activity": str(entry.get("activity") or ""),
+                "role": str(entry.get("role") or ""),
+            })
+        return turns
+
+    def set_activation_draining(self, draining, sha=""):
+        """Turn the drain on, or off (which returns and clears the waiters)."""
+        return self._state.set_activation_draining(draining, sha=sha)
+
+    def activation_waiters(self):
+        """The conversation ids refused a turn while the drain was on."""
+        return self._state.activation_waiters()
+
     def task(self, task_id):
         """One task's own record, with the status an apply must see."""
         queue = self._queue()
@@ -2557,6 +2610,15 @@ class CockpitState:
         self.runners = dict(runners or {})
         self.fallback_role = dict(fallback_role or fleet_ai_config.FALLBACK)
         self.active_turns = active_turns if active_turns is not None else TurnBoard()
+        # The activation drain. While a fleet update waits for the live chats
+        # to finish, a new turn in a chat conversation is refused with a plain
+        # words 503 -- never killed, never started and then restarted away --
+        # and its conversation id is remembered so the restarted cockpit can
+        # tell it the update landed. The boss conversation is exempt: it is the
+        # one asking for the activation.
+        self._activation_guard = threading.Lock()
+        self._activation_draining = False
+        self._activation_waiters = []
         # The boss conversation's admin side: the pending confirmations (one
         # at a time, single-use, TTL-bounded), the per-conversation admin
         # tokens the installed fleet-admin helper presents (digests only, kept
@@ -2603,6 +2665,44 @@ class CockpitState:
         # human stopped ends between steps, and its thread frees the lock.
         self._stops_guard = threading.Lock()
         self._stop_signals = {}
+
+    # -- the activation drain ----------------------------------------------
+
+    def set_activation_draining(self, draining, sha=""):
+        """Turn the drain on, or off -- off returns and clears the waiters.
+
+        On: every new chat turn is refused from now until the cockpit is
+        restarted (``sha`` names the commit being activated, and travels with
+        the drain's own calls). Off: the activation gave up before it changed
+        anything, and the callers get back the conversation ids the drain
+        refused, so they may be told (or simply dropped) exactly once.
+        """
+        with self._activation_guard:
+            self._activation_draining = bool(draining)
+            if self._activation_draining:
+                return []
+            waiters = list(self._activation_waiters)
+            self._activation_waiters = []
+        return waiters
+
+    def activation_draining(self):
+        """True while an activation is waiting for the live chats to finish."""
+        with self._activation_guard:
+            return self._activation_draining
+
+    def note_activation_waiter(self, conversation_id):
+        """Remember one chat that was refused a turn by the drain."""
+        key = str(conversation_id or "").strip()
+        if not key:
+            return
+        with self._activation_guard:
+            if key not in self._activation_waiters:
+                self._activation_waiters.append(key)
+
+    def activation_waiters(self):
+        """The conversation ids refused a turn by the drain, each once."""
+        with self._activation_guard:
+            return list(self._activation_waiters)
 
     # -- stopping a running turn -------------------------------------------
 
@@ -3163,6 +3263,55 @@ def ensure_boss_conversation(store, model=None, provider=None):
     return store.ensure_boss_conversation(model, provider)
 
 
+def deliver_activation_notices(store, notices_path):
+    """Tell every chat that waited out a fleet update that it is done.
+
+    The detached activation helper waits for the cockpit's last live turn and
+    then leaves one 0600 file naming the conversations it refused while the
+    drain was on. The restarted cockpit delivers exactly one ``system`` note to
+    each of them and removes the file, so a later restart never repeats it.
+
+    Never fails startup: a file that is missing, unreadable or corrupt is
+    simply forgotten, and a conversation deleted in the meantime is skipped.
+    Returns how many chats were actually told.
+    """
+    path = str(notices_path or "")
+    if not path or not os.path.exists(path):
+        return 0
+    document = None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            document = json.load(handle)
+    except (OSError, ValueError):
+        document = None
+    # Gone before the first note: a delivery that crashes halfway must not be
+    # replayed over the chats that already read theirs at the next startup.
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    if not isinstance(document, dict):
+        return 0
+    sha = str(document.get("sha") or "")
+    text = ("Fleet updated to %s and the cockpit restarted." % sha if sha
+            else "Fleet updated and the cockpit restarted.")
+    delivered = 0
+    seen = set()
+    for value in document.get("conversations") or []:
+        conversation_id = str(value or "").strip()
+        if not conversation_id or conversation_id in seen:
+            continue
+        seen.add(conversation_id)
+        try:
+            store.append_message(conversation_id, "system", text)
+        except (UnknownConversation, StoreError):
+            continue
+        except ValueError:
+            continue
+        delivered += 1
+    return delivered
+
+
 def project_view(state, stored):
     repo = stored.get("repo")
     return {
@@ -3350,6 +3499,19 @@ def start_async_turn(state, conversation_id, text, auto=None):
 
     Raises HttpError(409, "busy") — carrying the live ``turn`` — while the
     conversation already runs a turn, and the usual 404 for an unknown id."""
+    if state.activation_draining():
+        # A fleet update is waiting for the live chats to finish and is about
+        # to restart this server: a chat turn started now would be cut off
+        # mid-answer. It is refused instead, in plain words, and remembered so
+        # the restarted cockpit can tell it the update landed. The pinned boss
+        # conversation is exempt: it is the one asking for the activation.
+        try:
+            waiting = state.store.get_conversation(conversation_id)
+        except StoreError:
+            waiting = None
+        if waiting is not None and not waiting.get("pinned"):
+            state.note_activation_waiter(conversation_id)
+            raise HttpError(503, ACTIVATION_DRAINING_MESSAGE)
     lock = state.conversation_lock(conversation_id)
     if not lock.acquire(blocking=False):
         raise HttpError(409, "busy",
@@ -4986,6 +5148,21 @@ def main(argv=None):
                             runner_factory=state.runner_for,
                             fallback=state.fallback_role)
     admin_executor.ops = QueueAdminOps(state)
+    # The activation drain's own two files: the live-turn board the detached
+    # helper watches before it restarts this cockpit, and the note it leaves
+    # for the chats the drain refused. Both live in the operator's home, so the
+    # helper (which outlives this process) reads and writes the same ones.
+    activation_notices = os.path.join(home, ACTIVATION_NOTICES_NAME)
+    admin_executor.configure_drain(active_turns_path=active_turns.path,
+                                   notices_path=activation_notices,
+                                   cockpit_pid=os.getpid())
+    # The note the last activation owed: delivered once, now, and its file
+    # removed so a later restart never repeats it.
+    delivered = deliver_activation_notices(store, activation_notices)
+    if delivered:
+        sys.stderr.write("cockpit_server: told %d waiting chat(s) the fleet "
+                         "was updated\n" % delivered)
+        sys.stderr.flush()
 
     # Filled in once the sockets are bound, so a --port 0 run still tells the
     # helper the port it really listens on. Until then the helper gets nothing.

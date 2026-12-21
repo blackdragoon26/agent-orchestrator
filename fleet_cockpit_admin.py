@@ -213,6 +213,38 @@ def same_sha(left, right):
     return left.startswith(right) or right.startswith(left)
 
 
+def _dedupe_ids(values):
+    """The ids in the order they were first seen, each once."""
+    kept = []
+    for value in values or []:
+        key = str(value or "").strip()
+        if key and key not in kept:
+            kept.append(key)
+    return kept
+
+
+def _busy_words(turns):
+    """One plain-words sentence naming every chat that is still answering.
+
+    A human reads this on a card: the project and the conversation's own title
+    say which chat it is, and the id says which one to look at. No token, no
+    prompt, nothing that is not already on the chat's own line.
+    """
+    names = []
+    for turn in turns or []:
+        project = str(turn.get("project") or "").strip() or "unknown project"
+        title = str(turn.get("title") or "").strip()
+        conversation_id = str(turn.get("conversation_id") or "").strip()
+        name = "%s (%s)" % (project, title) if title else project
+        if conversation_id:
+            name += ", conversation %s" % conversation_id
+        names.append(name)
+    return ("activation cannot start yet: %d chat(s) are still answering -- %s; "
+            "nothing was paused, swapped or restarted, so try again once %s "
+            "finished" % (len(names), "; ".join(names),
+                          "they have" if len(names) > 1 else "it has"))
+
+
 class AdminError(Exception):
     """A refused or failed admin request: an HTTP status and a safe message.
 
@@ -1482,6 +1514,25 @@ class AdminOps:
         """Raise unless every runner is online, healthy and idle."""
         raise AdminError(502, "the queue is not configured")
 
+    # -- the activation drain ----------------------------------------------
+    #
+    # A cockpit activation restarts the server every live chat is talking to,
+    # so the grace period is part of the contract. These three answer "nothing
+    # is live, nothing is waiting" by default: an ops stand-in that knows no
+    # turn board (a test fake, an embedder) then activates exactly as before.
+
+    def live_turns(self):
+        """The conversations running a turn right now, one dict each."""
+        return []
+
+    def set_activation_draining(self, draining, sha=""):
+        """Turn the drain on, or off -- off returns the recorded waiters."""
+        return []
+
+    def activation_waiters(self):
+        """The conversation ids refused a turn while the drain was on."""
+        return []
+
 
 class AdminExecutor:
     """Runs approved admin actions; the only place a command is executed.
@@ -1491,6 +1542,20 @@ class AdminExecutor:
     ``dry_run`` records what would have run and executes nothing, which is what
     the diagnostics mode and the offline tests use.
     """
+
+    #: The activation drain, as class-level defaults: an activation waits for
+    #: the live chats to finish before it restarts anything (``drain_timeout``,
+    #: polled every ``drain_poll`` second), and the detached helper then waits
+    #: for the last one -- this boss turn included -- for up to
+    #: ``helper_drain_timeout``. The three paths are filled in by the server
+    #: once it knows them (see :meth:`configure_drain`), so the constructor's
+    #: own signature stays exactly what every caller already passes.
+    drain_timeout = 300.0
+    drain_poll = 1.0
+    helper_drain_timeout = 120.0
+    active_turns_path = ""
+    notices_path = ""
+    cockpit_pid = 0
 
     def __init__(self, ops=None, run=None, dry_run=False, privacy_scan="",
                  repo_root="", base_sha="", home=None, timeout=600.0,
@@ -1531,6 +1596,75 @@ class AdminExecutor:
         self.activation_state_dir = os.path.join(self.home, ACTIVATION_STATE_DIR)
         self.activation_state_path = os.path.join(self.activation_state_dir,
                                                   ACTIVATION_STATE_FILE)
+
+    # -- the activation drain ---------------------------------------------
+
+    def configure_drain(self, active_turns_path=None, notices_path=None,
+                        cockpit_pid=None, drain_timeout=None, drain_poll=None,
+                        helper_drain_timeout=None):
+        """Say where the live-turn board and the restart note live.
+
+        The server knows these only once it has built its board and its home,
+        so they arrive here instead of through the constructor. ``None``
+        leaves a value alone: a caller that names one path keeps the other
+        defaults.
+        """
+        if active_turns_path is not None:
+            self.active_turns_path = str(active_turns_path)
+        if notices_path is not None:
+            self.notices_path = str(notices_path)
+        if cockpit_pid is not None:
+            self.cockpit_pid = int(cockpit_pid)
+        if drain_timeout is not None:
+            self.drain_timeout = float(drain_timeout)
+        if drain_poll is not None:
+            self.drain_poll = float(drain_poll)
+        if helper_drain_timeout is not None:
+            self.helper_drain_timeout = float(helper_drain_timeout)
+
+    def _drain_live_turns(self, sha, lines):
+        """Wait here, in place, for every live chat but this boss turn.
+
+        The chat that is mid-answer is talking to the very process this
+        activation is about to restart, so it is waited for *before* a runner
+        is paused and long before a tree is swapped. The drain is switched on
+        first: a chat that would start now is refused with a plain-words 503
+        and remembered, instead of being started and then killed.
+
+        Returns the conversation ids that were waited for, in the order they
+        were first seen busy. A timeout raises :class:`AdminError` (409)
+        naming every chat still busy, and changes nothing at all: no runner is
+        paused, no tree is swapped, no chat is killed.
+        """
+        self.ops.set_activation_draining(True, sha=sha)
+        waited = []
+        deadline = time.monotonic() + self.drain_timeout
+        while True:
+            busy = []
+            for turn in self.ops.live_turns() or []:
+                if not isinstance(turn, dict):
+                    continue
+                # The pinned boss conversation is the one calling
+                # ``fleet-admin activate``: its turn cannot finish before the
+                # answer this very step produces, so it is never waited for
+                # here (the detached helper waits for it instead).
+                if turn.get("pinned") is True or str(turn.get("role") or "") == "boss":
+                    continue
+                busy.append(turn)
+                conversation_id = str(turn.get("conversation_id") or "")
+                if conversation_id and conversation_id not in waited:
+                    waited.append(conversation_id)
+            if not busy:
+                break
+            if time.monotonic() >= deadline:
+                self.ops.set_activation_draining(False)
+                self.forget_activation()
+                raise AdminError(409, _busy_words(busy))
+            time.sleep(self.drain_poll)
+        if waited:
+            lines.append("== 0: waited %d live chat(s) to finish first: %s"
+                         % (len(waited), ", ".join(waited)))
+        return waited
 
     # -- commands ---------------------------------------------------------
 
@@ -2289,6 +2423,11 @@ class AdminExecutor:
         cockpit all refuse the same sha -- short or whole -- instead of
         swapping the trees twice. A step that fails before the first tree swap
         releases that record and resumes what Phase 1 paused.
+
+        A live chat is never cut off by an activation: before Phase 1 the
+        drain is switched on and every live chat but this boss turn is waited
+        for in place (see ``_drain_live_turns``); a wait that runs out changes
+        nothing at all and names the chats that are still busy.
         """
         sha = str(detail["sha"] or "").strip().lower()
         # One commit is activated once: a duplicate card, a repeated poll or the
@@ -2299,6 +2438,11 @@ class AdminExecutor:
         tail = []
         paused = []
         swapping = False
+        # A live chat is talking to the very server this activation restarts,
+        # so it is waited for here, in place, before Phase 1 pauses a runner or
+        # anything is swapped. A timeout raises before that ``try``: nothing
+        # was changed, so there is nothing to roll back.
+        waited = self._drain_live_turns(sha, lines)
         try:
             for step in activation_steps(sha, self.home):
                 if step.deferred:
@@ -2341,14 +2485,20 @@ class AdminExecutor:
                 # activated a second time over the top of a broken swap.
                 raise
             self.forget_activation()
+            # Nothing is going to restart the cockpit now, so the drain ends
+            # with the activation: chats may start turns again.
+            self.ops.set_activation_draining(False)
             if not paused:
                 raise
             raise self._resume_after_failure(error, paused) from error
         # Every tree is at this commit now: record it before the helper is even
         # handed off, so a failed hand-off is still a completed activation.
         self.record_activation(sha, "applied")
+        # Everyone who was busy here, plus everyone the drain refused while it
+        # was on: the restarted cockpit owes each of them a short note.
+        waiting = _dedupe_ids(waited + list(self.ops.activation_waiters() or []))
         line = self._defer("activate", deferred_script(
-            self._deferred_payload(tail)), "the cockpit restart")
+            self._deferred_payload(tail, waiting, sha)), "the cockpit restart")
         lines.append("== 6..8: cockpit restart, machines check, resumes and the "
                      "final runner check handed to a detached helper")
         lines.append("  " + line)
@@ -2386,12 +2536,20 @@ class AdminExecutor:
                              % (bare, authed))
         return "machines: 401 bare, 200 with a token"
 
-    def _deferred_payload(self, steps):
+    def _deferred_payload(self, steps, waiting=None, sha=""):
         """The tail of the activation as data for the detached helper.
 
         Only constants, a path and a service name travel: the queue token is
         named by *file*, never copied into the script.
+
+        A ``wait_idle`` step is put right before the cockpit restart: the boss
+        turn that asked for this activation is still answering when the helper
+        starts, and restarting the cockpit under it would cut that answer off.
+        The helper waits for it -- and so for the note it owes every chat the
+        drain refused -- and only then restarts. No turn board to watch means
+        no such step at all (a dry run, a home without a board).
         """
+        wait_step = self._wait_idle_step(waiting or [], sha)
         payload = []
         for step in steps:
             item = dict(step)
@@ -2401,8 +2559,24 @@ class AdminExecutor:
             elif action in ("resume", "runners"):
                 item["url"] = self.queue_url
                 item["token_file"] = self.queue_token_file
+            if wait_step is not None and action == "restart":
+                payload.append(wait_step)
+                wait_step = None
             payload.append(item)
         return payload
+
+    def _wait_idle_step(self, waiting, sha):
+        """The helper's own drain step, or None when no board is watched."""
+        if not self.active_turns_path:
+            return None
+        return {"do": "wait_idle",
+                "active_turns_path": self.active_turns_path,
+                "cockpit_pid": int(self.cockpit_pid or 0),
+                "timeout": float(self.helper_drain_timeout),
+                "poll": float(self.drain_poll),
+                "notices_path": self.notices_path,
+                "sha": short_sha(sha),
+                "waiting_conversations": _dedupe_ids(waiting)}
 
 
 class Step:
@@ -2594,10 +2768,17 @@ The request that asked for this has already been answered; what is left is the
 restart of the cockpit itself, the machines check, the resume of every runner
 and the final runner check. It never prints, logs or copies a token: the queue
 token is read from its own file at the moment it is used.
+
+Before the restart it waits for the cockpit's last live turn (the boss turn
+that asked for the activation, plus any chat it is still answering) to finish,
+and leaves one 0600 note naming the chats the drain refused -- the restarted
+cockpit delivers that note and removes the file.
 '''
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -2642,6 +2823,125 @@ def wait_active(service, seconds=90):
             return proc.stdout.strip()
         time.sleep(POLL)
     raise SystemExit("%s did not come back active" % service)
+
+
+def pid_alive(pid):
+    '''True while ``pid`` names a process that still exists.
+
+    A permission error means somebody else owns it, which is still alive.
+    '''
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def live_turns(path, cockpit_pid):
+    '''The conversations still answering, read from the cockpit's own board.
+
+    An entry is live only while the cockpit process that wrote it runs, and
+    only for the pid the caller names when it names one: the file outlives a
+    crashed server, and an entry left behind by one can never finish. A
+    missing or corrupt file is no live turn at all.
+    '''
+    if not path:
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            document = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    turns = document.get("turns") if isinstance(document, dict) else None
+    if not isinstance(turns, dict):
+        return []
+    busy = []
+    for conversation_id, entry in turns.items():
+        if not isinstance(conversation_id, str) or not isinstance(entry, dict):
+            continue
+        owner = entry.get("pid")
+        if isinstance(owner, bool) or not isinstance(owner, int):
+            continue
+        if cockpit_pid > 0 and owner != cockpit_pid:
+            continue
+        if not pid_alive(owner):
+            continue
+        busy.append(conversation_id)
+    return sorted(busy)
+
+
+def write_notices(step):
+    '''Leave the post-restart note 0600 and atomically, for the cockpit.
+
+    The restarted cockpit reads it once, answers every chat it names and
+    removes the file, so a later restart never repeats the note.
+    '''
+    path = str(step.get("notices_path") or "")
+    waiting = []
+    for value in step.get("waiting_conversations") or []:
+        key = str(value or "").strip()
+        if key and key not in waiting:
+            waiting.append(key)
+    if not path or not waiting:
+        return
+    body = {"sha": str(step.get("sha") or ""), "conversations": waiting,
+            "created": time.time()}
+    temp = ""
+    try:
+        handle, temp = tempfile.mkstemp(prefix=".activation-notices-",
+                                       dir=os.path.dirname(path) or ".")
+        with os.fdopen(handle, "w", encoding="utf-8") as opened:
+            json.dump(body, opened, sort_keys=True)
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+        os.chmod(path, 0o600)
+    except OSError as error:
+        if temp:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+        log("could not leave the restart note: %s" % error)
+        return
+    log("left a restart note for %d chat(s): %s"
+        % (len(waiting), ", ".join(waiting)))
+
+
+def wait_idle(step):
+    '''Wait for the cockpit's very last live turn before restarting it.
+
+    The boss turn that asked for this activation is still answering while this
+    helper runs, and so may be a chat the in-process drain let finish late:
+    restarting the server under either of them would cut the answer off. So
+    this waits -- for every pid-confirmed live turn, the boss one included.
+
+    A wait that runs out restarts nothing and kills nobody: the busy chats are
+    named in the log and the failure stops the steps that follow, while the
+    ``finally`` in main() still resumes every runner.
+    '''
+    path = str(step.get("active_turns_path") or "")
+    cockpit_pid = int(step.get("cockpit_pid") or 0)
+    timeout = float(step.get("timeout") or 0.0)
+    poll = float(step.get("poll") or POLL)
+    deadline = time.time() + timeout
+    while True:
+        busy = live_turns(path, cockpit_pid)
+        if not busy:
+            break
+        if time.time() >= deadline:
+            log("still busy after %gs: %s -- the cockpit is not restarted"
+                % (timeout, ", ".join(busy)))
+            raise SystemExit("live chat(s) still answering: %s"
+                             % ", ".join(busy))
+        time.sleep(poll)
+    log("no live turn left, the cockpit may restart")
+    write_notices(step)
 
 
 def get(url, token="", timeout=15):
@@ -2771,7 +3071,11 @@ def run_step(step):
     '''One helper step. Raises SystemExit when the step itself fails.'''
     action = str(step.get("do") or "")
     log("step: %s" % action)
-    if action == "restart":
+    if action == "wait_idle":
+        # Before the restart, never after it: the cockpit may not be restarted
+        # under the turn that asked for the activation.
+        wait_idle(step)
+    elif action == "restart":
         restart(str(step.get("service") or ""))
         log("restarted %s" % step.get("service"))
     elif action == "wait_active":
@@ -2806,14 +3110,23 @@ def main():
         else:
             before.append(step)
     failures = []
+    stand_down = False
     try:
         for step in before:
+            if stand_down:
+                # The cockpit still has a live turn: restarting it, checking
+                # the machines after a restart that never happened, or moving
+                # on would all be dishonest. The resumes still run below.
+                log("step %s skipped: the cockpit is not idle"
+                    % step.get("do"))
+                continue
             try:
                 run_step(step)
             except SystemExit as error:
                 failures.append("%s: %s" % (step.get("do"), error.code))
                 log("step %s failed: %s -- continuing to the resumes"
                     % (step.get("do"), error.code))
+                stand_down = stand_down or str(step.get("do") or "") == "wait_idle"
             except Exception as error:      # a broken step is not a dead helper
                 failures.append("%s: %s" % (step.get("do"), error))
                 log("step %s failed: %s -- continuing to the resumes"
