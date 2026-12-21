@@ -61,6 +61,9 @@ Public API:
 - ``NoSelectStatic`` -- the label/notice/hint ``Static`` every widget here uses
   (``ALLOW_SELECT = False``, so clicking one never starts Textual's text
   selection and never trips its forwarding bug).
+- ``ChatMarkdown`` -- one boss reply painted as Markdown (headings, emphasis,
+  lists, quotes, tables, fenced code) instead of as raw ``**``/``|`` source;
+  the human's own rows, system notices and plain one-line answers stay plain.
 - ``FleetTuiApp`` -- the ``textual.app.App`` subclass.
 """
 
@@ -83,7 +86,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import Screen
-from textual.widgets import Button, Input, Static, TextArea
+from textual.widgets import Button, Input, Markdown, Static, TextArea
 
 import fleet_ai_config
 import fleet_tui_cache
@@ -3034,21 +3037,107 @@ class CopyButton(Button):
         self.add_class("chat-copy")
 
 
-class ChatMessage(Horizontal):
-    """One transcript message: its text plus that message's own copy button."""
+class ChatMarkdown(Markdown):
+    """One boss reply painted as Markdown instead of as its own source.
 
-    def __init__(self, text, style=None, raw="", **kwargs):
+    Headings, bold and italic text, links, inline code, fenced code blocks,
+    quotes, bullet and numbered lists and GFM tables are laid out by Textual's
+    ``Markdown`` widget, so a reply reads as the document the model wrote
+    rather than as the syntax that produced it. The reply travels with the
+    widget (``raw_source`` as it arrived, ``source`` as it is parsed) and a
+    reply that is still arriving is repainted in place with ``set_markdown``: a
+    half-written table or an unclosed fence is made safe by
+    ``fleet_tui_model.stabilize_markdown`` before it is parsed, so a partial
+    update paints the rows it already has and never raises.
+
+    Links are painted but never opened: the chat input keeps the keyboard and
+    a press on a label must not launch a browser mid-conversation.
+    """
+
+    ALLOW_SELECT = False
+
+    def __init__(self, text, **kwargs):
+        source = fleet_tui_model.stabilize_markdown(_clean(text))
+        super().__init__(source, open_links=False, **kwargs)
+        #: The source the widget was built (or last repainted) from, so a
+        #: repeated ``set_markdown`` of the same text is a no-op.
+        self._painted = source
+        self.raw_source = _clean(text)
+
+    def set_markdown(self, text) -> None:
+        """Repaint this reply from ``text``: the streaming update path.
+
+        The text goes through ``_clean`` first, like every other row: a reply
+        that carried an escape sequence must not hand one to the terminal
+        through the parser instead of through ``Text``. A repaint that would
+        parse to the same source is dropped, so a caller may hand over a
+        growing string on every chunk. Before the widget is mounted ``update``
+        has no app to ask for a theme: the exception is swallowed there and the
+        source read at mount time is the one painted.
+        """
+        self.raw_source = _clean(text)
+        source = fleet_tui_model.stabilize_markdown(self.raw_source)
+        if source == self._painted:
+            return
+        self._painted = source
+        try:
+            self.update(source)
+        except Exception:
+            pass
+
+
+class ChatMessage(Horizontal):
+    """One transcript message: its text plus that message's own copy button.
+
+    A boss reply whose text carries Markdown (a heading, a table, a list, an
+    emphasis, a fenced block) is painted by ``ChatMarkdown``; everything else
+    -- the human's own ``You: ...`` row, a system marker, a stopped turn, a
+    plain one-line answer -- keeps the ``Static`` it always had, so those rows
+    stay visually distinct and a plain sentence is never reformatted.
+    """
+
+    def __init__(self, text, style=None, raw="", markdown=False, **kwargs):
         super().__init__(**kwargs)
         self.row_text = str(text or "")
         self.row_style = style
         self.copy_text = str(raw or "")
+        # A styled row is a role marker (the human's own line, a system
+        # notice, a stopped turn): it is never the boss's Markdown reply.
+        self.markdown = bool(markdown) and style is None
         self.add_class("chat-block")
 
     def compose(self) -> ComposeResult:
-        yield NoSelectStatic(
-            Text(_clean(self.row_text), style=self.row_style),
-            classes="chat-msg")
+        if self.markdown:
+            yield ChatMarkdown(self.copy_text or self.row_text,
+                               classes="chat-msg chat-md")
+        else:
+            yield NoSelectStatic(
+                Text(_clean(self.row_text), style=self.row_style),
+                classes="chat-msg")
         yield CopyButton(self.copy_text)
+
+    def set_text(self, text, style=None) -> None:
+        """Repaint this message from ``text``: the incremental update path.
+
+        A reply that is still arriving grows here instead of being remounted,
+        so the transcript keeps one block -- and one copy button -- per
+        message. Partial Markdown is closed before it is parsed (see
+        ``ChatMarkdown.set_markdown``), so an update mid-stream never raises.
+        """
+        self.row_text = str(text or "")
+        if style is not None:
+            self.row_style = style
+        for child in list(self.children):
+            if isinstance(child, ChatMarkdown):
+                child.set_markdown(self.row_text)
+                return
+            if isinstance(child, Static):
+                try:
+                    child.update(Text(_clean(self.row_text),
+                                      style=self.row_style))
+                except Exception:
+                    pass
+                return
 
 
 def _confirm_summary_text(confirm):
@@ -3301,6 +3390,22 @@ class ChatScreen(Screen):
     .chat-block { width: 1fr; height: auto; }
     .chat-msg { width: 1fr; height: auto; }
     .chat-msg.queued { color: $text-muted; text-style: dim; }
+    /* A Markdown reply: compact blocks, and headings that start at the left
+       margin like the rest of the transcript instead of centred like a
+       document's own title page. The child combinator keeps an item's own
+       paragraph tight, so a list stays a list and not a stack of paragraphs. */
+    .chat-md { width: 1fr; height: auto; }
+    ChatMarkdown { padding: 0; }
+    ChatMarkdown > MarkdownHeader { content-align: left top; margin: 0 0 1 0; }
+    ChatMarkdown > MarkdownParagraph { margin: 0 0 1 0; }
+    ChatMarkdown > MarkdownBlockQuote { margin: 0 0 1 0; }
+    ChatMarkdown > MarkdownFence { margin: 0 0 1 0; }
+    ChatMarkdown > MarkdownTable { margin: 0 0 1 0; }
+    ChatMarkdown > MarkdownBulletList { margin: 0 0 1 0; }
+    ChatMarkdown > MarkdownOrderedList { margin: 0 0 1 0; }
+    ChatMarkdown MarkdownListItem { margin: 0; }
+    ChatMarkdown MarkdownBlockQuote > BlockQuote { margin: 0 0 0 1; }
+    ChatMarkdown MarkdownFence > Label { padding: 0 1; }
     .chat-copy { width: 8; min-width: 8; height: 1; padding: 0; border: none; color: $text-muted; background: $surface; }
     .chat-copy:hover { background: $boost; }
     #chat-bar { height: auto; max-height: 7; padding: 0 1; }
@@ -3820,11 +3925,13 @@ class ChatScreen(Screen):
         """
         message = message or {}
         text, style = self._message_style(message)
+        raw = str(message.get("text") or "")
         try:
             log = self.query_one("#chat-log")
         except Exception:
             return None
-        block = ChatMessage(text, style, str(message.get("text") or ""))
+        block = ChatMessage(text, style, raw,
+                            markdown=fleet_tui_model.is_markdown(raw))
         result = log.mount(block)
         if result is not None:
             # fire-and-forget: the block paints on the next frame either way

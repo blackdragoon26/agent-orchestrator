@@ -8,11 +8,15 @@ and the short coloured text tag that replaces it when there is room), state
 dots/words, the human words of a machine's state line, the cpu/mem bars of a
 machine, the last finished tasks, project lists, state filters, the graph
 state (machines, provider slots, directed arrows numbered like the visible
-task list), arrow animation frames and a live log tail reader.
+task list), arrow animation frames and a live log tail reader -- plus the
+chat's Markdown helpers (``is_markdown``, ``stabilize_markdown``), which decide
+whether a reply is a document to paint and close the blocks a half-arrived
+reply left open.
 """
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -2030,3 +2034,91 @@ def _clip(text, width, ascii_only=False):
         # Too narrow for the ellipsis itself: the cap still has to hold.
         return text[:width]
     return text[: width - len(ellipsis)] + ellipsis
+
+
+# ----------------------------------------------------------------------
+# Chat replies as Markdown
+# ----------------------------------------------------------------------
+
+# One fenced code block delimiter: three or more backticks or tildes, up to
+# three spaces of indent. Only the run itself is captured, so a closing fence
+# (no info string) and an opening one match the same way.
+_MD_FENCE = re.compile(r"^\s{0,3}(?P<fence>`{3,}|~{3,})")
+# The block constructs that stand alone on a line.
+_MD_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+\S")
+_MD_QUOTE = re.compile(r"^\s{0,3}>\s*\S")
+_MD_BULLET = re.compile(r"^\s{0,3}[-*+]\s+\S")
+_MD_ORDERED = re.compile(r"^\s{0,3}\d{1,9}[.)]\s+\S")
+_MD_RULE = re.compile(r"^\s{0,3}(?P<mark>[-*_])(?:\s*(?P=mark)){2,}\s*$")
+# The second line of a GFM table: ``|---|:--:|`` and friends. A row of pipes
+# on its own is not a table (it is far too common in prose), so the delimiter
+# row is what makes one.
+_MD_TABLE_DELIMITER = re.compile(
+    r"^\s{0,3}\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)+\|?\s*$")
+# The inline constructs. Each one demands text that starts and ends on a
+# non-space character, so prose arithmetic ("2 * 3 = 6"), a file name with an
+# underscore ("fleet_tui_model.py") and a stray marker are never mistaken for
+# emphasis.
+_MD_INLINE = (
+    re.compile(r"\*\*(?=\S)[^\n]*?\S\*\*"),                       # **bold**
+    re.compile(r"(?<![\w_])__(?=\S)[^\n]*?\S__(?![\w_])"),         # __bold__
+    re.compile(r"(?<![\w*])\*(?=[^\s*])[^*\n]*?[^\s*]\*(?![\w*])"),  # *italic*
+    re.compile(r"(?<![\w_])_(?=[^\s_])[^_\n]*?[^\s_]_(?![\w_])"),  # _italic_
+    re.compile(r"~~(?=\S)[^\n]*?\S~~"),                            # ~~struck~~
+    re.compile(r"`[^`\n]+`"),                                      # `code`
+    re.compile(r"\[[^\]\n]+\]\([^)\s]+\)"),                        # [t](url)
+)
+
+
+def _markdown_lines(text):
+    """``text`` as lines, with every line ending normalised to ``\\n``."""
+    return str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def is_markdown(text):
+    """True when ``text`` carries a construct the transcript should paint.
+
+    The chat paints a reply as Markdown when this answers True, and leaves it
+    as the plain text it already was when it answers False: a one-line "pong:
+    ping" must not be re-wrapped as a document, and the human's own rows are
+    never passed through a parser at all.  So only a construct with a real
+    meaning is enough -- a heading, a fence, a quote, a list item, a rule, a
+    GFM table (a pipe row plus its delimiter row) or an inline emphasis,
+    strike, code span or link.
+    """
+    lines = _markdown_lines(text)
+    for index, line in enumerate(lines):
+        if (_MD_FENCE.match(line) or _MD_HEADING.match(line)
+                or _MD_QUOTE.match(line) or _MD_BULLET.match(line)
+                or _MD_ORDERED.match(line) or _MD_RULE.match(line)):
+            return True
+        if ("|" in line and index + 1 < len(lines)
+                and _MD_TABLE_DELIMITER.match(lines[index + 1])):
+            return True
+    joined = "\n".join(lines)
+    return any(pattern.search(joined) for pattern in _MD_INLINE)
+
+
+def stabilize_markdown(text):
+    """``text`` with every block closed, so a partial reply still paints.
+
+    A reply that is still arriving can stop in the middle of a fenced code
+    block, and the renderer would then be handed an unterminated fence: the
+    transcript closes it here with the marker the last one opened, so the
+    streamed lines show as the code block they are instead of flickering into
+    a paragraph.  The source ends with a newline so an unterminated line at the
+    very end still reads as a line, and the whole thing is idempotent --
+    repainting a reply that already ends well changes nothing.  Blank text
+    stays blank: an empty row is not a Markdown document.
+    """
+    body = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not body.strip():
+        return ""
+    fences = [match.group("fence") for match in
+              (_MD_FENCE.match(line) for line in body.split("\n")) if match]
+    if len(fences) % 2:
+        # The last opener is still open: close it with its own marker.
+        body = "%s\n%s\n" % (body.rstrip("\n"), fences[-1])
+    if not body.endswith("\n"):
+        body += "\n"
+    return body
