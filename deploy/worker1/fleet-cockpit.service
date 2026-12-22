@@ -40,6 +40,7 @@ Environment=VIBE_HOME=%h/.vibe-cockpit
 ExecStart=/usr/bin/python3 -u %h/fleet-run/cockpit_server.py --host <WORKER1_TAILSCALE_IP> --host 127.0.0.1 --port 8788 --cockpit-host oracle-worker-1 --turn-timeout 3600 --notify-url-file %h/.fleet-notify/ntfy.url --home %h/.fleet-cockpit --tokens %h/.fleet-cockpit/tokens.json --queue http://<WORKER1_TAILSCALE_IP>:8787 --queue-submit-token %h/.fleet-cockpit/queue-submit.token --queue-actions-token %h/.fleet-cockpit/queue-actions.token --vibe-home %h/.vibe-cockpit --vibe-cmd %h/.local/bin/vibe --model mistral-large-4-0 --projects-root %h/cockpit-projects --runner-projects %h/.fleet-runner/projects.json --allowed-remotes %h/.fleet-runner/allowed_remotes.json --privacy-scan %h/neon-boss/privacy_scan.sh --git-identity "blackdragoon26 <sankalp.jha9643@gmail.com>" --max-turns 8 --max-tokens 90000 --time-limit 240 --runaway-seconds 25200 --runaway-tokens 12000000
 Restart=on-failure
 RestartSec=5
+NoNewPrivileges=yes
 UMask=0077
 
 [Install]

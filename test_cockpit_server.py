@@ -5301,6 +5301,7 @@ class TestWorker1UnitTemplates(unittest.TestCase):
             self.assertIn(flag, start, unit)
         self.assertEqual(self.last(unit, "Service", "MemoryHigh"), "13G")
         self.assertEqual(self.last(unit, "Service", "MemoryMax"), "15G")
+        self.assertEqual(self.last(unit, "Service", "NoNewPrivileges"), "yes")
 
     def test_every_service_runs_from_the_shared_fleet_run_tree(self):
         for name in self.UNITS:
