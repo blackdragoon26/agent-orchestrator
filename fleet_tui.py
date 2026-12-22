@@ -2937,13 +2937,18 @@ class ChatTextArea(TextArea):
 
     # -- keys and paste ----------------------------------------------------
 
-    async def _on_paste(self, event) -> None:
-        """A paste lands in the box, every line of it, and never sends."""
-        text = normalize_paste(getattr(event, "text", "") or "")
-        event.stop()
-        event.prevent_default()
-        if not text or self.read_only:
-            return
+    def paste_text(self, text) -> bool:
+        """Insert one paste as text at the cursor, refit, and keep the focus.
+
+        The one place a paste enters the box, so every route into it (the
+        input's own event handler and the screen's, which catches a paste that
+        arrived while something else held the focus) lands the same way: as
+        text, never as keystrokes, and never as the Enter that sends.
+        Returns True when the text was inserted.
+        """
+        text = normalize_paste(text)
+        if not text or self.read_only or self.disabled:
+            return False
         result = None
         try:
             result = self._replace_via_keyboard(text, *self.selection)
@@ -2955,9 +2960,19 @@ class ChatTextArea(TextArea):
             try:
                 self.insert(text)
             except Exception:
-                return
+                return False
         self.focus()
         self.fit_height()
+        return True
+
+    async def _on_paste(self, event) -> None:
+        """A paste lands in the box, every line of it, and never sends."""
+        text = normalize_paste(getattr(event, "text", "") or "")
+        event.stop()
+        event.prevent_default()
+        if not text or self.read_only:
+            return
+        self.paste_text(text)
 
     async def _on_key(self, event) -> None:
         key = getattr(event, "key", "")
@@ -3041,6 +3056,14 @@ class NewConversationScreen(Screen):
             yield NoSelectStatic(Text(""), id="newconv-error")
 
     async def on_mount(self) -> None:
+        # The input takes the caret before the network lookup below: typing or
+        # pasting the first message must never be swallowed because the screen
+        # was still waiting on a project list.
+        self._render_header()
+        try:
+            self.query_one("#newconv-input", ChatTextArea).focus()
+        except Exception:
+            pass
         client = self.app.cockpit()
         if self.project == "all" and client is not None:
             # "all projects" has no single project to create in: pick the first
@@ -3057,10 +3080,6 @@ class NewConversationScreen(Screen):
             except Exception:
                 pass
         self._render_header()
-        try:
-            self.query_one("#newconv-input", ChatTextArea).focus()
-        except Exception:
-            pass
 
     def _render_header(self) -> None:
         name = (
@@ -3949,6 +3968,10 @@ class ChatScreen(Screen):
         # Whether this screen already told the server it is being watched, so
         # the clear on the way out is sent only when it makes sense.
         self._viewing_reported = False
+        # A paste that arrived before the input box existed (or while it could
+        # not take text): held here and put in the box the moment it can, so a
+        # paste is never dropped because of where the focus happened to be.
+        self._pending_paste = ""
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="chat-header"):
@@ -3984,6 +4007,10 @@ class ChatScreen(Screen):
             yield Button("send", id="chat-send")
 
     async def on_mount(self) -> None:
+        # The box takes the focus before anything on this screen can wait:
+        # Textual focuses the first focusable widget it finds (the transcript),
+        # and a paste that lands before the box has the caret reaches nothing.
+        self._focus_input()
         self._render_header()
         self._render_usage()
         # The panel is there before the first answer arrives; with nothing
@@ -3996,10 +4023,9 @@ class ChatScreen(Screen):
         # was left, which the box's own change handler turns into the right
         # height and line counter.
         self._restore_draft()
-        try:
-            self.query_one("#chat-input", ChatTextArea).focus()
-        except Exception:
-            pass
+        # A paste that arrived while this screen was still composing goes in
+        # now, after the draft, in the order the boss typed it.
+        self._flush_pending_paste()
         # The server must know this chat is the one on screen: that is what
         # keeps a finished reply from ringing the phone while a human reads it.
         self._note_viewing()
@@ -4007,6 +4033,51 @@ class ChatScreen(Screen):
         # opening a chat never paints an empty pane that looks like a bug.
         self._begin_loading("loading chat", row=True)
         _spawn(self, self._load_transcript())
+
+    def _focus_input(self) -> None:
+        """Put the caret in the chat box; never raises."""
+        try:
+            self.query_one("#chat-input", ChatTextArea).focus()
+        except Exception:
+            pass
+
+    def _flush_pending_paste(self) -> None:
+        """Put a held-back paste into the box now that it exists."""
+        text, self._pending_paste = self._pending_paste, ""
+        if not text:
+            return
+        try:
+            input_box = self.query_one("#chat-input", ChatTextArea)
+        except Exception:
+            self._pending_paste = text + self._pending_paste
+            return
+        if not input_box.paste_text(text):
+            self._pending_paste = text + self._pending_paste
+
+    async def _on_paste(self, event) -> None:
+        """A paste that did not reach the box still lands in it.
+
+        ``App.on_event`` hands a paste to whatever holds the focus, and on this
+        screen that is not always the box: while the screen is still composing
+        nothing is focused at all, and the transcript takes the focus as soon
+        as it is there. A paste is the boss's message either way, so the event
+        bubbles here and goes into the box -- held back for the moment the box
+        is inserted if it does not exist yet.
+        """
+        text = normalize_paste(getattr(event, "text", "") or "")
+        if not text:
+            return
+        event.stop()
+        event.prevent_default()
+        try:
+            input_box = self.query_one("#chat-input", ChatTextArea)
+        except Exception:
+            self._pending_paste += text
+            return
+        if not input_box.paste_text(text):
+            # Disabled or read-only this instant: keep it for the box.
+            self._pending_paste += text
+            self._focus_input()
 
     def on_unmount(self) -> None:
         # Leaving the screen (Esc, another chat, another tab) keeps what was
@@ -7252,6 +7323,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # Single-flight background fetch: the asyncio task currently fetching
         # + deriving off the UI thread (None when idle).
         self._fetch_task = None
+        # One repaint at a time.  Painting a view awaits a mount, so two
+        # repaints that start together (a tab click and a background fetch
+        # landing at the same moment) get interleaved: the older one then
+        # finishes last and paints the rows of a filter the boss has already
+        # left, while the active tab says otherwise.  Serializing them makes
+        # the last repaint started the last one painted.
+        self._paint_lock = asyncio.Lock()
         self.graph_state = {
             "projects": ["all"],
             "active_project": self._active_project,
@@ -8165,25 +8243,28 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             self._updated_ts = self._now()
         self._updated_stale = False
         view = dict(payload.get("view") or {})
-        if (self._active_project, self._state_filter) != (
-            payload.get("project"),
-            payload.get("state_filter"),
-        ):
-            # The filter changed while the fetch was in flight: re-derive the
-            # visible slice locally from the fresh raw data.
-            view.update(
-                self._derive_visible(
-                    self._tasks_raw,
-                    self._runners_raw,
-                    self._projects_raw,
-                    view.get("names") or ["all"],
-                    self._active_project,
-                    self._state_filter,
-                    self._now(),
-                    self._applied_ids,
+        async with self._paint_lock:
+            if (self._active_project, self._state_filter) != (
+                payload.get("project"),
+                payload.get("state_filter"),
+            ):
+                # The filter changed while the fetch was in flight (or while
+                # this apply waited its turn to paint): re-derive the visible
+                # slice locally from the fresh raw data, so the paint is never
+                # for a filter the boss has already left.
+                view.update(
+                    self._derive_visible(
+                        self._tasks_raw,
+                        self._runners_raw,
+                        self._projects_raw,
+                        view.get("names") or ["all"],
+                        self._active_project,
+                        self._state_filter,
+                        self._now(),
+                        self._applied_ids,
+                    )
                 )
-            )
-        await self._apply_view(view)
+            await self._paint_view(view)
         if not payload.get("cache_ok", True):
             self._set_status("cache write failed (snapshot not updated)")
 
@@ -8264,6 +8345,19 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         await self._apply_view(view)
 
     async def _apply_view(self, view) -> None:
+        """UI thread: paint one derived view, one repaint at a time.
+
+        Every repaint of the main screen comes through here (a local
+        re-derive from a filter/project change, and a finished background
+        fetch), so it is the one place that can keep two of them from
+        interleaving: the paint awaits mounts, and an older paint that resumes
+        after a newer one would leave the rows of a filter the boss already
+        left behind -- a click that visibly did nothing.
+        """
+        async with self._paint_lock:
+            await self._paint_view(view)
+
+    async def _paint_view(self, view) -> None:
         """UI thread: apply a derived view to the widgets (in place, no remount)."""
         self._all_summaries = view.get("all_summaries") or {}
         self._all_machines = list(view.get("all_machines") or [])
