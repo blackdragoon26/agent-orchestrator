@@ -206,7 +206,7 @@ class QueueNotifyTest(unittest.TestCase):
             ("ok_https.url", f"https://ntfy.sh/{secret_tok}\n"),
             ("ok_127.url", f"http://127.0.0.1:8123/{secret_tok}\n"),
             ("ok_local.url", f"http://localhost:8123/{secret_tok}\n"),
-            ("ok_tailnet.url", f"http://100.106.188.43:2586/{secret_tok}\n"),
+            ("ok_tailnet.url", f"http://100.64.0.1:2586/{secret_tok}\n"),
             ("ok_tailnet_edge.url", f"http://100.127.255.254/{secret_tok}\n"),
         ):
             p = self._write_url_file(url, 0o600, name)
