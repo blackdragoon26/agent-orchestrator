@@ -410,6 +410,8 @@ class ReviewServerTest(ServerTest):
         self.assertEqual(body, {"status": "queued"})
         code, w = self.srv.call("POST", "/v1/lease", self.VM, {"providers": ["codex"]})
         self.assertEqual((w["kind"], w["revisions"], w["last_feedback"]), ("worker", 1, "wrong file"))
+        self.assertEqual((w["patch_b64"], w["digest"]), (r["patch_b64"], r["digest"]))
+        self.assertNotIn("patch", w)
 
     def test_rereview_action_reviews_the_stored_patch_only(self):
         self.make_candidate()

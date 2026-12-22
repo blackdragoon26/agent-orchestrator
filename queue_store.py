@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     require_arch TEXT,
     require_tags TEXT,
     ai TEXT,
-    fallback_note TEXT
+    fallback_note TEXT,
+    redo INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY NOT NULL,
@@ -772,6 +773,10 @@ class QueueStore:
                     # leaves behind.
                     ("ai", "TEXT"),
                     ("fallback_note", "TEXT"),
+                    # 1 while the queued run is the redo a reject asked for, so
+                    # the worker is handed the rejected patch. An explicit
+                    # requeue clears it; revisions only counts rejects.
+                    ("redo", "INTEGER NOT NULL DEFAULT 0"),
                 ):
                     if col not in task_columns:
                         db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_type}")
@@ -1048,7 +1053,7 @@ class QueueStore:
                 """
                 SELECT id AS task_id, project, base_sha, task, paths, acceptance,
                        work_limit, revisions, last_feedback,
-                       writer, require_arch, require_tags, ai
+                       writer, require_arch, require_tags, ai, redo
                 FROM tasks AS t
                 WHERE status = 'queued' AND cancel_requested = 0
                   AND NOT EXISTS (
@@ -1123,7 +1128,18 @@ class QueueStore:
             # attempt runs on another provider than the one it asked for.
             _record_fallback_note(db, task["task_id"], fallback_note)
             db.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task["task_id"],))
+            # A redo after a reject continues from the patch that was rejected:
+            # "fix that problem, keep the rest" means nothing in an empty tree.
+            rejected = None
+            if task["redo"]:
+                rejected = db.execute(
+                    "SELECT patch, digest FROM patches WHERE task_id = ? "
+                    "ORDER BY rowid DESC LIMIT 1", (task["task_id"],)
+                ).fetchone()
+            redo = ({"patch": rejected["patch"], "digest": rejected["digest"]}
+                    if rejected is not None and rejected["patch"] else {})
             return {
+                **redo,
                 "attempt_id": attempt_id,
                 "task_id": task["task_id"],
                 "kind": "worker",
@@ -1520,7 +1536,7 @@ class QueueStore:
                 if revisions == 0:
                     status, feedback = "queued", reason
                     db.execute(
-                        "UPDATE tasks SET revisions = revisions + 1 WHERE id = ?", (task_id,)
+                        "UPDATE tasks SET revisions = revisions + 1, redo = 1 WHERE id = ?", (task_id,)
                     )
                 else:
                     status, feedback = "escalated", reason
@@ -1816,7 +1832,8 @@ class QueueStore:
         Valid from escalated, rejected or cancelled. The retry counters are
         cleared with the interruption state, so a requeued task is not stuck
         behind an old "review unusable 3x" count: the next review gets its own
-        three attempts.
+        three attempts. The worker starts from a clean tree: no earlier patch
+        is handed over, though all of them stay stored.
         """
         with self._transaction() as db:
             status = _find_task(db, task_id, "status")["status"]
@@ -1825,7 +1842,7 @@ class QueueStore:
             db.execute(
                 """
                 UPDATE tasks SET status = 'queued', interruptions = 0, cancel_requested = 0,
-                                 cancel_confirmed = 0, review_retries = 0
+                                 cancel_confirmed = 0, review_retries = 0, redo = 0
                 WHERE id = ?
                 """,
                 (task_id,),

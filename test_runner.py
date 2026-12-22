@@ -632,6 +632,60 @@ class ReviewRunnerTest(WithQueue):
         t = self.review_once()
         self.assertEqual((t["status"], t["revisions"], t["last_feedback"]), ("queued", 1, "nope"))
 
+    def reject_first_attempt(self):
+        self.set_adapter("echo one > FIRST.txt; echo two > SECOND.txt; echo more >> README.md")
+        self.set_review('echo \'{"verdict":"reject","reason":"fix FIRST"}\'')
+        self.candidate(acceptance="")
+        self.assertEqual(self.review_once()["status"], "queued")
+
+    def redo(self):
+        """Run the second worker attempt; returns the prompt it was given."""
+        r = self.run_once(self.url, providers="codex")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+        prompts = sorted((self.home / "attempts").glob("worker_*/prompt.txt"),
+                         key=lambda p: p.stat().st_mtime_ns)
+        self.assertEqual(len(prompts), 2)
+        return prompts[-1].read_text()
+
+    def latest_patch(self):
+        with closing(sqlite3.connect(str(self.qhome / "queue.db"))) as db:
+            return bytes(db.execute("SELECT patch FROM patches ORDER BY rowid DESC "
+                                    "LIMIT 1").fetchone()[0]).decode()
+
+    def test_a_redo_continues_from_the_rejected_patch(self):
+        self.reject_first_attempt()
+        # the second attempt only fixes one file; the rest must still be there
+        self.set_adapter("test -f SECOND.txt && echo fixed > FIRST.txt")
+        prompt = self.redo()
+        self.assertIn("fix FIRST", prompt)
+        self.assertIn("already applied", prompt)
+        patch = self.latest_patch()
+        self.assertIn("+fixed", patch)
+        self.assertNotIn("+one", patch)
+        self.assertIn("+two", patch)   # kept from the rejected attempt
+        self.assertIn("+more", patch)  # and so is its edit to a tracked file
+        self.set_review('echo \'{"verdict":"pass","reason":"ok"}\'')
+        self.assertEqual(self.review_once()["status"], "ready")
+
+    def test_a_redo_can_remove_a_file_the_rejected_patch_added(self):
+        self.reject_first_attempt()
+        self.set_adapter("rm FIRST.txt")
+        self.redo()
+        self.assertNotIn("FIRST.txt", self.latest_patch())
+
+    def test_a_redo_starts_clean_when_the_rejected_patch_is_unusable(self):
+        self.reject_first_attempt()
+        bad = b"diff --git a/nope b/nope\n--- a/nope\n+++ b/nope\n@@ -1 +1 @@\n-x\n+y\n"
+        with closing(sqlite3.connect(str(self.qhome / "queue.db"))) as db, db:
+            db.execute("UPDATE patches SET patch = ?, digest = ?",
+                       (bad, hashlib.sha256(bad).hexdigest()))
+        self.set_adapter("test ! -e SECOND.txt && echo fresh > THIRD.txt")
+        prompt = self.redo()
+        self.assertIn("fix FIRST", prompt)
+        self.assertNotIn("already applied", prompt)
+        self.assertIn("+fresh", self.latest_patch())
+
     def test_tree_mismatch_escalates_without_reviewer(self):
         self.candidate()
         with closing(sqlite3.connect(str(self.qhome / "queue.db"))) as db, db:
@@ -1741,6 +1795,80 @@ class RoleWiringTest(unittest.TestCase):
         self.assertEqual(runner._apply_role_env({"A": "b"}, {}), {"A": "b"})
         self.assertEqual(runner._apply_role_env({}, {"model": "  ", "effort": ""}),
                          {})
+
+
+class ApplyRejectedTest(unittest.TestCase):
+    """_apply_rejected on a real repository: whatever goes wrong, the worker
+    starts from exactly the base commit."""
+
+    make_runner = RoleWiringTest.make_runner
+
+    def setUp(self):
+        self.runner = self.make_runner()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tree = Path(tmp.name) / "tree"
+        self.attempt = Path(tmp.name) / "attempt"
+        self.attempt.mkdir()
+        self.tree.mkdir()
+        self.git("init", "-q")
+        (self.tree / "README.md").write_text("base\n")
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com",
+                 "commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD").strip()
+        # A small new file, an ignore rule, and big files that do not fit.
+        (self.tree / "a_small.txt").write_text("small\n")
+        (self.tree / ".gitignore").write_text("*.log\n")
+        (self.tree / "b_big.log").write_text("x" * 5000 + "\n")
+        (self.tree / "c_big.txt").write_text("y" * 5000 + "\n")
+        self.git("add", "-Af")
+        patch = self.git("diff", "--cached", "--binary", self.base).encode()
+        self.git("reset", "-q", "--hard", self.base)
+        self.lease = {"patch_b64": base64.b64encode(patch).decode(),
+                      "digest": hashlib.sha256(patch).hexdigest()}
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.tree), *args], check=True,
+                              capture_output=True, text=True).stdout
+
+    def left_over(self):
+        return self.git("status", "--porcelain", "--ignored")
+
+    def apply(self):
+        return self.runner._apply_rejected(
+            self.lease, str(self.tree), self.base, str(self.attempt))
+
+    def test_a_good_patch_is_applied(self):
+        self.assertTrue(self.apply())
+        self.assertTrue((self.tree / "c_big.txt").exists())
+
+    def test_a_half_applied_patch_leaves_nothing_behind(self):
+        real_git = self.runner._git
+        seen = []
+
+        def small_disk(repo, *args, **kwargs):
+            if args[0] != "apply":
+                return real_git(repo, *args, **kwargs)
+            # git really runs out of room part way: files over 1 KiB fail
+            done = subprocess.run(
+                ["bash", "-c", "trap '' XFSZ; ulimit -f 1; exec \"$@\"", "bash",
+                 "git", "-C", str(repo), *args], capture_output=True, text=True)
+            seen.append((done.returncode, self.left_over()))
+            return done
+
+        with mock.patch.object(self.runner, "_git", side_effect=small_disk):
+            self.assertFalse(self.apply())
+        self.assertNotEqual(seen[0][0], 0)
+        self.assertIn("a_small.txt", seen[0][1])  # it did get half way
+        self.assertEqual(self.left_over(), "")
+        self.assertEqual(sorted(p.name for p in self.tree.iterdir()),
+                         [".git", "README.md"])
+
+    def test_a_failed_write_of_the_patch_is_a_clean_start(self):
+        (self.attempt / "rejected.patch").mkdir()  # open() for writing fails
+        self.assertFalse(self.apply())
+        self.assertEqual(self.left_over(), "")
 
 
 class ReviewOnlyLeaseAcceptanceTest(unittest.TestCase):

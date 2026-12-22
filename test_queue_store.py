@@ -420,6 +420,43 @@ class ReviewStoreTest(unittest.TestCase):
             s.complete_review(r["attempt_id"], "vivo", "maybe", "", TREE, DIGEST)
         self.assertEqual(s.get_task("x")["status"], "reviewing")
 
+    def test_a_patch_nobody_rejected_is_not_carried(self):
+        s = self.make()
+        self.candidate(s)
+        s.cancel("x")
+        s.requeue("x")
+        w = s.lease_work("vm", ["codex"])
+        self.assertEqual(w["revisions"], 0)
+        self.assertNotIn("patch", w)
+
+    def rejected_once(self, s):
+        self.candidate(s)
+        r = s.lease_review("vivo", ["vibe"])
+        s.complete_review(r["attempt_id"], "vivo", "reject", "off by one", TREE, DIGEST)
+
+    def test_an_explicit_requeue_after_a_reject_starts_clean(self):
+        s = self.make()
+        self.rejected_once(s)
+        w = s.lease_work("vm", ["codex"])
+        self.assertEqual(w["patch"], PATCH)
+        # the redo's own patch is never reviewed: cancelled, then requeued
+        s.complete_work(w["attempt_id"], "vm", 0, b"diff --git a/y b/y\n", "d" * 40)
+        s.cancel("x")
+        s.requeue("x")
+        w = s.lease_work("vm", ["codex"])
+        self.assertNotIn("patch", w)
+        self.assertNotIn("digest", w)
+        self.assertEqual(w["revisions"], 1)  # the reject still counts
+        with closing(sqlite3.connect(self.path)) as db:  # and nothing is deleted
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM patches").fetchone()[0], 2)
+
+    def test_an_interrupted_redo_still_gets_the_rejected_patch(self):
+        s = self.make()
+        self.rejected_once(s)
+        w = s.lease_work("vm", ["codex"])
+        s.report_limit(w["attempt_id"], "vm", self.clock.t + 60)  # back to queued
+        self.assertEqual(s.lease_work("vm", ["vibe"])["patch"], PATCH)
+
     def test_reject_revision_then_escalate(self):
         s = self.make()
         self.candidate(s)
@@ -429,6 +466,8 @@ class ReviewStoreTest(unittest.TestCase):
         self.assertEqual((t["revisions"], t["last_feedback"]), (1, "off by one"))
         w = s.lease_work("vm", ["codex"])
         self.assertEqual((w["revisions"], w["last_feedback"]), (1, "off by one"))
+        # the redo is handed the patch that was rejected, not a blank start
+        self.assertEqual((w["patch"], w["digest"]), (r["patch"], r["digest"]))
         patch2 = b"diff --git a/y b/y\n"
         s.complete_work(w["attempt_id"], "vm", 0, patch2, "d" * 40)
         r = s.lease_review("vivo", ["vibe"])
