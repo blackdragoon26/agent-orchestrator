@@ -64,6 +64,9 @@ Public API:
 - ``ChatMarkdown`` -- one boss reply painted as Markdown (headings, emphasis,
   lists, quotes, tables, fenced code) instead of as raw ``**``/``|`` source;
   the human's own rows, system notices and plain one-line answers stay plain.
+- ``ChatCodeFence`` / ``CodeCopyButton`` -- one fenced code block of such a
+  reply and the ``copy`` button that carries only that block's own code, so a
+  snippet is copied without its fences or its language tag.
 - ``FleetTuiApp`` -- the ``textual.app.App`` subclass.
 """
 
@@ -87,6 +90,16 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import Screen
 from textual.widgets import Button, Input, Markdown, Static, TextArea
+
+# The block that paints one fenced code block: its own copy button hangs off
+# it (``ChatCodeFence``).  ``textual.widgets`` does not re-export the class, so
+# it comes from the module that defines it.  A run whose textual is a stub (the
+# pure tests, no TUI installed) has no such submodule; that run paints nothing,
+# so the fallback only has to be importable.
+try:
+    from textual.widgets.markdown import MarkdownFence
+except Exception:  # pragma: no cover - a stubbed textual never renders a fence
+    MarkdownFence = Markdown
 
 import fleet_ai_config
 import fleet_tui_cache
@@ -3058,6 +3071,70 @@ class CopyButton(Button):
         self.add_class("chat-copy")
 
 
+class CodeCopyButton(Button):
+    """The ``copy`` button of one fenced code block of a Markdown reply.
+
+    It carries only that block's own code -- the lines between its fences, with
+    neither the opening marker nor the language tag -- so a press copies the
+    snippet and never the whole reply.  Unlike the message-level ``CopyButton``
+    it takes focus, so one block can be copied from the keyboard as well as the
+    mouse, and it reads ``Copied!`` for a beat so the press confirms itself in
+    the row instead of only in the status line.
+    """
+
+    #: What the label reads right after a press.
+    COPIED_LABEL = "Copied!"
+
+    #: Seconds the confirmation stays before the button reads ``copy`` again.
+    RESET_DELAY = 1.5
+
+    def __init__(self, code, language="", **kwargs):
+        super().__init__("copy", **kwargs)
+        self.code_text = str(code or "")
+        self.language = str(language or "").strip()
+        self.add_class("code-copy")
+
+    def mark_copied(self) -> None:
+        """Confirm this press on the button, then go back to ``copy``."""
+        try:
+            self.label = self.COPIED_LABEL
+        except Exception:
+            return
+        self.add_class("copied")
+        try:
+            self.set_timer(self.RESET_DELAY, self.clear_copied)
+        except Exception:
+            # No running app (or a stopped timer loop): the label simply stays.
+            pass
+
+    def clear_copied(self) -> None:
+        """Put the label back; a button that already left the DOM stays gone."""
+        if not self.is_mounted:
+            return
+        self.remove_class("copied")
+        try:
+            self.label = "copy"
+        except Exception:
+            pass
+
+
+class ChatCodeFence(MarkdownFence):
+    """One fenced code block of a Markdown reply, with its own copy button.
+
+    Textual paints a fence as a ``Label`` holding the highlighted code; the
+    button is painted under that label, so every block -- tagged with a language
+    or bare, the first of a reply or the fifth -- owns exactly one button wired
+    to its own ``code``.  A block still arriving is repainted by
+    ``ChatMarkdown.set_markdown``, which takes every block down and mounts the
+    new ones, so a streamed reply never keeps a stale button or grows a second
+    one.
+    """
+
+    def compose(self) -> ComposeResult:
+        yield from super().compose()
+        yield CodeCopyButton(self.code, self.lexer)
+
+
 class ChatMarkdown(Markdown):
     """One boss reply painted as Markdown instead of as its own source.
 
@@ -3073,9 +3150,27 @@ class ChatMarkdown(Markdown):
 
     Links are painted but never opened: the chat input keeps the keyboard and
     a press on a label must not launch a browser mid-conversation.
+
+    A fenced code block is painted by ``ChatCodeFence`` instead of Textual's
+    own fence, so each block carries its own copy button: a reply with three
+    snippets offers three buttons, each wired to the code of its own block.
+    Everything else -- headings, tables, lists, quotes, paragraphs -- is the
+    stock block, so non-code Markdown renders exactly as before.
     """
 
     ALLOW_SELECT = False
+
+    def get_block_class(self, block_name):
+        """The block widget for one token: a fence gets a copy button.
+
+        Textual builds every block through this hook, so overriding it is how a
+        fenced code block (``fence``) and an indented code block
+        (``code_block``) pick up ``ChatCodeFence`` without changing anything
+        else about the document.
+        """
+        if block_name in ("fence", "code_block"):
+            return ChatCodeFence
+        return super().get_block_class(block_name)
 
     def __init__(self, text, **kwargs):
         source = fleet_tui_model.stabilize_markdown(_clean(text))
@@ -3429,6 +3524,13 @@ class ChatScreen(Screen):
     ChatMarkdown MarkdownFence > Label { padding: 0 1; }
     .chat-copy { width: 8; min-width: 8; height: 1; padding: 0; border: none; color: $text-muted; background: $surface; }
     .chat-copy:hover { background: $boost; }
+    /* A fenced code block's own copy button: under the block it belongs to,
+       compact enough to sit inside the fence, and it confirms the press on
+       itself ("Copied!") as well as in the status line. */
+    ChatCodeFence > .code-copy { width: auto; min-width: 10; height: 1; padding: 0 1; border: none; background: $surface; color: $text-muted; }
+    ChatCodeFence > .code-copy:hover { background: $boost; color: $text; }
+    ChatCodeFence > .code-copy:focus { background: $boost; color: $text; }
+    ChatCodeFence > .code-copy.copied { background: $boost; color: $success; text-style: bold; }
     #chat-bar { height: auto; max-height: 7; padding: 0 1; }
     #chat-input { width: 1fr; height: 3; }
     #chat-send { width: auto; min-width: 8; height: 3; }
@@ -4024,6 +4126,34 @@ class ChatScreen(Screen):
             except Exception:
                 pass
 
+    def _copy_code_block(self, button) -> None:
+        """Copy one fenced code block's own code, and say so on this screen.
+
+        Only the snippet travels: the fences and the language tag that painted
+        it are the document's syntax, not the code the user wants on their
+        clipboard.  A clipboard that refuses the write never crashes the
+        screen; the same visible line reports it, and the button's own
+        ``Copied!`` label is what confirms a press that worked.
+        """
+        code = getattr(button, "code_text", "")
+        try:
+            self.app.copy_to_clipboard(str(code or ""))
+        except Exception:
+            self._set_chat_status("copy: the clipboard is not available",
+                                  error=True)
+            return
+        # The language tag names what was copied when the block carried one; a
+        # bare fence still says what happened.
+        words = _clean(str(getattr(button, "language", "") or "")).split()
+        if words:
+            self._set_chat_status("copied %s code block" % words[0])
+        else:
+            self._set_chat_status("copied code block")
+        try:
+            button.mark_copied()
+        except Exception:
+            pass
+
     def _replace_row(self, row, text, style=None) -> None:
         if row is None:
             self._append_row(text, style)
@@ -4547,6 +4677,12 @@ class ChatScreen(Screen):
             return
         if widget_id == "stop-no":
             await self._resolve_stop("keep")
+            return
+        if isinstance(button, CodeCopyButton):
+            # One snippet at a time: the button carries the exact code of the
+            # block it was painted under, so which block was pressed is not a
+            # question the handler has to answer.
+            self._copy_code_block(button)
             return
         if isinstance(button, CopyButton):
             self._copy_message(button.copy_text, button)

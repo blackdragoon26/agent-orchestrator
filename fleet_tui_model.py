@@ -2056,6 +2056,11 @@ def _clip(text, width, ascii_only=False):
 # three spaces of indent. Only the run itself is captured, so a closing fence
 # (no info string) and an opening one match the same way.
 _MD_FENCE = re.compile(r"^\s{0,3}(?P<fence>`{3,}|~{3,})")
+# The same fence, read as an opener: the indentation is kept (the block's own
+# lines are dedented by it) and so is the info string, which is the language tag
+# the block is highlighted with and named by.
+_MD_FENCE_OPEN = re.compile(
+    r"^(?P<indent>[ ]{0,3})(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
 # The block constructs that stand alone on a line.
 _MD_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+\S")
 _MD_QUOTE = re.compile(r"^\s{0,3}>\s*\S")
@@ -2134,3 +2139,57 @@ def stabilize_markdown(text):
     if not body.endswith("\n"):
         body += "\n"
     return body
+
+
+def fenced_code_blocks(text):
+    """Every fenced code block of ``text``, as ``{"language", "code"}`` dicts.
+
+    This is the pure half of the chat's per-block copy buttons: it answers what
+    one block's button must put on the clipboard -- the lines between the
+    fences, with neither the opening marker nor the language tag -- and it does
+    so without a Markdown parser, so a checkout with no Textual can still check
+    the snippet.  A fence opens with ```` ``` ```` or ``~~~`` (three or more,
+    indented at most three spaces) and closes with the same character repeated
+    at least as many times; the text of the block is dedented by the fence's own
+    indentation and has its trailing blank space removed, which is exactly what
+    the renderer hands to the block it paints.  A last block that never closes
+    -- a reply still arriving -- runs to the end of the text instead of being
+    dropped, so the button a partial reply shows copies the code it already has.
+    """
+    blocks = []
+    lines = _markdown_lines(text)
+    index = 0
+    total = len(lines)
+    while index < total:
+        opening = _MD_FENCE_OPEN.match(lines[index])
+        if opening is None:
+            index += 1
+            continue
+        marker = opening.group("fence")
+        indent = len(opening.group("indent").expandtabs(4))
+        code_lines = []
+        index += 1
+        while index < total:
+            line = lines[index]
+            stripped = line.strip()
+            if (stripped and set(stripped) == {marker[0]}
+                    and len(stripped) >= len(marker)):
+                index += 1
+                break
+            code_lines.append(_dedent_line(line, indent))
+            index += 1
+        blocks.append({
+            "language": opening.group("info").strip(),
+            "code": "\n".join(code_lines).rstrip(),
+        })
+    return blocks
+
+
+def _dedent_line(line, indent):
+    """``line`` without up to ``indent`` columns of its own leading spaces."""
+    if not indent:
+        return line
+    removed = 0
+    while removed < indent and removed < len(line) and line[removed] == " ":
+        removed += 1
+    return line[removed:]
