@@ -387,7 +387,7 @@ def _mismatch_line(out_s, err_s):
 # functions, no I/O.
 
 _TASK_WORD_STRIP = "\"'()[]{}<>,;:`"
-_SCRATCH_SUFFIXES = (".orig", ".rej", ".bak", ".swp", ".pyc", "~")
+_SCRATCH_SUFFIXES = (".orig", ".rej", ".bak", ".swp", ".pyc", ".log", "~")
 
 
 def _path_entries(paths):
@@ -410,9 +410,9 @@ def _inside_paths(path, entries):
 
 
 def _is_scratch_build(path):
-    """True for a scratch/build file: any path component starts with ".",
+    """True for a scratch/build/log file: any path component starts with ".",
     any component equals "__pycache__", any component starts with "scratch"
-    (case-sensitive), or the file name ends with a backup/swap suffix."""
+    (case-sensitive), or the file name ends with a backup/swap/log suffix."""
     components = path.split("/")
     for component in components:
         if (component.startswith(".") or component == "__pycache__"
@@ -453,6 +453,21 @@ def stray_files(added, paths, task):
         elif entries and not _inside_paths(path, entries):
             strays.append((path, "outside declared paths"))
     return sorted(strays)
+
+
+def droppable_scratch_files(added, paths, task):
+    """Sorted list of the ADDED repo-relative paths a capture drops from the
+    patch: leftover scratch/build/log files that the task text does not name
+    exactly and the lease's paths do not list as an exact entry. Only scratch
+    is dropped: a real file stays in the patch even when it is outside the
+    declared paths, so stray_files still rejects it. Used by the runner's
+    result report and by fleet's capture_patch, so both capture the same
+    cleaned index."""
+    entries = _path_entries(paths or "")
+    named = _task_named_paths(task or "")
+    return sorted(path for path in added
+                  if _is_scratch_build(path) and path not in named
+                  and path not in entries)
 
 
 def outside_paths(changed, paths):
@@ -1828,9 +1843,28 @@ class Runner:
                 changed.append(name)
         return added, changed
 
+    def _drop_scratch_adds(self, worktree, base_sha, paths, task):
+        """Unstage the leftover scratch/build/log files the worker ADDED, so a
+        good patch is not rejected for them. Only status A entries are
+        candidates: a modification or deletion of a tracked file stays in the
+        patch. Returns the dropped paths."""
+        raw = self._git(worktree, "diff", "--cached", "--name-only", "-z",
+                        "--no-renames", "--diff-filter=A", base_sha,
+                        text=False).stdout
+        added = [os.fsdecode(name) for name in raw.split(b"\0") if name]
+        dropped = droppable_scratch_files(added, paths, task)
+        if dropped:
+            self._git(worktree, "rm", "--cached", "-q", "--", *dropped)
+        return dropped
+
     def _report_result(self, lease, attempt_id, worktree, base_sha, code,
                        cancel_confirmed=False):
         self._git(worktree, "add", "-A")
+        # Leftover scratch/build/log files are dropped from the index before
+        # the patch is captured: the tree, the patch and its digest all come
+        # from that cleaned index, so verify_patch and the reviewer's apply
+        # match byte for byte.
+        self._drop_scratch_adds(worktree, base_sha, lease["paths"], lease["task"])
         patch = self._git(worktree, "diff", "--cached", "--binary", "--no-renames",
                           base_sha, text=False).stdout
         tree_id = self._git(worktree, "write-tree").stdout.strip()

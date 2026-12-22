@@ -1169,11 +1169,16 @@ class AdapterMissingTest(WithQueue):
 
 
 class StrayFilesRuleTest(unittest.TestCase):
-    """Task 6: runner.stray_files / runner.outside_paths, the shared stray-files rule."""
+    """Task 6: runner.stray_files / runner.outside_paths, the shared stray-files rule, and
+    runner.droppable_scratch_files, the capture-time drop it is paired with."""
 
     def strays(self, added, paths="", task=""):
         import runner
         return [p for p, _ in runner.stray_files(added, paths, task)]
+
+    def droppable(self, added, paths="", task=""):
+        import runner
+        return runner.droppable_scratch_files(added, paths, task)
 
     def test_paths(self):
         self.assertEqual(self.strays(["calc.py"], "calc.py,test_calc.py"), [])
@@ -1186,12 +1191,12 @@ class StrayFilesRuleTest(unittest.TestCase):
     def test_scratch_and_build_files_even_inside_paths(self):
         for name in (".gitignore", "src/.env", ".github/ci.yml", "__pycache__/calc.cpython-310.pyc",
                      "pkg/__pycache__/x.py", "scratch.py", "scratch/notes.md", "a.orig", "a.rej",
-                     "a.bak", "a.swp", "m.pyc", "calc.py~"):
+                     "a.bak", "a.swp", "m.pyc", "calc.py~", "debug.log", "sub/run.log"):
             with self.subTest(name=name):
                 self.assertEqual(self.strays([name], "", ""), [name])
                 inside = name.split("/")[0]
                 self.assertEqual(self.strays([name], inside, ""), [name])
-        for name in ("a.bakery", "pyc.py", "notes_scratch.py", "src/main.py"):
+        for name in ("a.bakery", "pyc.py", "notes_scratch.py", "src/main.py", "debug.logger", "log.txt"):
             with self.subTest(name=name):
                 self.assertEqual(self.strays([name], "", ""), [])
 
@@ -1201,6 +1206,7 @@ class StrayFilesRuleTest(unittest.TestCase):
         self.assertEqual(self.strays(["notes.txt"], "calc.py", "Also create `notes.txt`."), [])
         self.assertEqual(self.strays(["notes.txt"], "calc.py", "Also create notes.txt.bak"), ["notes.txt"])
         self.assertEqual(self.strays(["sub/notes.txt"], "calc.py", "edit notes.txt"), ["sub/notes.txt"])
+        self.assertEqual(self.strays(["debug.log"], "", "create debug.log"), [])
 
     def test_reasons(self):
         import runner
@@ -1213,9 +1219,32 @@ class StrayFilesRuleTest(unittest.TestCase):
                          ["README.md", "old.py"])
         self.assertEqual(runner.outside_paths(["README.md"], ""), [])
 
+    def test_droppable_scratch_log_and_build_files(self):
+        added = ["app.py", "notes.txt", "src/helper.py", "acceptance/__init__.py", ".scratch_prev.py",
+                 "scratch_review.sh", "debug.log", "sub/run.log", "foo.bak", "__pycache__/x.pyc"]
+        expected = [".scratch_prev.py", "__pycache__/x.pyc", "debug.log", "foo.bak", "scratch_review.sh",
+                    "sub/run.log"]
+        self.assertEqual(self.droppable(added, "app.py", "add the app"), expected)
+        self.assertEqual(self.droppable(added, "", ""), expected)
+
+    def test_real_files_are_never_dropped(self):
+        self.assertEqual(self.droppable(["notes.txt", "src/helper.py", "acceptance/__init__.py"],
+                                        "app.py", "add the app"), [])
+        self.assertEqual(self.droppable([], "app.py", "add the app"), [])
+        # a real file outside the declared paths stays in the patch, so it is still rejected
+        self.assertEqual(self.strays(["app.py", "notes.txt"], "app.py", "add the app"), ["notes.txt"])
+
+    def test_named_in_the_task_or_listed_in_paths_is_not_dropped(self):
+        self.assertEqual(self.droppable(["debug.log"], "", "create debug.log"), [])
+        self.assertEqual(self.droppable([".editorconfig"], ".editorconfig", "add .editorconfig"), [])
+        self.assertEqual(self.droppable(["sample.log", "debug.log"], "sample.log,app.py", "x"), ["debug.log"])
+        # a directory entry in paths does not save the log file inside it
+        self.assertEqual(self.droppable(["logs/run.log"], "logs/", "x"), ["logs/run.log"])
+
 
 class StrayFilesRunnerTest(WithQueue):
-    """Task 6: the reviewing runner applies the stray-files rule before acceptance and review."""
+    """Task 6: the runner drops leftover scratch/build/log files when it captures the patch, and the
+    reviewing runner keeps the stray-files rule for real files added outside the declared paths."""
     setUp = ReviewAcceptanceLeaseTest.setUp
     set_review = ReviewRunnerTest.set_review
     review_once = ReviewRunnerTest.review_once
@@ -1229,17 +1258,52 @@ class StrayFilesRunnerTest(WithQueue):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.store().get_task("x")["status"], "review_pending")
 
-    def test_stray_build_file_is_rejected_before_acceptance_and_review(self):
+    def test_scratch_and_log_files_are_dropped_at_capture(self):
+        # The reviewer would reject stray files and escalate a patch that does not reproduce its
+        # tree, so a pass with no revision proves capture and review see the same cleaned patch.
+        self.worked("touch EDITED.txt\n"
+                    "echo tmp > .scratch_prev.py\n"
+                    "echo tmp > scratch_review.sh\n"
+                    "echo tmp > foo.bak\n"
+                    "echo trace > debug.log\n"
+                    "mkdir -p sub __pycache__\n"
+                    "echo trace > sub/run.log\n"
+                    "echo bytecode > __pycache__/x.pyc",
+                    paths="EDITED.txt")
+        t = self.review_once()
+        self.assertEqual((t["status"], t["revisions"]), ("ready", 0), t)
+        self.assertTrue(self.acc_mark.exists())
+        self.assertTrue(self.rmark.exists())
+        patch = self.store().get_patch("x")
+        self.assertIn(b"EDITED.txt", patch)
+        for name in (b"scratch", b"debug.log", b"run.log", b"foo.bak", b"x.pyc"):
+            self.assertNotIn(name, patch)
+
+    def test_real_stray_file_is_rejected_before_acceptance_and_review(self):
         self.worked("touch EDITED.txt\nmkdir -p __pycache__\necho x > __pycache__/m.pyc\necho y > notes.txt",
                     paths="EDITED.txt")
         t = self.review_once()
         self.assertEqual((t["status"], t["revisions"]), ("queued", 1))
-        self.assertEqual(t["attempts"][-1]["verdict"]["verdict"], "reject")
-        self.assertIn("__pycache__/m.pyc", t["last_feedback"])
+        verdict = t["attempts"][-1]["verdict"]
+        self.assertEqual(verdict["verdict"], "reject")
+        # notes.txt is real, so capture keeps it in the patch and the reviewing runner rejects it
+        # as outside the declared paths; the .pyc it was added with never reaches the patch.
+        self.assertIn("notes.txt (outside declared paths)", verdict["reason"])
+        self.assertNotIn("__pycache__", verdict["reason"])
         self.assertIn("notes.txt", t["last_feedback"])
+        self.assertNotIn("__pycache__", t["last_feedback"])
         self.assertNotIn("EDITED.txt", t["last_feedback"])
         self.assertFalse(self.acc_mark.exists())
         self.assertFalse(self.rmark.exists())
+
+    def test_named_scratch_and_log_files_are_kept(self):
+        self.worked("touch EDITED.txt\nprintf 'root = true\\n' > .editorconfig\necho x > sample.log",
+                    paths="EDITED.txt,sample.log", task="add .editorconfig and create sample.log")
+        t = self.review_once()
+        self.assertEqual((t["status"], t["revisions"]), ("ready", 0), t)
+        patch = self.store().get_patch("x")
+        self.assertIn(b".editorconfig", patch)
+        self.assertIn(b"sample.log", patch)
 
     def test_modified_or_deleted_outside_paths_goes_to_the_reviewer(self):
         (self.repo / "old.txt").write_text("old\n")

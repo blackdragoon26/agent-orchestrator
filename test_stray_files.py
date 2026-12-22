@@ -1,9 +1,12 @@
-"""Behavioral acceptance test: a candidate patch that ADDS files the task does not cover (outside
-its paths, or scratch files and dotfiles) is rejected before acceptance and review, with each stray
-file and why it is stray in the feedback. Files it modifies or deletes outside the declared paths are not
-rejected but are listed for the reviewer to judge.
+"""Behavioral acceptance test: leftover scratch/build/log files a worker adds are dropped when the
+patch is captured, so they never reject a good patch; a candidate patch that ADDS real files the
+task does not cover (outside its paths, or dotfiles) is still rejected before acceptance and review,
+with each stray file and why it is stray in the feedback. Files it modifies or deletes outside the
+declared paths are not rejected but are listed for the reviewer to judge.
 Run from the repo root: python3 -m unittest -v test_stray_files
 """
+import base64
+import hashlib
 import importlib
 import json
 import os
@@ -14,12 +17,12 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
 import fleet_testenv
 
 ROOT = Path(os.getcwd())
-REASON = ("Stray files added (remove them): .scratch_prev.py (scratch/build file), "
-          "notes.txt (outside declared paths), scratch_review.sh (scratch/build file)")
+REASON = "Stray files added (remove them): notes.txt (outside declared paths)"
 
 
 S, O = "scratch/build file", "outside declared paths"
@@ -39,7 +42,8 @@ class StrayFilesUnitTest(unittest.TestCase):
         ok = ["src/app.py", "tests/test_new.py", "lib/x/y.py", "docs/guide.md", "docs/a/b.md"]
         stray = [(".scratch_prev.py", S), ("scratch_review.sh", S), ("src/helper.py", O), ("libfoo.py", O),
                  ("docsx/a.md", O), ("tests/.scratch.py", S), ("tests/__pycache__/a.cpython-313.pyc", S),
-                 ("tests/test_new.py.orig", S), ("src/.env", S), ("tests/scratch/notes.md", S)]
+                 ("tests/test_new.py.orig", S), ("src/.env", S), ("tests/scratch/notes.md", S),
+                 ("debug.log", S), ("tests/run.log", S)]
         self.assertEqual(self.f.stray_files(ok + [p for p, _ in stray], paths, "fix the app"), sorted(stray))
 
     def test_without_paths_only_scratch_is_stray(self):
@@ -47,7 +51,7 @@ class StrayFilesUnitTest(unittest.TestCase):
               "Scratch.txt"]
         stray = [".scratch_prev.py", "notes/.hidden", "scratch_review.sh", "scratch/notes.md",
                  "src/.env", "x.orig", "y.rej", "z.bak", "a.py~", ".b.py.swp", "c.pyc",
-                 "pkg/__pycache__/m.cpython-313.pyc", ".fleet_prompt.txt"]
+                 "pkg/__pycache__/m.cpython-313.pyc", ".fleet_prompt.txt", "debug.log", "sub/run.log"]
         for paths in ("", None, " , "):
             with self.subTest(paths=paths):
                 self.assertEqual(self.f.stray_files(ok + stray, paths, "add a module"),
@@ -61,6 +65,7 @@ class StrayFilesUnitTest(unittest.TestCase):
         stray = [(".envrc", S), ("sub/notes.txt", O), (".env", S)]
         self.assertEqual(self.f.stray_files(ok + [p for p, _ in stray], "src", task), sorted(stray))
         self.assertEqual(self.f.stray_files([".env"], "", None), [(".env", S)])
+        self.assertEqual(self.f.stray_files(["debug.log"], "", "create debug.log"), [])
 
     def test_only_naming_allows_a_scratch_file(self):
         self.assertEqual(self.f.stray_files([".editorconfig"], ".editorconfig,src/", "x"), [(".editorconfig", S)])
@@ -70,7 +75,8 @@ class StrayFilesUnitTest(unittest.TestCase):
 
     def test_same_answer_as_the_shared_queue(self):
         import runner
-        added = ["a.py", ".env", "src/x.py", "Scratch.txt", "docs/a.md", "docsx/b.md", "z.bak", "pkg/__pycache__/m.pyc"]
+        added = ["a.py", ".env", "src/x.py", "Scratch.txt", "docs/a.md", "docsx/b.md", "z.bak", "pkg/__pycache__/m.pyc",
+                 "debug.log", "sub/run.log"]
         for paths, task in (("src,docs", "add a.py"), ("", "x"), ("docs/ src", "edit `.env`, z.bak.")):
             with self.subTest(paths=paths):
                 self.assertEqual(self.f.stray_files(added, paths, task), runner.stray_files(added, paths, task))
@@ -86,6 +92,166 @@ class StrayFilesUnitTest(unittest.TestCase):
         for paths in ("", None, " , "):
             with self.subTest(paths=paths):
                 self.assertEqual(self.f.outside_paths(changed, paths), [])
+
+
+class DroppableScratchFilesTest(unittest.TestCase):
+    """fleet.droppable_scratch_files(added, paths, task) -> sorted added scratch/build/log paths the
+    capture drops, by the shared queue's rule (runner.droppable_scratch_files). A real file is never
+    dropped, so stray_files still rejects it."""
+
+    ADDED = ["app.py", "notes.txt", "src/helper.py", "acceptance/__init__.py", ".scratch_prev.py",
+             "scratch_review.sh", "debug.log", "sub/run.log", "foo.bak", "__pycache__/x.pyc"]
+    SCRATCH = [".scratch_prev.py", "__pycache__/x.pyc", "debug.log", "foo.bak", "scratch_review.sh", "sub/run.log"]
+
+    def setUp(self):
+        sys.path.insert(0, str(ROOT))
+        import fleet
+        self.f = importlib.reload(fleet)
+
+    def test_scratch_log_and_build_files_are_dropped(self):
+        self.assertEqual(self.f.droppable_scratch_files(self.ADDED, "app.py", "add the app"), self.SCRATCH)
+        for paths in ("", None, " , "):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.f.droppable_scratch_files(self.ADDED, paths, None), self.SCRATCH)
+
+    def test_real_files_are_never_dropped(self):
+        self.assertEqual(self.f.droppable_scratch_files(["notes.txt", "src/helper.py", "acceptance/__init__.py"],
+                                                        "app.py", "add the app"), [])
+        self.assertEqual(self.f.droppable_scratch_files([], "app.py", "add the app"), [])
+        # a real file outside the declared paths stays in the patch, so it is still rejected
+        self.assertEqual(self.f.stray_files(["app.py", "notes.txt"], "app.py", "add the app"),
+                         [("notes.txt", O)])
+
+    def test_named_in_the_task_or_listed_in_paths_is_kept(self):
+        self.assertEqual(self.f.droppable_scratch_files(["debug.log"], "", "create debug.log"), [])
+        self.assertEqual(self.f.droppable_scratch_files([".editorconfig"], ".editorconfig", "add .editorconfig"), [])
+        self.assertEqual(self.f.droppable_scratch_files(["sample.log", "debug.log"], "sample.log,app.py", "x"),
+                         ["debug.log"])
+        # a directory entry in paths does not save the log file inside it
+        self.assertEqual(self.f.droppable_scratch_files(["logs/run.log"], "logs/", "x"), ["logs/run.log"])
+
+    def test_same_answer_as_the_shared_queue(self):
+        import runner
+        for paths, task in (("app.py", "add the app"), ("", None), ("debug.log,logs/", "create sample.log")):
+            with self.subTest(paths=paths):
+                self.assertEqual(self.f.droppable_scratch_files(self.ADDED, paths, task),
+                                 runner.droppable_scratch_files(self.ADDED, paths or "", task or ""))
+
+
+class ScratchDropParityTest(unittest.TestCase):
+    """fleet.capture_patch and runner._report_result drop the same leftover scratch/build/log files,
+    so the patch the queue stores, verify_patch checks and the reviewer applies is one set of bytes."""
+
+    DROPPED = (".scratch_prev.py", "scratch_review.sh", "debug.log", "sub/run.log", "foo.bak", "__pycache__/x.pyc")
+    REAL = ("app.py", "notes.txt", "src/helper.py", "acceptance/__init__.py")
+    NAMED = (".editorconfig", "sample.log")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="drop-")
+        self.addCleanup(tmp.cleanup)
+        t = self.t = Path(tmp.name).resolve()
+        tempdir = mock.patch.object(tempfile, "tempdir", str(t))
+        tempdir.start()
+        self.addCleanup(tempdir.stop)
+        self.repo = t / "repo"
+        self.repo.mkdir()
+        excl = t / "exclusions.json"
+        excl.write_text(json.dumps({"paths": [], "processes": [], "placeholders": []}))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(FLEET_HOME=str(t / "home"), FLEET_EXCLUSIONS=str(excl),
+                   GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        self.env = fleet_testenv.guard(t, env)
+        self.addCleanup(lambda: self.assertFalse(fleet_testenv.real_cli_called(t)))
+        environ = mock.patch.dict(os.environ, dict(self.env))
+        environ.start()
+        self.addCleanup(environ.stop)
+        self.git("init", "-q")
+        # repo-local settings: the runner's git calls drop every GIT_* variable
+        for key, value in (("core.autocrlf", "false"), ("user.name", "t"),
+                           ("user.email", "t@example.invalid")):
+            self.git("config", key, value)
+        (self.repo / "README.md").write_text("readme\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "seed")
+        self.base = self.git("rev-parse", "HEAD").stdout.strip()
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], env=self.env,
+                              check=True, capture_output=True, text=True)
+
+    def dirty(self):
+        """A worker's leftover scratch/build/log files next to a real change."""
+        for name in self.DROPPED + self.REAL + self.NAMED:
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x = 1\n" if name.endswith(".py") else "leftover\n")
+
+    def report_result(self, paths, task):
+        """(patch, tree_id, digest) the runner posts for this worktree."""
+        import runner
+        bodies = []
+        r = object.__new__(runner.Runner)
+        r.report = lambda path, body: bodies.append(body) or True
+        self.assertEqual(r._report_result({"paths": paths, "task": task}, "a1", self.repo, self.base, 0), 0)
+        body = bodies[-1]
+        return base64.b64decode(body["patch_b64"]), body["tree_id"], body["digest"]
+
+    def apply_at_base(self, patch):
+        """Apply the patch to a fresh worktree at base and return the tree it writes."""
+        wt = self.t / "check"
+        self.git("worktree", "add", "--detach", str(wt), self.base)
+        self.addCleanup(lambda: subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "remove", "--force", str(wt)],
+            env=self.env, capture_output=True))
+        applied = subprocess.run(["git", "-C", str(wt), "apply", "--index", "-"],
+                                 input=patch, env=self.env, capture_output=True)
+        self.assertEqual(applied.returncode, 0, applied.stderr.decode(errors="replace"))
+        return subprocess.run(["git", "-C", str(wt), "write-tree"], env=self.env,
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_fleet_capture_patch_drops_scratch_log_and_build_files(self):
+        self.dirty()
+        patch, tree = self.fleet_capture()
+        self.assertIn(b"app.py", patch)
+        for name in self.DROPPED:
+            self.assertNotIn(name.encode(), patch)
+        self.assertEqual(self.apply_at_base(patch), tree)
+
+    def fleet_capture(self):
+        import fleet
+        return fleet.capture_patch(self.repo, self.base, "app.py", "add the app")
+
+    def test_runner_report_result_drops_them_identically(self):
+        self.dirty()
+        patch, tree, digest = self.report_result("app.py", "add the app")
+        self.assertEqual(digest, hashlib.sha256(patch).hexdigest())
+        for name in self.DROPPED:
+            self.assertNotIn(name.encode(), patch)
+        self.assertEqual(self.apply_at_base(patch), tree)
+        # fleet's capture of the same content is the same patch and the same tree
+        self.assertEqual(self.fleet_capture(), (patch, tree))
+
+    def test_real_files_outside_paths_survive_and_still_reject(self):
+        self.dirty()
+        import runner
+        patch, tree, _ = self.report_result("app.py", "add the app")
+        for name in ("notes.txt", "src/helper.py", "acceptance/__init__.py"):
+            self.assertIn(name.encode(), patch)
+        self.assertEqual(runner.stray_files(["app.py", "notes.txt", "src/helper.py", "acceptance/__init__.py"],
+                                            "app.py", "add the app"),
+                         [("acceptance/__init__.py", O), ("notes.txt", O), ("src/helper.py", O)])
+        self.assertEqual(self.apply_at_base(patch), tree)
+
+    def test_named_scratch_and_log_files_are_kept(self):
+        self.dirty()
+        patch, tree, _ = self.report_result("app.py,sample.log", "add .editorconfig and create sample.log")
+        self.assertIn(b".editorconfig", patch)
+        self.assertIn(b"sample.log", patch)
+        for name in self.DROPPED:  # still dropped: neither the task nor paths names them
+            self.assertNotIn(name.encode(), patch)
+        self.assertEqual(self.apply_at_base(patch), tree)
 
 
 class StrayFilesEndToEndTest(unittest.TestCase):
@@ -109,6 +275,11 @@ class StrayFilesEndToEndTest(unittest.TestCase):
                           '  echo "tmp" > "$1/.scratch_prev.py"\n'
                           '  echo "tmp" > "$1/scratch_review.sh"\n'
                           '  echo "tmp" > "$1/notes.txt"\n'
+                          '  echo "tmp" > "$1/foo.bak"\n'
+                          '  echo "trace" > "$1/debug.log"\n'
+                          '  mkdir -p "$1/sub" "$1/__pycache__"\n'
+                          '  echo "trace" > "$1/sub/run.log"\n'
+                          '  echo "bytecode" > "$1/__pycache__/x.pyc"\n'
                           'fi\n')
         review = t / "r.sh"
         review.write_text(f'#!/usr/bin/env bash\ntouch "{t}/reviewer_ran"\ncp "$2" "{t}/review_input.json"\n'
@@ -136,6 +307,25 @@ class StrayFilesEndToEndTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return self.fleet("run")
 
+    def export_patch(self):
+        r = self.fleet("export", "--id", "s1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return next((self.home / "export").rglob("change.patch"))
+
+    def apply_at_base(self, patch_path, base_sha):
+        """Apply an exported patch to a fresh worktree at base and return the tree it writes."""
+        check = self.t / "check"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "--detach", str(check), base_sha],
+                       env=self.env, check=True, capture_output=True)
+        self.addCleanup(lambda: subprocess.run(
+            ["git", "-C", str(self.repo), "worktree", "remove", "--force", str(check)],
+            env=self.env, capture_output=True))
+        applied = subprocess.run(["git", "-C", str(check), "apply", "--index", str(patch_path)],
+                                 env=self.env, capture_output=True)
+        self.assertEqual(applied.returncode, 0, applied.stderr.decode(errors="replace"))
+        return subprocess.run(["git", "-C", str(check), "write-tree"], env=self.env,
+                              check=True, capture_output=True, text=True).stdout.strip()
+
     def test_stray_files_rejected_then_fixed(self):
         acc = f'touch "{self.t}/acc_ran_$(ls {self.t} | grep -c "^acc_ran")"'
         r = self.submit_and_run("app.py,tests/", acc)
@@ -149,7 +339,7 @@ class StrayFilesEndToEndTest(unittest.TestCase):
         self.assertEqual(revs, 1)
         first = verdicts[0]
         self.assertEqual(first["verdict"], "reject")
-        self.assertEqual(first["stray_files"], [".scratch_prev.py", "notes.txt", "scratch_review.sh"])
+        self.assertEqual(first["stray_files"], ["notes.txt"])
         self.assertIs(first.get("review_ran"), False)
         self.assertEqual(first["reason"], REASON)
         for text in (fb, (self.t / "prompt_1.txt").read_text()):
@@ -159,12 +349,10 @@ class StrayFilesEndToEndTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.t.glob("acc_ran_*")), ["acc_ran_0"],
                          "acceptance must not run on a patch with stray files")
         self.assertEqual(verdicts[-1]["verdict"], "pass")
-        r = self.fleet("export", "--id", "s1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        patch = "".join(p.read_text() for p in (self.home / "export").rglob("change.patch"))
+        patch = self.export_patch().read_text()
         self.assertIn("app.py", patch)
-        self.assertNotIn("scratch", patch)
-        self.assertNotIn("notes.txt", patch)
+        for name in ("scratch", "notes.txt", "debug.log", "run.log", "foo.bak", "x.pyc"):
+            self.assertNotIn(name, patch)
         # README.md was modified outside the declared paths: not rejected, but put to the reviewer
         spec = json.loads((self.t / "review_input.json").read_text())
         self.assertEqual(spec["modified_outside_paths"], ["README.md"])
@@ -173,8 +361,29 @@ class StrayFilesEndToEndTest(unittest.TestCase):
         self.assertIn("README.md", note)
         self.assertNotIn("app.py", note.replace("README.md", ""))
 
+    def test_leftover_scratch_and_log_files_are_dropped_at_capture(self):
+        acc = f'touch "{self.t}/acc_ran_$(ls {self.t} | grep -c "^acc_ran")"'
+        r = self.submit_and_run("app.py,tests/,README.md,notes.txt", acc)
+        out = r.stdout + r.stderr
+        with closing(sqlite3.connect(self.home / "fleet.db")) as c:
+            status, revs = c.execute("SELECT status, revisions FROM tasks WHERE id='s1'").fetchone()
+            base_sha, = c.execute("SELECT base_sha FROM tasks WHERE id='s1'").fetchone()
+            tree_id, digest = c.execute("SELECT tree_id, digest FROM patches WHERE task_id='s1'").fetchone()
+        self.assertEqual((status, revs), ("ready", 0), out)
+        self.assertEqual(sorted(p.name for p in self.t.glob("acc_ran_*")), ["acc_ran_0"])
+        self.assertIn("add the app", json.loads((self.t / "review_input.json").read_text())["task"])
+        patch_path = self.export_patch()
+        patch = patch_path.read_bytes()
+        self.assertEqual(hashlib.sha256(patch).hexdigest(), digest)
+        self.assertIn(b"app.py", patch)
+        self.assertIn(b"notes.txt", patch)
+        for name in (b"scratch", b"debug.log", b"run.log", b"foo.bak", b"x.pyc"):
+            self.assertNotIn(name, patch)
+        self.assertEqual(self.apply_at_base(patch_path, base_sha), tree_id)
+        self.assertEqual(git_status(self.repo, self.env), "")
+
     def test_everything_declared(self):
-        task = "add the app, keeping .scratch_prev.py and scratch_review.sh"
+        task = ("add the app, keeping .scratch_prev.py and scratch_review.sh, and create debug.log")
         r = self.submit_and_run("app.py,tests/,README.md,notes.txt", task=task)
         with closing(sqlite3.connect(self.home / "fleet.db")) as c:
             status, revs = c.execute("SELECT status, revisions FROM tasks WHERE id='s1'").fetchone()
@@ -183,6 +392,16 @@ class StrayFilesEndToEndTest(unittest.TestCase):
         self.assertEqual(spec.get("modified_outside_paths", []), [])
         self.assertNotIn("outside declared paths", spec["task"].lower())
         self.assertEqual(spec["task"], task)
+        patch = self.export_patch().read_text()
+        for name in (".scratch_prev.py", "scratch_review.sh", "debug.log"):
+            self.assertIn(name, patch)
+        for name in ("foo.bak", "run.log", "x.pyc"):
+            self.assertNotIn(name, patch)
+
+
+def git_status(repo, env):
+    return subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], env=env,
+                          check=True, capture_output=True, text=True).stdout.strip()
 
 
 if __name__ == "__main__":

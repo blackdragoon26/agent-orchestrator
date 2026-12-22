@@ -897,9 +897,18 @@ def drop_worktree(repo, wt):
         shutil.rmtree(wt, ignore_errors=True)
 
 
-def capture_patch(wt, base_sha):
-    """Stage everything in the worktree and return (patch_bytes, tree_id)."""
+def capture_patch(wt, base_sha, paths="", task=""):
+    """Stage everything in the worktree, drop the leftover scratch/build/log
+    files the worker added (unless the task names one or paths lists it), and
+    return (patch_bytes, tree_id) for the cleaned index, so verify_patch and
+    the reviewer's apply match the stored patch byte for byte."""
     git(wt, "add", "-A")
+    added = [os.fsdecode(name) for name in git(
+        wt, "diff", "--cached", "--name-only", "--no-renames",
+        "--diff-filter=A", "-z", base_sha, text=False).stdout.split(b"\0") if name]
+    dropped = droppable_scratch_files(added, paths, task)
+    if dropped:
+        git(wt, "rm", "--cached", "-q", "--", *dropped)
     tree_id = git(wt, "write-tree").stdout.strip()
     # diff from base commit's tree to the staged tree, full and binary-safe
     proc = subprocess.run(["git", "-C", str(wt), "diff", "--cached", "--binary", base_sha],
@@ -1277,6 +1286,14 @@ def stray_files(added, paths, task_text):
     return runner.stray_files(list(added), paths or '', task_text or '')
 
 
+def droppable_scratch_files(added, paths, task_text):
+    """Sorted ADDED scratch/build/log paths dropped at capture, by the shared
+    queue's rule (runner.droppable_scratch_files), so fleet and the queue
+    capture the same cleaned patch."""
+    import runner
+    return runner.droppable_scratch_files(list(added), paths or '', task_text or '')
+
+
 def outside_paths(changed, paths):
     """Sorted changed (modified/deleted) paths outside the declared paths, by
     the shared queue's rule (runner.outside_paths); [] when paths is empty."""
@@ -1494,7 +1511,7 @@ def process_claimed(task, conn):
             return
         if code == 0:
             _breaker_reset(w["name"])  # a clean exit is a good run for the breaker
-        patch_bytes, tree_id = capture_patch(wt, base_sha)
+        patch_bytes, tree_id = capture_patch(wt, base_sha, task["paths"], task["task"])
         # Include both paths of a rename and preserve Git's raw filenames.
         changed = git(wt, "diff", "--cached", "--name-only", "-z", "--no-renames",
                       base_sha, "--", text=False).stdout
