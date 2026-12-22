@@ -101,6 +101,21 @@ try:
 except Exception:  # pragma: no cover - a stubbed textual never renders a fence
     MarkdownFence = Markdown
 
+# The row the chat input's line counter is painted into: a muted segment joined
+# onto the box's own row, so the counter never costs a layout row and never
+# scrolls away with the text.  A stubbed rich/textual (the pure tests, no TUI
+# installed) has neither module; those runs paint no counter at all.
+try:
+    from rich.segment import Segment
+    from rich.style import Style
+except Exception:  # pragma: no cover - rich is stubbed only in pure tests
+    Segment = None
+    Style = None
+try:
+    from textual.strip import Strip
+except Exception:  # pragma: no cover - a stubbed textual has no such module
+    Strip = None
+
 import fleet_ai_config
 import fleet_tui_cache
 import fleet_tui_map
@@ -2702,16 +2717,87 @@ class ConversationsScreen(Screen):
         self.app.pop_screen()
 
 
+#: The line breaks a paste can carry: Windows ``\r\n``, a classic Mac ``\r``,
+#: and the bare ``\n`` everything else uses.
+_PASTE_BREAKS = re.compile(r"\r\n|\r")
+
+
+def normalize_paste(text) -> str:
+    """One paste's text with every flavour of line break turned into ``\\n``.
+
+    ``TextArea`` splits its document on ``\\n`` only, so a ``\\r`` left inside
+    a line would be invisible but uneditable. Pasting therefore normalizes
+    first: every pasted line becomes a real line of the draft.
+    """
+    if not text:
+        return ""
+    return _PASTE_BREAKS.sub("\n", str(text))
+
+
+def enable_bracketed_paste(app) -> bool:
+    """Ask the terminal for bracketed pastes; True when the ask was made.
+
+    Textual's own drivers turn the mode on when a real terminal starts, and a
+    bracketed paste then arrives as one ``Paste`` event instead of a burst of
+    key presses -- which is what keeps a pasted line break from being read as
+    the Enter that sends. Nothing here assumes the ask worked: a terminal that
+    ignores the mode still pastes as plain text, which the input inserts as
+    text too. A driver without the hook is written the sequence directly.
+    """
+    driver = getattr(app, "_driver", None)
+    hook = getattr(driver, "_enable_bracketed_paste", None)
+    if callable(hook):
+        try:
+            hook()
+            return True
+        except Exception:
+            pass
+    write = getattr(driver, "write", None)
+    if callable(write):
+        try:
+            write("\x1b[?2004h")
+            return True
+        except Exception:
+            pass
+    return False
+
+
 class ChatTextArea(TextArea):
-    """The multi-line chat input: Enter submits, Ctrl+J inserts a newline.
+    """The multi-line chat input: Enter sends, Ctrl+J (or Shift/Option+Enter) breaks the line.
 
     ``TextArea`` inserts a newline on Enter by default, which is exactly wrong
     here: Enter sends the message and every pasted line must survive intact.
-    Ctrl+J (``newline``) is the explicit newline key, matching the terminal's
-    own send/newline split, and a paste is left entirely to ``TextArea`` so it
-    keeps all its lines. Ctrl+X is the boss's stop key, so it is handed to the
-    screen instead of cutting the text the way ``TextArea`` would.
+    Ctrl+J (``newline``) is the newline key every terminal reports -- macOS
+    Terminal.app, iTerm2, Ghostty and WezTerm, over SSH and tmux alike --
+    where Shift+Enter is only reported by terminals that speak the kitty
+    keyboard protocol, so it (and Option+Enter) is a bonus key, never the only
+    one. A paste is inserted as text, line breaks and all, so a paste never
+    sends the message it carried. Ctrl+X is the boss's stop key, so it is
+    handed to the screen instead of cutting the text the way ``TextArea``
+    would.
+
+    The box grows with its text -- explicit lines and wrapped ones both count
+    -- up to about 40% of the screen, then scrolls itself so the cursor stays
+    in view; a small ``N lines`` counter in its top-right corner says that a
+    long paste is all there. Sending puts it back to one line.
     """
+
+    #: Share of the screen height the box grows to before it scrolls itself.
+    MAX_SCREEN_SHARE = 0.4
+    #: The fewest input lines kept, even on a very short terminal.
+    MIN_LINES = 3
+    #: The box never grows taller than this, however tall the screen is.
+    MAX_LINES = 40
+    #: Transcript rows that stay even in a very short terminal.
+    MIN_HISTORY_LINES = 4
+    #: The counter appears once the text needs this many visual lines.
+    COUNTER_MIN_LINES = 2
+    #: Rows one mouse-wheel notch scrolls inside the box.
+    WHEEL_LINES = 3
+    #: Keys that break the line instead of sending. Ctrl+J is the one every
+    #: terminal reports; the others arrive where the terminal reports them
+    #: (the ``shift+\r`` form is what xterm's modifyOtherKeys sends for it).
+    NEWLINE_KEYS = ("ctrl+j", "newline", "shift+enter", "alt+enter", "shift+\r")
 
     class Submitted(Message):
         """The user pressed Enter: send this text."""
@@ -2720,18 +2806,173 @@ class ChatTextArea(TextArea):
             super().__init__()
             self.text = str(text or "")
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # The rows the box asks for right now: one until its text needs more.
+        self._height_lines = 1
+        # Whether this terminal was asked for bracketed pastes on mount.
+        self.bracketed_paste_ready = False
+
+    # -- growing, scrolling, counting --------------------------------------
+
+    def visual_line_count(self) -> int:
+        """How many rows the text needs once wrapped (never less than 1)."""
+        try:
+            return max(1, int(self.wrapped_document.height))
+        except Exception:
+            text = str(getattr(self, "text", "") or "")
+            return max(1, text.count("\n") + 1)
+
+    def max_height_lines(self) -> int:
+        """The tallest the box may grow: ~40% of the screen, log intact.
+
+        A minimum keeps a small terminal usable and the subtraction of
+        ``MIN_HISTORY_LINES`` keeps the box from ever taking the room the
+        request/answer history is read in.
+        """
+        height = 0
+        for size_of in (lambda: self.app.size, lambda: self.screen.size):
+            try:
+                height = int(size_of().height)
+            except Exception:
+                height = 0
+            if height > 0:
+                break
+        if height <= 0:
+            # No layout yet (a pure test, or a widget before its first paint).
+            height = 24
+        cap = int(height * self.MAX_SCREEN_SHARE)
+        cap = max(self.MIN_LINES, cap)
+        cap = min(cap, max(1, height - self.MIN_HISTORY_LINES))
+        return max(1, min(cap, self.MAX_LINES))
+
+    @property
+    def height_lines(self) -> int:
+        """The rows the box currently asks for."""
+        return self._height_lines
+
+    def fit_height(self) -> None:
+        """Grow to the text (capped), or shrink back when the text got shorter."""
+        target = max(1, min(self.visual_line_count(), self.max_height_lines()))
+        if target != self._height_lines:
+            self._height_lines = target
+            try:
+                self.styles.height = target
+            except Exception:
+                pass
+        self.keep_cursor_visible()
+
+    def keep_cursor_visible(self) -> None:
+        """Scroll inside the box so the cursor is never off its own view."""
+        try:
+            self.scroll_cursor_visible(animate=False)
+        except Exception:
+            pass
+
+    def line_counter_text(self) -> str:
+        """The corner counter (``"24 lines"``), or empty for a short message."""
+        lines = self.visual_line_count()
+        if lines < self.COUNTER_MIN_LINES:
+            return ""
+        return "%d lines" % lines
+
+    def render_line(self, y):
+        """One row of the box, with the counter painted in the top-right corner.
+
+        The counter is painted into the row rather than mounted as a widget: a
+        child of a scrolling box scrolls away with the text, while this one
+        stays in the corner of what the user is looking at.
+        """
+        strip = super().render_line(y)
+        counter = self.line_counter_text()
+        if not counter or y != 0:
+            return strip
+        if Strip is None or Segment is None or Style is None:
+            return strip
+        label = " %s " % counter
+        width = len(label)
+        if strip.cell_length <= width + 1:
+            return strip
+        return Strip.join([
+            strip.crop(0, strip.cell_length - width),
+            Strip([Segment(label, Style(dim=True))], width),
+        ])
+
+    def on_mount(self) -> None:
+        # The framework enables the mode for a real terminal; asking again here
+        # keeps a driver that starts mid-session from pasting as keystrokes.
+        self.bracketed_paste_ready = enable_bracketed_paste(self.app)
+        self.fit_height()
+
+    def on_resize(self) -> None:
+        # A resized terminal changes both the cap and the wrapping: refit.
+        self.fit_height()
+
+    def on_text_area_changed(self, event) -> None:
+        """Any text change -- typed, pasted or set by the screen -- refits."""
+        self.fit_height()
+        try:
+            self.refresh()
+        except Exception:
+            pass
+
+    # -- mouse wheel -------------------------------------------------------
+
+    def _on_mouse_scroll_down(self, event) -> None:
+        """A wheel notch scrolls inside the box, then passes on to the log."""
+        if self.scroll_y < self.max_scroll_y:
+            event.stop()
+            event.prevent_default()
+            self.scroll_relative(y=self.WHEEL_LINES, animate=False)
+            return
+        super()._on_mouse_scroll_down(event)
+
+    def _on_mouse_scroll_up(self, event) -> None:
+        if self.scroll_y > 0:
+            event.stop()
+            event.prevent_default()
+            self.scroll_relative(y=-self.WHEEL_LINES, animate=False)
+            return
+        super()._on_mouse_scroll_up(event)
+
+    # -- keys and paste ----------------------------------------------------
+
+    async def _on_paste(self, event) -> None:
+        """A paste lands in the box, every line of it, and never sends."""
+        text = normalize_paste(getattr(event, "text", "") or "")
+        event.stop()
+        event.prevent_default()
+        if not text or self.read_only:
+            return
+        result = None
+        try:
+            result = self._replace_via_keyboard(text, *self.selection)
+        except Exception:
+            result = None
+        if result is not None:
+            self.move_cursor(result.end_location)
+        else:
+            try:
+                self.insert(text)
+            except Exception:
+                return
+        self.focus()
+        self.fit_height()
+
     async def _on_key(self, event) -> None:
-        if event.key == "enter":
+        key = getattr(event, "key", "")
+        if key == "enter":
             event.stop()
             event.prevent_default()
             self.post_message(self.Submitted(self.text))
             return
-        if event.key in ("ctrl+j", "newline"):
+        if key in self.NEWLINE_KEYS:
             event.stop()
             event.prevent_default()
             self.insert("\n")
+            self.fit_height()
             return
-        if event.key == "ctrl+x":
+        if key == "ctrl+x":
             # A stop request is a screen decision, not a text edit: hand it on
             # (and never let TextArea cut the input instead).
             stop = getattr(self.screen, "action_stop_turn", None)
@@ -2763,6 +3004,9 @@ class ChatTextArea(TextArea):
                 event.prevent_default()
                 return
         await super()._on_key(event)
+        # Arrows (and typing at the end of a scrolled box) can move the cursor
+        # out of view: the box follows it, never leaving it hidden.
+        self.keep_cursor_visible()
 
 
 class NewConversationScreen(Screen):
@@ -2776,7 +3020,7 @@ class NewConversationScreen(Screen):
     NewConversationScreen { layout: vertical; }
     #newconv-root { height: 1fr; padding: 1 2; }
     #newconv-project { height: 1; color: $text-muted; }
-    #newconv-input { width: 1fr; height: 4; }
+    #newconv-input { width: 1fr; height: 1; border: none; padding: 0 1; }
     #newconv-error { height: 1; color: $error; }
     """
 
@@ -2792,7 +3036,8 @@ class NewConversationScreen(Screen):
         with Vertical(id="newconv-root"):
             yield NoSelectStatic(Text(""), id="newconv-project")
             yield ChatTextArea(id="newconv-input",
-                               placeholder="first message, enter to send")
+                               placeholder="first message, enter to send, "
+                                           "ctrl+j for a new line")
             yield NoSelectStatic(Text(""), id="newconv-error")
 
     async def on_mount(self) -> None:
@@ -3553,9 +3798,12 @@ class ChatScreen(Screen):
     ChatCodeFence > .code-copy:hover { background: $boost; color: $text; }
     ChatCodeFence > .code-copy:focus { background: $boost; color: $text; }
     ChatCodeFence > .code-copy.copied { background: $boost; color: $success; text-style: bold; }
-    #chat-bar { height: auto; max-height: 7; padding: 0 1; }
-    #chat-input { width: 1fr; height: 3; }
-    #chat-send { width: auto; min-width: 8; height: 3; }
+    #chat-bar { height: auto; padding: 0 1; }
+    /* The input owns its own rows (the widget asks for as many as its text
+       needs, up to ~40% of the screen), so it carries no border: one row is
+       one line of the message, and the send button matches it. */
+    #chat-input { width: 1fr; height: 1; border: none; padding: 0 1; }
+    #chat-send { width: auto; min-width: 8; height: 1; }
     #confirm-card { width: 1fr; height: auto; border: round $warning; padding: 0 1; margin: 0 0 1 0; }
     .chat-confirm-summary { width: 1fr; height: auto; }
     .chat-confirm-buttons { height: 3; }
@@ -3589,7 +3837,7 @@ class ChatScreen(Screen):
 
     def __init__(self, conversation=None, usage=None, context_window=None,
                  quotas=None, vibe_home=None, agent_clock=None,
-                 agent_fade_seconds=None, queues=None, **kwargs):
+                 agent_fade_seconds=None, queues=None, drafts=None, **kwargs):
         super().__init__(**kwargs)
         self.conversation = dict(conversation or {})
         self.conversation_id = str(self.conversation.get("id") or "")
@@ -3687,6 +3935,13 @@ class ChatScreen(Screen):
         self._queue_edit_draft = ""
         self._queued_rows = []
         self._queue_panel_rows = {}
+        # The unsent text of every chat, keyed by conversation id: owned by the
+        # app (like the queues), so Esc or another chat never loses a draft and
+        # coming back restores it -- with the box's height and its counter.
+        # Sending clears the chat's own draft and nothing else.
+        self._draft_stores = drafts if isinstance(drafts, dict) else {}
+        self._draft_key = self.conversation_id
+        self._draft_text = str(self._draft_stores.get(self._draft_key) or "")
         # The ``stop this turn?`` row behind ctrl+x: the widget and whether its
         # request is already in flight (one press is one request).
         self._stop_confirm = None
@@ -3719,8 +3974,13 @@ class ChatScreen(Screen):
         yield QueuedPanel(id="chat-queue")
         yield NoSelectStatic(Text(""), id="chat-status")
         with Horizontal(id="chat-bar"):
-            yield ChatTextArea(id="chat-input",
-                               placeholder="message the agent, enter to send")
+            yield ChatTextArea(
+                id="chat-input",
+                # Ctrl+J is the newline key every macOS terminal reports
+                # (Shift+Enter only arrives where the terminal sends it), so
+                # that is the one the box advertises.
+                placeholder="message the agent, enter to send, "
+                            "ctrl+j for a new line")
             yield Button("send", id="chat-send")
 
     async def on_mount(self) -> None:
@@ -3732,6 +3992,10 @@ class ChatScreen(Screen):
         # A line that came back with this chat (messages queued before the
         # screen was closed) is painted before the transcript lands.
         self._paint_queue()
+        # What was typed here before (and never sent) comes back exactly as it
+        # was left, which the box's own change handler turns into the right
+        # height and line counter.
+        self._restore_draft()
         try:
             self.query_one("#chat-input", ChatTextArea).focus()
         except Exception:
@@ -3745,6 +4009,10 @@ class ChatScreen(Screen):
         _spawn(self, self._load_transcript())
 
     def on_unmount(self) -> None:
+        # Leaving the screen (Esc, another chat, another tab) keeps what was
+        # typed but not sent as this chat's draft. The input is already going
+        # away, so the draft in hand comes from the last edit it reported.
+        self._store_draft()
         self._stop_polling()
         self._stop_spinner()
         # This screen's own waiting line goes with it: its timer must not tick
@@ -4899,6 +5167,8 @@ class ChatScreen(Screen):
             self.query_one("#chat-input", ChatTextArea).text = ""
         except Exception:
             pass
+        # The message is on its way: this chat has no draft left to restore.
+        self._save_draft()
         if self._busy():
             self._enqueue(text)
             return
@@ -5064,6 +5334,50 @@ class ChatScreen(Screen):
         if self._turn_running():
             return
         self._run_next_queued()
+
+    # -- the chat's unsent draft -------------------------------------------
+
+    def _restore_draft(self) -> None:
+        """Put this chat's unsent text back into the input."""
+        if not self._draft_text:
+            return
+        self._set_queue_input_text(self._draft_text)
+
+    def _save_draft(self) -> None:
+        """Keep the input's text as this chat's draft (empty drops the key)."""
+        if self._queue_edit_id is not None:
+            # The input is a queued message's editor, not this chat's draft:
+            # saving it here would hand the next visit that message's text.
+            return
+        self._remember_draft(self._queue_input_text())
+
+    def _remember_draft(self, text) -> None:
+        """Make ``text`` this chat's draft, and publish it in the app's store.
+
+        Only this chat's own key is ever written, so two chats can never share
+        or overwrite one another's draft, and an empty box leaves nothing
+        behind to restore later.
+        """
+        self._draft_text = str(text or "")
+        self._store_draft()
+
+    def _store_draft(self) -> None:
+        """Publish the draft this screen already knows, without the widget.
+
+        Called on the way out: the input is already being torn down there, so
+        reading it would produce an empty string and lose the draft. Every
+        edit was mirrored by the change handler, so the text is in hand.
+        """
+        if not self._draft_key:
+            return
+        if self._draft_text.strip():
+            self._draft_stores[self._draft_key] = self._draft_text
+        else:
+            self._draft_stores.pop(self._draft_key, None)
+
+    def on_chat_text_area_changed(self, event) -> None:
+        """Every edit of the input keeps this chat's draft current."""
+        self._save_draft()
 
     # -- editing and cancelling a waiting message --------------------------
 
@@ -5667,6 +5981,9 @@ class ChatScreen(Screen):
 
     def action_back(self) -> None:
         app = self.app
+        # Esc is not a discard: what was typed but not sent stays this chat's
+        # draft, and coming back to the chat restores it.
+        self._save_draft()
         # Fire-and-forget pop (see NewConversationScreen.on_input_submitted).
         app.pop_screen()
         # The conversation list below reloads when we return to it.
@@ -6965,6 +7282,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # by a screen) so messages typed mid-turn survive leaving the chat and
         # coming back, and so two chats can never share or cross-dispatch one.
         self._chat_queues = {}
+        # The unsent text of every chat, one draft per conversation id: owned
+        # here for the same reason as the queues, so Esc, another chat or a
+        # restart of the screen never loses a long paste that was not sent.
+        self._chat_drafts = {}
         self._frame = 0
         self._apply_result = None
         # Two-step apply confirmation: (task_id, armed_at) or None, plus the
@@ -7363,11 +7684,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     def open_chat(self, conversation) -> None:
         """Push the chat screen for one conversation.
 
-        The screen gets the app's queue store, so a follow-up queued behind a
-        running turn is still waiting when the chat is opened again.
+        The screen gets the app's queue and draft stores, so a follow-up queued
+        behind a running turn is still waiting and a message typed but not sent
+        is still in the input when the chat is opened again.
         """
         self.push_screen(ChatScreen(conversation=conversation,
-                                    queues=self._chat_queues))
+                                    queues=self._chat_queues,
+                                    drafts=self._chat_drafts))
 
     def _map_state(self):
         """The map picture's data, from the raw payloads already in hand.

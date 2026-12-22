@@ -10234,5 +10234,343 @@ class TestFleetTuiStaticClicks(unittest.TestCase):
         asyncio.run(_run())
 
 
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestChatInputBox(unittest.TestCase):
+    """The chat input box: growth, wrapping, scrolling, counter, keys, drafts."""
+
+    #: A paste of 50 real lines, short enough to never wrap at 80 columns.
+    PASTE_50 = "\n".join("line %d" % number for number in range(1, 51))
+
+    @staticmethod
+    def _app(cockpit):
+        return fleet_tui.FleetTuiApp(
+            client=_FakeClient(),
+            projects_file="/tmp/projects.json",
+            refresh=60.0,
+            clock=lambda: 2000.0,
+            cockpit_client=cockpit,
+        )
+
+    def _conversation(self, cockpit, cid="c1", title="chat one"):
+        conv = _cockpit_conversation(cid, "alpha", title, 30.0)
+        cockpit.add_conversation(conv, messages=[
+            {"role": "you", "text": "restart the cockpit", "ts": 1999.0,
+             "stopped": None, "usage": None},
+            {"role": "assistant", "text": "shall I?", "ts": 1999.5,
+             "stopped": None, "usage": None},
+        ])
+        return conv
+
+    async def _open(self, pilot, app, conv):
+        """Open one chat through the app, exactly as the list does."""
+        app.open_chat(conv)
+        self.assertTrue(
+            await _until(pilot, lambda: isinstance(app.screen, fleet_tui.ChatScreen))
+        )
+        await pilot.pause(0.05)
+        return app.screen
+
+    @staticmethod
+    def _wheel(widget, down=True):
+        event = events.MouseScrollDown if down else events.MouseScrollUp
+        return event(widget, 5, 1, 0, 0, 1, False, False, False, False)
+
+    def test_a_fifty_line_paste_in_a_small_terminal_never_sends(self):
+        """80x24: the paste stays in the box, grows to ~40%, scrolls, shrinks."""
+
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            app = self._app(cockpit)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app, conv)
+                inp = screen.query_one("#chat-input", fleet_tui.ChatTextArea)
+                # nothing typed yet: one row, no counter
+                self.assertEqual(inp.height_lines, 1)
+                self.assertEqual(inp.size.height, 1)
+                self.assertEqual(inp.line_counter_text(), "")
+                app.post_message(events.Paste(self.PASTE_50))
+                self.assertTrue(await _until(pilot, lambda: inp.text == self.PASTE_50))
+                # every pasted line is text: not one of them sent anything
+                self.assertEqual(cockpit.calls_of("send_message"), [])
+                self.assertIs(app.screen, screen)
+                # ~40% of 24 rows, with all 50 lines still in the box
+                self.assertEqual(inp.max_height_lines(), 9)
+                self.assertEqual(inp.height_lines, 9)
+                self.assertEqual(inp.size.height, 9)
+                self.assertEqual(inp.visual_line_count(), 50)
+                # the corner counter says the whole paste is present
+                self.assertEqual(inp.line_counter_text(), "50 lines")
+                self.assertIn("50 lines", inp.render_line(0).text)
+                # the transcript kept its room: the box never ate the log
+                self.assertGreater(screen.query_one("#chat-log").size.height, 9)
+                # the wheel scrolls inside the box, never the transcript
+                logged = screen.query_one("#chat-log").scroll_y
+                inp.scroll_home(animate=False)
+                self.assertTrue(await _until(pilot, lambda: inp.scroll_y == 0))
+                inp.post_message(self._wheel(inp))
+                self.assertTrue(await _until(pilot, lambda: inp.scroll_y > 0))
+                self.assertEqual(inp.scroll_y, float(inp.WHEEL_LINES))
+                inp.post_message(self._wheel(inp, down=False))
+                self.assertTrue(await _until(pilot, lambda: inp.scroll_y == 0))
+                # arrows move the cursor, and the view follows it down
+                inp.move_cursor((0, 0))
+                await pilot.pause(0.05)
+                for _ in range(9):
+                    await pilot.press("down")
+                self.assertTrue(
+                    await _until(pilot, lambda: inp.cursor_location[0] == 9))
+                self.assertTrue(await _until(pilot, lambda: inp.scroll_y > 0))
+                self.assertEqual(screen.query_one("#chat-log").scroll_y, logged)
+                # Enter sends what the box holds, and it drops back to one line
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: bool(cockpit.calls_of("send_message")))
+                )
+                self.assertEqual(cockpit.calls_of("send_message")[0][1],
+                                 ("c1", self.PASTE_50, True))
+                self.assertTrue(await _until(pilot, lambda: inp.text == ""))
+                self.assertTrue(await _until(pilot, lambda: inp.height_lines == 1))
+                self.assertEqual(inp.size.height, 1)
+                self.assertEqual(inp.line_counter_text(), "")
+                screen._stop_polling()
+
+        asyncio.run(_run())
+
+    def test_a_fifty_line_paste_in_a_big_terminal_wraps_and_scrolls(self):
+        """160x60: the same paste grows to ~40% and long lines wrap instead."""
+
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            app = self._app(cockpit)
+            async with app.run_test(size=(160, 60)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app, conv)
+                inp = screen.query_one("#chat-input", fleet_tui.ChatTextArea)
+                app.post_message(events.Paste(self.PASTE_50))
+                self.assertTrue(await _until(pilot, lambda: inp.text == self.PASTE_50))
+                self.assertEqual(cockpit.calls_of("send_message"), [])
+                # 40% of 60 rows is 24, so the whole paste is visible at once
+                self.assertEqual(inp.max_height_lines(), 24)
+                self.assertTrue(await _until(pilot, lambda: inp.height_lines == 24))
+                self.assertEqual(inp.size.height, 24)
+                self.assertEqual(inp.line_counter_text(), "50 lines")
+                self.assertIn("50 lines", inp.render_line(0).text)
+                # the wheel scrolls inside it, and the cursor stays visible
+                inp.scroll_home(animate=False)
+                self.assertTrue(await _until(pilot, lambda: inp.scroll_y == 0))
+                inp.post_message(self._wheel(inp))
+                self.assertTrue(await _until(pilot, lambda: inp.scroll_y > 0))
+                self.assertEqual(inp.scroll_y, float(inp.WHEEL_LINES))
+                inp.post_message(self._wheel(inp, down=False))
+                self.assertTrue(await _until(pilot, lambda: inp.scroll_y == 0))
+                inp.move_cursor((0, 0))
+                await pilot.pause(0.05)
+                for _ in range(24):
+                    await pilot.press("down")
+                self.assertTrue(
+                    await _until(pilot, lambda: inp.cursor_location[0] == 24))
+                self.assertTrue(await _until(pilot, lambda: inp.scroll_y > 0))
+                # a long single line wraps instead of clipping off the side
+                inp.text = "y" * 700
+                self.assertTrue(
+                    await _until(pilot, lambda: inp.visual_line_count() > 1))
+                self.assertTrue(inp.soft_wrap)
+                self.assertEqual(inp.max_scroll_x, 0)
+                self.assertEqual(inp.line_counter_text(),
+                                 "%d lines" % inp.visual_line_count())
+                self.assertGreaterEqual(inp.visual_line_count(), 4)
+                # and Enter sends it, shrinking the box back to one line
+                inp.text = self.PASTE_50
+                self.assertTrue(await _until(pilot, lambda: inp.height_lines == 24))
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: bool(cockpit.calls_of("send_message")))
+                )
+                self.assertEqual(cockpit.calls_of("send_message")[0][1],
+                                 ("c1", self.PASTE_50, True))
+                self.assertTrue(await _until(pilot, lambda: inp.height_lines == 1))
+                self.assertEqual(inp.size.height, 1)
+                self.assertEqual(inp.line_counter_text(), "")
+                screen._stop_polling()
+
+        asyncio.run(_run())
+
+    def test_enter_sends_while_every_newline_key_only_breaks_the_line(self):
+        """Ctrl+J (the macOS-reliable key), Shift+Enter and Option+Enter."""
+
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app, conv)
+                inp = screen.query_one("#chat-input", fleet_tui.ChatTextArea)
+                # the placeholder advertises the shortcut that works on macOS
+                placeholder = str(inp.placeholder)
+                self.assertIn("enter to send", placeholder)
+                self.assertIn("ctrl+j", placeholder)
+                await pilot.press("a")
+                await pilot.press("ctrl+j")
+                await pilot.press("b")
+                self.assertTrue(await _until(pilot, lambda: inp.text == "a\nb"))
+                self.assertEqual(cockpit.calls_of("send_message"), [])
+                # where the terminal reports them, these break the line too
+                await pilot.press("shift+enter")
+                await pilot.press("alt+enter")
+                self.assertTrue(await _until(pilot, lambda: inp.text == "a\nb\n\n"))
+                self.assertEqual(cockpit.calls_of("send_message"), [])
+                self.assertIs(app.screen, screen)
+                # four lines means four rows and a counter, still unsent
+                self.assertTrue(await _until(pilot, lambda: inp.height_lines == 4))
+                self.assertEqual(inp.line_counter_text(), "4 lines")
+                # Enter is the send key, and only Enter
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: bool(cockpit.calls_of("send_message")))
+                )
+                self.assertEqual(cockpit.calls_of("send_message")[0][1],
+                                 ("c1", "a\nb", True))
+                self.assertTrue(await _until(pilot, lambda: inp.text == ""))
+                screen._stop_polling()
+
+        asyncio.run(_run())
+
+    def test_esc_and_switching_chats_keep_a_draft_each(self):
+        """Esc and another chat preserve each draft; sending clears that one."""
+
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            first = self._conversation(cockpit, "c1", "chat one")
+            second = self._conversation(cockpit, "c2", "chat two")
+            app = self._app(cockpit)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app, first)
+                inp = screen.query_one("#chat-input", fleet_tui.ChatTextArea)
+                app.post_message(events.Paste(self.PASTE_50))
+                self.assertTrue(await _until(pilot, lambda: inp.text == self.PASTE_50))
+                # Esc is not a discard: the paste is this chat's draft now
+                await pilot.press("escape")
+                self.assertTrue(await _until(pilot, lambda: app.screen is app._main_screen))
+                self.assertEqual(app._chat_drafts.get("c1"), self.PASTE_50)
+                # another chat starts from nothing of its own
+                other = await self._open(pilot, app, second)
+                other_inp = other.query_one("#chat-input", fleet_tui.ChatTextArea)
+                self.assertEqual(other_inp.text, "")
+                self.assertEqual(other_inp.height_lines, 1)
+                await pilot.press("d", "r", "a", "f", "t")
+                self.assertTrue(await _until(pilot, lambda: other_inp.text == "draft"))
+                await pilot.press("escape")
+                self.assertTrue(await _until(pilot, lambda: app.screen is app._main_screen))
+                # two drafts, each under its own chat
+                self.assertEqual(app._chat_drafts.get("c1"), self.PASTE_50)
+                self.assertEqual(app._chat_drafts.get("c2"), "draft")
+                # coming back restores the paste, its height and its counter
+                again = await self._open(pilot, app, first)
+                again_inp = again.query_one("#chat-input", fleet_tui.ChatTextArea)
+                self.assertEqual(again_inp.text, self.PASTE_50)
+                self.assertTrue(
+                    await _until(pilot, lambda: again_inp.height_lines == 9))
+                self.assertEqual(again_inp.line_counter_text(), "50 lines")
+                self.assertIn("50 lines", again_inp.render_line(0).text)
+                # sending clears this chat's draft, and only this one's
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: bool(cockpit.calls_of("send_message")))
+                )
+                self.assertEqual(cockpit.calls_of("send_message")[0][1],
+                                 ("c1", self.PASTE_50, True))
+                self.assertTrue(await _until(pilot, lambda: "c1" not in app._chat_drafts))
+                self.assertEqual(app._chat_drafts.get("c2"), "draft")
+                again._stop_polling()
+                await pilot.press("escape")
+                self.assertTrue(await _until(pilot, lambda: app.screen is app._main_screen))
+                # reopening the sent chat finds an empty box again
+                sent = await self._open(pilot, app, first)
+                sent_inp = sent.query_one("#chat-input", fleet_tui.ChatTextArea)
+                self.assertEqual(sent_inp.text, "")
+                self.assertEqual(sent_inp.height_lines, 1)
+                sent._stop_polling()
+
+        asyncio.run(_run())
+
+    def test_a_paste_normalizes_every_line_break_it_carries(self):
+        """``\\r`` and ``\\r\\n`` pastes become real lines, never an Enter."""
+
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            conv = self._conversation(cockpit)
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app, conv)
+                inp = screen.query_one("#chat-input", fleet_tui.ChatTextArea)
+                app.post_message(events.Paste("one\r\ntwo\rthree\nfour"))
+                self.assertTrue(await _until(pilot, lambda: inp.text == "one\ntwo\nthree\nfour"))
+                self.assertEqual(cockpit.calls_of("send_message"), [])
+                self.assertEqual(inp.line_counter_text(), "4 lines")
+                # bracketed paste is asked for on mount, and asked for again by
+                # the widget even where the framework already turned it on
+                self.assertTrue(inp.bracketed_paste_ready)
+                screen._stop_polling()
+
+        asyncio.run(_run())
+
+    def test_bracketed_paste_is_asked_of_the_driver(self):
+        """The mode is requested through the driver hook, or written directly."""
+        class RecordingDriver:
+            def __init__(self):
+                self.enabled = 0
+                self.written = []
+
+            def _enable_bracketed_paste(self):
+                self.enabled += 1
+
+            def write(self, data):
+                self.written.append(data)
+
+        class WritingDriver:
+            def __init__(self):
+                self.written = []
+
+            def write(self, data):
+                self.written.append(data)
+
+        class FakeApp:
+            def __init__(self, driver):
+                self._driver = driver
+
+        hook_driver = RecordingDriver()
+        self.assertTrue(fleet_tui.enable_bracketed_paste(FakeApp(hook_driver)))
+        self.assertEqual(hook_driver.enabled, 1)
+        self.assertEqual(hook_driver.written, [])
+        write_driver = WritingDriver()
+        self.assertTrue(fleet_tui.enable_bracketed_paste(FakeApp(write_driver)))
+        self.assertEqual(write_driver.written, ["\x1b[?2004h"])
+        self.assertFalse(fleet_tui.enable_bracketed_paste(FakeApp(object())))
+
+    def test_a_paste_of_broken_line_endings_normalizes(self):
+        self.assertEqual(fleet_tui.normalize_paste("a\r\nb\rc\nd"), "a\nb\nc\nd")
+        self.assertEqual(fleet_tui.normalize_paste(None), "")
+        self.assertEqual(fleet_tui.normalize_paste("plain"), "plain")
+
+    def test_the_box_counts_wrapped_lines_and_caps_its_height(self):
+        """The metrics alone: no app, so a stub textual simply skips the pilot."""
+        area = fleet_tui.ChatTextArea("one line")
+        self.assertEqual(area.line_counter_text(), "")
+        self.assertEqual(area.height_lines, 1)
+        area.text = "a\nb\nc"
+        self.assertEqual(area.line_counter_text(), "3 lines")
+        # ~40% of the screen, but never taller than the screen allows
+        self.assertEqual(area.max_height_lines(), 9)
+        self.assertGreaterEqual(fleet_tui.ChatTextArea.MIN_LINES, 2)
+        self.assertGreaterEqual(fleet_tui.ChatTextArea.MIN_HISTORY_LINES, 2)
+        self.assertLessEqual(fleet_tui.ChatTextArea.MAX_SCREEN_SHARE, 0.5)
+
+
 if __name__ == "__main__":
     unittest.main()
