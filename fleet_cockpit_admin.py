@@ -2302,7 +2302,7 @@ class AdminExecutor:
             # were written: replay ours on top of theirs before anything is
             # scanned, bundled or pushed. Never for another repository, never
             # over uncommitted work, never a force.
-            head, report = self._rebase_onto_main(repo)
+            head, report = self._rebase_onto_main(repo, old_head=head)
             base = "origin/main"
         scan_line = self._privacy_scan(repo, base)
         self._check_commits(repo, base)
@@ -2413,7 +2413,17 @@ class AdminExecutor:
         self._require(self._local(["git", "-C", repo, "rebase", "--abort"]),
                       "git rebase --abort")
 
-    def _rebase_onto_main(self, repo):
+    def _restore_head(self, repo, sha):
+        """Put the checkout back on its pre-rebase commit without ``--hard``.
+
+        ``git reset --keep <sha>`` restores the branch ref, index and working
+        tree to our unpushed commit while refusing to clobber any local edits;
+        a failed restore raises so a broken checkout is never left quietly.
+        """
+        self._require(self._local(["git", "-C", repo, "reset", "--keep", sha]),
+                      "git reset --keep")
+
+    def _rebase_onto_main(self, repo, old_head=None):
         """Replay our own unpushed commits onto an advanced ``origin/main``.
 
         Only commits nobody has seen move -- ``merge-base(origin/main, HEAD)``
@@ -2425,13 +2435,20 @@ class AdminExecutor:
 
         Returns ``(new_head, lines)``: the rebased commit and the report lines
         -- the rebase itself, and the affected tests it made necessary. A
-        conflict aborts the rebase and raises; a failed test raises before
-        anything is bundled or pushed.
+        conflict aborts the rebase and raises; a failed test (or any post-rebase
+        error) puts the checkout back on ``old_head`` before raising, so a
+        second push still sees the diverged commits and reruns the tests.
         """
         if not self._clean_tree(repo):
             raise AdminError(409, "refused: %s has uncommitted changes and a "
                                   "rebase onto origin/main needs a clean tree"
                              % repo)
+        if not old_head:
+            old_head = self._require(
+                self._local(["git", "-C", repo, "rev-parse", "HEAD"]),
+                "git rev-parse").strip()
+            if not _SHA.fullmatch(old_head):
+                raise AdminError(502, "cannot read the commit before rebase")
         ahead = self._merge_base(repo, "origin/main")
         if not ahead:
             raise AdminError(502, "cannot find our commits to rebase onto "
@@ -2452,17 +2469,22 @@ class AdminExecutor:
                                   "and nothing was pushed. %s"
                              % ((": " + ", ".join(conflicted[:5]))
                                 if conflicted else "", _brief(result)))
-        head = self._require(self._local(["git", "-C", repo, "rev-parse", "HEAD"]),
-                             "git rev-parse").strip()
-        if not _SHA.fullmatch(head):
-            raise AdminError(502, "cannot read the rebased commit")
-        # the same rule as before the rebase, now over what will be pushed
-        self._check_commits(repo, "origin/main")
-        tests = self._affected_tests(repo,
-                                     self._changed_files(repo, "origin/main"))
+        try:
+            head = self._require(self._local(["git", "-C", repo, "rev-parse", "HEAD"]),
+                                 "git rev-parse").strip()
+            if not _SHA.fullmatch(head):
+                raise AdminError(502, "cannot read the rebased commit")
+            # the same rule as before the rebase, now over what will be pushed
+            self._check_commits(repo, "origin/main")
+            tests = self._affected_tests(repo,
+                                         self._changed_files(repo, "origin/main"))
+            test_line = self._run_affected_tests(repo, tests)
+        except Exception:
+            self._restore_head(repo, old_head)
+            raise
         return head, ["rebase: %d own commit(s) replayed onto origin/main, now %s"
                       % (count, head[:7]),
-                      self._run_affected_tests(repo, tests)]
+                      test_line]
 
     def _changed_files(self, repo, base):
         """The paths one range touched, relative to the repository root."""
@@ -2524,8 +2546,9 @@ class AdminExecutor:
             return "affected tests: none to rerun"
         result = self.test_runner(repo, list(tests), timeout or self.timeout)
         if not result.ok:
-            raise AdminError(502, "the affected tests failed after the rebase, "
-                                  "so nothing was pushed: %s" % _brief(result))
+            raise AdminError(502, "the affected tests failed after the rebase; "
+                                  "the checkout is back on its old commits and "
+                                  "nothing was pushed: %s" % _brief(result))
         return "affected tests: %d passed (%s)" % (len(tests), ", ".join(tests))
 
     def run_tests(self, repo, tests, timeout=None):

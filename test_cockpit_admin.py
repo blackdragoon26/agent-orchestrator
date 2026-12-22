@@ -258,6 +258,7 @@ class RebaseFake(PushFake):
         self.dirty = dirty
         self.rebases = []
         self.aborts = []
+        self.resets = []
         self.rebased_now = False
 
     def __call__(self, argv, timeout=None):
@@ -272,6 +273,12 @@ class RebaseFake(PushFake):
                     1, "", "CONFLICT (content): Merge conflict in notes.txt")
             self.rebased_now = True
             return admin.CommandResult(0, "Successfully rebased and updated.")
+        if "reset" in argv:
+            self.calls.append(list(argv))
+            self.resets.append(" ".join(argv))
+            if "--keep" in argv and self.HEAD_BEFORE in argv:
+                self.rebased_now = False
+            return admin.CommandResult(0, "")
         if "status" in argv and "--porcelain" in argv:
             self.calls.append(list(argv))
             return admin.CommandResult(0, " M notes.txt\n" if self.dirty else "")
@@ -284,7 +291,9 @@ class RebaseFake(PushFake):
             return admin.CommandResult(0, "".join(path + "\n" for path in self.files))
         if "merge-base" in argv and "--is-ancestor" in argv:
             self.calls.append(list(argv))
-            return admin.CommandResult(1, "")          # origin/main is ahead
+            # After a rebase onto origin/main, origin/main IS an ancestor of
+            # HEAD; putting HEAD back on HEAD_BEFORE makes it diverged again.
+            return admin.CommandResult(0 if self.rebased_now else 1, "")
         if "merge-base" in argv:
             self.calls.append(list(argv))
             return admin.CommandResult(0, self.merged + "\n")
@@ -2221,12 +2230,113 @@ class TestPushRebase(unittest.TestCase):
             self.push(run, tests=FakeTests(ok=False))
         self.assertEqual(caught.exception.status, 502)
         self.assertIn("affected tests failed", caught.exception.message)
+        self.assertIn("back on its old commits", caught.exception.message)
         self.assertIn("FAILED", caught.exception.message)
-        # the rebase stands, nothing was bundled, nothing was pushed
+        # the checkout is put back on its pre-rebase commit without --hard,
+        # nothing was bundled, nothing was pushed
         self.assertEqual(run.aborts, [])
+        self.assertEqual(run.resets, [
+            "git -C %s reset --keep %s" % (self.repo, run.HEAD_BEFORE)])
+        self.assertFalse(run.rebased_now)
+        self.assertEqual([line for line in run.argv() if "reset --hard" in line], [])
         self.assertEqual(run.bundles, [])
         self.assertEqual(self.matching(run, "push origin HEAD:main"), [])
         self.assertEqual(self.matching(run, "scp"), [])
+
+    def test_a_second_push_after_failed_affected_tests_still_runs_the_tests(self):
+        run = RebaseFake(files=["fleet_tui.py"])
+        first_tests = FakeTests(ok=False)
+        with self.assertRaises(admin.AdminError):
+            self.push(run, tests=first_tests)
+        self.assertEqual(first_tests.calls, [(self.repo, ["test_fleet_tui.py"])])
+        self.assertFalse(run.rebased_now)
+        # Retrying the push must still see origin/main as diverged, rebase
+        # again, rerun the affected tests, and refuse to push broken code.
+        second_tests = FakeTests(ok=False)
+        with self.assertRaises(admin.AdminError) as caught:
+            self.push(run, tests=second_tests)
+        self.assertEqual(caught.exception.status, 502)
+        self.assertEqual(second_tests.calls, [(self.repo, ["test_fleet_tui.py"])])
+        self.assertEqual(len(run.rebases), 2)
+        self.assertEqual(len(run.resets), 2)
+        self.assertFalse(run.rebased_now)
+        self.assertEqual(self.matching(run, "push origin HEAD:main"), [])
+        # Once the tests pass, the next push rebases, runs them, and lands.
+        third_tests = FakeTests(ok=True)
+        out = self.push(run, tests=third_tests)
+        self.assertEqual(third_tests.calls, [(self.repo, ["test_fleet_tui.py"])])
+        self.assertIn("push: %s -> main on oracle-worker-1" % run.rebased[:7], out)
+
+    def test_real_git_failed_affected_tests_restores_old_commit_and_reruns_on_second_push(self):
+        tmp = tempfile.mkdtemp(prefix="admin-real-rebase-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        origin = os.path.join(tmp, "origin.git")
+        work = os.path.join(tmp, admin.PUSH_REPO)
+        other = os.path.join(tmp, "other")
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+        def run_git(cwd, *args):
+            proc = subprocess.run(
+                ["git", "-C", cwd,
+                 "-c", "user.name=" + admin.COMMIT_NAME,
+                 "-c", "user.email=" + admin.COMMIT_EMAIL,
+                 *args],
+                env=git_env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return proc.stdout.strip()
+
+        os.makedirs(origin)
+        run_git(origin, "init", "--bare", "-q", "-b", "main")
+        run_git(tmp, "clone", "-q", origin, work)
+        with open(os.path.join(work, "fleet_tui.py"), "w", encoding="utf-8") as fh:
+            fh.write("# base\n")
+        with open(os.path.join(work, "test_fleet_tui.py"), "w", encoding="utf-8") as fh:
+            fh.write("# test\n")
+        with open(os.path.join(work, "upstream.txt"), "w", encoding="utf-8") as fh:
+            fh.write("v1\n")
+        run_git(work, "add", "-A")
+        run_git(work, "commit", "-q", "-s", "-m", "chore: seed")
+        run_git(work, "push", "-q", "origin", "main")
+        # Advance origin/main from another clone.
+        run_git(tmp, "clone", "-q", origin, other)
+        with open(os.path.join(other, "upstream.txt"), "w", encoding="utf-8") as fh:
+            fh.write("v2\n")
+        run_git(other, "add", "upstream.txt")
+        run_git(other, "commit", "-q", "-s", "-m", "chore: upstream change")
+        run_git(other, "push", "-q", "origin", "main")
+        # Make an unpushed local commit on main in work.
+        with open(os.path.join(work, "fleet_tui.py"), "w", encoding="utf-8") as fh:
+            fh.write("# local change\n")
+        run_git(work, "add", "fleet_tui.py")
+        run_git(work, "commit", "-q", "-s", "-m", "fix: local change")
+        old_head = run_git(work, "rev-parse", "HEAD")
+
+        def local_runner(argv, timeout=None):
+            proc = subprocess.run(argv, env=git_env, capture_output=True, text=True)
+            return admin.CommandResult(proc.returncode, proc.stdout, proc.stderr)
+
+        first_tests = FakeTests(ok=False)
+        ex = executor(run=local_runner, privacy_scan="/scan.sh",
+                      repo_root=tmp, home=self.home, test_runner=first_tests)
+        with self.assertRaises(admin.AdminError) as caught:
+            ex.run_risky("push", {})
+        self.assertEqual(caught.exception.status, 502)
+        self.assertEqual(first_tests.calls, [(work, ["test_fleet_tui.py"])])
+        # Checkout is back on the pre-rebase commit with a clean tree.
+        self.assertEqual(run_git(work, "rev-parse", "HEAD"), old_head)
+        self.assertEqual(run_git(work, "status", "--porcelain"), "")
+        with open(os.path.join(work, "upstream.txt"), "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "v1\n")
+
+        # Second push still sees divergence, rebases, and reruns the tests.
+        second_tests = FakeTests(ok=False)
+        ex2 = executor(run=local_runner, privacy_scan="/scan.sh",
+                       repo_root=tmp, home=self.home, test_runner=second_tests)
+        with self.assertRaises(admin.AdminError):
+            ex2.run_risky("push", {})
+        self.assertEqual(second_tests.calls, [(work, ["test_fleet_tui.py"])])
+        self.assertEqual(run_git(work, "rev-parse", "HEAD"), old_head)
 
     def test_nothing_is_rebased_when_origin_main_is_already_an_ancestor(self):
         run = PushFake()
