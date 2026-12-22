@@ -1188,14 +1188,24 @@ class StrayFilesRuleTest(unittest.TestCase):
         self.assertEqual(self.strays(["docsx/a.md"], "docs"), ["docsx/a.md"])
         self.assertEqual(self.strays(["notes.txt"], ""), [])  # no paths: no outside check
 
-    def test_scratch_and_build_files_even_inside_paths(self):
-        for name in (".gitignore", "src/.env", ".github/ci.yml", "__pycache__/calc.cpython-310.pyc",
-                     "pkg/__pycache__/x.py", "scratch.py", "scratch/notes.md", "a.orig", "a.rej",
-                     "a.bak", "a.swp", "m.pyc", "calc.py~", "debug.log", "sub/run.log"):
+    def test_clear_junk_is_stray_even_inside_paths_while_declared_dotfiles_and_logs_are_accepted(self):
+        # Clear junk is always stray, even inside declared paths.
+        for name in ("__pycache__/calc.cpython-310.pyc", "pkg/__pycache__/x.py",
+                     "a.orig", "a.rej", "a.bak", "a.swp", "m.pyc", "calc.py~"):
             with self.subTest(name=name):
                 self.assertEqual(self.strays([name], "", ""), [name])
                 inside = name.split("/")[0]
                 self.assertEqual(self.strays([name], inside, ""), [name])
+        # Dotfiles, scratch, and .log files are stray outside declared paths
+        # (and when paths is empty), but accepted when inside declared paths.
+        for name in (".gitignore", "src/.clang-format", ".github/workflows/ci.yml",
+                     "testdata/sample.log", "scratch.py", "scratch/notes.md",
+                     "debug.log", "sub/run.log"):
+            with self.subTest(name=name):
+                self.assertEqual(self.strays([name], "", ""), [name])
+                self.assertEqual(self.strays([name], "other/", ""), [name])
+                inside = name.split("/")[0]
+                self.assertEqual(self.strays([name], inside, ""), [])
         for name in ("a.bakery", "pyc.py", "notes_scratch.py", "src/main.py", "debug.logger", "log.txt"):
             with self.subTest(name=name):
                 self.assertEqual(self.strays([name], "", ""), [])
@@ -1234,12 +1244,23 @@ class StrayFilesRuleTest(unittest.TestCase):
         # a real file outside the declared paths stays in the patch, so it is still rejected
         self.assertEqual(self.strays(["app.py", "notes.txt"], "app.py", "add the app"), ["notes.txt"])
 
-    def test_named_in_the_task_or_listed_in_paths_is_not_dropped(self):
+    def test_named_in_the_task_or_inside_paths_is_not_dropped(self):
         self.assertEqual(self.droppable(["debug.log"], "", "create debug.log"), [])
         self.assertEqual(self.droppable([".editorconfig"], ".editorconfig", "add .editorconfig"), [])
         self.assertEqual(self.droppable(["sample.log", "debug.log"], "sample.log,app.py", "x"), ["debug.log"])
-        # a directory entry in paths does not save the log file inside it
-        self.assertEqual(self.droppable(["logs/run.log"], "logs/", "x"), ["logs/run.log"])
+        # Dotfiles and logs inside declared paths are kept; clear junk inside
+        # declared paths and scratch/logs outside them are dropped.
+        self.assertEqual(
+            self.droppable(
+                [".github/workflows/ci.yml", "src/.clang-format", "testdata/sample.log",
+                 "src/__pycache__/m.pyc", "src/a.swp", "src/b.orig", "src/c.rej", "src/d.bak",
+                 "debug.log", "scratch/tmp.py"],
+                ".github/,src/,testdata/",
+                "x",
+            ),
+            ["debug.log", "scratch/tmp.py", "src/__pycache__/m.pyc", "src/a.swp",
+             "src/b.orig", "src/c.rej", "src/d.bak"],
+        )
 
 
 class StrayFilesRunnerTest(WithQueue):
@@ -1274,10 +1295,40 @@ class StrayFilesRunnerTest(WithQueue):
         self.assertEqual((t["status"], t["revisions"]), ("ready", 0), t)
         self.assertTrue(self.acc_mark.exists())
         self.assertTrue(self.rmark.exists())
+        worker_attempt = [a for a in t["attempts"] if a["kind"] == "worker"][0]
+        self.assertEqual(
+            worker_attempt["dropped_files"],
+            [".scratch_prev.py", "__pycache__/x.pyc", "debug.log", "foo.bak",
+             "scratch_review.sh", "sub/run.log"],
+        )
         patch = self.store().get_patch("x")
         self.assertIn(b"EDITED.txt", patch)
         for name in (b"scratch", b"debug.log", b"run.log", b"foo.bak", b"x.pyc"):
             self.assertNotIn(name, patch)
+
+    def test_dotfiles_and_logs_inside_declared_paths_are_kept_and_accepted(self):
+        self.worked(
+            "mkdir -p .github/workflows src testdata src/__pycache__\n"
+            "echo 'name: ci' > .github/workflows/ci.yml\n"
+            "echo 'IndentWidth: 4' > src/.clang-format\n"
+            "echo 'sample' > testdata/sample.log\n"
+            "echo 'junk' > src/__pycache__/x.pyc\n"
+            "echo 'swp' > src/file.swp\n"
+            "echo 'out' > debug.log",
+            paths=".github/,src/,testdata/",
+        )
+        t = self.review_once()
+        self.assertEqual((t["status"], t["revisions"]), ("ready", 0), t)
+        worker_attempt = [a for a in t["attempts"] if a["kind"] == "worker"][0]
+        self.assertEqual(
+            worker_attempt["dropped_files"],
+            ["debug.log", "src/__pycache__/x.pyc", "src/file.swp"],
+        )
+        patch = self.store().get_patch("x")
+        for kept in (b".github/workflows/ci.yml", b"src/.clang-format", b"testdata/sample.log"):
+            self.assertIn(kept, patch)
+        for dropped in (b"debug.log", b"__pycache__", b"file.swp"):
+            self.assertNotIn(dropped, patch)
 
     def test_real_stray_file_is_rejected_before_acceptance_and_review(self):
         self.worked("touch EDITED.txt\nmkdir -p __pycache__\necho x > __pycache__/m.pyc\necho y > notes.txt",

@@ -80,7 +80,8 @@ CREATE TABLE IF NOT EXISTS attempts (
     self_review INTEGER,
     arch_mismatch INTEGER,
     require_arch TEXT,
-    tags_mismatch INTEGER
+    tags_mismatch INTEGER,
+    dropped_files TEXT
 );
 CREATE TABLE IF NOT EXISTS patches (
     attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES attempts(id),
@@ -570,6 +571,11 @@ def _attempt_dict(row):
     # 1 = the reviewer's tags do not cover the task's require_tags pin,
     # 0 = they cover them, NULL (worker attempts, or legacy rows) stays None.
     attempt["tags_mismatch"] = None if tags_mismatch is None else bool(tags_mismatch)
+    dropped = _parse_list(attempt.get("dropped_files"))
+    attempt["dropped_files"] = (
+        dropped if dropped is not None
+        else ([] if attempt.get("kind") == "worker" else None)
+    )
     return attempt
 
 
@@ -758,6 +764,8 @@ class QueueStore:
                     db.execute("ALTER TABLE attempts ADD COLUMN require_arch TEXT")
                 if "tags_mismatch" not in columns:
                     db.execute("ALTER TABLE attempts ADD COLUMN tags_mismatch INTEGER")
+                if "dropped_files" not in columns:
+                    db.execute("ALTER TABLE attempts ADD COLUMN dropped_files TEXT")
                 task_columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
                 if "cancel_confirmed" not in task_columns:
                     db.execute(
@@ -1388,7 +1396,7 @@ class QueueStore:
             return {"cancel": bool(attempt["cancel_requested"])}
 
     def complete_work(self, attempt_id, runner, exit_code, patch=b"", tree_id="", refused=None,
-                      *, cancel_confirmed=False):
+                      *, cancel_confirmed=False, dropped_files=None):
         if not isinstance(cancel_confirmed, bool):
             raise ValueError("cancel_confirmed must be a bool")
         if not isinstance(exit_code, int):
@@ -1399,6 +1407,15 @@ class QueueStore:
             raise ValueError("refused must be a string or None")
         if refused is not None:
             refused = _safe_text(refused)
+        if dropped_files is None:
+            dropped_list = []
+        elif isinstance(dropped_files, (list, tuple)) and all(
+            isinstance(item, str) for item in dropped_files
+        ):
+            dropped_list = [_safe_text(item) for item in dropped_files]
+        else:
+            raise ValueError("dropped_files must be a list of strings or None")
+        dropped_json = json.dumps(dropped_list)
         has_patch = refused is None and bool(patch.strip())
         if has_patch and not _matches(_SHA, tree_id):
             raise ValueError("invalid tree_id")
@@ -1434,11 +1451,11 @@ class QueueStore:
             db.execute(
                 """
                 UPDATE attempts
-                SET status = ?, exit_code = ?, ended = ?, tree_id = ?, digest = ?
+                SET status = ?, exit_code = ?, ended = ?, tree_id = ?, digest = ?, dropped_files = ?
                 WHERE id = ?
                 """,
                 ("cancelled" if cancelled else "done", exit_code, now, saved_tree, digest,
-                 attempt_id),
+                 dropped_json, attempt_id),
             )
             if cancelled:
                 db.execute(

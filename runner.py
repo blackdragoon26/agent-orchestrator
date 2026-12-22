@@ -387,7 +387,8 @@ def _mismatch_line(out_s, err_s):
 # functions, no I/O.
 
 _TASK_WORD_STRIP = "\"'()[]{}<>,;:`"
-_SCRATCH_SUFFIXES = (".orig", ".rej", ".bak", ".swp", ".pyc", ".log", "~")
+_JUNK_SUFFIXES = (".orig", ".rej", ".bak", ".swp", ".pyc", "~")
+_SCRATCH_SUFFIXES = _JUNK_SUFFIXES + (".log",)
 
 
 def _path_entries(paths):
@@ -409,16 +410,30 @@ def _inside_paths(path, entries):
                for entry in entries)
 
 
-def _is_scratch_build(path):
-    """True for a scratch/build/log file: any path component starts with ".",
-    any component equals "__pycache__", any component starts with "scratch"
-    (case-sensitive), or the file name ends with a backup/swap/log suffix."""
+def _is_clear_junk(path):
+    """True for unmistakable build/editor junk: any path component equals
+    "__pycache__", or the file name ends with a bytecode/swap/backup suffix
+    (.pyc, .swp, .orig, .rej, .bak, ~)."""
+    components = path.split("/")
+    if any(component == "__pycache__" for component in components):
+        return True
+    return components[-1].endswith(_JUNK_SUFFIXES)
+
+
+def _is_scratch_or_log(path):
+    """True for a dotfile, scratch file, or .log file: any path component
+    starts with "." or "scratch" (case-sensitive), or the file name ends
+    with ".log"."""
     components = path.split("/")
     for component in components:
-        if (component.startswith(".") or component == "__pycache__"
-                or component.startswith("scratch")):
+        if component.startswith(".") or component.startswith("scratch"):
             return True
-    return components[-1].endswith(_SCRATCH_SUFFIXES)
+    return components[-1].endswith(".log")
+
+
+def _is_scratch_build(path):
+    """True for clear junk or a scratch/dot/log file."""
+    return _is_clear_junk(path) or _is_scratch_or_log(path)
 
 
 def _task_named_paths(task):
@@ -439,35 +454,56 @@ def _task_named_paths(task):
 
 def stray_files(added, paths, task):
     """Sorted list of (path, why) for the ADDED repo-relative paths that are
-    stray. why is "scratch/build file" or "outside declared paths"
-    (scratch/build wins if both apply). A file the task text names exactly
-    is never stray. With empty paths there is no outside check at all."""
-    entries = _path_entries(paths)
-    named = _task_named_paths(task)
+    stray. why is "scratch/build file" or "outside declared paths".
+    - A file the task text names exactly is never stray.
+    - Clear junk (__pycache__, .pyc, .swp, .orig, .rej, .bak, ~) is always
+      stray, even inside declared paths.
+    - Dotfiles, scratch files, and .log files inside declared paths are
+      accepted (e.g. .github/workflows/ci.yml, src/.clang-format,
+      testdata/sample.log); outside declared paths (or with empty paths) they
+      are stray as "scratch/build file".
+    - Any other file outside declared paths is stray as "outside declared
+      paths" (with empty paths there is no outside check)."""
+    entries = _path_entries(paths or "")
+    named = _task_named_paths(task or "")
     strays = []
     for path in added:
         if path in named:
             continue
-        if _is_scratch_build(path):
+        if _is_clear_junk(path):
             strays.append((path, "scratch/build file"))
-        elif entries and not _inside_paths(path, entries):
+        elif entries and _inside_paths(path, entries):
+            continue
+        elif _is_scratch_or_log(path):
+            strays.append((path, "scratch/build file"))
+        elif entries:
             strays.append((path, "outside declared paths"))
     return sorted(strays)
 
 
 def droppable_scratch_files(added, paths, task):
     """Sorted list of the ADDED repo-relative paths a capture drops from the
-    patch: leftover scratch/build/log files that the task text does not name
-    exactly and the lease's paths do not list as an exact entry. Only scratch
-    is dropped: a real file stays in the patch even when it is outside the
-    declared paths, so stray_files still rejects it. Used by the runner's
-    result report and by fleet's capture_patch, so both capture the same
-    cleaned index."""
+    patch:
+    - Clear junk (__pycache__, .pyc, .swp, .orig, .rej, .bak, ~) anywhere,
+      unless the task text names it exactly.
+    - Dotfiles, scratch files, and .log files outside the declared paths (or
+      anywhere when paths is empty), unless the task text names them.
+    Files inside declared paths (e.g. .github/workflows/ci.yml,
+    src/.clang-format, testdata/sample.log) are kept unless they are clear
+    junk. Real files outside declared paths are never dropped, so stray_files
+    still rejects them. Used by the runner's result report and by fleet's
+    capture_patch, so both capture the same cleaned index."""
     entries = _path_entries(paths or "")
     named = _task_named_paths(task or "")
-    return sorted(path for path in added
-                  if _is_scratch_build(path) and path not in named
-                  and path not in entries)
+    dropped = []
+    for path in added:
+        if path in named:
+            continue
+        if _is_clear_junk(path):
+            dropped.append(path)
+        elif _is_scratch_or_log(path) and not (entries and _inside_paths(path, entries)):
+            dropped.append(path)
+    return sorted(dropped)
 
 
 def outside_paths(changed, paths):
@@ -1860,11 +1896,12 @@ class Runner:
     def _report_result(self, lease, attempt_id, worktree, base_sha, code,
                        cancel_confirmed=False):
         self._git(worktree, "add", "-A")
-        # Leftover scratch/build/log files are dropped from the index before
-        # the patch is captured: the tree, the patch and its digest all come
-        # from that cleaned index, so verify_patch and the reviewer's apply
-        # match byte for byte.
-        self._drop_scratch_adds(worktree, base_sha, lease["paths"], lease["task"])
+        # Clear junk and out-of-paths scratch/log files are dropped from the
+        # index before the patch is captured: the tree, the patch and its
+        # digest all come from that cleaned index, so verify_patch and the
+        # reviewer's apply match byte for byte, and every dropped path is
+        # listed in the posted result.
+        dropped = self._drop_scratch_adds(worktree, base_sha, lease["paths"], lease["task"])
         patch = self._git(worktree, "diff", "--cached", "--binary", "--no-renames",
                           base_sha, text=False).stdout
         tree_id = self._git(worktree, "write-tree").stdout.strip()
@@ -1872,13 +1909,15 @@ class Runner:
         if refused is not None:
             body = {"exit_code": code, "patch_b64": "",
                     "digest": hashlib.sha256(b"").hexdigest(), "tree_id": "",
-                    "refused": refused, "cancel_confirmed": cancel_confirmed}
+                    "refused": refused, "cancel_confirmed": cancel_confirmed,
+                    "dropped_files": dropped}
         else:
             body = {"exit_code": code,
                     "patch_b64": base64.b64encode(patch).decode("ascii"),
                     "digest": hashlib.sha256(patch).hexdigest(),
                     "tree_id": tree_id,
-                    "cancel_confirmed": cancel_confirmed}
+                    "cancel_confirmed": cancel_confirmed,
+                    "dropped_files": dropped}
         ok = self.report("/v1/attempts/%s/result" % attempt_id, body)
         return 0 if ok else 1
 

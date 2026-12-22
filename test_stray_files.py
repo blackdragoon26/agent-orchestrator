@@ -38,12 +38,17 @@ class StrayFilesUnitTest(unittest.TestCase):
         self.f = importlib.reload(fleet)
 
     def test_with_paths(self):
-        paths = "src/app.py, tests/,lib,./docs"
-        ok = ["src/app.py", "tests/test_new.py", "lib/x/y.py", "docs/guide.md", "docs/a/b.md"]
+        paths = "src/app.py, tests/,lib,./docs,.github/,testdata/"
+        ok = ["src/app.py", "tests/test_new.py", "lib/x/y.py", "docs/guide.md", "docs/a/b.md",
+              ".github/workflows/ci.yml", "testdata/sample.log"]
+        # Clear junk (__pycache__, .pyc, .swp, .orig, .rej, .bak, ~) is still
+        # stray even inside declared paths; scratch/dot/log files outside
+        # declared paths are stray as scratch/build; real files outside are
+        # stray as outside declared paths.
         stray = [(".scratch_prev.py", S), ("scratch_review.sh", S), ("src/helper.py", O), ("libfoo.py", O),
-                 ("docsx/a.md", O), ("tests/.scratch.py", S), ("tests/__pycache__/a.cpython-313.pyc", S),
-                 ("tests/test_new.py.orig", S), ("src/.env", S), ("tests/scratch/notes.md", S),
-                 ("debug.log", S), ("tests/run.log", S)]
+                 ("docsx/a.md", O), ("tests/__pycache__/a.cpython-313.pyc", S),
+                 ("tests/test_new.py.orig", S), ("tests/.tmp.swp", S), ("src/.env", S),
+                 ("debug.log", S), ("other/run.log", S)]
         self.assertEqual(self.f.stray_files(ok + [p for p, _ in stray], paths, "fix the app"), sorted(stray))
 
     def test_without_paths_only_scratch_is_stray(self):
@@ -67,11 +72,31 @@ class StrayFilesUnitTest(unittest.TestCase):
         self.assertEqual(self.f.stray_files([".env"], "", None), [(".env", S)])
         self.assertEqual(self.f.stray_files(["debug.log"], "", "create debug.log"), [])
 
-    def test_only_naming_allows_a_scratch_file(self):
-        self.assertEqual(self.f.stray_files([".editorconfig"], ".editorconfig,src/", "x"), [(".editorconfig", S)])
-        self.assertEqual(self.f.stray_files([".editorconfig"], ".editorconfig,src/", "add .editorconfig"), [])
-        self.assertEqual(self.f.stray_files(["src/.env", ".github/ci.yml"], "src,.github", "x"),
-                         [(".github/ci.yml", S), ("src/.env", S)])
+    def test_dotfiles_and_logs_inside_paths_are_accepted_while_clear_junk_is_still_stray(self):
+        self.assertEqual(
+            self.f.stray_files(
+                [".github/workflows/ci.yml", "src/.clang-format", "testdata/sample.log", ".editorconfig"],
+                ".github/,src/,testdata/,.editorconfig",
+                "x",
+            ),
+            [],
+        )
+        # Clear junk is still stray even inside declared paths.
+        self.assertEqual(
+            self.f.stray_files(
+                ["src/__pycache__/a.pyc", "src/foo.swp", "src/a.orig", "src/a.rej", "src/a.bak", "src/a.py~"],
+                "src/",
+                "x",
+            ),
+            [
+                ("src/__pycache__/a.pyc", S),
+                ("src/a.bak", S),
+                ("src/a.orig", S),
+                ("src/a.py~", S),
+                ("src/a.rej", S),
+                ("src/foo.swp", S),
+            ],
+        )
 
     def test_same_answer_as_the_shared_queue(self):
         import runner
@@ -122,13 +147,24 @@ class DroppableScratchFilesTest(unittest.TestCase):
         self.assertEqual(self.f.stray_files(["app.py", "notes.txt"], "app.py", "add the app"),
                          [("notes.txt", O)])
 
-    def test_named_in_the_task_or_listed_in_paths_is_kept(self):
+    def test_named_in_the_task_or_inside_paths_is_kept(self):
         self.assertEqual(self.f.droppable_scratch_files(["debug.log"], "", "create debug.log"), [])
         self.assertEqual(self.f.droppable_scratch_files([".editorconfig"], ".editorconfig", "add .editorconfig"), [])
         self.assertEqual(self.f.droppable_scratch_files(["sample.log", "debug.log"], "sample.log,app.py", "x"),
                          ["debug.log"])
-        # a directory entry in paths does not save the log file inside it
-        self.assertEqual(self.f.droppable_scratch_files(["logs/run.log"], "logs/", "x"), ["logs/run.log"])
+        # Dotfiles and logs inside declared paths are kept and accepted; clear
+        # junk inside declared paths is still dropped.
+        self.assertEqual(
+            self.f.droppable_scratch_files(
+                [".github/workflows/ci.yml", "src/.clang-format", "testdata/sample.log",
+                 "src/__pycache__/m.pyc", "src/a.swp", "src/b.orig", "src/c.rej", "src/d.bak",
+                 "debug.log", "scratch_tmp.py"],
+                ".github/,src/,testdata/",
+                "x",
+            ),
+            ["debug.log", "scratch_tmp.py", "src/__pycache__/m.pyc", "src/a.swp",
+             "src/b.orig", "src/c.rej", "src/d.bak"],
+        )
 
     def test_same_answer_as_the_shared_queue(self):
         import runner
@@ -189,14 +225,14 @@ class ScratchDropParityTest(unittest.TestCase):
             path.write_text("x = 1\n" if name.endswith(".py") else "leftover\n")
 
     def report_result(self, paths, task):
-        """(patch, tree_id, digest) the runner posts for this worktree."""
+        """(patch, tree_id, digest, dropped_files) the runner posts for this worktree."""
         import runner
         bodies = []
         r = object.__new__(runner.Runner)
         r.report = lambda path, body: bodies.append(body) or True
         self.assertEqual(r._report_result({"paths": paths, "task": task}, "a1", self.repo, self.base, 0), 0)
         body = bodies[-1]
-        return base64.b64decode(body["patch_b64"]), body["tree_id"], body["digest"]
+        return base64.b64decode(body["patch_b64"]), body["tree_id"], body["digest"], body["dropped_files"]
 
     def apply_at_base(self, patch):
         """Apply the patch to a fresh worktree at base and return the tree it writes."""
@@ -225,18 +261,21 @@ class ScratchDropParityTest(unittest.TestCase):
 
     def test_runner_report_result_drops_them_identically(self):
         self.dirty()
-        patch, tree, digest = self.report_result("app.py", "add the app")
+        patch, tree, digest, dropped = self.report_result("app.py", "add the app")
         self.assertEqual(digest, hashlib.sha256(patch).hexdigest())
+        self.assertEqual(dropped, sorted(self.DROPPED + self.NAMED))
         for name in self.DROPPED:
             self.assertNotIn(name.encode(), patch)
         self.assertEqual(self.apply_at_base(patch), tree)
-        # fleet's capture of the same content is the same patch and the same tree
-        self.assertEqual(self.fleet_capture(), (patch, tree))
+        # fleet's capture of the same content is the same patch, tree, and dropped list
+        import fleet
+        self.assertEqual(fleet.capture_patch(self.repo, self.base, "app.py", "add the app", return_dropped=True),
+                         (patch, tree, dropped))
 
     def test_real_files_outside_paths_survive_and_still_reject(self):
         self.dirty()
         import runner
-        patch, tree, _ = self.report_result("app.py", "add the app")
+        patch, tree, _, _ = self.report_result("app.py", "add the app")
         for name in ("notes.txt", "src/helper.py", "acceptance/__init__.py"):
             self.assertIn(name.encode(), patch)
         self.assertEqual(runner.stray_files(["app.py", "notes.txt", "src/helper.py", "acceptance/__init__.py"],
@@ -246,10 +285,25 @@ class ScratchDropParityTest(unittest.TestCase):
 
     def test_named_scratch_and_log_files_are_kept(self):
         self.dirty()
-        patch, tree, _ = self.report_result("app.py,sample.log", "add .editorconfig and create sample.log")
+        patch, tree, _, dropped = self.report_result("app.py,sample.log", "add .editorconfig and create sample.log")
         self.assertIn(b".editorconfig", patch)
         self.assertIn(b"sample.log", patch)
+        self.assertEqual(dropped, sorted(self.DROPPED))
         for name in self.DROPPED:  # still dropped: neither the task nor paths names them
+            self.assertNotIn(name.encode(), patch)
+        self.assertEqual(self.apply_at_base(patch), tree)
+
+    def test_dotfiles_and_logs_inside_declared_paths_are_kept_and_junk_listed(self):
+        for name in (".github/workflows/ci.yml", "src/.clang-format", "testdata/sample.log",
+                     "src/__pycache__/x.pyc", "src/foo.swp", "debug.log"):
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("content\n")
+        patch, tree, _, dropped = self.report_result(".github/,src/,testdata/", "add config and fixture")
+        for kept in (b".github/workflows/ci.yml", b"src/.clang-format", b"testdata/sample.log"):
+            self.assertIn(kept, patch)
+        self.assertEqual(dropped, ["debug.log", "src/__pycache__/x.pyc", "src/foo.swp"])
+        for name in dropped:
             self.assertNotIn(name.encode(), patch)
         self.assertEqual(self.apply_at_base(patch), tree)
 
@@ -369,7 +423,15 @@ class StrayFilesEndToEndTest(unittest.TestCase):
             status, revs = c.execute("SELECT status, revisions FROM tasks WHERE id='s1'").fetchone()
             base_sha, = c.execute("SELECT base_sha FROM tasks WHERE id='s1'").fetchone()
             tree_id, digest = c.execute("SELECT tree_id, digest FROM patches WHERE task_id='s1'").fetchone()
+            dropped_raw, = c.execute(
+                "SELECT dropped_files FROM attempts WHERE task_id='s1' AND kind='worker'").fetchone()
         self.assertEqual((status, revs), ("ready", 0), out)
+        self.assertEqual(
+            json.loads(dropped_raw),
+            [".scratch_prev.py", "__pycache__/x.pyc", "debug.log", "foo.bak",
+             "scratch_review.sh", "sub/run.log"],
+        )
+        self.assertIn("dropped at capture:", out)
         self.assertEqual(sorted(p.name for p in self.t.glob("acc_ran_*")), ["acc_ran_0"])
         self.assertIn("add the app", json.loads((self.t / "review_input.json").read_text())["task"])
         patch_path = self.export_patch()

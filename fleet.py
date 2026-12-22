@@ -897,11 +897,12 @@ def drop_worktree(repo, wt):
         shutil.rmtree(wt, ignore_errors=True)
 
 
-def capture_patch(wt, base_sha, paths="", task=""):
-    """Stage everything in the worktree, drop the leftover scratch/build/log
-    files the worker added (unless the task names one or paths lists it), and
-    return (patch_bytes, tree_id) for the cleaned index, so verify_patch and
-    the reviewer's apply match the stored patch byte for byte."""
+def capture_patch(wt, base_sha, paths="", task="", return_dropped=False):
+    """Stage everything in the worktree, drop clear junk and out-of-paths
+    scratch/log files the worker added (unless the task names one), and return
+    (patch_bytes, tree_id) -- or (patch_bytes, tree_id, dropped) when
+    return_dropped is True -- for the cleaned index, so verify_patch and the
+    reviewer's apply match the stored patch byte for byte."""
     git(wt, "add", "-A")
     added = [os.fsdecode(name) for name in git(
         wt, "diff", "--cached", "--name-only", "--no-renames",
@@ -913,6 +914,8 @@ def capture_patch(wt, base_sha, paths="", task=""):
     # diff from base commit's tree to the staged tree, full and binary-safe
     proc = subprocess.run(["git", "-C", str(wt), "diff", "--cached", "--binary", base_sha],
                           capture_output=True, check=True)
+    if return_dropped:
+        return proc.stdout, tree_id, dropped
     return proc.stdout, tree_id
 
 
@@ -940,7 +943,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS attempts (
   id TEXT PRIMARY KEY, task_id TEXT, kind TEXT, status TEXT,
   started REAL, ended REAL, tree_id TEXT, digest TEXT, verdict TEXT,
-  provider_failure INTEGER DEFAULT 0
+  provider_failure INTEGER DEFAULT 0, dropped_files TEXT
 );
 CREATE TABLE IF NOT EXISTS patches (
   attempt_id TEXT PRIMARY KEY, task_id TEXT, base_sha TEXT,
@@ -973,6 +976,10 @@ def db():
         conn.execute("ALTER TABLE tasks ADD COLUMN writer TEXT")
     except sqlite3.OperationalError:
         pass  # column already exists (NULL or empty = unpinned)
+    try:
+        conn.execute("ALTER TABLE attempts ADD COLUMN dropped_files TEXT")
+    except sqlite3.OperationalError:
+        pass  # column already exists
     return conn
 
 
@@ -1511,7 +1518,12 @@ def process_claimed(task, conn):
             return
         if code == 0:
             _breaker_reset(w["name"])  # a clean exit is a good run for the breaker
-        patch_bytes, tree_id = capture_patch(wt, base_sha, task["paths"], task["task"])
+        patch_bytes, tree_id, dropped = capture_patch(
+            wt, base_sha, task["paths"], task["task"], return_dropped=True)
+        conn.execute("UPDATE attempts SET dropped_files=? WHERE id=?",
+                     (json.dumps(dropped), att_id))
+        if dropped:
+            print(f"{task['id']}: dropped at capture: {', '.join(dropped)}")
         # Include both paths of a rename and preserve Git's raw filenames.
         changed = git(wt, "diff", "--cached", "--name-only", "-z", "--no-renames",
                       base_sha, "--", text=False).stdout

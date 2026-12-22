@@ -748,7 +748,7 @@ def release(handler, body, runner, groups):
 @route("POST", "/v1/attempts/{id}/result", r"/v1/attempts/([^/]+)/result", {"runner"})
 def result(handler, body, runner, groups):
     error = require_keys(body, {"exit_code", "patch_b64", "digest", "tree_id", "refused",
-                                 "cancel_confirmed"},
+                                 "cancel_confirmed", "dropped_files"},
                          {"exit_code", "patch_b64", "digest", "tree_id"})
     if error:
         handler._reply(400, {"error": error})
@@ -759,8 +759,14 @@ def result(handler, body, runner, groups):
     tree_id = body["tree_id"]
     refused = body.get("refused")
     cancel_confirmed = body.get("cancel_confirmed", False)
+    dropped_files = body.get("dropped_files", [])
     if not isinstance(cancel_confirmed, bool):
         handler._reply(400, {"error": "cancel_confirmed must be a JSON boolean"})
+        return
+    if not isinstance(dropped_files, list) or not all(
+        isinstance(item, str) for item in dropped_files
+    ):
+        handler._reply(400, {"error": "dropped_files must be a list of strings"})
         return
     if not isinstance(exit_code, int) or isinstance(exit_code, bool):
         handler._reply(400, {"error": "exit_code must be an int"})
@@ -790,7 +796,8 @@ def result(handler, body, runner, groups):
     status = handler.server.store.complete_work(groups[0], runner, exit_code,
                                                 patch=patch, tree_id=tree_id,
                                                 refused=refused,
-                                                cancel_confirmed=cancel_confirmed)
+                                                cancel_confirmed=cancel_confirmed,
+                                                dropped_files=dropped_files)
     handler._reply(200, {"status": status})
 
 

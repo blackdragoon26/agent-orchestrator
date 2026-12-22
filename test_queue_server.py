@@ -198,6 +198,24 @@ class AuthTest(ServerTest):
         code, body = self.srv.call("POST", f"/v1/attempts/{aid}/result", self.VM, self.result_body())
         self.assertEqual((code, body), (200, {"status": "review_pending"}))
 
+    def test_result_records_dropped_files_and_validates_type(self):
+        self.submit()
+        _, lease = self.srv.call("POST", "/v1/lease", self.VM, {"providers": ["codex"]})
+        aid = lease["attempt_id"]
+        bad = self.result_body()
+        bad["dropped_files"] = "debug.log"
+        self.assertEqual(self.srv.call("POST", f"/v1/attempts/{aid}/result", self.VM, bad)[0], 400)
+        bad["dropped_files"] = [123]
+        self.assertEqual(self.srv.call("POST", f"/v1/attempts/{aid}/result", self.VM, bad)[0], 400)
+        good = self.result_body()
+        good["dropped_files"] = ["__pycache__/x.pyc", "debug.log"]
+        code, body = self.srv.call("POST", f"/v1/attempts/{aid}/result", self.VM, good)
+        self.assertEqual((code, body), (200, {"status": "review_pending"}))
+        self.assertEqual(
+            self.task("x")["attempts"][0]["dropped_files"],
+            ["__pycache__/x.pyc", "debug.log"],
+        )
+
     def test_logs_never_hold_tokens(self):
         self.submit()
         self.srv.call("GET", "/v1/tasks", query="?token=" + self.ACT)
