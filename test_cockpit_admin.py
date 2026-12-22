@@ -208,6 +208,96 @@ class PushFake:
         return admin.CommandResult(0, self.head + "\n")
 
 
+class TimedRunner(FakeRunner):
+    """A recorder that also keeps the timeout every argv was given."""
+
+    def __init__(self, results=None, default=None):
+        super().__init__(results=results, default=default)
+        self.timeouts = []
+
+    def __call__(self, argv, timeout=None):
+        self.timeouts.append(timeout)
+        return super().__call__(argv, timeout)
+
+
+class FakeTests:
+    """The affected-test hook: records the tests a rebased push reruns."""
+
+    def __init__(self, ok=True, text="3 passed in 0.11s"):
+        self.calls = []
+        self.ok = ok
+        self.text = text
+
+    def __call__(self, repo, tests, timeout=None):
+        self.calls.append((repo, list(tests)))
+        if self.ok:
+            return admin.CommandResult(0, self.text)
+        return admin.CommandResult(1, "1 failed, 2 passed",
+                                   "FAILED test_fleet_tui.py::t - AssertionError")
+
+
+class RebaseFake(PushFake):
+    """A push whose ``origin/main`` has moved ahead of the local commits.
+
+    Every answer :class:`PushFake` gives still holds; on top of them this fake
+    makes ``origin/main`` diverged, the tree clean (unless ``dirty``), the
+    rebase either apply or conflict, and the replayed files known. It records
+    the rebase itself and every ``git rebase --abort``.
+    """
+
+    def __init__(self, rebased=None, merged=None, files=("fleet_tui.py",),
+                 conflict=False, conflicted=("notes.txt",), dirty=False,
+                 **kwargs):
+        self.rebased = rebased or ("a" * 40)
+        kwargs.setdefault("head", self.rebased)
+        super().__init__(**kwargs)
+        self.merged = merged or ("b" * 40)
+        self.files = list(files)
+        self.conflict = conflict
+        self.conflicted = list(conflicted)
+        self.dirty = dirty
+        self.rebases = []
+        self.aborts = []
+        self.rebased_now = False
+
+    def __call__(self, argv, timeout=None):
+        if "rebase" in argv:
+            self.calls.append(list(argv))
+            if "--abort" in argv:
+                self.aborts.append(" ".join(argv))
+                return admin.CommandResult(0, "")
+            self.rebases.append(" ".join(argv))
+            if self.conflict:
+                return admin.CommandResult(
+                    1, "", "CONFLICT (content): Merge conflict in notes.txt")
+            self.rebased_now = True
+            return admin.CommandResult(0, "Successfully rebased and updated.")
+        if "status" in argv and "--porcelain" in argv:
+            self.calls.append(list(argv))
+            return admin.CommandResult(0, " M notes.txt\n" if self.dirty else "")
+        if "--diff-filter=U" in argv:
+            self.calls.append(list(argv))
+            return admin.CommandResult(
+                0, "".join(path + "\n" for path in self.conflicted))
+        if "--name-only" in argv:
+            self.calls.append(list(argv))
+            return admin.CommandResult(0, "".join(path + "\n" for path in self.files))
+        if "merge-base" in argv and "--is-ancestor" in argv:
+            self.calls.append(list(argv))
+            return admin.CommandResult(1, "")          # origin/main is ahead
+        if "merge-base" in argv:
+            self.calls.append(list(argv))
+            return admin.CommandResult(0, self.merged + "\n")
+        if "rev-parse" in argv and argv[-1] == "HEAD":
+            self.calls.append(list(argv))
+            return admin.CommandResult(0, (self.rebased if self.rebased_now
+                                           else self.HEAD_BEFORE) + "\n")
+        return PushFake.__call__(self, argv, timeout)
+
+    #: The commit this checkout had before the rebase replayed it.
+    HEAD_BEFORE = SHA
+
+
 class FakeSpawn:
     """Records the detached helper instead of starting one."""
 
@@ -294,10 +384,11 @@ def temp_home():
 
 def executor(ops=None, run=None, spawn=None, **kwargs):
     kwargs.setdefault("home", temp_home())
+    kwargs.setdefault("repo_root", "/repos")
     return admin.AdminExecutor(ops=ops if ops is not None else FakeOps(),
                                run=run if run is not None else FakeRunner(),
                                spawn=spawn if spawn is not None else FakeSpawn(),
-                               repo_root="/repos", **kwargs)
+                               **kwargs)
 
 
 def git(argv, cwd):
@@ -1509,6 +1600,93 @@ class TestRemoteExecution(unittest.TestCase):
         self.assertEqual(run.calls[1][:2], ["ssh", "oracle-worker-1"])
 
 
+class TestSelfRemote(unittest.TestCase):
+    """A ``remote`` at this very host runs here, not through an ssh alias.
+
+    ``oracle-worker-1`` is a name the tailnet resolves, not the box itself, so
+    a cockpit running there could never ssh to its own host name. The command
+    runs locally instead -- and every guard that ran before the ssh hop still
+    runs before it: the host list, the login rule and ``check_text``.
+    """
+
+    def worker(self, run, **kwargs):
+        kwargs.setdefault("local_host", "oracle-worker-1")
+        return executor(run=run, home="/home/op", **kwargs)
+
+    def test_the_cockpit_host_runs_the_command_here_with_no_ssh(self):
+        run = FakeRunner([admin.CommandResult(0, "up 3 days")])
+        out = self.worker(run).run_risky("remote", {"host": "oracle-worker-1",
+                                                    "command": "uptime"})
+        self.assertEqual(out, "up 3 days")
+        self.assertEqual(run.calls, [["bash", "-lc", "uptime"]])
+        self.assertFalse([call for call in run.argv() if call.startswith("ssh ")])
+
+    def test_the_host_s_own_login_still_runs_here(self):
+        run = FakeRunner([admin.CommandResult(0, "up 3 days")])
+        self.worker(run).run_risky("remote", {"host": "oracle-worker-1",
+                                              "user": "ubuntu",
+                                              "command": "uptime"})
+        self.worker(run).run_risky("remote", {"host": "oracle-worker-1",
+                                              "user": "",
+                                              "command": "uptime"})
+        self.assertEqual(run.calls, [["bash", "-lc", "uptime"],
+                                     ["bash", "-lc", "uptime"]])
+
+    def test_another_host_is_still_reached_over_ssh(self):
+        run = FakeRunner([admin.CommandResult(0, "ok")])
+        worker = self.worker(run)
+        worker.run_risky("remote", {"host": "oracle-main-fleet",
+                                    "command": "uptime"})
+        worker.run_risky("remote", {"host": "vivobook", "command": "uptime"})
+        self.assertEqual(run.calls[0], ["ssh", "fleet@oracle-main-fleet", "uptime"])
+        self.assertEqual(run.calls[1], ["ssh", "vivobook", "uptime"])
+
+    def test_a_cockpit_on_another_host_still_sshes_to_worker_one(self):
+        run = FakeRunner([admin.CommandResult(0, "up 3 days")])
+        out = executor(run=run, home="/home/op").run_risky(
+            "remote", {"host": "oracle-worker-1", "command": "uptime"})
+        self.assertEqual(out, "up 3 days")
+        self.assertEqual(run.calls, [["ssh", "oracle-worker-1", "uptime"]])
+
+    def test_the_local_path_still_checks_the_command(self):
+        run = FakeRunner()
+        with self.assertRaises(admin.AdminDenied) as caught:
+            self.worker(run)._remote("oracle-worker-1", "cat /etc/shadow")
+        self.assertIn("not the cockpit's to touch", caught.exception.message)
+        self.assertEqual(run.calls, [])
+
+    def test_the_local_path_still_refuses_a_foreign_login(self):
+        run = FakeRunner()
+        with self.assertRaises(admin.AdminDenied) as caught:
+            self.worker(run)._remote("oracle-worker-1", "uptime", user="root")
+        self.assertIn("root", caught.exception.message)
+        self.assertEqual(run.calls, [])
+        with self.assertRaises(admin.AdminDenied):
+            self.worker(run)._remote("oracle-worker-1", "uptime", user="fleet")
+        self.assertEqual(run.calls, [])
+
+    def test_the_local_path_still_refuses_an_unknown_host(self):
+        run = FakeRunner()
+        with self.assertRaises(admin.AdminError) as caught:
+            self.worker(run)._remote("somewhere", "uptime")
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(run.calls, [])
+
+    def test_the_local_run_is_a_dry_run_when_the_executor_is(self):
+        # nothing is injected: the executor's own runner answers the dry run
+        worker = admin.AdminExecutor(ops=FakeOps(), dry_run=True,
+                                     local_host="oracle-worker-1",
+                                     home="/home/op")
+        out = worker.run_risky("remote", {"host": "oracle-worker-1",
+                                         "command": "uptime"})
+        self.assertEqual(out, "would run: bash -lc uptime")
+
+    def test_the_local_run_carries_the_timeout_it_was_given(self):
+        run = TimedRunner()
+        self.worker(run)._remote("oracle-worker-1", "uptime", timeout=7)
+        self.assertEqual(run.timeouts, [7.0])
+
+
 class TestApplyExecution(unittest.TestCase):
     """An apply really applies the reviewed patch, then commits it signed off."""
 
@@ -1893,6 +2071,175 @@ class TestPushOnTheCockpitHost(unittest.TestCase):
                          ["scp -q %s vivobook:%s" % (run.uploaded, run.staging)])
         self.assertTrue(self.matching(run, "ssh vivobook git -C ~/ao-push push "
                                            "origin HEAD:main"))
+
+
+class TestPushRebase(unittest.TestCase):
+    """A push over an advanced ``origin/main``: rebase, rerun, then push.
+
+    Only the repository *directory* is real: the affected tests are mapped in
+    a temp checkout holding the names the mapping may answer, so ``acceptance/``
+    can be present and still never run.
+    """
+
+    def setUp(self):
+        self.home = temp_home()
+        self.root = tempfile.mkdtemp(prefix="admin-rebase-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.repo = os.path.join(self.root, admin.PUSH_REPO)
+        os.makedirs(os.path.join(self.repo, "acceptance"))
+        for name in ("test_fleet_tui.py", "test_cockpit_admin.py",
+                     "test_cockpit_server.py", os.path.join("acceptance",
+                                                            "test_local.py")):
+            with open(os.path.join(self.repo, name), "w", encoding="utf-8") as handle:
+                handle.write("# a test file the mapping may or may not run\n")
+
+    def push(self, run, tests=None):
+        self.tests = tests if tests is not None else FakeTests()
+        return executor(run=run, privacy_scan="/scan.sh", repo_root=self.root,
+                        home=self.home,
+                        test_runner=self.tests).run_risky("push", {})
+
+    def matching(self, run, marker):
+        return [line for line in run.argv() if marker in line]
+
+    def test_the_push_rebases_our_commits_then_fast_forwards_main(self):
+        run = RebaseFake(files=["fleet_tui.py", "test_cockpit_admin.py",
+                                "deploy/worker1/fleet-cockpit.service"])
+        out = self.push(run)
+        self.assertEqual(self.matching(run, "fetch -q origin"),
+                         ["git -C %s fetch -q origin" % self.repo])
+        # origin/main was proven not to be an ancestor before anything moved
+        self.assertEqual(self.matching(run, "merge-base --is-ancestor"),
+                         ["git -C %s merge-base --is-ancestor origin/main HEAD"
+                          % self.repo])
+        self.assertEqual(self.matching(run, "status --porcelain"),
+                         ["git -C %s status --porcelain" % self.repo])
+        # our own unpushed commits, replayed with the human's own identity so
+        # the author, the committer and the Signed-off-by trailer all survive
+        self.assertEqual(run.rebases, [
+            "git -C %s -c user.name=%s -c user.email=%s rebase origin/main"
+            % (self.repo, admin.COMMIT_NAME, admin.COMMIT_EMAIL)])
+        self.assertEqual(run.aborts, [])
+        self.assertIn("user.name=" + admin.COMMIT_NAME, run.rebases[0])
+        self.assertIn("user.email=" + admin.COMMIT_EMAIL, run.rebases[0])
+        # only the affected tests, and before a byte was pushed
+        self.assertEqual(self.tests.calls, [(
+            self.repo, ["test_cockpit_admin.py", "test_cockpit_server.py",
+                        "test_fleet_tui.py"])])
+        self.assertIn("rebase: 1 own commit(s) replayed onto origin/main", out)
+        self.assertIn("affected tests: 3 passed", out)
+        self.assertIn("base: origin/main", out)
+        self.assertIn("push: %s -> main on oracle-worker-1" % run.rebased[:7], out)
+        # the push itself is still a plain fast forward of main
+        self.assertEqual(self.matching(run, "push origin HEAD:main"),
+                         ["ssh oracle-worker-1 git -C ~/ao-push push origin "
+                          "HEAD:main"])
+        self.assertEqual([line for line in run.argv() if "--force" in line], [])
+        self.assertEqual([line for line in run.argv() if "reset --hard" in line], [])
+        # and the transfer is the rebased commit, not the one it replaced
+        self.assertEqual(self.matching(run, "bundle create"),
+                         ["git -C %s bundle create %s origin/main..HEAD"
+                          % (self.repo, run.bundles[0])])
+        self.assertEqual(self.matching(run, "bundle list-heads"),
+                         ["git -C %s bundle list-heads %s"
+                          % (self.repo, run.bundles[0])])
+
+    def test_a_conflicted_rebase_aborts_cleanly_and_pushes_nothing(self):
+        run = RebaseFake(conflict=True, conflicted=["notes.txt", "fleet_tui.py"])
+        with self.assertRaises(admin.AdminError) as caught:
+            self.push(run)
+        self.assertIn("notes.txt", caught.exception.message)
+        self.assertIn("fleet_tui.py", caught.exception.message)
+        self.assertIn("origin/main", caught.exception.message)
+        # the checkout is put back on its own commits, at once
+        self.assertEqual(run.aborts, ["git -C %s rebase --abort" % self.repo])
+        self.assertEqual(self.matching(run, "push origin HEAD:main"), [])
+        self.assertEqual(run.bundles, [])
+        self.assertEqual(self.tests.calls, [])
+
+    def test_uncommitted_work_stops_the_rebase_before_it_starts(self):
+        run = RebaseFake(dirty=True)
+        with self.assertRaises(admin.AdminError) as caught:
+            self.push(run)
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn("uncommitted changes", caught.exception.message)
+        self.assertEqual(run.rebases, [])
+        self.assertEqual(self.matching(run, "push origin HEAD:main"), [])
+
+    def test_a_commit_without_the_trailer_is_refused_before_the_rebase(self):
+        run = RebaseFake(body="chore: one\n")
+        with self.assertRaises(admin.AdminDenied) as caught:
+            self.push(run)
+        self.assertIn("Signed-off-by", caught.exception.message)
+        self.assertEqual(run.rebases, [])
+        self.assertEqual(run.bundles, [])
+
+    def test_a_failed_affected_test_stops_the_push(self):
+        run = RebaseFake()
+        with self.assertRaises(admin.AdminError) as caught:
+            self.push(run, tests=FakeTests(ok=False))
+        self.assertEqual(caught.exception.status, 502)
+        self.assertIn("affected tests failed", caught.exception.message)
+        self.assertIn("FAILED", caught.exception.message)
+        # the rebase stands, nothing was bundled, nothing was pushed
+        self.assertEqual(run.aborts, [])
+        self.assertEqual(run.bundles, [])
+        self.assertEqual(self.matching(run, "push origin HEAD:main"), [])
+        self.assertEqual(self.matching(run, "scp"), [])
+
+    def test_nothing_is_rebased_when_origin_main_is_already_an_ancestor(self):
+        run = PushFake()
+        out = self.push(run)
+        self.assertEqual([line for line in run.argv() if " rebase " in line], [])
+        self.assertEqual(self.tests.calls, [])
+        self.assertNotIn("rebase:", out)
+        self.assertIn("push: %s -> main on oracle-worker-1" % SHA[:7], out)
+
+
+class TestAffectedTests(unittest.TestCase):
+    """Which repo-root tests a rebased range makes relevant."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="admin-affected-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.repo = os.path.join(self.root, admin.PUSH_REPO)
+        os.makedirs(os.path.join(self.repo, "acceptance"))
+        for name in ("test_fleet_tui.py", "test_fleet_tui_cache.py",
+                     "test_cockpit_admin.py", "test_cockpit_server.py",
+                     "test_fleet.py", "notes.md", "acceptance/test_local.py"):
+            path = os.path.join(self.repo, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("")
+
+    def affected(self, changed):
+        return executor(repo_root=self.root,
+                        home=self.root)._affected_tests(self.repo, changed)
+
+    def test_a_changed_module_maps_to_the_tests_named_after_it(self):
+        self.assertEqual(self.affected(["fleet_tui.py"]),
+                         ["test_fleet_tui.py", "test_fleet_tui_cache.py"])
+        # the fleet's own prefix is optional in the test file's name
+        self.assertEqual(self.affected(["fleet_cockpit_admin.py"]),
+                         ["test_cockpit_admin.py"])
+        self.assertEqual(self.affected(["notes.md"]), [])
+
+    def test_the_shipped_worker_one_units_are_read_by_the_cockpit_test(self):
+        for unit in ("deploy/worker1/fleet-cockpit.service",
+                     "deploy/worker1/fleet-runner.service"):
+            self.assertEqual(self.affected([unit]), ["test_cockpit_server.py"])
+
+    def test_a_changed_test_file_is_its_own_test(self):
+        self.assertEqual(self.affected(["test_cockpit_admin.py"]),
+                         ["test_cockpit_admin.py"])
+
+    def test_acceptance_tests_are_never_run_from_here(self):
+        self.assertEqual(self.affected(["acceptance/test_local.py"]), [])
+        self.assertEqual(self.affected(["acceptance/new_test.py"]), [])
+
+    def test_the_answer_is_a_sorted_unique_list(self):
+        got = self.affected(["test_fleet.py", "fleet_tui.py", "fleet_tui.py"])
+        self.assertEqual(got, ["test_fleet.py", "test_fleet_tui.py",
+                               "test_fleet_tui_cache.py"])
 
 
 class TestPushExactSha(unittest.TestCase):

@@ -117,6 +117,11 @@ PUSH_ROOTS = ("agent-orchestrator", "ao-push", "fleet-run")
 #: The login user the worker-1 ssh alias resolves to; worker-1 is never reached
 #: with a forced ``fleet@`` login and never as anybody else.
 WORKER_USER = "ubuntu"
+#: What a rerun of the affected tests never inherits: every variable the boss's
+#: own shell sets for its tools, and the helper directory the cockpit puts on
+#: that PATH. A subprocess CLI test would otherwise read the live wiring.
+TEST_ENV_PREFIX = "FLEET_"
+TEST_PATH_NOISE = "admin-bin"
 #: The fleet account's home, assembled from parts so this file carries no
 #: literal home path for a secret scan to trip over.
 FLEET_HOME = os.path.join(os.sep, "home", "fleet")
@@ -1687,7 +1692,7 @@ class AdminExecutor:
                  poll_interval=DEFAULT_POLL_INTERVAL, spawn=None,
                  queue_url="", queue_token_file="", machines_url="",
                  probe_machines=None, projects_path="", notify_url_file="",
-                 notify_token_file="", local_host="vivobook"):
+                 notify_token_file="", local_host="vivobook", test_runner=None):
         self.ops = ops if ops is not None else AdminOps()
         self._run_command = run if run is not None else self._subprocess
         self.dry_run = bool(dry_run)
@@ -1712,6 +1717,10 @@ class AdminExecutor:
         # The detached spawn (a restart of the cockpit must outlive the request
         # that asked for it). Tests inject a recorder; see ``_defer``.
         self.spawn = spawn if spawn is not None else self._spawn_detached
+        # How a rebased push reruns the tests the rebase made relevant: a
+        # callable ``(repo, tests, timeout) -> CommandResult``. The unit tests
+        # inject their own recorder, so no real pytest ever starts there.
+        self.test_runner = test_runner if test_runner is not None else self.run_tests
         # The cockpit's own wiring, for the helper that runs after this process
         # may already be gone: where the machines api listens and where the
         # queue and its token file are. No token is ever copied into a script.
@@ -1849,15 +1858,51 @@ class AdminExecutor:
             return "%s@%s" % (login or ORACLE_USER, host)
         return "%s@%s" % (login, host) if login else host
 
+    def local_login(self, host=""):
+        """The login a command run *on this host* has, without any ssh hop.
+
+        ``oracle-main`` is only ever reached as :data:`ORACLE_USER`, worker-1
+        as its own alias default (:data:`WORKER_USER`), and vivobook has no
+        forced login at all.
+        """
+        name = str(host or self.local_host).strip().casefold()
+        if name.startswith("oracle-main"):
+            return ORACLE_USER
+        if name.startswith("oracle-worker-1"):
+            return WORKER_USER
+        return ""
+
+    def is_self(self, host, user=""):
+        """Whether one command targets this very machine as its own login.
+
+        Only then may it run here: a foreign login on the same box is still a
+        different user, so it keeps going over ssh. The check is name-for-name
+        because an alias like ``oracle-worker-1`` is resolved off the machine
+        -- from the box itself that same name is not a host at all.
+        """
+        name = str(host or "").strip()
+        if not name or name != self.local_host:
+            return False
+        login = str(user or "").strip().casefold()
+        return login in ("", self.local_login(name).casefold())
+
     def _remote(self, host, command, timeout=None, user=""):
-        """One command on another host, always a plain ssh argv (never shell).
+        """One command on another host, always a plain argv (never shell).
 
         ``command`` is request text here, so it goes through ``check_text``
-        first -- including its ssh sub-command.
+        first -- including its ssh sub-command -- and the host and login are
+        checked before either path runs. When the target *is* this cockpit's
+        own host, dialling it over ssh would fail on a name only the tailnet
+        resolves (``ssh: Could not resolve hostname oracle-worker-1`` from
+        worker-1 itself), so the very same command runs here instead.
         """
         if host not in HOSTS:
             raise AdminError(400, "unknown host")
         check_text(command)
+        _check_login(user or "", host)
+        if self.is_self(host, user):
+            return self._local(["bash", "-lc", command],
+                               timeout or self.timeout)
         return self._local(["ssh", self.ssh_target(host, user), command],
                            timeout or self.timeout)
 
@@ -2211,6 +2256,12 @@ class AdminExecutor:
         expanded ``~/ao-push`` and nothing is copied over the network. Every
         check -- the privacy scan, the author/trailer rule, the synced commit
         and its tree -- is the same on both paths.
+
+        When ``origin/main`` has moved ahead of this checkout, our own unpushed
+        commits are first replayed onto it (see :meth:`_rebase_onto_main`) and
+        the tests the replayed files make relevant are rerun: a push is a
+        fast-forward of main or it does not happen, and a conflict or a failed
+        test stops here with the checkout back on its own commits.
         """
         name = detail.get("repo") or PUSH_REPO
         repo = self.repo_path(name)
@@ -2222,6 +2273,14 @@ class AdminExecutor:
         if not _SHA.fullmatch(head):
             raise AdminError(502, "cannot read the commit to push")
         base = self._push_base(repo, detail)
+        report = []
+        if name == PUSH_REPO and self._diverged(repo):
+            # Someone else pushed to main since this checkout's own commits
+            # were written: replay ours on top of theirs before anything is
+            # scanned, bundled or pushed. Never for another repository, never
+            # over uncommitted work, never a force.
+            head, report = self._rebase_onto_main(repo)
+            base = "origin/main"
         scan_line = self._privacy_scan(repo, base)
         self._check_commits(repo, base)
         tree = self._require(self._local(
@@ -2285,9 +2344,199 @@ class AdminExecutor:
         return "\n".join([
             "privacy scan: %s" % scan_line,
             "base: %s" % base,
+        ] + report + [
             "push: %s -> main on %s" % (head[:7], host),
             "tree: %s" % tree[:7],
         ] + sync)
+
+    # -- the rebase half of a push -----------------------------------------
+
+    def _diverged(self, repo):
+        """Whether ``origin/main`` carries commits this checkout does not have.
+
+        ``_push_base`` has already fetched ``origin``, so the ref read here is
+        what the remote holds now. A checkout with no ``origin/main`` ref at
+        all is never rebased: there is nothing to replay onto.
+        """
+        if not self._commit_at(repo, "origin/main"):
+            return False
+        return not self._is_ancestor(repo, "origin/main")
+
+    def _is_ancestor(self, repo, rev, of="HEAD"):
+        """Whether ``rev`` is already reachable from ``HEAD``."""
+        return self._local(["git", "-C", repo, "merge-base", "--is-ancestor",
+                            rev, of]).ok
+
+    def _clean_tree(self, repo):
+        """Whether the checkout has no uncommitted work to carry or lose."""
+        result = self._require(self._local(["git", "-C", repo, "status",
+                                            "--porcelain"]), "git status")
+        return not result.strip()
+
+    def _conflicted(self, repo):
+        """The paths a conflicted rebase left unmerged, for the message."""
+        result = self._local(["git", "-C", repo, "diff", "--name-only",
+                              "--diff-filter=U"])
+        return [line.strip() for line in (result.text() or "").splitlines()
+                if line.strip()]
+
+    def _abort_rebase(self, repo):
+        """Put the checkout back on the commits it had before the rebase.
+
+        Run the moment a rebase fails, so the boss's own tree is never left
+        mid-rebase. A failed abort raises: a checkout that could not be
+        restored must be reported, never quietly pushed from.
+        """
+        self._require(self._local(["git", "-C", repo, "rebase", "--abort"]),
+                      "git rebase --abort")
+
+    def _rebase_onto_main(self, repo):
+        """Replay our own unpushed commits onto an advanced ``origin/main``.
+
+        Only commits nobody has seen move -- ``merge-base(origin/main, HEAD)``
+        up to ``HEAD`` -- and every one of them is checked as usual *before*
+        it is replayed, so published history is never rewritten and no force is
+        ever involved. ``-c user.name``/``-c user.email`` are the human's own,
+        which keeps both identities and the ``Signed-off-by`` trailer intact
+        through the rebase.
+
+        Returns ``(new_head, lines)``: the rebased commit and the report lines
+        -- the rebase itself, and the affected tests it made necessary. A
+        conflict aborts the rebase and raises; a failed test raises before
+        anything is bundled or pushed.
+        """
+        if not self._clean_tree(repo):
+            raise AdminError(409, "refused: %s has uncommitted changes and a "
+                                  "rebase onto origin/main needs a clean tree"
+                             % repo)
+        ahead = self._merge_base(repo, "origin/main")
+        if not ahead:
+            raise AdminError(502, "cannot find our commits to rebase onto "
+                                  "origin/main")
+        self._check_commits(repo, ahead)
+        count = len(self._require(
+            self._local(["git", "-C", repo, "rev-list", "%s..HEAD" % ahead]),
+            "git rev-list").split())
+        result = self._local(["git", "-C", repo,
+                              "-c", "user.name=" + COMMIT_NAME,
+                              "-c", "user.email=" + COMMIT_EMAIL,
+                              "rebase", "origin/main"])
+        if not result.ok:
+            conflicted = self._conflicted(repo)
+            self._abort_rebase(repo)
+            raise AdminError(409, "the rebase onto origin/main did not apply%s"
+                                  "; the checkout is back on its own commits "
+                                  "and nothing was pushed. %s"
+                             % ((": " + ", ".join(conflicted[:5]))
+                                if conflicted else "", _brief(result)))
+        head = self._require(self._local(["git", "-C", repo, "rev-parse", "HEAD"]),
+                             "git rev-parse").strip()
+        if not _SHA.fullmatch(head):
+            raise AdminError(502, "cannot read the rebased commit")
+        # the same rule as before the rebase, now over what will be pushed
+        self._check_commits(repo, "origin/main")
+        tests = self._affected_tests(repo,
+                                     self._changed_files(repo, "origin/main"))
+        return head, ["rebase: %d own commit(s) replayed onto origin/main, now %s"
+                      % (count, head[:7]),
+                      self._run_affected_tests(repo, tests)]
+
+    def _changed_files(self, repo, base):
+        """The paths one range touched, relative to the repository root."""
+        out = self._require(self._local([
+            "git", "-C", repo, "diff", "--name-only", "%s..HEAD" % base]),
+            "git diff --name-only")
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    # -- the tests a rebase makes relevant ---------------------------------
+
+    def _affected_tests(self, repo, changed):
+        """The repo-root tests the files of a rebase make relevant.
+
+        A changed ``test_*.py`` is its own test. A changed module maps to the
+        top-level ``test_*.py`` files named after it, with the fleet's own
+        ``fleet_`` prefix optional -- ``fleet_cockpit_admin.py`` is covered by
+        ``test_cockpit_admin.py``, ``fleet_tui.py`` by ``test_fleet_tui.py`` --
+        and the shipped worker-1 units are read as text by
+        ``test_cockpit_server.py``. ``acceptance/`` is never run from here:
+        those tests belong to the harness, not to this checkout.
+        """
+        root = self.home_path(repo)
+        try:
+            names = sorted(os.listdir(root))
+        except OSError as error:
+            raise AdminError(502, "cannot read the repository root: %s" % error)
+        picked = set()
+        for path in changed:
+            rel = str(path or "").strip().strip("/")
+            if not rel or rel.startswith("acceptance/"):
+                continue
+            if rel.startswith("deploy/worker1/"):
+                if "test_cockpit_server.py" in names:
+                    picked.add("test_cockpit_server.py")
+                continue
+            if "/" in rel:
+                continue
+            base = os.path.basename(rel)
+            if not base.endswith(".py"):
+                continue
+            if base.startswith("test_"):
+                if base in names:
+                    picked.add(base)
+                continue
+            stems = [base[:-3]]
+            if stems[0].startswith("fleet_"):
+                stems.append(stems[0][len("fleet_"):])
+            for name in names:
+                if not (name.startswith("test_") and name.endswith(".py")):
+                    continue
+                if any(name == "test_%s.py" % stem or stem in name
+                       for stem in stems):
+                    picked.add(name)
+        return sorted(picked)
+
+    def _run_affected_tests(self, repo, tests, timeout=None):
+        """Rerun the affected tests through the hook; a failure stops the push."""
+        if not tests:
+            return "affected tests: none to rerun"
+        result = self.test_runner(repo, list(tests), timeout or self.timeout)
+        if not result.ok:
+            raise AdminError(502, "the affected tests failed after the rebase, "
+                                  "so nothing was pushed: %s" % _brief(result))
+        return "affected tests: %d passed (%s)" % (len(tests), ", ".join(tests))
+
+    def run_tests(self, repo, tests, timeout=None):
+        """The real rerun: this checkout's own pytest, and nothing inherited.
+
+        ``PYTHONDONTWRITEBYTECODE=1`` and ``-p no:cacheprovider`` are what keep
+        the tree the push scanned byte for byte (no ``__pycache__``, no
+        ``.pytest_cache``), and :meth:`test_env` strips the boss's own shell, so
+        a subprocess CLI test can neither read ``FLEET_*`` wiring nor find a
+        ``fleet-admin`` in ``<vibe-home>/admin-bin``.
+        """
+        argv = ([sys.executable, "-m", "pytest", "-q", "-p",
+                 "no:cacheprovider"] + list(tests))
+        if self.dry_run:
+            return CommandResult(0, "would run: " + " ".join(argv))
+        try:
+            proc = subprocess.run(argv, cwd=self.home_path(repo),
+                                  capture_output=True, text=True,
+                                  env=self.test_env(),
+                                  timeout=timeout or self.timeout)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise AdminError(502, "cannot run the affected tests: %s" % error)
+        return CommandResult(proc.returncode, proc.stdout, proc.stderr)
+
+    def test_env(self, base=None):
+        """The environment an affected-test rerun gets: never the boss's shell."""
+        source = dict(os.environ if base is None else base)
+        env = {key: value for key, value in source.items()
+               if not key.startswith(TEST_ENV_PREFIX)}
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PATH"] = os.pathsep.join(
+            part for part in env.get("PATH", "").split(os.pathsep)
+            if part and TEST_PATH_NOISE not in part)
+        return env
 
     def _sync_local(self, target, bundle):
         """The sync half of a push whose rendezvous is on this very machine.

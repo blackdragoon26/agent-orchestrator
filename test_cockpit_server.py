@@ -5297,8 +5297,12 @@ class TestWorker1UnitTemplates(unittest.TestCase):
         start = self.last(unit, "Service", "ExecStart")
         for flag in ("--cockpit-host oracle-worker-1", "--turn-timeout 3600",
                      "--notify-url-file %h/.fleet-notify/ntfy.url",
-                     "--host <WORKER1_TAILSCALE_IP>", "--port 8788"):
+                     "--host <WORKER1_TAILSCALE_IP>", "--port 8788",
+                     "--boss-daily-cap 30"):
             self.assertIn(flag, start, unit)
+        # the boss's day is the operator's own day, not the host's UTC one
+        self.assertIn("TZ=Asia/Kolkata",
+                      self.entries(unit, "Service")["Environment"])
         self.assertEqual(self.last(unit, "Service", "MemoryHigh"), "13G")
         self.assertEqual(self.last(unit, "Service", "MemoryMax"), "15G")
         self.assertEqual(self.last(unit, "Service", "NoNewPrivileges"), "yes")
