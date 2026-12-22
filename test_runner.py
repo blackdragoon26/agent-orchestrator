@@ -876,6 +876,41 @@ class FleetTuiAcceptanceGuardTest(WithQueue):
         spec = json.loads((self.tmp / "review_input.json").read_text())
         self.assertEqual(spec["acceptance_result"]["code"], 0)
 
+    def fake_textual_venv(self):
+        """A dashboard venv under a throwaway HOME, whose python3 says so."""
+        self.env["HOME"] = str(self.tmp / "home")
+        venv = Path(self.env["HOME"]) / ".local/share/fleet-tui-venv/bin"
+        venv.mkdir(parents=True)
+        for name in ("python", "python3"):
+            (venv / name).write_text("#!/bin/sh\necho textual-venv\n")
+            (venv / name).chmod(0o755)
+
+    def test_a_tui_acceptance_runs_python3_from_the_textual_venv(self):
+        # the brief says plain python3, which has no textual on a runner
+        self.fake_textual_venv()
+        self.set_adapter("touch fleet_tui.py")
+        self.tui_candidate('python3 -m unittest test_fleet_tui > "%s"' % self.envlog)
+        t = self.review_once()
+        self.assertEqual(self.envlog.read_text().strip(), "textual-venv")
+        self.assertEqual(t["status"], "ready", t)
+
+    def test_a_brief_that_demands_textual_gets_the_venv_too(self):
+        # no fleet_tui path anywhere: the command itself asks for textual
+        self.fake_textual_venv()
+        self.set_adapter("touch work.txt")
+        self.tui_candidate('FLEET_REQUIRE_TEXTUAL=1 python3 -m unittest test_other '
+                           '> "%s"' % self.envlog, paths="work.txt")
+        self.assertEqual(self.review_once()["status"], "ready")
+        self.assertEqual(self.envlog.read_text().strip(), "textual-venv")
+
+    def test_an_unrelated_acceptance_keeps_its_own_python(self):
+        self.fake_textual_venv()
+        self.set_adapter("touch work.txt")
+        self.tui_candidate('python3 -c "print(1)" > "%s"' % self.envlog,
+                           paths="work.txt")
+        self.assertEqual(self.review_once()["status"], "ready")
+        self.assertEqual(self.envlog.read_text().strip(), "1")
+
     def test_unrelated_task_keeps_legitimate_skips(self):
         # not a fleet_tui task: skips stay normal and no textual demand is set
         self.submit(acceptance='echo "${FLEET_REQUIRE_TEXTUAL:-unset}" > "%s"\n'

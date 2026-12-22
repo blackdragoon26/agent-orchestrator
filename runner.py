@@ -608,14 +608,26 @@ _PYTEST_SKIP_RE = re.compile(r"\b[1-9]\d*\s+skipped\b")
 def touches_fleet_tui(paths, changed, acceptance=""):
     """True when the task works on the Textual TUI: a declared path or a staged
     changed path is fleet_tui.py / test_fleet_tui.py, or the acceptance command
-    runs test_fleet_tui. Such a task must not be accepted from a run whose
+    runs test_fleet_tui or sets FLEET_REQUIRE_TEXTUAL=1. Such a task must not be accepted from a run whose
     Textual pilot tests were all skipped."""
     declared = _path_entries(paths) if isinstance(paths, str) else list(paths or ())
     for name in declared + list(changed or ()):
         parts = str(name).strip().rstrip("/").split("/")
         if parts and parts[-1] in FLEET_TUI_BASENAMES:
             return True
-    return "test_fleet_tui" in (acceptance or "")
+    return ("test_fleet_tui" in (acceptance or "")
+            or "FLEET_REQUIRE_TEXTUAL=1" in (acceptance or ""))
+
+
+def textual_env():
+    """What an acceptance run that needs Textual gets on top of its environment:
+    a missing Textual is fatal, and python3 is the dashboard venv's python when
+    this machine has one. Briefs say plain python3, which has no Textual."""
+    env = {"FLEET_REQUIRE_TEXTUAL": "1"}
+    venv = os.path.expanduser("~/.local/share/fleet-tui-venv/bin")
+    if os.access(os.path.join(venv, "python3"), os.X_OK):
+        env["PATH"] = venv + os.pathsep + os.environ.get("PATH", os.defpath)
+    return env
 
 
 def skipped_textual_tests(output):
@@ -1954,8 +1966,7 @@ class Runner:
                 proc_a, astate, acode, aout = self._run_acceptance(
                     attempt_id, worktree, acceptance, lease["work_limit"],
                     acceptance_prefix=acceptance_prefix,
-                    extra_env=({"FLEET_REQUIRE_TEXTUAL": "1"}
-                               if requires_textual else None))
+                    extra_env=textual_env() if requires_textual else None)
                 if astate.stale:
                     # A 409 heartbeat: the attempt is no longer ours, report nothing.
                     return 0
