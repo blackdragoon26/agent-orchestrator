@@ -31,6 +31,7 @@ from fleet_cockpit_chat import (
     turn_view,
 )
 import cockpit_server
+import fleet_ai_config
 from fleet_cockpit_store import CockpitStore
 from fleet_cockpit_vibe import TurnResult, VibeFailure
 
@@ -448,6 +449,43 @@ class RolloverTest(EngineFixture):
         self.assertEqual(entry["total_tokens"], 250)    # 150 + 100
         self.assertEqual(run.message["text"], "fresh answer")
         self.assertEqual(run.rollovers, 1)
+
+    def test_the_default_threshold_follows_the_models_context_window(self):
+        """A session far from filling its model's window is kept: 300k tokens
+        of spend is not a full context on a 1M model. A small or unknown window
+        keeps the old flat threshold."""
+        big = {"provider": "vibe", "model": "mistral-large-4-0", "effort": "high"}
+        window = fleet_ai_config.context_window(
+            fleet_ai_config.load_catalog(), big["provider"], big["model"])
+        self.assertGreaterEqual(window, 1_000_000)
+        unknown = {"provider": "vibe", "model": "no-such-model", "effort": "high"}
+        for role, spent, kind in ((big, 300_000, "resume"),
+                                  (big, window, "create"),
+                                  (unknown, 139_999, "resume"),
+                                  (unknown, 140_000, "create")):
+            with self.subTest(model=role["model"], spent=spent):
+                conversation = self.conversation()
+                self.store.set_session_provider(
+                    conversation["id"], role["provider"], model=role["model"],
+                    effort=role["effort"])
+                # an earlier exchange, so there is a session to resume
+                self.store.append_message(conversation["id"], "user", "hi")
+                self.store.append_message(conversation["id"], "assistant", "hello")
+                self.store.add_usage(conversation["id"], spent)
+                vibe = FakeVibe([finished("answer")])
+                engine = ChatEngine(
+                    store=self.store, vibe=vibe, turns_dir=str(self.turns),
+                    config=ChatConfig(), board=self.board, clock=self.clock,
+                    resolve=lambda project, role=role: dict(role),
+                    runner_factory=lambda role, vibe=vibe: vibe)
+                engine.run(conversation["id"], "next question")
+                self.assertEqual([call["kind"] for call in vibe.calls], [kind])
+
+    def test_an_operator_threshold_wins_over_the_window(self):
+        role = {"provider": "vibe", "model": "mistral-large-4-0"}
+        self.assertEqual(ChatConfig(rollover_tokens=140).rollover_at(role), 140)
+        self.assertGreater(ChatConfig().rollover_at(role), 140_000)
+        self.assertEqual(ChatConfig().rollover_at(None), 140_000)
 
     def test_a_context_length_error_rolls_over_and_answers_seamlessly(self):
         conversation = self.conversation()

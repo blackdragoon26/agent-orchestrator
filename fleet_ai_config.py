@@ -62,6 +62,10 @@ QUOTA_PROVIDERS = ("agy", "vibe", "claude")
 RUNAWAY_TOKEN_MULTIPLIER = 4
 RUNAWAY_TOKEN_FLOOR = 2000000
 RUNAWAY_TOKEN_CEILING = 16000000
+# When a chat session is replaced by a fresh one: this share of the model's
+# context window, never below the old flat threshold.
+ROLLOVER_WINDOW_PERCENT = 70
+ROLLOVER_TOKEN_FLOOR = 140000
 # The context window assumed when the active model's is unknown or unset: 128k,
 # the smallest window of any supported model, which lands on the floor.
 DEFAULT_CONTEXT_WINDOW = 131072
@@ -487,6 +491,21 @@ def runaway_tokens_for(role=None, catalog=None):
         catalog = load_catalog() if catalog is None else catalog
         window = context_window(catalog, role.get("provider"), role.get("model"))
     return runaway_token_budget(window)
+
+
+def rollover_token_budget(role=None, catalog=None):
+    """How many new tokens a chat session may spend before it is replaced.
+
+    ROLLOVER_WINDOW_PERCENT of the context window of the model ``role`` names,
+    never below ROLLOVER_TOKEN_FLOOR. New tokens enter the context at most once,
+    so a session that spent less than this cannot have filled the window. An
+    unknown model keeps the floor.
+    """
+    window = 0
+    if isinstance(role, dict) and isinstance(role.get("model"), str):
+        catalog = load_catalog() if catalog is None else catalog
+        window = context_window(catalog, role.get("provider"), role.get("model"))
+    return max(ROLLOVER_TOKEN_FLOOR, window * ROLLOVER_WINDOW_PERCENT // 100)
 
 
 def validate_role(entry, role, catalog):

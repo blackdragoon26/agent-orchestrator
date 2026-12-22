@@ -480,8 +480,8 @@ superseded**: a user message no longer has per-message limits, so the values
 are ignored (the service unit does not have to be edited) and vibe is given
 the guard numbers as its chunk limits instead. `--runaway-tokens` (default
 2000000) and `--runaway-seconds` (default 1800) are the one hidden guard per
-message; `--rollover-tokens` (default 140000) is when the session is replaced
-transparently. `--turn-timeout` is still the hard per-subprocess kill.
+message; `--rollover-tokens` (default 70% of the model's context window, never below
+140000) is when the session is replaced transparently. `--turn-timeout` is still the hard per-subprocess kill.
 
 `--host` refuses wildcard/unresolvable addresses. `--tokens` must be 0600-ish
 with `[0-9a-f]{64}` digests. `--queue-submit-token` / `--queue-actions-token`
