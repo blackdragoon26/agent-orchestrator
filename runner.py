@@ -1741,12 +1741,21 @@ class Runner:
         if not patch or hashlib.sha256(patch).hexdigest() != lease.get("digest"):
             return False
         patch_path = os.path.join(attempt_dir, "rejected.patch")
-        with open(patch_path, "wb") as handle:
-            handle.write(patch)
+        try:
+            with open(patch_path, "wb") as handle:
+                handle.write(patch)
+        except OSError:
+            return False  # nothing has touched the worktree yet
         if (self._git(worktree, "apply", "--index", patch_path).returncode == 0
                 and self._changed_path_refusal(worktree, base_sha) is None):
             return True
+        # A failed apply can leave files it created but never staged, which a
+        # reset does not touch and the result's "git add -A" would pick up.
         self._git(worktree, "reset", "--hard", base_sha)
+        self._git(worktree, "clean", "-ffdx")
+        left = self._git(worktree, "status", "--porcelain", "--ignored")
+        if left.returncode != 0 or left.stdout.strip():
+            raise RuntimeError("worktree not clean after a failed patch")
         return False
 
     @staticmethod

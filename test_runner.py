@@ -1760,6 +1760,80 @@ class RoleWiringTest(unittest.TestCase):
                          {})
 
 
+class ApplyRejectedTest(unittest.TestCase):
+    """_apply_rejected on a real repository: whatever goes wrong, the worker
+    starts from exactly the base commit."""
+
+    make_runner = RoleWiringTest.make_runner
+
+    def setUp(self):
+        self.runner = self.make_runner()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tree = Path(tmp.name) / "tree"
+        self.attempt = Path(tmp.name) / "attempt"
+        self.attempt.mkdir()
+        self.tree.mkdir()
+        self.git("init", "-q")
+        (self.tree / "README.md").write_text("base\n")
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com",
+                 "commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD").strip()
+        # A small new file, an ignore rule, and big files that do not fit.
+        (self.tree / "a_small.txt").write_text("small\n")
+        (self.tree / ".gitignore").write_text("*.log\n")
+        (self.tree / "b_big.log").write_text("x" * 5000 + "\n")
+        (self.tree / "c_big.txt").write_text("y" * 5000 + "\n")
+        self.git("add", "-Af")
+        patch = self.git("diff", "--cached", "--binary", self.base).encode()
+        self.git("reset", "-q", "--hard", self.base)
+        self.lease = {"patch_b64": base64.b64encode(patch).decode(),
+                      "digest": hashlib.sha256(patch).hexdigest()}
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.tree), *args], check=True,
+                              capture_output=True, text=True).stdout
+
+    def left_over(self):
+        return self.git("status", "--porcelain", "--ignored")
+
+    def apply(self):
+        return self.runner._apply_rejected(
+            self.lease, str(self.tree), self.base, str(self.attempt))
+
+    def test_a_good_patch_is_applied(self):
+        self.assertTrue(self.apply())
+        self.assertTrue((self.tree / "c_big.txt").exists())
+
+    def test_a_half_applied_patch_leaves_nothing_behind(self):
+        real_git = self.runner._git
+        seen = []
+
+        def small_disk(repo, *args, **kwargs):
+            if args[0] != "apply":
+                return real_git(repo, *args, **kwargs)
+            # git really runs out of room part way: files over 1 KiB fail
+            done = subprocess.run(
+                ["bash", "-c", "trap '' XFSZ; ulimit -f 1; exec \"$@\"", "bash",
+                 "git", "-C", str(repo), *args], capture_output=True, text=True)
+            seen.append((done.returncode, self.left_over()))
+            return done
+
+        with mock.patch.object(self.runner, "_git", side_effect=small_disk):
+            self.assertFalse(self.apply())
+        self.assertNotEqual(seen[0][0], 0)
+        self.assertIn("a_small.txt", seen[0][1])  # it did get half way
+        self.assertEqual(self.left_over(), "")
+        self.assertEqual(sorted(p.name for p in self.tree.iterdir()),
+                         [".git", "README.md"])
+
+    def test_a_failed_write_of_the_patch_is_a_clean_start(self):
+        (self.attempt / "rejected.patch").mkdir()  # open() for writing fails
+        self.assertFalse(self.apply())
+        self.assertEqual(self.left_over(), "")
+
+
 class ReviewOnlyLeaseAcceptanceTest(unittest.TestCase):
     """A runner started with --providers vibe auto-detects the installed
     review-only provider (claude) and advertises it. The review leases it is
