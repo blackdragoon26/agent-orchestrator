@@ -513,6 +513,49 @@ class TestHardRules(unittest.TestCase):
         self.assertEqual(admin.check_action("restart", {"service": "fleet-cockpit"}),
                          ("risky", {"service": "fleet-cockpit"}))
 
+    def test_restart_follows_the_host_the_cockpit_runs_on(self):
+        """The fleet services live on the cockpit's own host, whatever it is."""
+        self.assertEqual(admin.check_action("restart", {"service": "fleet-queue"},
+                                            local_host="oracle-worker-1"),
+                         ("risky", {"service": "fleet-queue"}))
+        with self.assertRaises(admin.AdminDenied) as caught:
+            admin.check_action("restart", {"service": "fleet-queue",
+                                           "host": "vivobook"},
+                               local_host="oracle-worker-1")
+        self.assertIn("oracle-worker-1", caught.exception.message)
+        # ... and the default cockpit still refuses worker-1's services
+        with self.assertRaises(admin.AdminDenied):
+            admin.check_action("restart", {"service": "fleet-queue",
+                                           "host": "oracle-worker-1"})
+
+    def test_vivobook_is_a_remote_host(self):
+        self.assertEqual(admin.check_action("remote", {"host": "vivobook",
+                                                       "command": "uptime"}),
+                         ("risky", {"host": "vivobook", "command": "uptime"}))
+        with self.assertRaises(admin.AdminDenied):
+            admin.check_action("remote", {"host": "vivobook", "command": "sudo ls"})
+
+    def test_only_the_two_cockpit_hosts_are_known(self):
+        with self.assertRaises(admin.AdminError) as caught:
+            admin.check_action("status", {}, local_host="oracle-main-fleet")
+        self.assertEqual(caught.exception.status, 400)
+        with self.assertRaises(admin.AdminError):
+            admin.AdminExecutor(local_host="nowhere")
+
+    def test_a_followup_is_capped_and_never_needed(self):
+        self.assertEqual(admin.check_action("activate", {"sha": SHA,
+                                                         "followup": "run it"}),
+                         ("risky", {"sha": SHA, "followup": "run it"}))
+        with self.assertRaises(admin.AdminError) as caught:
+            admin.check_action("activate", {
+                "sha": SHA,
+                "followup": "x" * (admin.ACTIVATION_FOLLOWUP_CHARS + 1)})
+        self.assertEqual(caught.exception.status, 400)
+        self.assertIn("follow-up", caught.exception.message)
+        # a follow-up the scan would refuse is refused before any card
+        with self.assertRaises(admin.AdminError):
+            admin.check_action("activate", {"sha": SHA, "followup": "sudo reboot"})
+
     def test_apply_needs_a_ready_task_id(self):
         with self.assertRaises(admin.AdminError) as caught:
             admin.check_action("apply", {})
@@ -1767,6 +1810,91 @@ class TestPushExecution(unittest.TestCase):
         self.assertIn("privacy scan", caught.exception.message)
 
 
+class TestPushOnTheCockpitHost(unittest.TestCase):
+    """A push whose rendezvous is on the cockpit's own host stays local.
+
+    With ``--cockpit-host oracle-worker-1`` the ``~/ao-push`` rendezvous *is* a
+    checkout on this machine: the bundle is already here, so no ``scp`` and no
+    ``ssh`` may appear, and the same scanned commit and tree are still verified
+    before main is fast-forwarded.
+    """
+
+    def setUp(self):
+        self.home = temp_home()
+
+    def push(self, run, host=None):
+        detail = {} if host is None else {"host": host}
+        return executor(run=run, privacy_scan="/scan.sh",
+                        local_host="oracle-worker-1",
+                        home=self.home).run_risky("push", detail)
+
+    def matching(self, run, marker):
+        return [line for line in run.argv() if marker in line]
+
+    def test_the_sync_and_the_push_run_here_with_no_scp_and_no_ssh(self):
+        run = PushFake()
+        out = self.push(run)
+        target = os.path.join(self.home, "ao-push")
+        self.assertEqual(self.matching(run, "scp "), [])
+        self.assertEqual([line for line in run.argv() if line.startswith("ssh ")],
+                         [])
+        self.assertEqual(self.matching(run, "git -C %s " % target), [
+            "git -C %s fetch -q --prune origin" % target,
+            "git -C %s checkout -q --detach origin/main" % target,
+            "git -C %s fetch -q %s HEAD" % (target, run.bundles[0]),
+            "git -C %s merge --ff-only FETCH_HEAD" % target,
+            "git -C %s rev-parse HEAD" % target,
+            "git -C %s rev-parse HEAD^{tree}" % target,
+            "git -C %s push origin HEAD:main" % target,
+        ])
+        self.assertIn("push: %s -> main on oracle-worker-1" % SHA[:7], out)
+        self.assertIn(TREE[:6], out)
+        self.assertIn("privacy scan: clean", out)
+
+    def test_the_bundle_is_still_the_transfer_and_it_is_removed(self):
+        run = PushFake()
+        self.push(run)
+        self.assertTrue(run.bundles[0].endswith(".bundle"))
+        self.assertFalse(os.path.exists(run.bundles[0]))
+        # nothing was staged on another machine, so nothing is cleaned there
+        self.assertIsNone(run.staging)
+
+    def test_a_synced_tree_that_differs_is_still_refused(self):
+        target = os.path.join(self.home, "ao-push")
+
+        class WrongTree(PushFake):
+            """The rendezvous answers a tree that is not the scanned one."""
+
+            def __call__(inner, argv, timeout=None):
+                if ("rev-parse" in argv and target in argv
+                        and any(arg.endswith("^{tree}") for arg in argv)):
+                    inner.calls.append(list(argv))
+                    return admin.CommandResult(0, "f" * 40 + "\n")
+                return PushFake.__call__(inner, argv, timeout)
+
+        run = WrongTree()
+        with self.assertRaises(admin.AdminError) as caught:
+            self.push(run)
+        self.assertEqual(caught.exception.status, 502)
+        self.assertIn("not the scanned one", caught.exception.message)
+        self.assertEqual(self.matching(run, "push origin HEAD:main"), [])
+
+    def test_a_commit_without_the_sign_off_is_refused_here_too(self):
+        run = PushFake(body="chore: one\n")
+        with self.assertRaises(admin.AdminDenied) as caught:
+            self.push(run)
+        self.assertIn("Signed-off-by", caught.exception.message)
+        self.assertEqual(self.matching(run, "push origin HEAD:main"), [])
+
+    def test_another_host_is_still_reached_over_ssh(self):
+        run = PushFake()
+        self.push(run, host="vivobook")
+        self.assertEqual(self.matching(run, "scp -q "),
+                         ["scp -q %s vivobook:%s" % (run.uploaded, run.staging)])
+        self.assertTrue(self.matching(run, "ssh vivobook git -C ~/ao-push push "
+                                           "origin HEAD:main"))
+
+
 class TestPushExactSha(unittest.TestCase):
     """Real git: a bundle carries the commit unchanged, a patch rewrite cannot.
 
@@ -2148,6 +2276,40 @@ class TestActivation(unittest.TestCase):
         trees = " ".join(" ".join(step.argv) for step in
                          admin.activation_steps(SHA, "/home/op"))
         self.assertIn("/home/op/fleet-run", trees)
+
+    def test_the_cookpit_hosts_own_tree_queue_and_runner_are_local(self):
+        """A cockpit on worker-1 swaps worker-1 here and dials vivobook instead."""
+        steps = admin.activation_steps(SHA, "/home/op", "oracle-worker-1")
+        # worker-1 is never a remote host: no step names it, and the steps that
+        # are its work carry no host at all (they run here) with the home
+        # already expanded, so no local argv can carry a literal ~
+        self.assertEqual([step.what for step in steps
+                          if step.host == "oracle-worker-1"], [])
+        for step in steps:
+            self.assertTrue(step.host in (None, "vivobook", "oracle-main-fleet"),
+                            step.what)
+            if step.host is None:
+                for arg in step.argv:
+                    self.assertFalse(arg.startswith("~"), (step.what, arg))
+        local = " ".join(" ".join(step.argv) for step in steps if step.host is None)
+        self.assertIn("/home/op/fleet-run", local)
+        self.assertIn("restart fleet-queue.service", local)
+        # the queue still comes first, and it is the local one
+        prepared = [step for step in steps if step.phase in (4, 5)]
+        self.assertIsNone(prepared[0].host)
+        self.assertEqual(prepared[0].argv[-1], "fleet-queue.service")
+        self.assertIsNone(prepared[1].host)
+        # vivobook is the remote side now: tree swapped and runner restarted
+        # over ssh, in the remote ~/fleet-run spelling
+        vivobook = " ".join(" ".join(step.argv) for step in steps
+                            if step.host == "vivobook")
+        self.assertIn("--detach %s" % SHA, vivobook)
+        self.assertIn("~/fleet-run", vivobook)
+        self.assertIn("fleet-runner.service", vivobook)
+        # the deferred tail still restarts the cockpit this helper runs on
+        self.assertEqual([step.deferred["do"] for step in steps if step.deferred],
+                         ["restart", "wait_active", "machines", "resume",
+                          "resume", "resume", "runners"])
 
     def test_the_restarts_are_in_the_required_order(self):
         run = FakeRunner()

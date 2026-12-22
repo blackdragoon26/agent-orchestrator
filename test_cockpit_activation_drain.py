@@ -21,6 +21,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import cockpit_server
 import fleet_cockpit_admin as admin
@@ -774,6 +775,63 @@ class ActivationRollbackPlanTest(unittest.TestCase):
         self.assertEqual([step["do"] for step in payload["steps"]][:3],
                          ["restart", "wait_active", "machines"])
 
+    def test_a_cockpit_on_worker1_rolls_its_other_hosts_back_only(self):
+        spawn = FakeSpawn()
+        worker = admin.AdminExecutor(ops=DrainOps(), run=TreeRunner(),
+                                     spawn=spawn, home=self.home,
+                                     repo_root="/repos",
+                                     local_host="oracle-worker-1")
+        worker.configure_drain(notices_path=self.notices)
+        worker.run_risky("activate", {"sha": SHA})
+        plan = helper_payload(spawn.scripts[0])["rollback"]
+        self.assertEqual(plan["local_host"], "oracle-worker-1")
+        # worker-1's own tree, queue and runner are the helper's local work
+        self.assertEqual(plan["rollback_hosts"],
+                         ["vivobook", "oracle-main-fleet"])
+        self.assertEqual(plan["rollback_tree"],
+                         os.path.join(self.home, "fleet-run"))
+
+
+class ActivationFollowupTest(unittest.TestCase):
+    """The optional post-activation prompt, as the helper is handed it.
+
+    It rides in the ``wait_idle`` step -- the note that step writes is the only
+    place a *successful* activation leaves it -- so a rollback, which writes its
+    own note, can never carry one.
+    """
+
+    def setUp(self):
+        self.home = temp_home()
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.board = os.path.join(self.home, admin.ACTIVATION_STATE_DIR,
+                                  "active_turns.json")
+        self.notices = os.path.join(self.home, "activation_notices.json")
+
+    def executor(self, run, spawn):
+        worker = admin.AdminExecutor(ops=DrainOps(), run=run, spawn=spawn,
+                                     home=self.home, repo_root="/repos")
+        worker.drain_poll = 0.01
+        worker.configure_drain(active_turns_path=self.board,
+                               notices_path=self.notices,
+                               cockpit_pid=os.getpid())
+        return worker
+
+    def idle(self, spawn):
+        payload = helper_payload(spawn.scripts[0])
+        return next(step for step in payload["steps"]
+                    if step["do"] == "wait_idle")
+
+    def test_the_wait_idle_step_carries_the_followup(self):
+        spawn = FakeSpawn()
+        self.executor(TreeRunner(), spawn).run_risky(
+            "activate", {"sha": SHA, "followup": "run the acceptance check"})
+        self.assertEqual(self.idle(spawn)["followup"], "run the acceptance check")
+
+    def test_without_a_followup_the_step_carries_an_empty_one(self):
+        spawn = FakeSpawn()
+        self.executor(TreeRunner(), spawn).run_risky("activate", {"sha": SHA})
+        self.assertEqual(self.idle(spawn)["followup"], "")
+
 
 class HelperRollbackTest(unittest.TestCase):
     """A cockpit that never comes back healthy is rolled back and explained.
@@ -1037,6 +1095,64 @@ class HelperRollbackTest(unittest.TestCase):
         self.assertIn("notify url file", out.getvalue())
         self.assertEqual(self.marker_doc()["state"], "rolled-back")
 
+    # -- a cockpit that runs on worker-1 -------------------------------------
+
+    def worker1_plan(self, **overrides):
+        return self.plan(local_host="oracle-worker-1",
+                         rollback_hosts=["vivobook", "oracle-main-fleet"],
+                         **overrides)
+
+    def test_the_cockpit_hosts_own_queue_and_runner_come_back_here(self):
+        run, out = self.program(wait_active_fails=True,
+                                rollback=self.worker1_plan())
+        self.assertEqual(run(), 1)
+        restarts = [event[1] for event in self.kinds("restart")]
+        # the cockpit first (its own step), then this host's queue and runner,
+        # queue first, then the cockpit again on the good build
+        self.assertEqual(restarts[-3:], ["fleet-queue", "fleet-runner",
+                                        "fleet-cockpit"])
+        # nothing is dialled at the cockpit's own host, and vivobook still is
+        rolled = [line for kind, line in self.kinds("run") if line.startswith("ssh")]
+        self.assertFalse([line for line in rolled if "oracle-worker-1" in line])
+        self.assertTrue([line for line in rolled
+                         if line.startswith("ssh vivobook git -C ~/fleet-run "
+                                            "checkout")])
+        self.assertIn("restarted fleet-queue here", out.getvalue())
+
+    def test_the_other_rollback_still_restarts_the_remote_queue(self):
+        run, out = self.program(wait_active_fails=True)
+        self.assertEqual(run(), 1)
+        restarts = [event[1] for event in self.kinds("restart")]
+        self.assertNotIn("fleet-queue", restarts)
+        rolled = [line for kind, line in self.kinds("run") if line.startswith("ssh")]
+        self.assertTrue([line for line in rolled
+                         if line.startswith("ssh oracle-worker-1 systemctl --user "
+                                            "restart fleet-queue.service")])
+
+    # -- the post-activation follow-up ---------------------------------------
+
+    def followup_idle(self, prompt="run the acceptance check"):
+        return {"do": "wait_idle", "active_turns_path": self.board,
+                "cockpit_pid": os.getpid(), "timeout": 5.0, "poll": 0.01,
+                "notices_path": self.notices, "sha": SHORT,
+                "waiting_conversations": [], "followup": prompt}
+
+    def test_a_successful_activation_leaves_the_followup_for_the_cockpit(self):
+        run, out = self.program(idle=self.followup_idle())
+        self.assertEqual(run(), 0)
+        notice = self.notice_doc()
+        self.assertEqual(notice["followup"], "run the acceptance check")
+        self.assertNotIn("message", notice)
+        self.assertEqual(stat.S_IMODE(os.stat(self.notices).st_mode), 0o600)
+
+    def test_a_rollback_never_leaves_the_followup(self):
+        run, out = self.program(idle=self.followup_idle(),
+                                wait_active_fails=True)
+        self.assertEqual(run(), 1)
+        notice = self.notice_doc()
+        self.assertIn("rolled back", notice["message"])
+        self.assertNotIn("followup", notice)
+
 
 class ActivationNoticesTest(unittest.TestCase):
     """The restarted cockpit tells each waiting chat once and forgets it."""
@@ -1151,6 +1267,60 @@ class ActivationNoticesTest(unittest.TestCase):
         self.assertEqual(cockpit_server.deliver_activation_notices(
             self.store, self.path), 1)
         self.assertEqual(len(self.notes(self.first["id"])), 1)
+        self.assertEqual(self.notes(boss["id"]), [])
+
+    # -- the post-activation follow-up ---------------------------------------
+
+    def start(self, document):
+        """Deliver one notice file, then start whatever follow-up it left."""
+        self.write(document)
+        notices = {}
+        cockpit_server.deliver_activation_notices(self.store, self.path, notices)
+        calls = []
+        started = cockpit_server.start_activation_followup(
+            SimpleNamespace(store=self.store), notices,
+            start=lambda state, conversation_id, prompt: calls.append(
+                (conversation_id, prompt)))
+        return calls, started
+
+    def test_a_successful_activation_starts_one_turn_in_the_boss_chat(self):
+        boss = self.boss()
+        calls, started = self.start({"sha": SHORT, "conversations": [],
+                                     "followup": "run the acceptance check"})
+        self.assertEqual(calls, [(boss["id"],
+                                  "run the acceptance check")])
+        self.assertEqual(started, boss["id"])
+        # exactly once: the note is gone, so the next startup starts nothing
+        calls, started = self.start({"sha": SHORT, "conversations": []})
+        self.assertEqual((calls, started), ([], ""))
+
+    def test_a_rollback_never_starts_the_followup(self):
+        boss = self.boss()
+        calls, started = self.start({
+            "sha": SHORT, "conversations": [],
+            "message": "Activation of %s failed and was rolled back to %s."
+                       % (SHORT, PREV_SHORT),
+            "followup": "run the acceptance check"})
+        self.assertIn("rolled back", self.notes(boss["id"])[0]["text"])
+        self.assertEqual((calls, started), ([], ""))
+
+    def test_no_pinned_boss_conversation_starts_nothing(self):
+        calls, started = self.start({"sha": SHORT, "conversations": [],
+                                     "followup": "run the acceptance check"})
+        self.assertEqual((calls, started), ([], ""))
+
+    def test_a_busy_boss_chat_never_fails_startup(self):
+        boss = self.boss()
+        self.write({"sha": SHORT, "conversations": [],
+                    "followup": "run the acceptance check"})
+        notices = {}
+        cockpit_server.deliver_activation_notices(self.store, self.path, notices)
+
+        def busy(state, conversation_id, prompt):
+            raise cockpit_server.HttpError(409, "busy")
+
+        self.assertEqual(cockpit_server.start_activation_followup(
+            SimpleNamespace(store=self.store), notices, start=busy), "")
         self.assertEqual(self.notes(boss["id"]), [])
 
 

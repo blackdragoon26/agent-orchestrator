@@ -44,7 +44,9 @@ from fleet_cockpit_chat import (
     TurnBoard,
 )
 from fleet_cockpit_admin import (
+    ACTIVATION_FOLLOWUP_CHARS,
     ACTIVATION_STALE_AFTER,
+    COCKPIT_HOSTS,
     DEFAULT_CONFIRM_TTL,
     FLEET_ADMIN_SCRIPT,
     AdminError,
@@ -519,6 +521,9 @@ def build_preamble(project_name, repo, is_boss=False):
     lines.append("Queue the work with fleet-submit. When the user asks to create "
                  "or queue a task, call it on your very first tool call, exactly "
                  "like this:")
+    lines.append("Add --arch amd64 when the task builds or tests on amd64: the "
+                 "queue routes it to vivobook and waits while that machine is "
+                 "offline.")
     lines.append('fleet-submit --repo %s --task-file - --paths "a.py b.py" '
                  '--acceptance "<cmd>" <<\'BRIEF\'' % project_name)
     lines.append("<the brief: what to change, where, and how to check it>")
@@ -564,9 +569,9 @@ def _boss_preamble(project_name, repo):
     lines = [
         "Project: %s" % project_name,
         "Repository: %s" % (repo or "(none)"),
-        "You are the boss conversation: the only one with admin powers.",
-        "Normal coding tasks still go through fleet-submit exactly as below, "
-        "and never need a confirmation.",
+        "You are the boss conversation, the only one with admin powers; normal "
+        "coding tasks still go through fleet-submit exactly as below and never "
+        "need a confirmation.",
         "Admin work goes through fleet-admin: status, runners, machines, logs "
         "(read-only, answered at once), and apply, push, restart, activate, "
         "remote (risky).",
@@ -585,6 +590,8 @@ def _boss_preamble(project_name, repo):
         "signed off (-s), never with AI attribution.",
         'fleet-submit --repo %s --task-file - --paths "a.py b.py" '
         '--acceptance "<cmd>" <<\'BRIEF\'' % project_name,
+        "Add --arch amd64 when the task builds or tests on amd64: the queue "
+        "routes it to vivobook and waits while that machine is offline.",
         "<the brief: what to change, where, and how to check it>",
         "BRIEF",
         "Queue the work with fleet-submit on your very first tool call; do not "
@@ -1500,14 +1507,17 @@ FLEET_SUBMIT_SCRIPT = r'''#!/usr/bin/env python3
 """fleet-submit -- submit one task to the fleet queue from a cockpit session.
 
 Usage: fleet-submit --repo NAME --task-file - --paths P --acceptance C
+                    [--arch amd64|arm64]
 
 Reads the task brief from --task-file ("-" means stdin), POSTs it to the
 queue's submit path with the submit token the cockpit server holds (the
 token file named by $FLEET_QUEUE_SUBMIT_TOKEN_FILE), and prints only the new
 task id on stdout. It refuses -- with a message on stderr and no queue call --
 a repo that is not in the cockpit's project list ($FLEET_COCKPIT_PROJECTS), a
-path outside the repo's top level, and a task text over 8000 characters.
-Never use git, fleet or curl to create a task; use this helper.
+path outside the repo's top level, a task text over 8000 characters, and an
+--arch that is not one of amd64, arm64, x86_64 or aarch64. --arch pins the
+task to a machine of that architecture (amd64 is vivobook). Never use git,
+fleet or curl to create a task; use this helper.
 """
 import argparse
 import fcntl
@@ -1522,11 +1532,32 @@ import urllib.request
 MAX_TASK_CHARS = 8000
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 SHA = re.compile(r"[0-9a-f]{40}")
+#: The architectures a task may be pinned to, with every spelling that means
+#: one: the queue routes an ``amd64`` task to a machine that builds and tests
+#: on it, and holds it while that machine is offline.
+ARCHES = {"amd64": "amd64", "x86_64": "amd64",
+          "arm64": "arm64", "aarch64": "arm64"}
 
 
 def fail(message):
     sys.stderr.write("fleet-submit: %s\n" % message)
     raise SystemExit(2)
+
+
+def checked_arch(raw):
+    """One ``--arch`` value, normalized; anything else is refused (exit 2).
+
+    ``x86_64`` and ``aarch64`` are the same requirement as ``amd64`` and
+    ``arm64``, so they travel as one of those two. An empty value means no pin
+    at all, which is what every task that does not care about the machine gets.
+    """
+    text = str(raw or "").strip().casefold()
+    if not text:
+        return ""
+    arch = ARCHES.get(text)
+    if arch is None:
+        fail("--arch must be amd64, arm64, x86_64 or aarch64")
+    return arch
 
 
 def read_token(path):
@@ -1622,7 +1653,14 @@ def main():
                         help="task brief file, or '-' for stdin")
     parser.add_argument("--paths", required=True, help="comma/space separated paths inside the repo")
     parser.add_argument("--acceptance", default="", help="acceptance criteria")
+    parser.add_argument("--arch", default="",
+                        help="require an architecture: amd64/x86_64 or "
+                             "arm64/aarch64 (amd64 tasks run on vivobook)")
     args = parser.parse_args()
+
+    # Before anything else can reach the queue: an unknown architecture is a
+    # refusal, never a task the queue would have to guess about.
+    arch = checked_arch(args.arch)
 
     queue_url = os.environ.get("FLEET_QUEUE_URL", "").strip().rstrip("/")
     token_file = os.environ.get("FLEET_QUEUE_SUBMIT_TOKEN_FILE", "").strip()
@@ -1677,6 +1715,10 @@ def main():
         "paths": " ".join(paths),
         "acceptance": args.acceptance or "",
     }
+    # Which machine this task needs: the queue holds an ``amd64`` task for a
+    # machine that builds and tests on it instead of placing it anywhere.
+    if arch:
+        payload["require_arch"] = arch
     # Which worker and critic this task should run on (from the cockpit's live
     # settings): the queue routes by it and falls back to Mistral when the
     # named provider is down, out of quota or served by no online runner.
@@ -3324,7 +3366,7 @@ def ensure_boss_conversation(store, model=None, provider=None):
     return store.ensure_boss_conversation(model, provider)
 
 
-def deliver_activation_notices(store, notices_path):
+def deliver_activation_notices(store, notices_path, collect=None):
     """Tell every chat that waited out a fleet update that it is done.
 
     The detached activation helper waits for the cockpit's last live turn and
@@ -3336,6 +3378,12 @@ def deliver_activation_notices(store, notices_path):
     build it swapped in never came back healthy -- is delivered as that message
     to the pinned boss conversation as well, because that is the conversation
     that asked for the activation and the one the human reads.
+
+    ``collect``, when it is a dict, receives the notice's own ``followup`` and
+    ``message`` fields before the file goes away: the caller starts the
+    follow-up turn once its sockets are bound (see
+    :func:`start_activation_followup`), and only a successful activation leaves
+    a follow-up at all.
 
     Never fails startup: a file that is missing, unreadable or corrupt is
     simply forgotten, and a conversation deleted in the meantime is skipped.
@@ -3361,6 +3409,14 @@ def deliver_activation_notices(store, notices_path):
     sha = str(document.get("sha") or "")
     message = document.get("message")
     message = " ".join(message.split()) if isinstance(message, str) else ""
+    followup = document.get("followup")
+    followup = " ".join(followup.split()) if isinstance(followup, str) else ""
+    if isinstance(collect, dict):
+        # What the restarted cockpit still owes the boss: the rollback's own
+        # message, and the prompt a successful activation asked to run.
+        collect["message"] = message
+        collect["followup"] = followup
+        collect["sha"] = sha
     if message:
         text = message
     elif sha:
@@ -3395,6 +3451,63 @@ def deliver_activation_notices(store, notices_path):
             continue
         delivered += 1
     return delivered
+
+
+def activation_followup(notices):
+    """The prompt a successful activation left for the boss, or "".
+
+    Only a successful activation writes one: a rollback writes its own
+    ``message`` instead, and a follow-up must never run over a build that had
+    to be put back. Anything empty, shapeless or over-long is dropped rather
+    than started.
+    """
+    notices = notices if isinstance(notices, dict) else {}
+    message = notices.get("message")
+    if isinstance(message, str) and message.strip():
+        return ""
+    prompt = notices.get("followup")
+    if not isinstance(prompt, str):
+        return ""
+    prompt = one_line(prompt)
+    if not prompt or len(prompt) > ACTIVATION_FOLLOWUP_CHARS:
+        return ""
+    return prompt
+
+
+def start_activation_followup(state, notices, start=None):
+    """Start the one turn a successful activation left, in the pinned boss chat.
+
+    Called once, at startup, after the sockets are bound and the waiting chats
+    have been told the fleet is back: the restarted cockpit owes the boss the
+    follow-up it asked for on the card, and running it here -- through the
+    ordinary asynchronous turn path, so the same guardrails and cards apply --
+    is what turns "activate, then do X" into one request.
+
+    Never raises into startup: a busy boss conversation, a deleted one or a
+    store that cannot answer simply means no turn was started. Returns the
+    conversation id when one was, "" otherwise. ``start`` is the turn starter
+    (:func:`start_async_turn` in the server, a recorder in tests).
+    """
+    prompt = activation_followup(notices)
+    if not prompt:
+        return ""
+    try:
+        conversation = state.store.pinned_conversation()
+    except Exception:
+        return ""
+    if not isinstance(conversation, dict):
+        return ""
+    conversation_id = str(conversation.get("id") or "").strip()
+    if not conversation_id:
+        return ""
+    starter = start if start is not None else start_async_turn
+    try:
+        starter(state, conversation_id, prompt)
+    except HttpError:
+        # A busy conversation is not a startup failure: the note the boss
+        # already has is the whole answer this activation owed it.
+        return ""
+    return conversation_id
 
 
 def project_view(state, stored):
@@ -4238,7 +4351,11 @@ def admin_run(handler, body, role, groups):
     if state.admin_executor is None:
         raise HttpError(502, "admin actions are not configured")
     try:
-        kind, detail = check_action(action, body.get("detail"))
+        # The server's --cockpit-host, as the executor took it: the admin rules
+        # that name a host (restart) follow the machine the cockpit runs on.
+        kind, detail = check_action(
+            action, body.get("detail"),
+            local_host=getattr(state.admin_executor, "local_host", "vivobook"))
         if kind == "safe":
             output = state.admin_executor.run_safe(action, detail)
             handler._reply(200, {"ok": True, "status": "done",
@@ -4867,7 +4984,8 @@ class Handler(BaseHTTPRequestHandler):
 # -- CLI ---------------------------------------------------------------------
 
 
-def main(argv=None):
+def build_parser():
+    """The CLI parser, on its own so its defaults can be asserted directly."""
     parser = argparse.ArgumentParser(
         description="Cockpit server: projects and vibe conversations over HTTP")
     parser.add_argument("--host", required=True, action="append", metavar="ADDRESS",
@@ -4914,6 +5032,11 @@ def main(argv=None):
     parser.add_argument("--privacy-scan", default="",
                         help="privacy_scan.sh path the push action must run "
                              "first; unset means every push is refused")
+    parser.add_argument("--cockpit-host", default="vivobook",
+                        choices=list(COCKPIT_HOSTS), dest="cockpit_host",
+                        help="the machine this cockpit runs on: its own tree, "
+                             "queue, runner and push rendezvous are handled "
+                             "locally instead of over ssh (default vivobook)")
     parser.add_argument("--admin-timeout", type=float, default=600.0,
                         help="seconds one admin command may run (default 600)")
     parser.add_argument("--admin-dry-run", action="store_true",
@@ -4977,8 +5100,9 @@ def main(argv=None):
                              "once the current session has spent this many "
                              "tokens (default: 70%% of the model's context "
                              "window, never below 140000)")
-    parser.add_argument("--turn-timeout", type=float, default=300.0,
-                        help="seconds before the cockpit kills a vibe turn's process group")
+    parser.add_argument("--turn-timeout", type=float, default=3600.0,
+                        help="seconds before the cockpit kills a vibe turn's "
+                             "process group (default 3600)")
     parser.add_argument("--client-timeout", type=float, default=30.0,
                         help="seconds a client may stall while sending its request")
     parser.add_argument("--request-deadline", type=float, default=60.0,
@@ -4992,6 +5116,11 @@ def main(argv=None):
     parser.add_argument("--boss-daily-cap", type=int, default=10,
                         help="how many auto boss turns one day may start before the "
                              "watcher stands down until tomorrow (default 10)")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.client_timeout <= 0:
@@ -5130,6 +5259,9 @@ def main(argv=None):
         repo_root=os.path.abspath(os.path.expanduser(args.admin_repo_root)),
         base_sha=args.admin_base_sha, home=operator_home(),
         timeout=args.admin_timeout,
+        # The machine this cockpit runs on: its own tree, queue, runner and
+        # push rendezvous are local, every other host is reached over ssh.
+        local_host=args.cockpit_host,
         queue_url=str(args.queue or ""),
         queue_token_file=(os.path.abspath(os.path.expanduser(
             args.queue_actions_token)) if args.queue_actions_token else ""),
@@ -5290,8 +5422,10 @@ def main(argv=None):
                                    notices_path=activation_notices,
                                    cockpit_pid=os.getpid())
     # The note the last activation owed: delivered once, now, and its file
-    # removed so a later restart never repeats it.
-    delivered = deliver_activation_notices(store, activation_notices)
+    # removed so a later restart never repeats it. The note's own follow-up
+    # travels out through ``owed``: it is started once the sockets are bound.
+    owed = {}
+    delivered = deliver_activation_notices(store, activation_notices, owed)
     if delivered:
         sys.stderr.write("cockpit_server: told %d waiting chat(s) the fleet "
                          "was updated\n" % delivered)
@@ -5402,6 +5536,14 @@ def main(argv=None):
     # The first address serves the foreground; every other one gets a thread.
     for server in servers[1:]:
         threading.Thread(target=server.serve_forever, daemon=True).start()
+    # One successful activation may have asked for a follow-up: the boss reads
+    # it now, as one ordinary asynchronous turn in the conversation that asked
+    # for the update, with the sockets bound and every waiting chat told.
+    followup_chat = start_activation_followup(state, owed)
+    if followup_chat:
+        sys.stderr.write("cockpit_server: started the activation follow-up in "
+                         "%s\n" % followup_chat)
+        sys.stderr.flush()
     try:
         servers[0].serve_forever()
     except KeyboardInterrupt:
