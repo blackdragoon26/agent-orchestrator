@@ -14,6 +14,8 @@ if [[ -z "$cmd" ]]; then
     exit 2
 fi
 CDPATH= cd -- "$1" || exit 3
+base="$(git rev-parse HEAD)" || exit 3
+started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 log="$(mktemp)" || exit 3
 trap 'rm -f "$log"' EXIT
 if [[ -n "${FLEET_GPU_SSH:-}" ]]; then
@@ -25,9 +27,10 @@ else
     code=$?
 fi
 # Build output and other leftovers of the run are not part of the result.
-git reset -q --hard HEAD && git clean -ffdxq || exit 3
+git reset -q --hard "$base" && git clean -ffdxq || exit 3
 {
-    printf 'command: %s\ngpu: %s\nexit code: %s\n\n' "$cmd" "${FLEET_GPU:-unknown}" "$code"
+    printf 'command: %s\nstarted: %s\ngpu: %s\nexit code: %s\n\n' \
+        "$cmd" "$started" "${FLEET_GPU:-unknown}" "$code"
     tail -c 20000 "$log"
 } | python3 -I -B -c '
 import io, sys
@@ -36,3 +39,4 @@ import redact
 text = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace").read()
 sys.stdout.buffer.write((redact.redact(text).rstrip() + "\n").encode("utf-8"))
 ' "$ROOT" >gpu-result.txt || exit 3
+git add -f gpu-result.txt || exit 3  # also when the repo ignores *.txt

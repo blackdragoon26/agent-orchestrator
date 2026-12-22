@@ -45,7 +45,8 @@ UNPLUG_TIMEOUT = 120
 # Logins a rented machine must not hold while it is plugged in.
 LOGIN_FILES = ("~/.config/gh/hosts.yml", "~/.git-credentials", "~/.netrc",
                "~/.claude/.credentials.json", "~/.codex/auth.json", "~/.vibe/.env")
-LOGIN_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY",
+LOGIN_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+             "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
              "OPENAI_API_KEY", "MISTRAL_API_KEY", "GEMINI_API_KEY")
 
 
@@ -358,8 +359,11 @@ def cmd_plug(args):
             os.makedirs(home, mode=0o700, exist_ok=True)
         repo = os.path.join(home, "repos", args.project)
         os.makedirs(os.path.dirname(repo), exist_ok=True)
-        # The lock is ours, so any worktree here is left over from a power loss.
-        shutil.rmtree(os.path.join(home, "work"), ignore_errors=True)
+        # The lock is ours, so worktrees and output here are left over from a stop.
+        for name in ("work", "tmp"):
+            shutil.rmtree(os.path.join(home, name), ignore_errors=True)
+        os.mkdir(os.path.join(home, "tmp"))
+        os.environ["TMPDIR"] = os.path.join(home, "tmp")
         _clone(args.repo, repo)
         rented = ["rented"] if args.rented else []
         machine = GpuRunner(SimpleNamespace(

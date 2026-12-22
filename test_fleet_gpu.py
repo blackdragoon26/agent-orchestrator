@@ -149,7 +149,7 @@ class Machine(WithQueue):
 class PlugTest(Machine):
     def test_only_gpu_tasks_run_and_the_result_comes_back(self):
         self.submit("early", require_tags=["gpu", "nvidia"], paths="gpu-result.txt",
-                    task="gpu-run: echo hello; touch junk; echo x >> README.md; exit 3\nMore words.")
+                    task="gpu-run: echo hello; echo '*.txt' > .gitignore; git add -A; git -c user.name=t -c user.email=t@t commit -qm junk; exit 3\nMore words.")
         self.submit("normal", task="gpu-run: echo no")
         self.submit("amd-only", require_tags=["gpu", "amd"], task="gpu-run: echo no")
         self.assertEqual(self.status("early"), "queued")  # no GPU online: it waits
@@ -183,6 +183,15 @@ class PlugTest(Machine):
         done = self.run_once(self.url, "vibe", token_file=self.reviewer_token_file)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.status("x"), "ready")
+
+    def test_the_result_is_kept_when_the_repo_ignores_it(self):
+        (self.repo / ".gitignore").write_text("*.txt\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "ignore")
+        self.submit("x", base=git(self.repo, "rev-parse", "HEAD"), require_tags=["gpu"],
+                    task="gpu-run: echo hi")
+        self.plug()
+        self.until(lambda: self.status("x") == "review_pending")
 
     def test_the_launcher_needs_no_client_config(self):
         done = subprocess.run([str(ROOT / "bin" / "fleet"), "gpu", "check"], env=self.gpu_env,
