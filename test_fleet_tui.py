@@ -4101,6 +4101,84 @@ class TestFleetTuiCockpit(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_409_with_live_turn_queues_message_to_run_next(self):
+        """A 409 carrying an already-running turn attaches and queues our text."""
+
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            cockpit.add_conversation(
+                _cockpit_conversation("c1", "alpha", "chat one", 30.0), messages=[]
+            )
+            auto_gate = threading.Event()
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await self._open_chat(pilot, app, cockpit)
+                chat = app.screen
+                chat._poll_delay = 0.02
+                # Simulate an auto turn starting on the server after the chat
+                # opened idle, right before the user hits Enter.
+                cockpit.messages["c1"].append(
+                    {"role": "you", "text": "[auto] task ready", "ts": 1999.0,
+                     "stopped": None, "usage": None}
+                )
+                cockpit.turns["c1"] = {
+                    "text": "[auto] task ready", "step": 1, "gate": auto_gate,
+                }
+                live_turn = cockpit.turn_view("c1")
+                cockpit.errors["send_message"] = [
+                    fleet_tui.CockpitError(
+                        409, "a turn is already running", {"turn": live_turn}
+                    ),
+                ]
+                await pilot.press(*list("follow up after auto"))
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: (
+                            len(chat._queue) == 1
+                            and chat._queue[0]["text"] == "follow up after auto"
+                        ),
+                    )
+                )
+                self.assertEqual(chat._chat_status_text, "queued, runs next")
+                lines = _chat_lines(app)
+                self.assertTrue(
+                    any("queued, runs next: You: follow up after auto" in line
+                        for line in lines),
+                    lines,
+                )
+                # The live auto turn finishes; the queued message runs next.
+                cockpit.errors.pop("send_message", None)
+                auto_gate.set()
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: len(cockpit.calls_of("send_message")) == 2,
+                    )
+                )
+                self.assertEqual(
+                    cockpit.calls_of("send_message")[1][1],
+                    ("c1", "follow up after auto", True),
+                )
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: any("pong: follow up after auto" in line
+                                    for line in _chat_lines(app)),
+                    )
+                )
+                lines = _chat_lines(app)
+                self.assertTrue(
+                    any("pong: [auto] task ready" in line for line in lines),
+                    lines,
+                )
+                self.assertEqual(chat._queue, [])
+                chat._stop_polling()
+
+        asyncio.run(_run())
+
     def test_other_cockpit_error_keeps_typed_text_and_shows_error(self):
         async def _run():
             cockpit = _FakeCockpit(now=2000.0)
@@ -10379,7 +10457,20 @@ class TestChatInputBox(unittest.TestCase):
                 self.assertEqual(inp.size.height, 1)
                 self.assertEqual(inp.line_counter_text(), "")
                 app.post_message(events.Paste(self.PASTE_50))
-                self.assertTrue(await _until(pilot, lambda: inp.text == self.PASTE_50))
+                # Wait for the paste, the grown layout, and the deferred
+                # scroll-to-cursor to finish before calling scroll_home, so a
+                # late post-paste scroll cannot undo scroll_home.
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: (
+                        inp.text == self.PASTE_50
+                        and inp.height_lines == 9
+                        and inp.size.height == 9
+                        and inp.max_scroll_y > 0
+                        and inp.scroll_y == inp.max_scroll_y
+                    ),
+                ))
+                await pilot.pause()
                 # every pasted line is text: not one of them sent anything
                 self.assertEqual(cockpit.calls_of("send_message"), [])
                 self.assertIs(app.screen, screen)
@@ -10404,7 +10495,10 @@ class TestChatInputBox(unittest.TestCase):
                 self.assertTrue(await _until(pilot, lambda: inp.scroll_y == 0))
                 # arrows move the cursor, and the view follows it down
                 inp.move_cursor((0, 0))
-                await pilot.pause(0.05)
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: inp.cursor_location == (0, 0) and inp.scroll_y == 0,
+                ))
                 for _ in range(9):
                     await pilot.press("down")
                 self.assertTrue(
@@ -10438,11 +10532,21 @@ class TestChatInputBox(unittest.TestCase):
                 screen = await self._open(pilot, app, conv)
                 inp = screen.query_one("#chat-input", fleet_tui.ChatTextArea)
                 app.post_message(events.Paste(self.PASTE_50))
-                self.assertTrue(await _until(pilot, lambda: inp.text == self.PASTE_50))
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: (
+                        inp.text == self.PASTE_50
+                        and inp.height_lines == 24
+                        and inp.size.height == 24
+                        and inp.max_scroll_y > 0
+                        and inp.scroll_y == inp.max_scroll_y
+                    ),
+                ))
+                await pilot.pause()
                 self.assertEqual(cockpit.calls_of("send_message"), [])
                 # 40% of 60 rows is 24, so the whole paste is visible at once
                 self.assertEqual(inp.max_height_lines(), 24)
-                self.assertTrue(await _until(pilot, lambda: inp.height_lines == 24))
+                self.assertEqual(inp.height_lines, 24)
                 self.assertEqual(inp.size.height, 24)
                 self.assertEqual(inp.line_counter_text(), "50 lines")
                 self.assertIn("50 lines", inp.render_line(0).text)
@@ -10455,7 +10559,10 @@ class TestChatInputBox(unittest.TestCase):
                 inp.post_message(self._wheel(inp, down=False))
                 self.assertTrue(await _until(pilot, lambda: inp.scroll_y == 0))
                 inp.move_cursor((0, 0))
-                await pilot.pause(0.05)
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: inp.cursor_location == (0, 0) and inp.scroll_y == 0,
+                ))
                 for _ in range(24):
                     await pilot.press("down")
                 self.assertTrue(

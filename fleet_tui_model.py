@@ -1265,6 +1265,13 @@ def chat_queue_add(queue, text, item_id):
     return item
 
 
+def chat_queue_prepend(queue, text, item_id):
+    """Insert one message at the front of the line; return the item it made."""
+    item = chat_queue_item(text, item_id)
+    queue.insert(0, item)
+    return item
+
+
 def chat_queue_index(queue, item_id):
     """The place of ``item_id`` in the line, or -1 when it is not queued."""
     for index, item in enumerate(queue or []):

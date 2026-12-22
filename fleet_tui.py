@@ -159,10 +159,16 @@ else:
         clients in tests work whether or not the module is importable.
         """
 
-        def __init__(self, status=0, message=""):
+        def __init__(self, status=0, message="", doc=None):
             super().__init__(message)
             self.status = status
             self.message = message
+            self.doc = doc if isinstance(doc, dict) else None
+
+        def payload(self, key, default=None):
+            if not self.doc:
+                return default
+            return self.doc.get(key, default)
 
 
 # Shown in the conversations screen when no cockpit url is configured.
@@ -5266,13 +5272,13 @@ class ChatScreen(Screen):
         self._begin_loading("sending")
         # The user row appears immediately, then a dim, alive thinking row.
         self._turn_painted = False
-        self._append_message({"role": "you", "text": text})
+        user_row = self._append_message({"role": "you", "text": text})
         self._show_thinking(self._thinking_text(None))
         thinking = self._thinking_row
         self._start_spinner()
         self._render_badge()
         self._scroll_end()
-        _spawn(self, self._submit(text, thinking, allow_retry=True))
+        _spawn(self, self._submit(text, thinking, allow_retry=True, user_row=user_row))
 
     # -- follow-ups typed while the boss is busy ---------------------------
 
@@ -5288,10 +5294,13 @@ class ChatScreen(Screen):
         first = text.strip().splitlines()[0] if text.strip() else ""
         return "queued, runs next: You: %s" % _clean(first)
 
-    def _enqueue(self, text) -> None:
+    def _enqueue(self, text, front=False) -> None:
         """Keep a follow-up typed while busy, and say that it is queued."""
         self._queue_seq += 1
-        fleet_tui_model.chat_queue_add(self._queue, text, self._queue_seq)
+        if front:
+            fleet_tui_model.chat_queue_prepend(self._queue, text, self._queue_seq)
+        else:
+            fleet_tui_model.chat_queue_add(self._queue, text, self._queue_seq)
         self._paint_queue()
         self._set_chat_status(fleet_tui_model.chat_queue_status(self._queue))
         self._render_badge()
@@ -5600,7 +5609,7 @@ class ChatScreen(Screen):
             return True
         return False
 
-    async def _submit(self, text, thinking, allow_retry) -> None:
+    async def _submit(self, text, thinking, allow_retry, user_row=None) -> None:
         """Ask the server to start the turn (202) and attach to it.
 
         The POST returns as soon as the turn is accepted, so a message that
@@ -5627,13 +5636,23 @@ class ChatScreen(Screen):
                     if isinstance(candidate, dict):
                         turn = candidate
                 if turn is not None:
-                    # The server named its live turn: attach instead of failing.
+                    # The server named its live turn (e.g. an auto turn that
+                    # started between polls): attach to that turn and put the
+                    # user's message at the front of the queue as "runs next"
+                    # so it is never lost.
+                    if user_row is not None:
+                        try:
+                            user_row.remove()
+                        except Exception:
+                            pass
+                    self._end_loading()
                     self._attach_turn(turn, thinking)
+                    self._enqueue(text, front=True)
                     self.app._set_status("cockpit: %s" % message)
                     return
                 if allow_retry:
                     # Busy: keep "thinking...", retry exactly once.
-                    self._schedule_retry(text, thinking)
+                    self._schedule_retry(text, thinking, user_row=user_row)
                     return
             self._finish_send()
             if status == 409:
@@ -6035,11 +6054,11 @@ class ChatScreen(Screen):
         except Exception:
             pass
 
-    def _schedule_retry(self, text, thinking) -> None:
+    def _schedule_retry(self, text, thinking, user_row=None) -> None:
         def fire():
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(self._submit(text, thinking, False))
+                loop.create_task(self._submit(text, thinking, False, user_row=user_row))
             except Exception:
                 pass
 
