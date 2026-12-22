@@ -34,7 +34,7 @@ import runner
 
 HOME = "~/.fleet-gpu"
 LOCK = "~/.fleet-gpu.lock"
-SMI_TIMEOUT = 30
+SMI_TIMEOUT = 45  # longer than ssh needs to notice that the machine went away
 _SSH_HOST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@-]*")
 SSH = ("ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
        "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3")
@@ -63,9 +63,63 @@ def _say(text):
 
 # -- the card ----------------------------------------------------------------
 
+# What ssh's own error text (always English) means, most specific first.
+_SSH_ERRORS = (
+    ("REMOTE HOST IDENTIFICATION HAS CHANGED", "the GPU machine's host key has changed; if that "
+     "is expected, remove the old one with ssh-keygen -R and connect once by hand"),
+    ("Host key verification failed", "the GPU machine's host key is not known here; connect "
+     "once by hand with ssh and accept it"),
+    ("Permission denied", "the GPU machine refused this ssh key or user name"),
+    ("Could not resolve hostname", "ssh cannot find a machine with that name"),
+    ("Connection refused", "the GPU machine is on, but its ssh server is not running"),
+    ("timed out", "the GPU machine is off"),
+    ("not responding", "the GPU machine is off"),
+    ("No route to host", "the GPU machine is off"),
+    ("Host is down", "the GPU machine is off"),
+)
+
+
+def _ssh_reason(stderr):
+    for text, reason in _SSH_ERRORS:
+        if text in stderr:
+            return reason
+    return "ssh to the GPU machine failed: " + _first_line(
+        "\n".join(reversed(stderr.splitlines())))
+
+
+def _first_line(text):
+    return next((line.strip()[:200] for line in text.splitlines() if line.strip()),
+                "it gave no reason")
+
+
+# cmd.exe's words depend on the Windows language and nvidia-smi can exit 255 like
+# ssh does, so the remote command turns both problems into exit codes of its own.
+_NO_SMI, _BAD_SMI = 44, 45
+
+
+def _smi_there(argv, host):
+    command = "where /q %s || exit %d & %s || exit %d" % (
+        argv[0], _NO_SMI, " ".join(argv), _BAD_SMI)
+    try:
+        proc = subprocess.run([*SSH, host, command], capture_output=True, text=True,
+                              errors="replace", stdin=subprocess.DEVNULL, timeout=SMI_TIMEOUT)
+    except OSError as error:
+        raise GpuError("ssh did not run (%s)" % type(error).__name__)
+    except subprocess.TimeoutExpired:
+        raise GpuError("the GPU machine is on, but nvidia-smi does not finish")
+    if proc.returncode == 255:
+        raise GpuError(_ssh_reason(proc.stderr))
+    if proc.returncode == _NO_SMI:
+        raise GpuError("the GPU machine is on, but has no nvidia-smi; install the NVIDIA driver")
+    if proc.returncode:
+        raise GpuError("the GPU machine is on, but its NVIDIA driver does not work: "
+                       + _first_line(proc.stdout + proc.stderr))
+    return proc.stdout
+
+
 def _smi(argv, host=None):
     if host:
-        argv = [*SSH, host, " ".join(argv)]
+        return _smi_there(argv, host)
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, errors="replace",
                               stdin=subprocess.DEVNULL, timeout=SMI_TIMEOUT)
@@ -131,62 +185,98 @@ def describe(cards):
 
 
 def wait_for(host, idle, sleep=time.sleep):
-    """detect(host), waiting for as long as the machine is off."""
-    waiting = False
+    """detect(host), waiting while it fails and saying each new reason once."""
+    said = None
     while True:
         try:
             return detect(host)
-        except GpuError:
-            if not waiting:
-                _say("the GPU machine is off; waiting for it")
-            waiting = True
+        except GpuError as error:
+            if str(error) != said:
+                said = str(error)
+                _say(said + "; trying again until it works")
             sleep(idle)
 
 
 # -- a Windows machine over ssh ------------------------------------------------
 
-def _powershell(host, script):
-    """Run a PowerShell script there; True when it worked."""
+def _encoded(script):
     script = '$ProgressPreference = "SilentlyContinue"\n' + script
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return "powershell -NoProfile -EncodedCommand " + base64.b64encode(
+        script.encode("utf-16-le")).decode("ascii")
+
+
+def _powershell(host, script):
+    """Run a PowerShell script there: its exit code, or LOST."""
     try:
-        return subprocess.run([*SSH, host, "powershell -NoProfile -EncodedCommand " + encoded],
+        code = subprocess.run([*SSH, host, _encoded(script)],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+                              stderr=subprocess.DEVNULL, timeout=60).returncode
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        return LOST
+    return LOST if code == 255 else code
 
 
-# Windows keeps a command running after its ssh connection is gone.
+# Windows keeps a command running after its ssh connection is gone, and a standard
+# user may not look up child processes over ssh. So _START puts itself into a job
+# that kills everything in it (flag 0x2000) once _START is gone, and notes its id.
+_START = """
+$api = Add-Type -Name Job -Namespace Fleet -PassThru -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr CreateJobObject(IntPtr security, IntPtr name);
+[DllImport("kernel32.dll")] public static extern bool SetInformationJobObject(IntPtr job, int kind, byte[] info, int size);
+[DllImport("kernel32.dll")] public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+'@
+$limits = New-Object byte[] 144
+$limits[17] = 0x20
+$job = $api::CreateJobObject([IntPtr]::Zero, [IntPtr]::Zero)
+if (-not $api::SetInformationJobObject($job, 9, $limits, 144) -or
+    -not $api::AssignProcessToJobObject($job, [Diagnostics.Process]::GetCurrentProcess().Handle)) {
+    [Console]::Error.WriteLine('could not start the command in a job')
+    exit 1
+}
+Set-Content %s\\pid $PID
+$run = Start-Process cmd.exe '/d /c %s\\run.cmd' -NoNewWindow -PassThru
+$null = $run.Handle
+$run.WaitForExit()
+exit $run.ExitCode
+""" % (REMOTE_DIR, REMOTE_DIR)
 _STOP = """
-Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
-    Where-Object { $_.CommandLine -like '*%s\\run.cmd*' } |
-    ForEach-Object { taskkill /f /t /pid $_.ProcessId }
 Set-Location $HOME
+$id = Get-Content %s\\pid -ErrorAction SilentlyContinue
+if ($id -and $id -ne $PID -and (Get-Process -Id $id -ErrorAction SilentlyContinue).Name -eq 'powershell') {
+    Stop-Process -Force -Id $id
+    Start-Sleep 1
+}
 if (Test-Path %s) { Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue }
 """ % (REMOTE_DIR, REMOTE_DIR, REMOTE_DIR)
 
 
-def _task_cmd(command):
-    """The command on its own line in its own file, so its quotes, > and & mean
-    what they mean at a prompt."""
-    return "@echo off\r\n" + command.replace("%", "%%") + "\r\n"
-
-
 def _run_cmd():
-    """Runs task.cmd, with an exit code ssh can carry (one byte; 255 means a lost
-    connection and LOST is ours, so neither may come through)."""
+    """Runs the line in task.txt, with an exit code ssh can carry (one byte; 255
+    means a lost connection and LOST is ours, so neither may come through).
+
+    for /f hands the line to a new cmd.exe untouched, so quotes, >, & and %VAR%
+    mean what they mean at a prompt. In a .cmd file % follows other rules."""
     return "\r\n".join((
-        "@echo off", 'cd /d "%~dp0src"', "cmd /d /c ..\\task.cmd",
+        "@echo off", 'cd /d "%~dp0src"',
+        'for /f "usebackq delims=" %%L in ("%~dp0task.txt") do cmd /d /s /c "%%L"',
         "set rc=%errorlevel%", 'set /a "low=rc & 255"',
         "if %low%==255 set rc=1", "if %low%==" + str(LOST) + " set rc=1",
         "if not %rc%==0 if %low%==0 set rc=1", "exit %rc%", ""))
 
 
+def _not_sent(code):
+    """Only a lost connection queues the task again; anything else would repeat."""
+    if code in (LOST, 255):
+        return LOST
+    print("could not copy the files to the GPU machine (exit %d)" % code)
+    return 1
+
+
 def run_there(host, command):
     """Send the current worktree's commit to the machine and run the command."""
-    if not _powershell(host, _STOP + "\nNew-Item -ItemType Directory -Force %s\n" % REMOTE_DIR):
-        return LOST
+    code = _powershell(host, _STOP + "\nNew-Item -ItemType Directory -Force %s\n" % REMOTE_DIR)
+    if code:
+        return _not_sent(code)
     with tempfile.TemporaryDirectory() as stage:
         src = os.path.join(stage, "src")
         os.mkdir(src)
@@ -194,13 +284,14 @@ def run_there(host, command):
                                  check=True, stdout=subprocess.PIPE).stdout
         subprocess.run(["tar", "-xf", "-", "-C", src], input=archive, check=True)
         Path(stage, "run.cmd").write_bytes(_run_cmd().encode("utf-8"))
-        Path(stage, "task.cmd").write_bytes(_task_cmd(command).encode("utf-8"))
+        Path(stage, "task.txt").write_bytes((command + "\r\n").encode("utf-8"))
         packed = subprocess.run(["tar", "-cf", "-", "-C", stage, "."], check=True,
                                 stdout=subprocess.PIPE,
                                 env={**os.environ, "COPYFILE_DISABLE": "1"}).stdout
-    if subprocess.run([*SSH, host, "tar -xf - -C " + REMOTE_DIR], input=packed).returncode:
-        return LOST
-    code = subprocess.run([*SSH, host, REMOTE_DIR + "\\run.cmd"],
+    code = subprocess.run([*SSH, host, "tar -xf - -C " + REMOTE_DIR], input=packed).returncode
+    if code:
+        return _not_sent(code)
+    code = subprocess.run([*SSH, host, _encoded(_START)],
                           stdin=subprocess.DEVNULL).returncode
     if code == 255:
         return LOST
@@ -260,7 +351,7 @@ class GpuRunner(runner.Runner):
     def _report_result(self, lease, attempt_id, worktree, base_sha, code,
                        cancel_confirmed=False):
         if code == LOST and not cancel_confirmed:
-            _say("the GPU machine went away; task %s is back in the queue" % lease["task_id"])
+            _say("lost the connection to the GPU machine; task %s is back in the queue" % lease["task_id"])
             ok = self.release_attempt(attempt_id)
             self.sleep(self.idle)
             return 0 if ok else 1

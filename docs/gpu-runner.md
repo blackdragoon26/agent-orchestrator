@@ -45,9 +45,9 @@ another terminal. `bin/fleet gpu check` only shows the card.
 
 ## Use a Windows laptop, with an icon
 
-The laptop needs its NVIDIA driver, Python, and OpenSSH Server with your key. No
-WSL, no Tailscale app, no fleet software and no token. The runner stays on an always-on Linux
-machine that can reach the laptop with `ssh`.
+The laptop needs its NVIDIA driver and Windows' OpenSSH Server. No WSL, no
+Tailscale app, no fleet software and no token. The runner stays on an always-on
+Linux machine that can reach the laptop with `ssh`.
 
 Build the small program that connects the laptop to your tailnet (it uses
 Tailscale's `tsnet` library), on any machine with Go:
@@ -55,38 +55,57 @@ Tailscale's `tsnet` library), on any machine with Go:
     cd deploy/windows-gpu/tailnet
     GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ../gpu-share.exe .
 
-Copy `gpu-share.exe` and `install.ps1` into one folder on the laptop. There, once,
-as administrator:
+Make a file `keys.pub` with the public ssh keys that may use the laptop, one per
+line: the always-on machine's key (without a passphrase) and your own. Copy it,
+`gpu-share.exe` and `install.ps1` into one folder on the laptop. There, once, as
+administrator:
 
     powershell -ExecutionPolicy Bypass -File install.ps1 -Name "<you>"
 
-This puts an icon on the desktop. The first time, its window shows a login link:
+It creates the standard Windows user `fleet-gpu` for the tasks. ssh lets in only
+that user and only with one of those keys, never with a password and never as the
+laptop's owner. The user is not an administrator, is not on the sign-in screen, and
+is disabled while the window is closed. It cannot open the other users' home
+folders, but like every Windows user it can read most folders made directly in
+`C:\`, so keep private files out of those. To change the keys, run
+`install.ps1` again. The ssh settings from before are kept in
+`C:\ProgramData\ssh\sshd_config.before-gpu-share`.
+
+This also puts an icon on the desktop. The first time, its window shows a login link:
 open it and approve the machine `gpu-laptop` (`-Machine` picks another name). Turn
 off key expiry for it in the Tailscale admin page, or it asks again after some
 months.
 
-While the window is open, you can `ssh <user>@gpu-laptop`, the fleet can use the
+While the window is open, you can `ssh fleet-gpu@gpu-laptop`, the fleet can use the
 card, and the laptop stays awake. Closing it ends every ssh session and takes the
 laptop off the tailnet. It also starts off after a restart. ssh listens on the
 laptop itself only, so this window is the only way in.
 
 On the always-on machine:
 
-    bin/fleet gpu plug --ssh <user>@<laptop> --queue <queue-url> --project <name> \
+    bin/fleet gpu plug --ssh fleet-gpu@gpu-laptop --queue <queue-url> --project <name> \
         --repo https://<host>/<owner>/<repo> --token-file ~/.fleet-gpu.token
 
-To keep it running, use `deploy/gpu/fleet-gpu.service`. That machine needs its own
-ssh key on the laptop, without a passphrase; test it with `ssh <user>@<laptop>`.
+Connect once by hand first with `ssh fleet-gpu@gpu-laptop`, to accept its host key.
+To keep the runner going, use `deploy/gpu/fleet-gpu.service`.
 
-It waits while the laptop is off. For each task it copies the commit's files over
-and runs the command with `cmd.exe`, so a `gpu-run:` line must be a Windows
-command. Tasks run as the laptop's user and can read that user's files. If the
-laptop goes away mid task, the task goes back in the queue.
+While it cannot use the card it says why (off, wrong key, unknown host key, no
+`nvidia-smi`, broken driver) and tries again. For each task it copies the commit's
+files over and runs the command as `fleet-gpu` with `cmd.exe`, so a `gpu-run:` line
+must be a Windows command. It means what it means at a normal prompt: `%VAR%` is
+replaced, and an unknown `%NAME%` stays as it is. If the laptop goes away mid task,
+the task goes back in the queue.
 
-For PyTorch, install a CUDA build. A plain `pip install torch` gives Windows the
-CPU-only one:
+**Python for that user.** A Python installed "just for me" by the laptop's owner is
+not visible to `fleet-gpu`. Install it for all users, as administrator, then close
+and open the icon's window:
 
-    python -m pip install torch --index-url https://download.pytorch.org/whl/<cuda-version>
+    winget install --id Python.Python.3.13 --exact --scope machine
+
+Packages go into `fleet-gpu`'s own folder and need no administrator. For PyTorch,
+take a CUDA build, because a plain `pip install torch` gives Windows the CPU-only one:
+
+    ssh fleet-gpu@gpu-laptop "python -m pip install --user torch --index-url https://download.pytorch.org/whl/<cuda-version>"
 
 Games and other apps share the card's memory and speed, so close them for big jobs.
 

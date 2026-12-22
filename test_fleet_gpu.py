@@ -297,15 +297,21 @@ class PlugTest(Machine):
 FAKE_SSH = r"""#!/usr/bin/env bash
 cmd="${@: -1}"
 cd "$FAKE_LAPTOP" || exit 255
-[ -e off ] && exit 255
+[ -e off ] && { echo "ssh: connect to host laptop port 22: Operation timed out" >&2; exit 255; }
+[ -e ssh-error ] && { cat ssh-error >&2; exit 255; }
 case "$cmd" in
-    nvidia-smi*) exec $cmd ;;
-    powershell*) touch cleaned; rm -rf .fleet-gpu-run; mkdir .fleet-gpu-run ;;
-    tar*) exec $cmd ;;
-    *run.cmd) line="$(tr -d '\r' < .fleet-gpu-run/task.cmd | sed 1d)"
+    "where /q nvidia-smi || exit 44 & nvidia-smi "*" || exit 45")
+        [ -e no-smi ] && exit 44
+        cmd="${cmd#*& }"; ${cmd%% ||*} || exit 45 ;;
+    powershell*) script="$(echo "${cmd##* }" | base64 -d | tr -d '\000')"
+        if [[ "$script" != *run.cmd* ]]; then
+            touch cleaned; rm -rf .fleet-gpu-run; mkdir .fleet-gpu-run; exit
+        fi
+        line="$(tr -d '\r' < .fleet-gpu-run/task.txt)"
         (cd .fleet-gpu-run/src && bash -c "$line"); code=$?
         [ -e off ] && exit 255
         exit $code ;;
+    tar*) [ -e full ] && exit 1; exec $cmd ;;
     *) exit 1 ;;
 esac
 """
@@ -347,8 +353,15 @@ class SshTest(Machine):
             proc = subprocess.Popen(self.command(*args), env=self.gpu_env, stdout=handle,
                                     stderr=handle, stdin=subprocess.DEVNULL)
         self.addCleanup(self.reap, proc)
-        self.until(lambda: "waiting for it" in out.read_text())
+        self.until(lambda: "the GPU machine is off; trying again" in out.read_text())
+        # Each new problem is named once, and fixing it is enough to go on.
+        refused = self.laptop / "ssh-error"
+        refused.write_text("me@laptop: Permission denied (publickey).\n")
         off.unlink()
+        self.until(lambda: "refused this ssh key" in out.read_text())
+        time.sleep(1)
+        self.assertEqual(out.read_text().count("refused this ssh key"), 1)
+        refused.unlink()
         self.until(lambda: "plugged in" in out.read_text())
 
     def test_unplug_stops_the_command_there(self):
@@ -359,9 +372,56 @@ class SshTest(Machine):
         self.assertTrue((self.laptop / "cleaned").exists())
         self.assertEqual(self.status("long"), "queued")
 
+    def test_every_failure_says_what_is_wrong(self):
+        """Only a machine that does not answer is called off."""
+        def reason():
+            with self.assertRaises(fleet_gpu.GpuError) as caught:
+                fleet_gpu.detect("me@laptop")
+            return str(caught.exception)
+
+        error = self.laptop / "ssh-error"
+        with mock.patch.dict(os.environ, self.gpu_env):
+            for stderr, why in (
+                    ("ssh: connect to host laptop port 22: Connection timed out", "is off"),
+                    ("Connection timed out during banner exchange", "is off"),
+                    ("ssh: connect to host laptop port 22: No route to host", "is off"),
+                    ("Timeout, server laptop not responding.", "is off"),
+                    ("me@laptop: Permission denied (publickey).", "refused this ssh key"),
+                    ("No ED25519 host key is known for laptop and you have requested strict "
+                     "checking.\nHost key verification failed.", "host key is not known"),
+                    ("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\n"
+                     "Host key verification failed.", "host key has changed"),
+                    ("ssh: Could not resolve hostname laptop: Name or service not known",
+                     "cannot find a machine with that name"),
+                    ("ssh: connect to host laptop port 22: Connection refused",
+                     "ssh server is not running"),
+                    ("some notice\nsomething new\n", "failed: something new"),
+                    ("", "it gave no reason")):
+                with self.subTest(stderr=stderr):
+                    error.write_text(stderr + "\n")
+                    self.assertIn(why, reason())
+                    self.assertEqual("is off" in reason(), why == "is off")
+            error.unlink()
+            fake_smi(self.bin, "nvidia-smi", "NVIDIA-SMI has failed because it couldn't "
+                     "communicate with the NVIDIA driver.\n", 255)  # ssh's own code too
+            self.assertRegex(reason(), "machine is on, .* driver does not work: NVIDIA-SMI has")
+            fake_smi(self.bin, "nvidia-smi", "")
+            self.assertIn("found no card", reason())
+            (self.laptop / "no-smi").touch()
+            self.assertIn("is on, but has no nvidia-smi", reason())
+            with mock.patch.object(fleet_gpu, "SMI_TIMEOUT", 0.2):
+                (self.laptop / "no-smi").unlink()
+                (self.bin / "nvidia-smi").write_text("#!/bin/sh\nexec sleep 5\n")
+                self.assertIn("nvidia-smi does not finish", reason())
+
+    def test_a_copy_that_fails_is_a_result_and_not_a_loop(self):
+        (self.laptop / "full").touch()
+        self.submit("x", require_tags=["gpu"], paths="gpu-result.txt", task="gpu-run: echo hi")
+        self.plug("--ssh", "me@laptop")
+        self.until(lambda: self.status("x") == "review_pending")
+        self.assertIn("could not copy the files", self.store().get_patch("x").decode())
+
     def test_exit_codes_ssh_cannot_carry_are_changed(self):
-        self.assertEqual(fleet_gpu._task_cmd('python -c "print(100%7>>1)"'),
-                         '@echo off\r\npython -c "print(100%%7>>1)"\r\n')
         text = fleet_gpu._run_cmd()
         for code in ("255", "75"):
             self.assertIn("if %%low%%==%s set rc=1" % code, text)

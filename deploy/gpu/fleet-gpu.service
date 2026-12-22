@@ -16,7 +16,7 @@ Type=simple
 WorkingDirectory=%h/<fleet-checkout>
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
-ExecStart=%h/<fleet-checkout>/bin/fleet gpu plug --ssh <user>@<laptop> --queue <queue-url> --project <name> --repo https://<host>/<owner>/<repo> --token-file %h/.fleet-gpu.token
+ExecStart=%h/<fleet-checkout>/bin/fleet gpu plug --ssh fleet-gpu@<laptop> --queue <queue-url> --project <name> --repo https://<host>/<owner>/<repo> --token-file %h/.fleet-gpu.token
 Restart=on-failure
 RestartSec=30
 KillMode=mixed

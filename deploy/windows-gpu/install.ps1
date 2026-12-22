@@ -1,11 +1,18 @@
 # Makes the desktop icon that turns GPU sharing on and off (docs/gpu-runner.md).
 # The Tailscale app is not needed: the icon runs its own small copy (tailnet/main.go).
-# Build gpu-share.exe first and put it next to this file. Then run once on the
-# Windows machine, as administrator:
+# Build gpu-share.exe first and put it next to this file, with a file keys.pub that
+# holds the public ssh keys to let in, one per line. Then run once on the Windows
+# machine, as administrator:
 #   powershell -ExecutionPolicy Bypass -File install.ps1 -Name "Sam"
-# After this, ssh is off until the icon's window is open, also after a restart.
+# After this, ssh is off until the icon's window is open, also after a restart. It
+# only lets in the standard user "fleet-gpu", which this creates, and only with a key.
 param([Parameter(Mandatory)][string]$Name, [string]$Machine = 'gpu-laptop')
 $ErrorActionPreference = 'Stop'
+$user = 'fleet-gpu'
+$keys = @(Get-Content "$PSScriptRoot\keys.pub" | Where-Object { $_.Trim() })
+if (-not $keys -or ($keys -notmatch '^(ssh|ecdsa|sk)-\S+ [A-Za-z0-9+/=]+( |$)')) {
+    throw 'keys.pub must hold public ssh keys only, one per line'
+}
 $dir = Join-Path $env:ProgramFiles 'gpu-share'   # only administrators can write here
 New-Item -ItemType Directory -Force $dir, "$dir\tailnet" | Out-Null
 # The tailnet login is kept here, for administrators only.
@@ -14,26 +21,61 @@ Get-Process gpu-share -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep 1
 Copy-Item -Force "$PSScriptRoot\gpu-share.exe" "$dir\gpu-share.exe"
 
+# Tasks run as this user: no administrator, no way into the other users' home folders.
+# Its password is random and never shown, so nobody can sign in with it.
+$random = New-Object byte[] 24
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($random)
+$password = ConvertTo-SecureString ([Convert]::ToBase64String($random) + 'aA1!') -AsPlainText -Force
+if (-not (Get-LocalUser $user -ErrorAction SilentlyContinue)) {
+    New-LocalUser $user -Password $password -Description 'Runs GPU tasks for the fleet' | Out-Null
+}
+Set-LocalUser $user -Password $password -PasswordNeverExpires $true -UserMayChangePassword $false
+Add-LocalGroupMember -SID S-1-5-32-545 -Member $user -ErrorAction SilentlyContinue      # Users
+Remove-LocalGroupMember -SID S-1-5-32-544 -Member $user -ErrorAction SilentlyContinue   # Administrators
+$hide = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
+if (-not (Test-Path $hide)) { New-Item -Force $hide | Out-Null }
+New-ItemProperty $hide -Name $user -Value 0 -PropertyType DWord -Force | Out-Null   # not on the sign-in screen
+
+# The user cannot change its own keys.
+$ssh = "$env:ProgramData\ssh"
+if (-not (Test-Path "$ssh\ssh_host_ed25519_key")) { Start-Service sshd; Stop-Service sshd }   # makes the host keys
+Set-Content "$ssh\fleet_gpu_keys" -Encoding ascii -Value $keys
+icacls "$ssh\fleet_gpu_keys" /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F' | Out-Null
+icacls "$ssh\fleet_gpu_keys" /setowner '*S-1-5-32-544' | Out-Null
+
 # ssh answers only to this machine itself; gpu-share.exe is the one way in.
-$conf = "$env:ProgramData\ssh\sshd_config"
-$lines = @(Get-Content $conf | Where-Object { $_ -notmatch '^\s*ListenAddress\s' })
-Set-Content $conf -Encoding ascii -Value (@('ListenAddress 127.0.0.1') + $lines)
+if ((Test-Path "$ssh\sshd_config") -and -not (Test-Path "$ssh\sshd_config.before-gpu-share")) {
+    Copy-Item "$ssh\sshd_config" "$ssh\sshd_config.before-gpu-share"
+}
+Set-Content "$ssh\sshd_config" -Encoding ascii -Value @"
+ListenAddress 127.0.0.1
+AllowUsers $user
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthorizedKeysFile __PROGRAMDATA__/ssh/fleet_gpu_keys
+AllowTcpForwarding no
+Subsystem sftp sftp-server.exe
+"@
+& "$env:SystemRoot\System32\OpenSSH\sshd.exe" -t
+if ($LASTEXITCODE) { throw 'sshd does not accept its new settings' }
 
 # Runs for as long as sharing is on.
 Set-Content "$dir\on.ps1" -Encoding UTF8 (@'
+Enable-LocalUser fleet-gpu
 Restart-Service sshd
 cmd /c "`"$env:ProgramFiles\gpu-share\gpu-share.exe`" -name MACHINE -dir `"$env:ProgramFiles\gpu-share\tailnet`" > `"$env:ProgramFiles\gpu-share\log.txt`" 2>&1"
 '@ -replace 'MACHINE', $Machine)
 
 # Stopping the service leaves open sessions and their commands running, so end those too.
 Set-Content "$dir\off.ps1" -Encoding UTF8 @'
-Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
-    Where-Object { $_.CommandLine -like '*.fleet-gpu-run\run.cmd*' } |
-    ForEach-Object { taskkill /f /t /pid $_.ProcessId }
+Get-Process gpu-share -ErrorAction SilentlyContinue | Stop-Process -Force
+Disable-LocalUser fleet-gpu
+Stop-Service sshd -Force
 Get-CimInstance Win32_Process -Filter "Name='sshd.exe' or Name='sshd-session.exe'" |
     ForEach-Object { taskkill /f /t /pid $_.ProcessId }
-Stop-Service sshd -Force
-Get-Process gpu-share -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process -IncludeUserName | Where-Object { $_.UserName -like '*\fleet-gpu' } | Stop-Process -Force
 Start-Sleep 1   # its log is free to delete only once it is gone
 Remove-Item "$env:ProgramFiles\gpu-share\log.txt" -ErrorAction SilentlyContinue
 '@
@@ -94,4 +136,5 @@ $link.TargetPath = 'conhost.exe'
 $link.Arguments = "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$dir\window.ps1`" -Name `"$Name`""
 $link.IconLocation = "$env:SystemRoot\System32\imageres.dll,104"
 $link.Save()
-"Done: the icon 'GPU for $Name' is on the desktop."
+"Done: the icon 'GPU for $Name' is on the desktop. If its window is open, close it and click the icon again."
+& "$dir\off.ps1" | Out-Null   # an ssh server that still has the old settings must not stay on
