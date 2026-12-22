@@ -264,6 +264,79 @@ class PlugTest(Machine):
         self.assertEqual(store.lease_work("vm", ["gpu"], **claims)["task_id"], "ok")
 
 
+# Stands in for ssh to a Windows machine: "off" means it does not answer.
+FAKE_SSH = r"""#!/usr/bin/env bash
+cmd="${@: -1}"
+cd "$FAKE_LAPTOP" || exit 255
+[ -e off ] && exit 255
+case "$cmd" in
+    nvidia-smi*) exec $cmd ;;
+    powershell*) touch cleaned; rm -rf .fleet-gpu-run; mkdir .fleet-gpu-run ;;
+    tar*) exec $cmd ;;
+    *run.cmd) line="$(tr -d '\r' < .fleet-gpu-run/run.cmd | sed -nE 's/^cmd \/d \/s \/c "(.*)"$/\1/p')"
+        (cd .fleet-gpu-run/src && bash -c "$line"); code=$?
+        [ -e off ] && exit 255
+        exit $code ;;
+    *) exit 1 ;;
+esac
+"""
+
+
+class SshTest(Machine):
+    def setUp(self):
+        super().setUp()
+        self.laptop = self.tmp / "laptop"
+        self.laptop.mkdir()
+        ssh = self.bin / "ssh"
+        ssh.write_text(FAKE_SSH)
+        ssh.chmod(0o755)
+        self.gpu_env["FAKE_LAPTOP"] = str(self.laptop)
+
+    def test_runs_there_and_a_lost_machine_gives_the_task_back(self):
+        self.submit("x", require_tags=["gpu", "nvidia"], paths="gpu-result.txt",
+                    task="gpu-run: pwd; cat README.md; exit 4")
+        self.plug("--ssh", "me@laptop")
+        self.until(lambda: self.status("x") == "review_pending")
+        patch = self.store().get_patch("x").decode()
+        for text in (".fleet-gpu-run/src", "+sandbox", "+exit code: 4", "+gpu: Test Card"):
+            self.assertIn(text, patch)
+        off = self.laptop / "off"
+        self.submit("y", require_tags=["gpu"], task='gpu-run: touch "%s"' % off)
+        self.until(lambda: [a["status"] for a in self.store().get_task("y")["attempts"]]
+                   == ["released"])
+        time.sleep(1)  # still off: the task waits and nobody takes it
+        self.assertEqual(self.status("y"), "queued")
+        self.assertEqual(len(self.store().get_task("y")["attempts"]), 1)
+
+    def test_waits_until_the_machine_is_on(self):
+        off = self.laptop / "off"
+        off.touch()
+        args = ["plug", "--queue", self.url, "--project", "sandbox", "--repo", URL, "--idle",
+                "0.2", "--token-file", str(self.token_file), "--ssh", "me@laptop"]
+        out = self.tmp / "wait.out"
+        with out.open("w") as handle:
+            proc = subprocess.Popen(self.command(*args), env=self.gpu_env, stdout=handle,
+                                    stderr=handle, stdin=subprocess.DEVNULL)
+        self.addCleanup(self.reap, proc)
+        self.until(lambda: "waiting for it" in out.read_text())
+        off.unlink()
+        self.until(lambda: "plugged in" in out.read_text())
+
+    def test_unplug_stops_the_command_there(self):
+        self.plug("--ssh", "me@laptop")
+        self.start_long_task()
+        (self.laptop / "cleaned").unlink()
+        self.assertEqual(self.unplug().returncode, 0)
+        self.assertTrue((self.laptop / "cleaned").exists())
+        self.assertEqual(self.status("long"), "queued")
+
+    def test_exit_codes_ssh_cannot_carry_are_changed(self):
+        text = fleet_gpu._run_cmd("echo 100%")
+        self.assertIn('cmd /d /s /c "echo 100%%"\r\n', text)
+        for code in ("255", "75"):
+            self.assertIn("if %%low%%==%s set rc=1" % code, text)
+
+
 class LostMachineTest(Machine):
     LEASE = 2
 

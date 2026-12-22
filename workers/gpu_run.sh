@@ -2,7 +2,10 @@
 # GPU worker: no AI. Runs the command on the task's "gpu-run: <command>" line
 # and leaves gpu-result.txt as the only change. $1=worktree $2=promptfile
 # A failing command is still a result: its exit code is in the file.
+# With FLEET_GPU_SSH set the command runs on that machine instead; exit 75 means
+# it went away, and the runner puts the task back in the queue.
 set -u
+agent="${SSH_AUTH_SOCK:-}"
 source "$(dirname -- "${BASH_SOURCE[0]}")/_scrub.sh" || exit 3
 ROOT="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cmd="$(sed -nE 's/^(Task: )?gpu-run: *//p' "$2" | head -n 1)"
@@ -13,8 +16,14 @@ fi
 CDPATH= cd -- "$1" || exit 3
 log="$(mktemp)" || exit 3
 trap 'rm -f "$log"' EXIT
-(run_worker bash -c "$cmd") >"$log" 2>&1
-code=$?
+if [[ -n "${FLEET_GPU_SSH:-}" ]]; then
+    SSH_AUTH_SOCK="$agent" python3 -B "$ROOT/fleet_gpu.py" run-there "$cmd" >"$log" 2>&1
+    code=$?
+    if [[ $code -eq 75 ]]; then exit 75; fi
+else
+    (run_worker bash -c "$cmd") >"$log" 2>&1
+    code=$?
+fi
 # Build output and other leftovers of the run are not part of the result.
 git reset -q --hard HEAD && git clean -ffdxq || exit 3
 {

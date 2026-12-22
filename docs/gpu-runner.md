@@ -43,6 +43,30 @@ It checks the card, prints its name and memory, clones the repo and joins. It
 stays in the foreground. To leave, press Ctrl-C or run `bin/fleet gpu unplug` in
 another terminal. `bin/fleet gpu check` only shows the card.
 
+## Use a Windows laptop, with an icon
+
+The laptop needs its NVIDIA driver, Python, and OpenSSH Server with your key. No
+WSL, no fleet software and no token. The runner stays on an always-on Linux
+machine that can reach the laptop with `ssh`.
+
+On the laptop, once, as administrator:
+
+    powershell -ExecutionPolicy Bypass -File deploy\windows-gpu\install.ps1 -Name "<you>"
+
+This puts an icon on the desktop. While its window is open, you can `ssh` in, the
+fleet can use the card, and the laptop stays awake. Closing the window ends every
+ssh session and turns ssh off. It also starts off after a restart.
+
+On the always-on machine:
+
+    bin/fleet gpu plug --ssh <user>@<laptop> --queue <queue-url> --project <name> \
+        --repo https://<host>/<owner>/<repo> --token-file ~/.fleet-gpu.token
+
+It waits while the laptop is off. For each task it copies the commit's files over
+and runs the command with `cmd.exe`, so a `gpu-run:` line must be a Windows
+command. Tasks run as the laptop's user and can read that user's files. If the
+laptop goes away mid task, the task goes back in the queue.
+
 ## Plug in a rented machine
 
 The machine never joins your network. From a trusted machine that reaches the

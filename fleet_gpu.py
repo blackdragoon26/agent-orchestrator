@@ -4,6 +4,7 @@
     fleet gpu check
     fleet gpu plug --queue URL --project NAME --repo HTTPS_URL --token-file FILE
     fleet gpu plug --queue URL --project NAME --repo HTTPS_URL --rented
+    fleet gpu plug --ssh USER@LAPTOP ... (a Windows machine, used from this one)
     fleet gpu unplug
 
 plug stays in the foreground and is a normal pull runner (runner.py) with fixed
@@ -13,6 +14,7 @@ command a task names and sends the output back as gpu-result.txt.
 """
 
 import argparse
+import base64
 import fcntl
 import getpass
 import json
@@ -33,6 +35,12 @@ import runner
 HOME = "~/.fleet-gpu"
 LOCK = "~/.fleet-gpu.lock"
 SMI_TIMEOUT = 30
+_SSH_HOST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@-]*")
+SSH = ("ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+       "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3")
+# The one folder a Windows machine runs tasks in, inside the user's home.
+REMOTE_DIR = ".fleet-gpu-run"
+LOST = 75  # gpu_run.sh exits with this when the ssh machine went away
 UNPLUG_TIMEOUT = 120
 # Logins a rented machine must not hold while it is plugged in.
 LOGIN_FILES = ("~/.config/gh/hosts.yml", "~/.git-credentials", "~/.netrc",
@@ -54,7 +62,9 @@ def _say(text):
 
 # -- the card ----------------------------------------------------------------
 
-def _smi(argv):
+def _smi(argv, host=None):
+    if host:
+        argv = [*SSH, host, " ".join(argv)]
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, errors="replace",
                               stdin=subprocess.DEVNULL, timeout=SMI_TIMEOUT)
@@ -65,9 +75,9 @@ def _smi(argv):
     return proc.stdout
 
 
-def _nvidia_cards():
+def _nvidia_cards(host=None):
     text = _smi(["nvidia-smi", "--query-gpu=name,memory.total",
-                 "--format=csv,noheader,nounits"])
+                 "--format=csv,noheader,nounits"], host)
     cards = []
     for line in filter(str.strip, text.splitlines()):
         name, _, memory = line.rpartition(",")
@@ -93,8 +103,13 @@ def _amd_cards():
     return cards
 
 
-def detect():
+def detect(host=None):
     """(vendor, [(card name, memory in MiB), ...]) or GpuError."""
+    if host:  # a Windows machine over ssh: NVIDIA only
+        cards = _nvidia_cards(host)
+        if not cards:
+            raise GpuError("nvidia-smi found no card")
+        return "nvidia", cards
     reasons = []
     for tool, vendor, read in (("nvidia-smi", "nvidia", _nvidia_cards),
                                ("amd-smi", "amd", _amd_cards)):
@@ -114,6 +129,78 @@ def describe(cards):
     return ", ".join("%s (%d MiB)" % card for card in cards)
 
 
+def wait_for(host, idle, sleep=time.sleep):
+    """detect(host), waiting for as long as the machine is off."""
+    waiting = False
+    while True:
+        try:
+            return detect(host)
+        except GpuError:
+            if not waiting:
+                _say("the GPU machine is off; waiting for it")
+            waiting = True
+            sleep(idle)
+
+
+# -- a Windows machine over ssh ------------------------------------------------
+
+def _powershell(host, script):
+    """Run a PowerShell script there; True when it worked."""
+    script = '$ProgressPreference = "SilentlyContinue"\n' + script
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    try:
+        return subprocess.run([*SSH, host, "powershell -NoProfile -EncodedCommand " + encoded],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+# Windows keeps a command running after its ssh connection is gone.
+_STOP = """
+Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" |
+    Where-Object { $_.CommandLine -like '*%s\\run.cmd*' } |
+    ForEach-Object { taskkill /f /t /pid $_.ProcessId }
+Set-Location $HOME
+if (Test-Path %s) { Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue }
+""" % (REMOTE_DIR, REMOTE_DIR, REMOTE_DIR)
+
+
+def _run_cmd(command):
+    """run.cmd: the task's command, with an exit code ssh can carry (one byte;
+    255 means a lost connection and LOST is ours, so neither may come through)."""
+    return "\r\n".join((
+        "@echo off", 'cd /d "%~dp0src"',
+        'cmd /d /s /c "' + command.replace("%", "%%") + '"',
+        "set rc=%errorlevel%", 'set /a "low=rc & 255"',
+        "if %low%==255 set rc=1", "if %low%==" + str(LOST) + " set rc=1",
+        "if not %rc%==0 if %low%==0 set rc=1", "exit %rc%", ""))
+
+
+def run_there(host, command):
+    """Send the current worktree's commit to the machine and run the command."""
+    if not _powershell(host, _STOP + "\nNew-Item -ItemType Directory -Force %s\n" % REMOTE_DIR):
+        return LOST
+    with tempfile.TemporaryDirectory() as stage:
+        src = os.path.join(stage, "src")
+        os.mkdir(src)
+        archive = subprocess.run(["git", "archive", "--format=tar", "HEAD"],
+                                 check=True, stdout=subprocess.PIPE).stdout
+        subprocess.run(["tar", "-xf", "-", "-C", src], input=archive, check=True)
+        Path(stage, "run.cmd").write_bytes(_run_cmd(command).encode("utf-8"))
+        packed = subprocess.run(["tar", "-cf", "-", "-C", stage, "."], check=True,
+                                stdout=subprocess.PIPE,
+                                env={**os.environ, "COPYFILE_DISABLE": "1"}).stdout
+    if subprocess.run([*SSH, host, "tar -xf - -C " + REMOTE_DIR], input=packed).returncode:
+        return LOST
+    code = subprocess.run([*SSH, host, REMOTE_DIR + "\\run.cmd"],
+                          stdin=subprocess.DEVNULL).returncode
+    if code == 255:
+        return LOST
+    _powershell(host, _STOP)
+    return code
+
+
 # -- the runner --------------------------------------------------------------
 
 class GpuRunner(runner.Runner):
@@ -121,8 +208,13 @@ class GpuRunner(runner.Runner):
     its one repo is always fetched, and unplugging hands the task back."""
 
     gpu = ""
+    host = None
 
     def _capacity_short(self):
+        if self.host:
+            # Say nothing to the queue while it is off, so it shows as offline.
+            wait_for(self.host, self.idle, self.sleep)
+            return super()._capacity_short()
         try:
             detect()
         except GpuError as error:
@@ -148,6 +240,19 @@ class GpuRunner(runner.Runner):
         except KeyboardInterrupt:
             state.kill(proc)
             raise
+        finally:
+            if self.host and state.killed.is_set():
+                _powershell(self.host, _STOP)
+
+    def _report_result(self, lease, attempt_id, worktree, base_sha, code,
+                       cancel_confirmed=False):
+        if code == LOST and not cancel_confirmed:
+            _say("the GPU machine went away; task %s is back in the queue" % lease["task_id"])
+            ok = self.release_attempt(attempt_id)
+            self.sleep(self.idle)
+            return 0 if ok else 1
+        return super()._report_result(lease, attempt_id, worktree, base_sha, code,
+                                      cancel_confirmed)
 
     def handle(self, lease):
         try:
@@ -229,9 +334,11 @@ def cmd_plug(args):
         raise GpuError("invalid project name")
     if not runner.is_valid_remote_url(args.repo):
         raise GpuError("--repo must be a plain https:// URL with no login in it")
+    if args.ssh and (args.rented or not _SSH_HOST.fullmatch(args.ssh)):
+        raise GpuError("--ssh needs USER@MACHINE and does not go with --rented")
     if args.rented:
         _refuse_logins()
-    vendor, cards = detect()
+    vendor, cards = wait_for(args.ssh, args.idle) if args.ssh else detect()
     _say("GPU ok: %s, %s" % (vendor, describe(cards)))
     token = _token(args)
     lock = _lock()
@@ -261,11 +368,14 @@ def cmd_plug(args):
             adapters={"gpu": runner.RUNNER_DIR / "workers" / "gpu_run.sh"},
             projects={args.project: {"path": repo, "roles": ["work"],
                                      "acceptance_prefix": None}},
-            arch=runner._normalize_arch(platform.machine()), roles=["work"],
+            arch="amd64" if args.ssh else runner._normalize_arch(platform.machine()),
+            roles=["work"],
             tags=["gpu", vendor] + rented, opt_in_tags=["gpu"] + rented,
             _defer_auto_load=True))
         machine.gpu = describe(cards)
+        machine.host = args.ssh
         os.environ["FLEET_GPU"] = machine.gpu
+        os.environ["FLEET_GPU_SSH"] = args.ssh or ""
         status, _ = machine.post("/v1/runners/health", machine._health_payload(True))
         if status != 200:
             raise GpuError("the queue cannot be reached" if status is None
@@ -285,6 +395,10 @@ def cmd_plug(args):
         if args.rented and home:
             shutil.rmtree(home, ignore_errors=True)
         lock.close()
+
+
+def cmd_run_there(args):
+    return run_there(os.environ["FLEET_GPU_SSH"], args.command)
 
 
 def cmd_unplug(args):
@@ -317,11 +431,16 @@ def main(argv=None):
     plug.add_argument("--project", required=True, help="the project's name on the queue")
     plug.add_argument("--repo", required=True, metavar="HTTPS_URL")
     plug.add_argument("--token-file", help="this runner's token (mode 0600), own machine only")
+    plug.add_argument("--ssh", metavar="USER@MACHINE",
+                      help="use the NVIDIA card of a Windows machine over ssh")
     plug.add_argument("--rented", action="store_true",
                       help="save no token, refuse logins, delete the clone on the way out")
     plug.add_argument("--idle", type=float, default=30, help=argparse.SUPPRESS)
     plug.set_defaults(fn=cmd_plug)
     sub.add_parser("unplug", help="stop and hand a running task back").set_defaults(fn=cmd_unplug)
+    there = sub.add_parser("run-there")  # used by workers/gpu_run.sh
+    there.add_argument("command")
+    there.set_defaults(fn=cmd_run_there)
     args = parser.parse_args(argv)
     try:
         return args.fn(args)
