@@ -7295,6 +7295,60 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
             ),
         ]
 
+    def _snapshot_ready(self, app):
+        """The graph has its first painted state: runner boxes carrying rows."""
+        try:
+            canvas = app.query_one("#graph")
+        except Exception:
+            return False
+        boxes = getattr(canvas, "_boxes", None) or {}
+        return any(box.get("lines") for box in boxes.values())
+
+    def _logo_mount_pending(self, app):
+        """True while a real logo image is still on its way to being mounted.
+
+        Only when the path is usable end to end: logos mode, a logo widget
+        class and an image that really renders. A failed image, or a widget
+        that cannot carry per-widget offsets, mounts nothing at all, so waiting
+        for it would only burn the timeout.
+        """
+        try:
+            if app._images_mode() != "logos":
+                return False
+            if fleet_tui._logo_widget_class() is None:
+                return False
+            image = fleet_tui._provider_pil_image(
+                fleet_tui_model.provider_info("vibe")
+            )
+            if fleet_tui._logo_renderable(image) is None:
+                return False
+            canvas = app.query_one("#graph")
+            wanted = set()
+            for box in (getattr(canvas, "_boxes", None) or {}).values():
+                for line in box.get("lines") or []:
+                    if line.get("agent_id"):
+                        wanted.add(str(line["agent_id"]))
+            if not wanted:
+                return True
+            return not wanted.issubset(set(app._logo_widgets))
+        except Exception:
+            return False
+
+    async def _settled(self, pilot, app):
+        """Wait for the first snapshot and, in logos mode, for its logos.
+
+        The graph paints from an async refresh and, in logos mode, mounts its
+        provider widgets after a worker-thread image pass; one fixed pause raced
+        both on a loaded machine. This polls the app's own state instead, in
+        0.05s steps and bounded at 2s, so a slow host only waits longer and a
+        path that never mounts never hangs the test.
+        """
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if self._snapshot_ready(app) and not self._logo_mount_pending(app):
+                return
+            await pilot.pause(0.05)
+
     def _run_with(self, patches, check, client=None):
         async def _run():
             # Stop only the patches that really started: a ``start()`` that
@@ -7306,7 +7360,7 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
                     started.append(patch)
                 app = self._app(client=client)
                 async with app.run_test(size=(140, 44)) as pilot:
-                    await pilot.pause(0.15)
+                    await self._settled(pilot, app)
                     await check(app, pilot)
             finally:
                 for patch in reversed(started):

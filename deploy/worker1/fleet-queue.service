@@ -1,0 +1,29 @@
+# The shared fleet queue on worker-1, as a systemd *user* unit.
+#
+# Install as ~/.config/systemd/user/fleet-queue.service, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now fleet-queue.service
+#
+# The bind address is the machine's own Tailscale address, spelled as the
+# placeholder this template ships with: replace <WORKER1_TAILSCALE_IP> on the
+# host itself. The token file is 0600 and is never named here beyond its path.
+# %h is the systemd specifier for the installing user's own home, so this file
+# carries no literal home path for a scan to trip over.
+
+[Unit]
+Description=Fleet queue (shared task queue for the worker fleet)
+After=fleet.slice
+
+[Service]
+Type=simple
+Slice=fleet.slice
+MemoryHigh=512M
+MemoryMax=1G
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -u %h/fleet-run/queue_server.py --host <WORKER1_TAILSCALE_IP> --port 8787 --home %h/.fleet-queue --tokens %h/.fleet-queue/tokens.json
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

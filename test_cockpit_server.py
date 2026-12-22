@@ -3720,10 +3720,10 @@ class _FleetSubmitHarness(unittest.TestCase):
             FLEET_COCKPIT_SPOOL=str(self.spool),
             FLEET_COCKPIT_SESSION="s1")
 
-    def argv(self):
+    def argv(self, *extra):
         return [sys.executable, str(self.script), "--repo", "demo",
                 "--task-file", str(self.brief), "--paths", "README.md",
-                "--acceptance", "python3 -m unittest -q"]
+                "--acceptance", "python3 -m unittest -q"] + list(extra)
 
     def spooled(self):
         if not self.spool.exists():
@@ -3847,6 +3847,87 @@ class FleetSubmitScriptAITest(_FleetSubmitHarness):
                          {"provider": "claude", "model": "sonnet",
                           "effort": "medium"})
         self.assertFalse(settings.exists(), "the submit helper must not write settings")
+
+
+class FleetSubmitScriptArchTest(_FleetSubmitHarness):
+    """fleet-submit pins a task's architecture when ``--arch`` names one.
+
+    ``amd64`` is vivobook: the queue holds such a task for a machine that
+    builds and tests on it instead of placing it on whichever runner is free, so
+    the helper folds ``x86_64``/``aarch64`` into the two names the queue knows
+    and refuses anything else before a POST is ever made.
+    """
+
+    def submitted(self, *extra, expect=0):
+        proc = subprocess.run(self.argv(*extra), capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, env=self.env, timeout=120)
+        self.assertEqual(proc.returncode, expect, proc.stderr)
+        return proc
+
+    def bodies(self):
+        return [json.loads(call["body"]) for call in self.queue.calls()
+                if call["path"] == "/v1/tasks"]
+
+    def test_arch_amd64_is_the_required_architecture(self):
+        self.submitted("--arch", "amd64")
+        self.assertEqual(self.bodies()[-1]["require_arch"], "amd64")
+
+    def test_x86_64_is_the_same_requirement_as_amd64(self):
+        self.submitted("--arch", "x86_64")
+        self.assertEqual(self.bodies()[-1]["require_arch"], "amd64")
+
+    def test_aarch64_is_the_same_requirement_as_arm64(self):
+        self.submitted("--arch", "aarch64")
+        self.assertEqual(self.bodies()[-1]["require_arch"], "arm64")
+
+    def test_an_unknown_arch_is_refused_before_the_queue_hears_of_it(self):
+        proc = self.submitted("--arch", "sparc64", expect=2)
+        self.assertIn("--arch", proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(self.bodies(), [])
+
+    def test_without_arch_nothing_is_required_of_the_machine(self):
+        self.submitted()
+        self.assertNotIn("require_arch", self.bodies()[-1])
+
+
+class TestCockpitCLIDefaults(unittest.TestCase):
+    """The defaults the shipped unit files depend on, read from the parser."""
+
+    def parse(self, *extra):
+        return cockpit_server.build_parser().parse_args(
+            ["--host", "127.0.0.1"] + list(extra))
+
+    def test_a_turn_gets_a_full_hour_before_it_is_killed(self):
+        self.assertEqual(self.parse().turn_timeout, 3600.0)
+
+    def test_the_cockpit_runs_on_vivobook_unless_told_otherwise(self):
+        self.assertEqual(self.parse().cockpit_host, "vivobook")
+        self.assertEqual(self.parse("--cockpit-host", "oracle-worker-1").cockpit_host,
+                         "oracle-worker-1")
+
+    def test_only_the_two_cockpit_hosts_are_accepted(self):
+        with mock.patch("sys.stderr"):
+            with self.assertRaises(SystemExit):
+                self.parse("--cockpit-host", "oracle-main-fleet")
+
+
+class TestPreambleArchLine(unittest.TestCase):
+    """Both headers say how to pin an amd64 task, and stay inside their cap."""
+
+    def test_the_coding_header_names_the_arch_flag(self):
+        preamble = cockpit_server.build_preamble("proj", "")
+        self.assertIn("--arch amd64", preamble)
+        self.assertIn("vivobook", preamble)
+        self.assertIn("offline", preamble)
+        self.assertLessEqual(len(preamble.splitlines()), 15)
+
+    def test_the_boss_header_names_the_arch_flag_too(self):
+        preamble = cockpit_server.build_preamble("proj", "", is_boss=True)
+        self.assertIn("--arch amd64", preamble)
+        self.assertIn("offline", preamble)
+        self.assertLessEqual(len(preamble.splitlines()), 15)
+
 
 class _NotifyStub:
     """A loopback ntfy a sandboxed cockpit publishes a confirm card's alert to."""

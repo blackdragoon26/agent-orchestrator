@@ -81,11 +81,16 @@ HOSTS = ("vivobook", "oracle-worker-1", "oracle-main-fleet")
 ACTIVATION_HOSTS = ("vivobook", "oracle-worker-1", "oracle-main-fleet")
 #: The two remote hosts, by the job's naming, for the plain-words summary.
 ACTIVATION_SHORT = ("vivobook", "worker1", "oracle-main")
+#: The hosts the cockpit itself may run on (``--cockpit-host``): the machine
+#: that serves the boss chats, whose own tree, queue, runner and push
+#: rendezvous are handled locally instead of over ssh.
+COCKPIT_HOSTS = ("vivobook", "oracle-worker-1")
 #: Hosts a bare ``remote`` command may target.
-REMOTE_HOSTS = ("oracle-worker-1", "oracle-main-fleet")
+REMOTE_HOSTS = ("vivobook", "oracle-worker-1", "oracle-main-fleet")
 
-#: The two remote trees an activation swaps, and the ones a rollback puts back
-#: on the commit that ran before: ``~/fleet-run`` on each of them.
+#: The two remote trees an activation swaps when the cockpit itself runs on
+#: vivobook. A cockpit on another host puts its own tree back locally and rolls
+#: back only the other hosts (see ``AdminExecutor._rollback_plan``).
 ROLLBACK_HOSTS = ("oracle-worker-1", "oracle-main-fleet")
 
 #: The only user the cockpit may log in as on the oracle-main box.
@@ -127,6 +132,10 @@ ACTIVATION_RUNNERS = ("vivobook", "worker1", "oracle-main")
 DEFERRED_DELAY = 0.5
 #: How many journal lines one ``logs --service`` answer carries.
 SERVICE_LOG_LINES = 50
+#: How long the optional post-activation follow-up (``activate --followup``)
+#: may be: one prompt the restarted cockpit hands the pinned boss conversation
+#: once a *successful* activation has landed, and never one a rollback writes.
+ACTIVATION_FOLLOWUP_CHARS = 500
 #: The push rendezvous on worker-1 and the checkout the queue db lives in.
 AO_PUSH = "~/ao-push"
 PUSH_STAGING_PREFIX = "/tmp/fleet-push-"
@@ -707,13 +716,18 @@ def _detail(detail):
     return clean
 
 
-def check_action(action, detail=None):
+def check_action(action, detail=None, local_host="vivobook"):
     """Validate one admin request in full; returns ``(kind, detail)``.
 
     Every rule in the module's docstring is applied here, before anything is
     prepared or executed, so a rejected request never even reaches the
     confirmation card.
+
+    ``local_host`` is the machine the cockpit runs on (``--cockpit-host``): the
+    fleet user services live there, so a ``restart`` naming that host -- or
+    omitting ``host`` entirely -- is the local one it may do.
     """
+    local_host = _check_local_host(local_host)
     kind = action_kind(action)
     detail = _detail(detail)
     unknown = set(detail) - _ALLOWED_DETAIL
@@ -747,7 +761,7 @@ def check_action(action, detail=None):
     elif verb == "push":
         _check_push(detail)
     elif verb == "restart":
-        _check_restart(detail)
+        _check_restart(detail, local_host)
     elif verb == "activate":
         _check_activate(detail)
     elif verb == "remote":
@@ -755,9 +769,17 @@ def check_action(action, detail=None):
     return kind, detail
 
 
+def _check_local_host(local_host):
+    """The cockpit's own host, validated: one of :data:`COCKPIT_HOSTS`."""
+    name = str(local_host or "vivobook").strip()
+    if name not in COCKPIT_HOSTS:
+        raise AdminError(400, "unknown cockpit host")
+    return name
+
+
 _ALLOWED_DETAIL = frozenset({
     "task", "repo", "sha", "branch", "service", "host", "command", "user",
-    "message", "base", "paths", "limit",
+    "message", "base", "paths", "limit", "followup",
 })
 
 
@@ -904,19 +926,23 @@ def _check_push(detail):
         raise AdminError(400, "invalid sha")
 
 
-def _check_restart(detail):
+def _check_restart(detail, local_host="vivobook"):
     service = detail.get("service") or ""
     if service not in SERVICES:
         raise AdminError(400, "unknown service")
-    host = detail.get("host") or "vivobook"
-    if host != "vivobook":
-        raise AdminDenied("refused: the fleet user services run on vivobook")
+    host = detail.get("host") or local_host
+    if host != local_host:
+        raise AdminDenied("refused: the fleet user services run on %s"
+                          % local_host)
 
 
 def _check_activate(detail):
     sha = detail.get("sha") or ""
     if not _SHA.fullmatch(sha):
         raise AdminError(400, "activate needs a sha")
+    if len(detail.get("followup") or "") > ACTIVATION_FOLLOWUP_CHARS:
+        raise AdminError(400, "the follow-up is over %d characters"
+                         % ACTIVATION_FOLLOWUP_CHARS)
 
 
 def _check_remote(detail):
@@ -1661,11 +1687,16 @@ class AdminExecutor:
                  poll_interval=DEFAULT_POLL_INTERVAL, spawn=None,
                  queue_url="", queue_token_file="", machines_url="",
                  probe_machines=None, projects_path="", notify_url_file="",
-                 notify_token_file=""):
+                 notify_token_file="", local_host="vivobook"):
         self.ops = ops if ops is not None else AdminOps()
         self._run_command = run if run is not None else self._subprocess
         self.dry_run = bool(dry_run)
         self.privacy_scan = str(privacy_scan or "")
+        # The machine this cockpit runs on. Its own tree, queue, runner and
+        # push rendezvous are all handled locally; every other host is reached
+        # over ssh. Never request text: the server's ``--cockpit-host`` decides
+        # it, and an unknown name is refused here.
+        self.local_host = _check_local_host(local_host)
         # ``~`` is expanded here, once: every local argv is run without a
         # shell, so a literal ``~`` would reach the command as a tilde.
         self.home = os.path.expanduser(str(home or "~"))
@@ -1995,7 +2026,7 @@ class AdminExecutor:
 
     def run_safe(self, action, detail=None):
         """Run a read-only action now; returns its text. Never needs a card."""
-        kind, detail = check_action(action, detail)
+        kind, detail = check_action(action, detail, local_host=self.local_host)
         if kind != "safe":
             raise AdminError(400, "not a read-only action")
         verb = str(action).strip()
@@ -2023,7 +2054,7 @@ class AdminExecutor:
 
     def run_risky(self, action, detail=None):
         """Execute an approved risky action; returns the real output text."""
-        kind, detail = check_action(action, detail)
+        kind, detail = check_action(action, detail, local_host=self.local_host)
         if kind != "risky":
             raise AdminError(400, "not a risky action")
         verb = str(action).strip()
@@ -2174,6 +2205,12 @@ class AdminExecutor:
         left behind: the admin repo's ``origin/main`` and the cockpit's own
         checkout of the project, which is where ``fleet-submit`` reads the
         ``base_sha`` of the next task.
+
+        When the push's host *is* this cockpit's own host, the rendezvous is
+        already here: the sync and the push run as plain local argv on the
+        expanded ``~/ao-push`` and nothing is copied over the network. Every
+        check -- the privacy scan, the author/trailer rule, the synced commit
+        and its tree -- is the same on both paths.
         """
         name = detail.get("repo") or PUSH_REPO
         repo = self.repo_path(name)
@@ -2191,22 +2228,28 @@ class AdminExecutor:
             ["git", "-C", repo, "rev-parse", "HEAD^{tree}"]),
             "git rev-parse").strip()
         bundle = self._make_bundle(repo, base, head)
-        staging = PUSH_STAGING_PREFIX + secrets.token_hex(6) + ".bundle"
+        local = host == self.local_host
+        target = self.home_path(AO_PUSH) if local else AO_PUSH
+        staging = bundle if local else (
+            PUSH_STAGING_PREFIX + secrets.token_hex(6) + ".bundle")
         try:
-            self._require(self._local([
-                "scp", "-q", bundle,
-                "%s:%s" % (self.ssh_target(host), staging)]), "scp")
-            # ``checkout --detach origin/main`` rather than ``reset --hard``:
-            # no published history is rewritten, and the bundle's commit is
-            # only ever reached by a fast-forward.
-            synced = self._require(self._remote_built(host, (
-                "git -C %(target)s fetch -q --prune origin && "
-                "git -C %(target)s checkout -q --detach origin/main && "
-                "git -C %(target)s fetch -q %(staging)s HEAD && "
-                "git -C %(target)s merge --ff-only FETCH_HEAD && "
-                "git -C %(target)s rev-parse HEAD && "
-                "git -C %(target)s rev-parse 'HEAD^{tree}'")
-                % {"target": AO_PUSH, "staging": staging}), "the sync")
+            if local:
+                synced = self._sync_local(target, bundle)
+            else:
+                self._require(self._local([
+                    "scp", "-q", bundle,
+                    "%s:%s" % (self.ssh_target(host), staging)]), "scp")
+                # ``checkout --detach origin/main`` rather than ``reset --hard``:
+                # no published history is rewritten, and the bundle's commit is
+                # only ever reached by a fast-forward.
+                synced = self._require(self._remote_built(host, (
+                    "git -C %(target)s fetch -q --prune origin && "
+                    "git -C %(target)s checkout -q --detach origin/main && "
+                    "git -C %(target)s fetch -q %(staging)s HEAD && "
+                    "git -C %(target)s merge --ff-only FETCH_HEAD && "
+                    "git -C %(target)s rev-parse HEAD && "
+                    "git -C %(target)s rev-parse 'HEAD^{tree}'")
+                    % {"target": AO_PUSH, "staging": staging}), "the sync")
             lines = [line.strip() for line in synced.splitlines() if line.strip()]
             if len(lines) < 2:
                 raise AdminError(502, "the sync did not report what it applied")
@@ -2218,8 +2261,14 @@ class AdminExecutor:
                 raise AdminError(502, "the synced tree is not the scanned one "
                                       "(tree %s, scanned %s)"
                                  % (lines[-1][:7], tree[:7]))
-            self._require(self._remote_built(
-                host, "git -C %s push origin HEAD:main" % AO_PUSH), "the push")
+            if local:
+                self._require(self._local(
+                    ["git", "-C", target, "push", "origin", "HEAD:main"]),
+                    "the push")
+            else:
+                self._require(self._remote_built(
+                    host, "git -C %s push origin HEAD:main" % AO_PUSH),
+                    "the push")
             try:
                 sync = self._sync_after_push(repo, name, head)
             except (AdminError, OSError) as error:
@@ -2228,16 +2277,38 @@ class AdminExecutor:
                 sync = ["base sync: warning: %s" % error]
         finally:
             _remove(bundle)
-            try:
-                self._remote_built(host, "rm -f %s" % staging)
-            except AdminError:
-                pass
+            if not local:
+                try:
+                    self._remote_built(host, "rm -f %s" % staging)
+                except AdminError:
+                    pass
         return "\n".join([
             "privacy scan: %s" % scan_line,
             "base: %s" % base,
             "push: %s -> main on %s" % (head[:7], host),
             "tree: %s" % tree[:7],
         ] + sync)
+
+    def _sync_local(self, target, bundle):
+        """The sync half of a push whose rendezvous is on this very machine.
+
+        The same fast-forward the remote chain runs over ssh, as plain local
+        argv (never a shell): switch the rendezvous checkout to
+        ``origin/main``, fetch the bundle's ``HEAD`` and fast-forward onto it,
+        then report the commit and its tree -- the two lines the caller
+        compares with what it scanned. ``target`` is already expanded against
+        this executor's home, because a local argv carries no ``~``.
+        """
+        for argv in (["git", "-C", target, "fetch", "-q", "--prune", "origin"],
+                     ["git", "-C", target, "checkout", "-q", "--detach",
+                      "origin/main"],
+                     ["git", "-C", target, "fetch", "-q", bundle, "HEAD"],
+                     ["git", "-C", target, "merge", "--ff-only", "FETCH_HEAD"]):
+            self._require(self._local(argv), "the sync")
+        return "\n".join(
+            self._require(self._local(argv), "the sync").strip()
+            for argv in (["git", "-C", target, "rev-parse", "HEAD"],
+                         ["git", "-C", target, "rev-parse", "HEAD^{tree}"]))
 
     def _sync_after_push(self, repo, name, head):
         """Advance the local refs the push left at the previous commit.
@@ -2550,6 +2621,11 @@ class AdminExecutor:
         nothing at all and names the chats that are still busy.
         """
         sha = str(detail["sha"] or "").strip().lower()
+        # The optional prompt the restarted cockpit hands the boss once this
+        # activation landed: written into the restart note by the helper's own
+        # ``wait_idle``, so a rollback -- which writes its own note instead --
+        # can never leave one behind.
+        followup = str(detail.get("followup") or "").strip()
         # One commit is activated once: a duplicate card, a repeated poll or the
         # next cockpit refuses here, before a runner is even paused.
         self._refuse_duplicate_activation(sha)
@@ -2571,7 +2647,7 @@ class AdminExecutor:
         # detached helper puts every tree back on this one.
         prev_sha = self._tree_head(os.path.join(self.home, "fleet-run"))
         try:
-            for step in activation_steps(sha, self.home):
+            for step in activation_steps(sha, self.home, self.local_host):
                 if step.deferred:
                     tail.append(step.deferred)
                     continue
@@ -2603,7 +2679,7 @@ class AdminExecutor:
                     # From the first swap on, staying paused is the honest
                     # state: a resumed runner would run the tree being replaced.
                     swapping = True
-                if step.host in (None, "vivobook"):
+                if step.host in (None, self.local_host):
                     result = self._local([self.home_path(arg) if arg.startswith("~/")
                                           else arg for arg in step.argv])
                 else:
@@ -2639,7 +2715,7 @@ class AdminExecutor:
         # was on: the restarted cockpit owes each of them a short note.
         waiting = _dedupe_ids(waited + list(self.ops.activation_waiters() or []))
         line = self._defer("activate", deferred_script(
-            self._deferred_payload(tail, waiting, sha),
+            self._deferred_payload(tail, waiting, sha, followup),
             rollback=self._rollback_plan(sha, prev_sha)), "the cockpit restart")
         lines.append("== 6..8: cockpit restart, machines check, resumes and the "
                      "final runner check handed to a detached helper")
@@ -2678,7 +2754,7 @@ class AdminExecutor:
                              % (bare, authed))
         return "machines: 401 bare, 200 with a token"
 
-    def _deferred_payload(self, steps, waiting=None, sha=""):
+    def _deferred_payload(self, steps, waiting=None, sha="", followup=""):
         """The tail of the activation as data for the detached helper.
 
         Only constants, a path and a service name travel: the queue token is
@@ -2690,8 +2766,13 @@ class AdminExecutor:
         The helper waits for it -- and so for the note it owes every chat the
         drain refused -- and only then restarts. No turn board to watch means
         no such step at all (a dry run, a home without a board).
+
+        ``followup`` rides in that same step: the note it writes is the only
+        place a successful activation leaves the prompt the restarted cockpit
+        starts in the boss conversation, so a rollback (which writes its own
+        note, with no follow-up on it) never runs it.
         """
-        wait_step = self._wait_idle_step(waiting or [], sha)
+        wait_step = self._wait_idle_step(waiting or [], sha, followup)
         payload = []
         for step in steps:
             item = dict(step)
@@ -2707,7 +2788,7 @@ class AdminExecutor:
             payload.append(item)
         return payload
 
-    def _wait_idle_step(self, waiting, sha):
+    def _wait_idle_step(self, waiting, sha, followup=""):
         """The helper's own drain step, or None when no board is watched."""
         if not self.active_turns_path:
             return None
@@ -2718,6 +2799,7 @@ class AdminExecutor:
                 "poll": float(self.drain_poll),
                 "notices_path": self.notices_path,
                 "sha": short_sha(sha),
+                "followup": str(followup or "")[:ACTIVATION_FOLLOWUP_CHARS],
                 "waiting_conversations": _dedupe_ids(waiting)}
 
     def _tree_head(self, tree):
@@ -2746,7 +2828,12 @@ class AdminExecutor:
             "activation_sha": str(sha or ""),
             "rollback_sha": str(prev_sha),
             "rollback_tree": os.path.join(self.home, "fleet-run"),
-            "rollback_hosts": list(ROLLBACK_HOSTS),
+            # The cockpit's own host is put back by the helper's *local* step
+            # (its tree above, its own queue and runner), so only the other
+            # hosts are reached over ssh.
+            "rollback_hosts": [host for host in ACTIVATION_HOSTS
+                               if host != self.local_host],
+            "local_host": self.local_host,
             "activation_state_path": self.activation_state_path,
             "notices_path": self.notices_path,
             "boss_conversation": boss,
@@ -2774,7 +2861,7 @@ class Step:
         self.deferred = dict(deferred or {})
 
 
-def activation_steps(sha, home=None):
+def activation_steps(sha, home=None, local_host="vivobook"):
     """The careful activation, in order, as data.
 
     pre-flight -> pause every runner -> backups (both trees, plus the online
@@ -2784,6 +2871,11 @@ def activation_steps(sha, home=None):
     as ``fleet`` (or worker-1's own alias) only, nothing is force-pushed,
     nothing touches Myprod.
 
+    ``local_host`` is the machine the cockpit runs on. Its own tree, queue and
+    runner are steps with no host at all (they run locally, with their paths
+    expanded against ``home``); every other host is reached over ssh and keeps
+    the ``~/fleet-run`` spelling that ssh resolves there.
+
     The last group is flagged ``deferred``: it runs in a detached helper, after
     the answer of the request that asked for the activation has gone out. Local
     paths are expanded here (``home``), because a local argv runs without a
@@ -2792,6 +2884,7 @@ def activation_steps(sha, home=None):
     if not _SHA.fullmatch(str(sha or "")):
         raise AdminError(400, "activate needs a sha")
     sha = str(sha).strip().lower()
+    local_host = _check_local_host(local_host)
     # Every backup of one commit carries the same seven characters, whatever
     # length the caller passed: one activation, one set of ``.pre-`` files.
     tag = short_sha(sha)
@@ -2800,52 +2893,64 @@ def activation_steps(sha, home=None):
     backup = "%s.pre-%s" % (tree, tag)
     remote_tree = "~/fleet-run"
     remote_backup = "%s.pre-%s" % (remote_tree, tag)
+
+    def local(host):
+        """True for the host this cockpit itself runs on."""
+        return host == local_host
+
+    def step_host(host):
+        """A step's host: ``None`` means \"run it here\"."""
+        return None if local(host) else host
+
+    def host_tree(host):
+        return tree if local(host) else remote_tree
+
+    def host_backup(host):
+        return backup if local(host) else remote_backup
+
     steps = [Step(0, "pre-flight: every runner online, healthy and idle",
                   ops_action="preflight")]
     for runner in ACTIVATION_RUNNERS:
         steps.append(Step(1, "pause %s" % runner, ops_action="pause", runner=runner))
-    steps.append(Step(2, "back up the tree on vivobook",
-                      argv=["sh", "-c", "test -e %s || cp -a %s %s"
-                            % (backup, tree, backup)]))
-    for host in ("oracle-worker-1", "oracle-main-fleet"):
-        steps.append(Step(2, "back up the tree on %s" % host, host=host,
+    for host in ACTIVATION_HOSTS:
+        steps.append(Step(2, "back up the tree on %s" % host,
+                          host=step_host(host),
                           argv=["sh", "-c", "test -e %s || cp -a %s %s"
-                                % (remote_backup, remote_tree, remote_backup)]))
+                                % (host_backup(host), host_tree(host),
+                                   host_backup(host))]))
+    # The queue database lives on worker-1: local when this cockpit is too.
+    queue_host = step_host("oracle-worker-1")
     steps.append(Step(2, "online sqlite backup of queue.db on worker1",
-                      host="oracle-worker-1",
+                      host=queue_host,
                       argv=["python3", "-c", _QUEUE_BACKUP_SCRIPT, tag]))
     for host in ACTIVATION_HOSTS:
-        fetch = ["git", "-C", remote_tree, "fetch", "-q", "origin"]
-        checkout = ["git", "-C", remote_tree, "checkout", "-q", "--detach", sha]
-        if host == "vivobook":
-            steps.append(Step(3, "swap vivobook to %s" % sha,
-                              argv=["git", "-C", tree, "fetch", "-q", "origin"]))
-            steps.append(Step(3, "swap vivobook to %s" % sha,
-                              argv=["git", "-C", tree, "checkout", "-q",
-                                    "--detach", sha]))
+        fetch = ["git", "-C", host_tree(host), "fetch", "-q", "origin"]
+        checkout = ["git", "-C", host_tree(host), "checkout", "-q", "--detach",
+                    sha]
+        if local(host):
+            steps.append(Step(3, "swap %s to %s" % (host, sha), argv=fetch))
+            steps.append(Step(3, "swap %s to %s" % (host, sha), argv=checkout))
         else:
             steps.append(Step(3, "swap %s to %s" % (host, sha), host=host,
                               argv=["sh", "-c", " && ".join(
                                   [" ".join(fetch), " ".join(checkout)])]))
     steps.append(Step(4, "restart fleet-queue first (worker1)",
-                      host="oracle-worker-1",
+                      host=queue_host,
                       argv=["systemctl", "--user", "restart",
                             "fleet-queue.service"]))
-    steps.append(Step(4, "fleet-queue is active", host="oracle-worker-1",
+    steps.append(Step(4, "fleet-queue is active", host=queue_host,
                       argv=["systemctl", "--user", "is-active",
                             "fleet-queue.service"]))
-    steps.append(Step(5, "restart fleet-runner on vivobook",
-                      argv=["systemctl", "--user", "restart",
-                            "fleet-runner.service"]))
-    for host in ("oracle-worker-1", "oracle-main-fleet"):
-        steps.append(Step(5, "restart fleet-runner on %s" % host, host=host,
+    for host in ACTIVATION_HOSTS:
+        steps.append(Step(5, "restart fleet-runner on %s" % host,
+                          host=step_host(host),
                           argv=["systemctl", "--user", "restart",
                                 "fleet-runner.service"]))
     steps.append(Step(6, "verify: /v1/machines answers 401 bare and 200 with a "
                          "chat token", ops_action="machines"))
     # From here on the cockpit this handler runs in is the thing being
     # restarted: the rest runs in the detached helper.
-    steps.append(Step(6, "restart fleet-cockpit on vivobook",
+    steps.append(Step(6, "restart fleet-cockpit on %s" % local_host,
                       deferred={"do": "restart", "service": COCKPIT_SERVICE}))
     steps.append(Step(6, "fleet-cockpit is active",
                       deferred={"do": "wait_active", "service": COCKPIT_SERVICE}))
@@ -2995,10 +3100,12 @@ MACHINES_POLL = 0.5
 #: answer did not. A ``wait_idle`` that runs out is *not* one of them -- nothing
 #: was restarted, so there is nothing to roll back.
 HEALTH_STEPS = ("restart", "wait_active", "machines")
-#: The ssh destination of each rollback host: worker-1's own alias, and
-#: oracle-main as the fleet user -- the same two logins every admin command
-#: uses, never a forced ``fleet@`` on worker-1.
-ROLLBACK_TARGETS = {"oracle-worker-1": "oracle-worker-1",
+#: The ssh destination of each rollback host: worker-1's own alias, vivobook's
+#: own alias and oracle-main as the fleet user -- the same logins every admin
+#: command uses, never a forced ``fleet@`` on worker-1. The host the cockpit
+#: itself runs on is never dialled at all (see ``rollback``).
+ROLLBACK_TARGETS = {"vivobook": "vivobook",
+                    "oracle-worker-1": "oracle-worker-1",
                     "oracle-main-fleet": "fleet@oracle-main-fleet"}
 #: What a rollback alert says on the phone, and how much of it one alert holds.
 ROLLBACK_TITLE = "fleet rollback"
@@ -3096,6 +3203,11 @@ def write_notices(step):
     carries a ``message`` leaves that message instead of the plain "the fleet
     was updated" line -- that is how a rollback explains itself in the boss
     conversation -- and is written even when it names no chat at all.
+
+    A step that carries a ``followup`` leaves it too, and only a successful
+    activation's own step does: it is the prompt the restarted cockpit starts
+    in the boss conversation. A rollback writes its note without one, so a
+    follow-up is never run over a build that had to be put back.
     '''
     path = str(step.get("notices_path") or "")
     waiting = []
@@ -3104,12 +3216,17 @@ def write_notices(step):
         if key and key not in waiting:
             waiting.append(key)
     message = " ".join(str(step.get("message") or "").split())[:500]
-    if not path or (not waiting and not message):
+    followup = " ".join(str(step.get("followup") or "").split())[:500]
+    if message:
+        followup = ""
+    if not path or (not waiting and not message and not followup):
         return
     body = {"sha": str(step.get("sha") or ""), "conversations": waiting,
             "created": time.time()}
     if message:
         body["message"] = message
+    if followup:
+        body["followup"] = followup
     temp = ""
     try:
         handle, temp = tempfile.mkstemp(prefix=".activation-notices-",
@@ -3391,12 +3508,16 @@ def rollback(plan, reason):
     '''Put every tree back and bring the cockpit back on the good commit.
 
     Called only when the cockpit did not come back healthy *after* it was
-    restarted: the vivobook tree is checked back out at the commit that ran
-    before, each remote tree is put back the same best-effort way and its
+    restarted: the cockpit's own tree is checked back out at the commit that ran
+    before, each other tree is put back the same best-effort way and its
     services restarted, the activation marker stops claiming the failed commit
     is applied, the boss conversation is told what happened and the phone gets
     one alert. Nothing here raises: the caller still owes every runner a
     resume, so a rollback that itself fails is reported, never thrown.
+
+    The host the cockpit runs on is never dialled over ssh: its own tree is the
+    local checkout above, and when it is worker-1 its queue and runner are
+    restarted locally, queue first.
     '''
     if not isinstance(plan, dict):
         return "no rollback was recorded"
@@ -3432,6 +3553,16 @@ def rollback(plan, reason):
             step_code, step_text = run(["ssh", target, command])
             if step_code != 0:
                 log("%s on %s failed: %s" % (command, host, step_text))
+    if str(plan.get("local_host") or "vivobook") == "oracle-worker-1":
+        # The cockpit's own host runs the queue and a runner too, and it is
+        # never dialled over ssh: they come back here, queue first, in the same
+        # order the activation restarts them.
+        for service in ("fleet-queue", "fleet-runner"):
+            try:
+                restart(service)
+                log("restarted %s here" % service)
+            except SystemExit as error:
+                log("%s here failed: %s" % (service, error.code))
     try:
         restart("fleet-cockpit")
         log("fleet-cockpit: %s" % wait_active("fleet-cockpit"))
@@ -3771,6 +3902,9 @@ def main(argv=None):
     parser.add_argument("--user", default=None)
     parser.add_argument("--command", default=None)
     parser.add_argument("--message", default=None)
+    # The prompt a successful activation hands the pinned boss conversation
+    # once the restarted cockpit is back; never one a rollback writes.
+    parser.add_argument("--followup", default=None)
     parser.add_argument("--wait", default=None)
     parser.add_argument("--no-wait", action="store_true", dest="no_wait")
     parser.add_argument("--confirm-id", default=None, dest="confirm_id")
@@ -3805,7 +3939,7 @@ def main(argv=None):
 
     detail = {}
     for key in ("task", "repo", "sha", "branch", "service", "host", "user",
-                "command", "message"):
+                "command", "message", "followup"):
         value = getattr(args, key)
         if value:
             detail[key] = value

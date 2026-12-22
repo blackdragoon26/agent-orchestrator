@@ -1,0 +1,23 @@
+# The fleet's own memory budget on worker-1, as a systemd *user* slice.
+#
+# All three user services (fleet-queue, fleet-runner, fleet-cockpit) run inside
+# this slice, so the totals below are the whole fleet's ceiling on the machine:
+# the queue is tiny, the runner keeps a checkout per task, and the cockpit is
+# the one that grows with the chats it answers. MemoryHigh throttles past 17G
+# and MemoryMax is the hard wall at 19G, leaving the rest of the box (and the
+# ssh session that installs this) room to breathe.
+#
+# Install as ~/.config/systemd/user/fleet.slice, then:
+#   systemctl --user daemon-reload
+#   systemctl --user start fleet.slice
+#
+# Nothing here names an address, a home path or a secret: this file is a
+# template and travels with the repo.
+
+[Unit]
+Description=Fleet user slice (queue, runner and cockpit memory budget)
+
+[Slice]
+MemoryAccounting=yes
+MemoryHigh=17G
+MemoryMax=19G
