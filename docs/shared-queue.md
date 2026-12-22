@@ -17,7 +17,9 @@ does not import or change. Python 3.10 standard library only.
 `queued` -> `running` (worker lease) -> `review_pending` (patch stored with its
 tree id and sha256 digest) -> `reviewing` (review lease) -> `ready`.
 
-- Reject: back to `queued` once with the reviewer's feedback, then `escalated`.
+- Reject: back to `queued` once with the reviewer's feedback, then `escalated`. The
+  second worker starts with the rejected patch already applied, so it fixes that patch
+  instead of writing it again. If the patch cannot be applied it starts clean.
 - Retry (unparseable review or timeout): back to `review_pending`; three retries escalate.
 - Escalate, a refused patch, or two expired leases: `escalated` (a person decides).
 - A worker with no changes: `rejected`.

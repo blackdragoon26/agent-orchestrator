@@ -420,6 +420,15 @@ class ReviewStoreTest(unittest.TestCase):
             s.complete_review(r["attempt_id"], "vivo", "maybe", "", TREE, DIGEST)
         self.assertEqual(s.get_task("x")["status"], "reviewing")
 
+    def test_a_patch_nobody_rejected_is_not_carried(self):
+        s = self.make()
+        self.candidate(s)
+        s.cancel("x")
+        s.requeue("x")
+        w = s.lease_work("vm", ["codex"])
+        self.assertEqual(w["revisions"], 0)
+        self.assertNotIn("patch", w)
+
     def test_reject_revision_then_escalate(self):
         s = self.make()
         self.candidate(s)
@@ -429,6 +438,8 @@ class ReviewStoreTest(unittest.TestCase):
         self.assertEqual((t["revisions"], t["last_feedback"]), (1, "off by one"))
         w = s.lease_work("vm", ["codex"])
         self.assertEqual((w["revisions"], w["last_feedback"]), (1, "off by one"))
+        # the redo is handed the patch that was rejected, not a blank start
+        self.assertEqual((w["patch"], w["digest"]), (r["patch"], r["digest"]))
         patch2 = b"diff --git a/y b/y\n"
         s.complete_work(w["attempt_id"], "vm", 0, patch2, "d" * 40)
         r = s.lease_review("vivo", ["vibe"])

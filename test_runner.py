@@ -632,6 +632,60 @@ class ReviewRunnerTest(WithQueue):
         t = self.review_once()
         self.assertEqual((t["status"], t["revisions"], t["last_feedback"]), ("queued", 1, "nope"))
 
+    def reject_first_attempt(self):
+        self.set_adapter("echo one > FIRST.txt; echo two > SECOND.txt; echo more >> README.md")
+        self.set_review('echo \'{"verdict":"reject","reason":"fix FIRST"}\'')
+        self.candidate(acceptance="")
+        self.assertEqual(self.review_once()["status"], "queued")
+
+    def redo(self):
+        """Run the second worker attempt; returns the prompt it was given."""
+        r = self.run_once(self.url, providers="codex")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+        prompts = sorted((self.home / "attempts").glob("worker_*/prompt.txt"),
+                         key=lambda p: p.stat().st_mtime_ns)
+        self.assertEqual(len(prompts), 2)
+        return prompts[-1].read_text()
+
+    def latest_patch(self):
+        with closing(sqlite3.connect(str(self.qhome / "queue.db"))) as db:
+            return bytes(db.execute("SELECT patch FROM patches ORDER BY rowid DESC "
+                                    "LIMIT 1").fetchone()[0]).decode()
+
+    def test_a_redo_continues_from_the_rejected_patch(self):
+        self.reject_first_attempt()
+        # the second attempt only fixes one file; the rest must still be there
+        self.set_adapter("test -f SECOND.txt && echo fixed > FIRST.txt")
+        prompt = self.redo()
+        self.assertIn("fix FIRST", prompt)
+        self.assertIn("already applied", prompt)
+        patch = self.latest_patch()
+        self.assertIn("+fixed", patch)
+        self.assertNotIn("+one", patch)
+        self.assertIn("+two", patch)   # kept from the rejected attempt
+        self.assertIn("+more", patch)  # and so is its edit to a tracked file
+        self.set_review('echo \'{"verdict":"pass","reason":"ok"}\'')
+        self.assertEqual(self.review_once()["status"], "ready")
+
+    def test_a_redo_can_remove_a_file_the_rejected_patch_added(self):
+        self.reject_first_attempt()
+        self.set_adapter("rm FIRST.txt")
+        self.redo()
+        self.assertNotIn("FIRST.txt", self.latest_patch())
+
+    def test_a_redo_starts_clean_when_the_rejected_patch_is_unusable(self):
+        self.reject_first_attempt()
+        bad = b"diff --git a/nope b/nope\n--- a/nope\n+++ b/nope\n@@ -1 +1 @@\n-x\n+y\n"
+        with closing(sqlite3.connect(str(self.qhome / "queue.db"))) as db, db:
+            db.execute("UPDATE patches SET patch = ?, digest = ?",
+                       (bad, hashlib.sha256(bad).hexdigest()))
+        self.set_adapter("test ! -e SECOND.txt && echo fresh > THIRD.txt")
+        prompt = self.redo()
+        self.assertIn("fix FIRST", prompt)
+        self.assertNotIn("already applied", prompt)
+        self.assertIn("+fresh", self.latest_patch())
+
     def test_tree_mismatch_escalates_without_reviewer(self):
         self.candidate()
         with closing(sqlite3.connect(str(self.qhome / "queue.db"))) as db, db:

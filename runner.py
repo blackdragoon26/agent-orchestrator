@@ -1654,10 +1654,15 @@ class Runner:
             prompt = WORKER_PROMPT % {
                 "task": lease["task"], "paths": lease["paths"] or "(repo)",
                 "acceptance": lease["acceptance"] or "(none given)"}
+            continued = revisions > 0 and self._apply_rejected(
+                lease, worktree, base_sha, attempt_dir)
             if revisions > 0 and feedback:
                 prompt += ("\n\nThis is a REVISION. A previous attempt was rejected.\n"
+                           + ("Its changes are already applied in this working "
+                              "directory (see git diff HEAD).\n" if continued else "") +
                            "Reviewer feedback: %s\n"
-                           "Fix specifically that problem; keep the rest." % feedback)
+                           "Fix specifically that problem%s."
+                           % (feedback, "; keep the rest" if continued else ""))
             with open(prompt_path, "w", encoding="utf-8") as handle:
                 handle.write(prompt)
 
@@ -1723,6 +1728,26 @@ class Runner:
                 with self._created_lock:
                     self._created.pop(attempt_id, None)
                 self._remove_worktree(repo, worktree)
+
+    def _apply_rejected(self, lease, worktree, base_sha, attempt_dir):
+        """Put the rejected patch a redo lease carries into its fresh worktree.
+        True when it is in place. A queue that sends no patch, a damaged or
+        refused one, or one that does not apply all mean a clean start, as
+        before: a redo is never lost over it."""
+        try:
+            patch = base64.b64decode(lease.get("patch_b64") or "", validate=True)
+        except (binascii.Error, TypeError, ValueError):
+            return False
+        if not patch or hashlib.sha256(patch).hexdigest() != lease.get("digest"):
+            return False
+        patch_path = os.path.join(attempt_dir, "rejected.patch")
+        with open(patch_path, "wb") as handle:
+            handle.write(patch)
+        if (self._git(worktree, "apply", "--index", patch_path).returncode == 0
+                and self._changed_path_refusal(worktree, base_sha) is None):
+            return True
+        self._git(worktree, "reset", "--hard", base_sha)
+        return False
 
     @staticmethod
     def _group_gone(proc, timeout=10.0):

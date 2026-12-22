@@ -719,7 +719,7 @@ def lease(handler, body, runner, groups):
     if lease_dict is None:
         handler._reply(204)
     else:
-        if lease_dict["kind"] == "review":
+        if "patch" in lease_dict:
             lease_dict = dict(lease_dict)
             lease_dict["patch_b64"] = base64.b64encode(lease_dict.pop("patch")).decode("ascii")
         handler._reply(200, lease_dict)

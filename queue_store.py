@@ -1123,7 +1123,18 @@ class QueueStore:
             # attempt runs on another provider than the one it asked for.
             _record_fallback_note(db, task["task_id"], fallback_note)
             db.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (task["task_id"],))
+            # A redo after a reject continues from the patch that was rejected:
+            # "fix that problem, keep the rest" means nothing in an empty tree.
+            rejected = None
+            if task["revisions"] > 0:
+                rejected = db.execute(
+                    "SELECT patch, digest FROM patches WHERE task_id = ? "
+                    "ORDER BY rowid DESC LIMIT 1", (task["task_id"],)
+                ).fetchone()
+            redo = ({"patch": rejected["patch"], "digest": rejected["digest"]}
+                    if rejected is not None and rejected["patch"] else {})
             return {
+                **redo,
                 "attempt_id": attempt_id,
                 "task_id": task["task_id"],
                 "kind": "worker",
