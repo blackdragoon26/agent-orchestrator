@@ -898,8 +898,10 @@ class FleetTuiAcceptanceGuardTest(WithQueue):
         # no fleet_tui path anywhere: the command itself asks for textual
         self.fake_textual_venv()
         self.set_adapter("touch work.txt")
+        # and a full-suite run may still skip tests that are not about textual
         self.tui_candidate('FLEET_REQUIRE_TEXTUAL=1 python3 -m unittest test_other '
-                           '> "%s"' % self.envlog, paths="work.txt")
+                           '> "%s"; echo "OK (skipped=2)"' % self.envlog,
+                           paths="work.txt")
         self.assertEqual(self.review_once()["status"], "ready")
         self.assertEqual(self.envlog.read_text().strip(), "textual-venv")
 
