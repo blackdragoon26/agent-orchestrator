@@ -218,6 +218,8 @@ class GpuRunner(runner.Runner):
     host = None
 
     def _capacity_short(self):
+        if _hold.pending:  # asked to leave while a task was starting or reporting
+            raise KeyboardInterrupt
         if self.host:
             # Say nothing to the queue while it is off, so it shows as offline.
             wait_for(self.host, self.idle, self.sleep)
@@ -243,11 +245,15 @@ class GpuRunner(runner.Runner):
 
     def _run_adapter(self, proc, work_limit, state):
         try:
+            _hold.on = False
+            if _hold.pending:
+                raise KeyboardInterrupt
             return super()._run_adapter(proc, work_limit, state)
         except KeyboardInterrupt:
             state.kill(proc)
             raise
         finally:
+            _hold.on = True
             if self.host and state.killed.is_set():
                 _powershell(self.host, _STOP)
 
@@ -262,6 +268,8 @@ class GpuRunner(runner.Runner):
                                       cancel_confirmed)
 
     def handle(self, lease):
+        # Only _run_adapter may be interrupted: it knows which command to stop.
+        _hold.on = True
         try:
             return super().handle(lease)
         except KeyboardInterrupt:
@@ -272,6 +280,8 @@ class GpuRunner(runner.Runner):
                 _say("task %s %s" % (lease["task_id"], "is back in the queue" if status == 200
                       else "goes back to the queue when its lease runs out"))
             raise
+        finally:
+            _hold.on = False
 
 
 def _refuse_logins():
@@ -321,9 +331,16 @@ def _lock():
     return handle
 
 
+# on: a stop has to wait for a safe moment. pending: one is waiting.
+_hold = SimpleNamespace(on=False, pending=False)
+
+
 def _interrupt(signum, frame):
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, signal.SIG_IGN)
+    if _hold.on:
+        _hold.pending = True
+        return
     raise KeyboardInterrupt
 
 

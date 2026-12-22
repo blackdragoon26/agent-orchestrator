@@ -11,12 +11,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import fleet_gpu
 import fleet_testenv
+import runner
 from test_runner import ROOT, WithQueue, git
 
 URL = "https://example.com/acme/sandbox"
@@ -43,6 +45,24 @@ def fake_smi(folder, tool, output, code=0):
     path = folder / tool
     path.write_text('#!/bin/sh\ncat "%s"\nexit %d\n' % (folder / (tool + ".out"), code))
     path.chmod(0o755)
+
+
+class StopWhileStartingTest(unittest.TestCase):
+    def test_a_stop_during_launch_still_stops_the_command(self):
+        hold = types.SimpleNamespace(on=True, pending=False)
+        machine = fleet_gpu.GpuRunner.__new__(fleet_gpu.GpuRunner)
+        proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.kill)
+        with mock.patch.object(fleet_gpu, "_hold", hold), \
+                mock.patch.object(fleet_gpu.signal, "signal"):
+            fleet_gpu._interrupt(signal.SIGTERM, None)  # held back, not lost
+            self.assertTrue(hold.pending)
+            with self.assertRaises(KeyboardInterrupt):
+                machine._run_adapter(proc, 60, runner._LeaseState())
+            self.assertEqual(proc.wait(10), -signal.SIGKILL)
+            with self.assertRaises(KeyboardInterrupt):  # and no further task is taken
+                machine._capacity_short()
 
 
 class DetectTest(unittest.TestCase):

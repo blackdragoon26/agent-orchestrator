@@ -62,10 +62,20 @@ On the always-on machine:
     bin/fleet gpu plug --ssh <user>@<laptop> --queue <queue-url> --project <name> \
         --repo https://<host>/<owner>/<repo> --token-file ~/.fleet-gpu.token
 
+To keep it running, use `deploy/gpu/fleet-gpu.service`. That machine needs its own
+ssh key on the laptop, without a passphrase; test it with `ssh <user>@<laptop>`.
+
 It waits while the laptop is off. For each task it copies the commit's files over
 and runs the command with `cmd.exe`, so a `gpu-run:` line must be a Windows
 command. Tasks run as the laptop's user and can read that user's files. If the
 laptop goes away mid task, the task goes back in the queue.
+
+For PyTorch, install a CUDA build. A plain `pip install torch` gives Windows the
+CPU-only one:
+
+    python -m pip install torch --index-url https://download.pytorch.org/whl/<cuda-version>
+
+Games and other apps share the card's memory and speed, so close them for big jobs.
 
 ## Plug in a rented machine
 
