@@ -55,6 +55,7 @@ from fleet_cockpit_admin import (
     check_action,
     confirm_notifier,
     chat_notifier,
+    is_auto_approved,
     plain_summary,
 )
 from fleet_cockpit_pending import PendingStore, is_pending_id
@@ -573,6 +574,9 @@ def _boss_preamble(project_name, repo):
         "them what you asked for in one short sentence. It waits only briefly, "
         "so if it says the card is still pending, ask again later with "
         "fleet-admin wait --confirm-id ID. Never retry a cancelled action.",
+        "apply, push and activate are auto-approved with no card in this "
+        "conversation, for agent-orchestrator only; every other project and "
+        "every restart/remote still waits for the human's y/n.",
         "Hard rules, refused in code: never Myprod; only agent-orchestrator is "
         "ever pushed (never bpfilter, hami or upstream repos); never force "
         "push; never sudo; never ~/.ssh, /etc, /boot, /mnt/backup; oracle-main "
@@ -2115,8 +2119,9 @@ class Viewers:
 #
 #: The task states the watcher reacts to, and the one-line message each starts.
 BOSS_AUTO_PROMPTS = {
-    "ready": "[auto] %s is ready, handle it (verify, apply/test/push/activate "
-             "with the usual confirmation cards).",
+    "ready": "[auto] %s is ready, handle it (verify, apply/test/push/activate; "
+             "apply, push and activate are auto-approved for agent-orchestrator "
+             "only, everything else still waits for a y/n card).",
     "rejected": "[auto] %s is rejected, investigate why it failed and requeue a "
                 "fixed task if appropriate.",
     "escalated": "[auto] %s is escalated, investigate why it escalated and "
@@ -3271,6 +3276,11 @@ def deliver_activation_notices(store, notices_path):
     drain was on. The restarted cockpit delivers exactly one ``system`` note to
     each of them and removes the file, so a later restart never repeats it.
 
+    A notice that carries its own ``message`` -- what a rollback writes when the
+    build it swapped in never came back healthy -- is delivered as that message
+    to the pinned boss conversation as well, because that is the conversation
+    that asked for the activation and the one the human reads.
+
     Never fails startup: a file that is missing, unreadable or corrupt is
     simply forgotten, and a conversation deleted in the meantime is skipped.
     Returns how many chats were actually told.
@@ -3293,13 +3303,32 @@ def deliver_activation_notices(store, notices_path):
     if not isinstance(document, dict):
         return 0
     sha = str(document.get("sha") or "")
-    text = ("Fleet updated to %s and the cockpit restarted." % sha if sha
-            else "Fleet updated and the cockpit restarted.")
-    delivered = 0
-    seen = set()
+    message = document.get("message")
+    message = " ".join(message.split()) if isinstance(message, str) else ""
+    if message:
+        text = message
+    elif sha:
+        text = "Fleet updated to %s and the cockpit restarted." % sha
+    else:
+        text = "Fleet updated and the cockpit restarted."
+    targets = []
     for value in document.get("conversations") or []:
         conversation_id = str(value or "").strip()
-        if not conversation_id or conversation_id in seen:
+        if conversation_id:
+            targets.append(conversation_id)
+    if message:
+        # The note explains a rollback, so the boss -- the conversation that
+        # asked for the activation -- always reads it, pinned right now.
+        try:
+            boss = store.pinned_conversation()
+        except Exception:
+            boss = None
+        if isinstance(boss, dict) and str(boss.get("id") or ""):
+            targets.append(str(boss["id"]))
+    delivered = 0
+    seen = set()
+    for conversation_id in targets:
+        if conversation_id in seen:
             continue
         seen.add(conversation_id)
         try:
@@ -4160,6 +4189,19 @@ def admin_run(handler, body, role, groups):
                                  "output": output})
             return
         summary = plain_summary(action, detail)
+        if kind == "risky" and is_auto_approved(
+                action, detail, conversation=conversation,
+                ops=getattr(state.admin_executor, "ops", None)):
+            # The pinned boss conversation, agent-orchestrator, and one of
+            # apply/push/activate on main: policy is the whole answer, so the
+            # card is born approved and the action starts now. `check_action`
+            # already ran above, so every hard rule still applies first.
+            confirm = state.confirms.prepare_auto(conversation["id"], action,
+                                                  summary, detail)
+            _start_admin_execution(state, conversation["id"], confirm["id"])
+            handler._reply(202, {"ok": False, "status": "approved",
+                                 "auto_approved": True, "confirm": confirm})
+            return
         confirm = state.confirms.prepare(conversation["id"], action, summary, detail)
     except AdminError as error:
         raise HttpError(error.status, error.message)
@@ -5032,7 +5074,10 @@ def main(argv=None):
         timeout=args.admin_timeout,
         queue_url=str(args.queue or ""),
         queue_token_file=(os.path.abspath(os.path.expanduser(
-            args.queue_actions_token)) if args.queue_actions_token else ""))
+            args.queue_actions_token)) if args.queue_actions_token else ""),
+        # The rollback's phone alert, named by file only: the url and the token
+        # are read at the moment of the alert, never copied into a script.
+        notify_url_file=str(args.notify_url_file or ""))
     if not admin_executor.privacy_scan:
         sys.stderr.write("cockpit_server: --privacy-scan is unset; every admin "
                          "push is refused until it is configured\n")

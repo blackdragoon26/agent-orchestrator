@@ -172,8 +172,9 @@ class WatcherTest(unittest.TestCase):
                    for entry in harness.started]
         self.assertEqual(prompts[0], (
             "t_ready", READY,
-            "[auto] t_ready is ready, handle it (verify, apply/test/push/activate "
-            "with the usual confirmation cards)."))
+            "[auto] t_ready is ready, handle it (verify, apply/test/push/activate; "
+            "apply, push and activate are auto-approved for agent-orchestrator "
+            "only, everything else still waits for a y/n card)."))
         self.assertEqual(prompts[1], (
             "t_rejected", REJECTED,
             "[auto] t_rejected is rejected, investigate why it failed and requeue "

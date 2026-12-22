@@ -67,6 +67,11 @@ COMMIT_EMAIL = "sankalp.jha9643@gmail.com"
 #: Repositories that must never be pushed from the cockpit.
 FORBIDDEN_REPOS = ("bpfilter", "hami", "myprod")
 
+#: The only verbs the pinned ``boss`` conversation may run without a y/n card,
+#: and only for :data:`PUSH_REPO` (see :func:`is_auto_approved`). ``remote`` and
+#: ``restart`` are deliberately absent: they always wait for the human.
+AUTO_APPROVE_ACTIONS = frozenset({"apply", "push", "activate"})
+
 #: The fleet user services a restart may name.
 SERVICES = ("fleet-queue", "fleet-runner", "fleet-cockpit")
 
@@ -78,6 +83,10 @@ ACTIVATION_HOSTS = ("vivobook", "oracle-worker-1", "oracle-main-fleet")
 ACTIVATION_SHORT = ("vivobook", "worker1", "oracle-main")
 #: Hosts a bare ``remote`` command may target.
 REMOTE_HOSTS = ("oracle-worker-1", "oracle-main-fleet")
+
+#: The two remote trees an activation swaps, and the ones a rollback puts back
+#: on the commit that ran before: ``~/fleet-run`` on each of them.
+ROLLBACK_HOSTS = ("oracle-worker-1", "oracle-main-fleet")
 
 #: The only user the cockpit may log in as on the oracle-main box.
 ORACLE_USER = "fleet"
@@ -752,6 +761,56 @@ _ALLOWED_DETAIL = frozenset({
 })
 
 
+def is_auto_approved(action, detail=None, conversation=None, ops=None):
+    """Whether one risky request may run with no y/n card at all.
+
+    Only the pinned ``boss`` conversation, only :data:`PUSH_REPO`, only
+    ``apply``, ``push`` and ``activate`` -- and only on ``main``. Everything
+    else -- every other project, every other verb (``restart`` and ``remote``
+    included) -- keeps the plain-words card and the human's ``y``.
+
+    This is *not* a safety check: :func:`check_action` runs first, always, so
+    no Myprod push, no force push, no sudo and no protected path ever reaches
+    here. It only answers "does this one still need a human?".
+
+    ``ops`` is the queue-facing :class:`AdminOps`: when an ``apply`` names a
+    task, that task's own record must belong to :data:`PUSH_REPO` too, and an
+    unreadable record fails closed with a card.
+    """
+    verb = str(action or "").strip()
+    if verb not in AUTO_APPROVE_ACTIONS:
+        return False
+    if conversation is not None:
+        if conversation.get("pinned") is not True:
+            return False
+        project = str(conversation.get("project") or "")
+        if project and project != PUSH_REPO:
+            return False
+    if not isinstance(detail, dict):
+        detail = {}
+    if str(detail.get("repo") or PUSH_REPO) != PUSH_REPO:
+        return False
+    if verb == "apply":
+        task = str(detail.get("task") or "")
+        if ops is not None and task:
+            try:
+                record = ops.task(task)
+            except Exception:
+                # A task this cockpit cannot read is never auto-applied: the
+                # card is what the human gets instead.
+                return False
+            if not isinstance(record, dict):
+                return False
+            for key in ("project", "repo"):
+                value = str(record.get(key) or "")
+                if value and value != PUSH_REPO:
+                    return False
+    if verb == "push":
+        if str(detail.get("branch") or "main") != "main":
+            return False
+    return True
+
+
 def _check_repo(name):
     if not name:
         return PUSH_REPO
@@ -1240,31 +1299,53 @@ class ConfirmBoard:
         """Record one pending confirmation; returns its public view."""
         conversation_id = str(conversation_id)
         with self._lock:
-            self._expire_locked()
-            existing = self._conversations.get(conversation_id)
-            if existing is not None and existing["status"] == "pending":
-                raise AdminError(409, "a confirmation is already pending")
-            entry = {
-                "id": secrets.token_hex(16),
-                "conversation": conversation_id,
-                "kind": str(kind),
-                "summary": " ".join(str(summary).split()),
-                "details": dict(details or {}),
-                "status": "pending",
-                "created": self._clock(),
-                "decided": None,
-                "output": None,
-                "error": None,
-                "claimed": False,
-            }
-            self._entries[entry["id"]] = entry
-            self._conversations[conversation_id] = entry
+            entry = self._record_locked(conversation_id, kind, summary, details,
+                                        "pending")
             if self._waits is not None:
                 self._waits.begin(conversation_id)
             view = self.view(entry)
         # Outside the lock: the alert is somebody else's latencies, not ours.
         self._ping(view)
         return view
+
+    def prepare_auto(self, conversation_id, kind, summary, details=None):
+        """Record one confirmation that policy already approved.
+
+        The card is born ``approved``: nothing is pending for this
+        conversation, so no y/n card is ever shown, no phone is pinged and the
+        turn's clock is never paused for a human who has nothing to answer.
+        Everything after this -- the single-use ``claim``, the ``finish`` and
+        the helper's poll -- is exactly the same path a human's ``y`` takes.
+        """
+        conversation_id = str(conversation_id)
+        with self._lock:
+            entry = self._record_locked(conversation_id, kind, summary, details,
+                                        "approved")
+            return self.view(entry)
+
+    def _record_locked(self, conversation_id, kind, summary, details, status):
+        """Put one card on the board; the caller holds the lock."""
+        self._expire_locked()
+        existing = self._conversations.get(conversation_id)
+        if existing is not None and existing["status"] == "pending":
+            raise AdminError(409, "a confirmation is already pending")
+        now = self._clock()
+        entry = {
+            "id": secrets.token_hex(16),
+            "conversation": conversation_id,
+            "kind": str(kind),
+            "summary": " ".join(str(summary).split()),
+            "details": dict(details or {}),
+            "status": str(status),
+            "created": now,
+            "decided": None if str(status) == "pending" else now,
+            "output": None,
+            "error": None,
+            "claimed": False,
+        }
+        self._entries[entry["id"]] = entry
+        self._conversations[conversation_id] = entry
+        return entry
 
     def _ping(self, card):
         """Announce a prepared card, best effort.
@@ -1561,7 +1642,8 @@ class AdminExecutor:
                  repo_root="", base_sha="", home=None, timeout=600.0,
                  poll_interval=DEFAULT_POLL_INTERVAL, spawn=None,
                  queue_url="", queue_token_file="", machines_url="",
-                 probe_machines=None, projects_path=""):
+                 probe_machines=None, projects_path="", notify_url_file="",
+                 notify_token_file=""):
         self.ops = ops if ops is not None else AdminOps()
         self._run_command = run if run is not None else self._subprocess
         self.dry_run = bool(dry_run)
@@ -1588,6 +1670,15 @@ class AdminExecutor:
         self.queue_token_file = str(queue_token_file or "")
         self.machines_url = str(machines_url or "")
         self.probe_machines = probe_machines
+        # The rollback's phone alert reads these two 0600 files at the moment
+        # it sends: only their paths ever travel into the detached helper, so
+        # no url and no token is ever written into a script or a log line.
+        self.notify_url_file = str(notify_url_file or DEFAULT_NOTIFY_URL_FILE)
+        self.notify_token_file = str(notify_token_file or DEFAULT_NOTIFY_TOKEN_FILE)
+        # The pinned boss conversation a rollback notice is owed to, when the
+        # server knows it; empty means the restarted cockpit delivers the note
+        # to whatever conversation is pinned then.
+        self.boss_conversation = ""
         # One activation at a time, remembered in this process and on disk: a
         # duplicate card, a repeated poll or the cockpit the activation itself
         # restarted all read the same marker.
@@ -2443,6 +2534,10 @@ class AdminExecutor:
         # anything is swapped. A timeout raises before that ``try``: nothing
         # was changed, so there is nothing to roll back.
         waited = self._drain_live_turns(sha, lines)
+        # The commit the vivobook tree runs now, read before Phase 3 swaps it:
+        # if the cockpit it is swapped to never comes back healthy, the
+        # detached helper puts every tree back on this one.
+        prev_sha = self._tree_head(os.path.join(self.home, "fleet-run"))
         try:
             for step in activation_steps(sha, self.home):
                 if step.deferred:
@@ -2498,7 +2593,8 @@ class AdminExecutor:
         # was on: the restarted cockpit owes each of them a short note.
         waiting = _dedupe_ids(waited + list(self.ops.activation_waiters() or []))
         line = self._defer("activate", deferred_script(
-            self._deferred_payload(tail, waiting, sha)), "the cockpit restart")
+            self._deferred_payload(tail, waiting, sha),
+            rollback=self._rollback_plan(sha, prev_sha)), "the cockpit restart")
         lines.append("== 6..8: cockpit restart, machines check, resumes and the "
                      "final runner check handed to a detached helper")
         lines.append("  " + line)
@@ -2577,6 +2673,40 @@ class AdminExecutor:
                 "notices_path": self.notices_path,
                 "sha": short_sha(sha),
                 "waiting_conversations": _dedupe_ids(waiting)}
+
+    def _tree_head(self, tree):
+        """The commit one local tree is on, or "" when it is not a checkout."""
+        try:
+            result = self._local(["git", "-C", tree, "rev-parse", "HEAD"])
+        except AdminError:
+            return ""
+        text = (result.text() or "").strip()
+        if not result.ok or not _SHA.fullmatch(text):
+            return ""
+        return text
+
+    def _rollback_plan(self, sha, prev_sha):
+        """What the helper needs to put every tree back if the cockpit dies.
+
+        Only constants and paths travel: the ntfy url and its token are named
+        by *file* and read at the moment of the alert, so no secret is ever
+        written into a script, a log line or a card. No previous commit means
+        nothing to roll back to, so nothing is handed over at all.
+        """
+        if not prev_sha:
+            return {}
+        boss = str(getattr(self, "boss_conversation", "") or "")
+        return {
+            "activation_sha": str(sha or ""),
+            "rollback_sha": str(prev_sha),
+            "rollback_tree": os.path.join(self.home, "fleet-run"),
+            "rollback_hosts": list(ROLLBACK_HOSTS),
+            "activation_state_path": self.activation_state_path,
+            "notices_path": self.notices_path,
+            "boss_conversation": boss,
+            "notify_url_file": self.notify_url_file,
+            "notify_token_file": self.notify_token_file,
+        }
 
 
 class Step:
@@ -2744,21 +2874,30 @@ if integrity != 'ok':
 """
 
 
-def deferred_script(steps, delay=DEFERRED_DELAY):
+def deferred_script(steps, delay=DEFERRED_DELAY, rollback=None):
     """A standalone python program for the detached helper.
 
     ``steps`` is data only -- a service name, a url, a runner name, a path to a
     file holding a token. No token and no secret is ever written into the
     script: the queue token is read from its own 0600 file at the moment it is
     used, and nothing here is request text.
+
+    ``rollback`` is the activation's own safety net, as data: the commit that
+    ran before, the tree to put back, the hosts to put back next to it, the
+    marker and notice paths, and the two *paths* of the phone alert's url and
+    token files (never their contents). It travels only when there is a real
+    commit to go back to.
     """
-    payload = json.dumps({"delay": float(delay), "steps": list(steps or [])},
-                         sort_keys=True)
+    payload = {"delay": float(delay), "steps": list(steps or [])}
+    if rollback:
+        payload["rollback"] = dict(rollback)
     # ``payload`` is JSON text; the helper's own ``json.loads`` decodes it. It is
     # substituted as a *python string literal* holding that text, so a step value
     # that is a boolean, a null, a quote or a newline stays inside the literal
     # instead of turning into python source.
-    return _DEFERRED_PROGRAM.replace("__PAYLOAD__", json.dumps(payload))
+    return _DEFERRED_PROGRAM.replace("__PAYLOAD__",
+                                     json.dumps(json.dumps(payload,
+                                                           sort_keys=True)))
 
 
 _DEFERRED_PROGRAM = r"""#!/usr/bin/env python3
@@ -2773,6 +2912,12 @@ Before the restart it waits for the cockpit's last live turn (the boss turn
 that asked for the activation, plus any chat it is still answering) to finish,
 and leaves one 0600 note naming the chats the drain refused -- the restarted
 cockpit delivers that note and removes the file.
+
+If the cockpit is restarted and does not come back healthy, the payload's
+rollback plan is carried out before anybody is resumed: the vivobook tree goes
+back to the commit that ran before, each remote tree and its services follow,
+the marker stops claiming the failed commit is applied, the boss conversation
+is told and one phone alert is sent.
 '''
 import json
 import os
@@ -2781,6 +2926,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 PAYLOAD = json.loads(__PAYLOAD__)
@@ -2791,6 +2937,19 @@ ACTIVE = ("active", "activating", "reloading")
 #: still coming back. Nothing here may leave a runner paused.
 RESUME_RETRIES = 3
 RESUME_BACKOFF = 2.0
+#: The steps whose failure means the new build did not come back healthy: the
+#: cockpit was restarted and did not stay up, or the machines api it should
+#: answer did not. A ``wait_idle`` that runs out is *not* one of them -- nothing
+#: was restarted, so there is nothing to roll back.
+HEALTH_STEPS = ("restart", "wait_active", "machines")
+#: The ssh destination of each rollback host: worker-1's own alias, and
+#: oracle-main as the fleet user -- the same two logins every admin command
+#: uses, never a forced ``fleet@`` on worker-1.
+ROLLBACK_TARGETS = {"oracle-worker-1": "oracle-worker-1",
+                    "oracle-main-fleet": "fleet@oracle-main-fleet"}
+#: What a rollback alert says on the phone, and how much of it one alert holds.
+ROLLBACK_TITLE = "fleet rollback"
+ROLLBACK_MESSAGE_CHARS = 200
 
 
 def log(message):
@@ -2880,7 +3039,10 @@ def write_notices(step):
     '''Leave the post-restart note 0600 and atomically, for the cockpit.
 
     The restarted cockpit reads it once, answers every chat it names and
-    removes the file, so a later restart never repeats the note.
+    removes the file, so a later restart never repeats the note. A step that
+    carries a ``message`` leaves that message instead of the plain "the fleet
+    was updated" line -- that is how a rollback explains itself in the boss
+    conversation -- and is written even when it names no chat at all.
     '''
     path = str(step.get("notices_path") or "")
     waiting = []
@@ -2888,10 +3050,13 @@ def write_notices(step):
         key = str(value or "").strip()
         if key and key not in waiting:
             waiting.append(key)
-    if not path or not waiting:
+    message = " ".join(str(step.get("message") or "").split())[:500]
+    if not path or (not waiting and not message):
         return
     body = {"sha": str(step.get("sha") or ""), "conversations": waiting,
             "created": time.time()}
+    if message:
+        body["message"] = message
     temp = ""
     try:
         handle, temp = tempfile.mkstemp(prefix=".activation-notices-",
@@ -2909,8 +3074,11 @@ def write_notices(step):
                 pass
         log("could not leave the restart note: %s" % error)
         return
-    log("left a restart note for %d chat(s): %s"
-        % (len(waiting), ", ".join(waiting)))
+    if waiting:
+        log("left a restart note for %d chat(s): %s"
+            % (len(waiting), ", ".join(waiting)))
+    else:
+        log("left a restart note for the boss conversation")
 
 
 def wait_idle(step):
@@ -3037,6 +3205,180 @@ def runners(step):
             % (entry.get("runner"), entry.get("task_id") or "idle"))
 
 
+def run(argv, timeout=120):
+    '''One argv, never a shell; answers (returncode, last line of output).'''
+    try:
+        proc = subprocess.run(list(argv), capture_output=True, text=True,
+                              timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        return 1, str(error)
+    text = (proc.stdout or proc.stderr or "").strip()
+    return proc.returncode, (text.rsplit("\n", 1)[-1] if text else "")[:200]
+
+
+def record_rollback(plan, reason):
+    '''Mark the failed commit rolled back, 0600 and atomically.
+
+    Without this the failed sha would stay recorded as ``applied`` and every
+    later activation of it -- or of the commit it rolled back to -- would be
+    refused as a duplicate. The marker outlives the cockpit restart, so the
+    next server reads the truth: this commit is not what is running.
+    '''
+    path = str(plan.get("activation_state_path") or "")
+    if not path:
+        return
+    failed = str(plan.get("activation_sha") or "")
+    previous = str(plan.get("rollback_sha") or "")
+    marker = {"sha": failed, "short": failed[:7], "state": "rolled-back",
+              "rollback_sha": previous, "reason": reason[:200],
+              "updated": time.time()}
+    temp = ""
+    try:
+        handle, temp = tempfile.mkstemp(prefix=".activation-rollback-",
+                                       dir=os.path.dirname(path) or ".")
+        with os.fdopen(handle, "w", encoding="utf-8") as opened:
+            json.dump(marker, opened, sort_keys=True)
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+        os.chmod(path, 0o600)
+    except OSError as error:
+        if temp:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+        log("could not record the rollback: %s" % error)
+
+
+def alert(plan, message):
+    '''One best-effort ntfy alert; the url and token are read here, never logged.
+
+    A missing or over-open url file, an unusable url or a phone that does not
+    answer are all the same outcome: no alert, no error, nothing written
+    anywhere. Only the paths travelled here -- the secret stays in the file.
+    '''
+    path = os.path.expanduser(str(plan.get("notify_url_file") or ""))
+    token_path = os.path.expanduser(str(plan.get("notify_token_file") or ""))
+    if not path:
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            url = handle.read().strip()
+    except OSError:
+        log("rollback alert: the notify url file is missing or unreadable")
+        return False
+    token = ""
+    if token_path:
+        try:
+            with open(token_path, "r", encoding="utf-8") as handle:
+                token = handle.read().strip()
+        except OSError:
+            token = ""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        segments = [segment for segment in parts.path.split("/") if segment]
+    except ValueError:
+        log("rollback alert: the notify url is unreadable")
+        return False
+    if parts.scheme not in ("http", "https") or not parts.hostname or not segments:
+        log("rollback alert: the notify url names no topic")
+        return False
+    topic = urllib.parse.unquote(segments[-1])
+    prefix = "/".join(segments[:-1])
+    endpoint = "%s://%s/%s" % (parts.scheme, parts.netloc,
+                               (prefix + "/") if prefix else "")
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    body = json.dumps({"topic": topic, "title": ROLLBACK_TITLE, "priority": 4,
+                       "message": " ".join(str(message).split())
+                       [:ROLLBACK_MESSAGE_CHARS]}).encode("utf-8")
+    request = urllib.request.Request(endpoint, data=body, headers=headers,
+                                     method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=4.0) as answer:
+            answer.read(4096)
+    except Exception:
+        log("rollback alert: the phone did not answer")
+        return False
+    log("rollback alert sent")
+    return True
+
+
+def rollback(plan, reason):
+    '''Put every tree back and bring the cockpit back on the good commit.
+
+    Called only when the cockpit did not come back healthy *after* it was
+    restarted: the vivobook tree is checked back out at the commit that ran
+    before, each remote tree is put back the same best-effort way and its
+    services restarted, the activation marker stops claiming the failed commit
+    is applied, the boss conversation is told what happened and the phone gets
+    one alert. Nothing here raises: the caller still owes every runner a
+    resume, so a rollback that itself fails is reported, never thrown.
+    '''
+    if not isinstance(plan, dict):
+        return "no rollback was recorded"
+    sha = str(plan.get("rollback_sha") or "")
+    if not sha:
+        return "no previous commit was recorded"
+    failed = str(plan.get("activation_sha") or "")
+    tree = str(plan.get("rollback_tree") or "")
+    lines = []
+    if tree:
+        code, text = run(["git", "-C", tree, "checkout", "-q", "--detach", sha])
+        if code == 0:
+            log("put %s back on %s" % (tree, sha[:7]))
+            lines.append("%s -> %s" % (tree, sha[:7]))
+        else:
+            log("could not put %s back on %s: %s" % (tree, sha[:7], text))
+            lines.append("%s: %s" % (tree, text or "checkout failed"))
+    for host in plan.get("rollback_hosts") or []:
+        target = ROLLBACK_TARGETS.get(str(host), str(host))
+        code, text = run(["ssh", target,
+                          "git -C ~/fleet-run checkout -q --detach %s" % sha])
+        if code == 0:
+            log("put %s back on %s" % (host, sha[:7]))
+        else:
+            log("could not put %s back on %s: %s" % (host, sha[:7], text))
+        commands = ["systemctl --user restart fleet-runner.service"]
+        if str(host).startswith("oracle-worker-1"):
+            # The queue restarts before the runners, exactly as an activation
+            # does it: a runner that reconnects to a dead queue is no better
+            # off than a paused one.
+            commands.insert(0, "systemctl --user restart fleet-queue.service")
+        for command in commands:
+            step_code, step_text = run(["ssh", target, command])
+            if step_code != 0:
+                log("%s on %s failed: %s" % (command, host, step_text))
+    try:
+        restart("fleet-cockpit")
+        log("fleet-cockpit: %s" % wait_active("fleet-cockpit"))
+    except SystemExit as error:
+        log("fleet-cockpit did not come back on %s: %s" % (sha[:7], error.code))
+    machines_step = None
+    for step in PAYLOAD.get("steps") or []:
+        if isinstance(step, dict) and str(step.get("do") or "") == "machines":
+            machines_step = step
+            break
+    if machines_step is not None:
+        try:
+            machines(machines_step)
+        except SystemExit as error:
+            log("machines after the rollback: %s" % error.code)
+    record_rollback(plan, reason)
+    short_failed = failed[:7] or "the build"
+    note = ("Activation of %s failed its health check (%s) and was rolled back "
+            "to %s. The fleet is running %s again."
+            % (short_failed, reason, sha[:7], sha[:7]))
+    write_notices({"notices_path": plan.get("notices_path"),
+                   "sha": short_failed, "message": note,
+                   "waiting_conversations": [plan.get("boss_conversation")]})
+    alert(plan, "Activation of %s failed (%s); rolled back to %s"
+          % (short_failed, reason, sha[:7]))
+    return "%s (%s)" % ("; ".join(lines) or "marked rolled back", note)
+
+
 HANDLERS = {"machines": machines, "resume": resume, "runners": runners}
 
 
@@ -3096,6 +3438,12 @@ def main():
     helper, but none of them can leave the fleet paused. The resumes happen
     before the final runner check, and the exit code says whether everything
     came back.
+
+    If the cockpit was restarted and did not come back healthy -- its restart,
+    its ``wait_active`` or the machines api after it failed -- the trees are
+    rolled back to the commit that ran before, and only then are the runners
+    resumed, so they resume against the good build. A ``wait_idle`` that runs
+    out is not that case: nothing was restarted, so nothing is rolled back.
     '''
     time.sleep(float(PAYLOAD.get("delay") or 0.0))
     before, resumes, after = [], [], []
@@ -3110,28 +3458,43 @@ def main():
         else:
             before.append(step)
     failures = []
+    unhealthy = []
     stand_down = False
+    restart_attempted = False
     try:
         for step in before:
+            action = str(step.get("do") or "")
             if stand_down:
                 # The cockpit still has a live turn: restarting it, checking
                 # the machines after a restart that never happened, or moving
                 # on would all be dishonest. The resumes still run below.
-                log("step %s skipped: the cockpit is not idle"
-                    % step.get("do"))
+                log("step %s skipped: the cockpit is not idle" % action)
                 continue
+            if action == "restart":
+                restart_attempted = True
             try:
                 run_step(step)
             except SystemExit as error:
-                failures.append("%s: %s" % (step.get("do"), error.code))
+                failures.append("%s: %s" % (action, error.code))
                 log("step %s failed: %s -- continuing to the resumes"
-                    % (step.get("do"), error.code))
-                stand_down = stand_down or str(step.get("do") or "") == "wait_idle"
+                    % (action, error.code))
+                if action in HEALTH_STEPS:
+                    unhealthy.append("%s: %s" % (action, error.code))
+                stand_down = stand_down or action == "wait_idle"
             except Exception as error:      # a broken step is not a dead helper
-                failures.append("%s: %s" % (step.get("do"), error))
+                failures.append("%s: %s" % (action, error))
                 log("step %s failed: %s -- continuing to the resumes"
-                    % (step.get("do"), error))
+                    % (action, error))
+                if action in HEALTH_STEPS:
+                    unhealthy.append("%s: %s" % (action, error))
     finally:
+        if restart_attempted and unhealthy:
+            # The build that was swapped in did not come back: put every tree
+            # back on the commit that ran before, and do it *before* the
+            # resumes so nobody starts work on the broken tree.
+            note = rollback(PAYLOAD.get("rollback"), "; ".join(unhealthy))
+            log("rolled back: %s" % note)
+            failures.append("rollback: %s" % note)
         # The whole point of the helper: every runner comes back, whatever the
         # steps above did.
         resumed = []
@@ -3203,6 +3566,11 @@ prints "Cancelled by user" and nothing was executed. If the human has not
 answered yet it prints the card's confirm id and exits 3: ask again later
 with `fleet-admin wait --confirm-id ID`, one short look at a time.
 `--no-wait` returns after a single look; `--wait N` sets the window (capped).
+apply, push and activate are approved by policy in the boss conversation when
+they target agent-orchestrator: no card, no phone alert, and this helper says
+"auto-approved: <summary>" before reading the running action's outcome.
+Everything else -- every other project, restart and remote included -- still
+waits for the human's y/n.
 The token it presents is the per-conversation one in $FLEET_ADMIN_TOKEN; it 
 is never printed.
 
@@ -3372,7 +3740,13 @@ def main(argv=None):
     if not confirm_id:
         fail("the cockpit answered without a confirmation id")
     summary = str(confirm.get("summary") or "confirm")
-    sys.stdout.write("waiting for your y/n: %s\n" % summary)
+    if doc.get("auto_approved"):
+        # No human is going to answer this one: the cockpit approved it by
+        # policy (apply, push and activate for agent-orchestrator only), so the
+        # card is already approved and the action is already running.
+        sys.stdout.write("auto-approved: %s\n" % summary)
+    else:
+        sys.stdout.write("waiting for your y/n: %s\n" % summary)
     sys.stdout.flush()
     return wait_for_card(url, token, confirm_id, window)
 

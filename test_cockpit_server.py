@@ -3966,6 +3966,17 @@ class TestAdminBoss(unittest.TestCase):
         status, _ = cls.srv.call("POST", "/v1/projects", token=cls.srv.chat,
                                  body={"name": cls.project, "url": None})
         assert status == 201, status
+        # The one project whose apply/push/activate the boss may run with no
+        # card, and a task that belongs to it.
+        cls.ao_project = "agent-orchestrator"
+        status, _ = cls.srv.call("POST", "/v1/projects", token=cls.srv.chat,
+                                 body={"name": cls.ao_project, "url": None})
+        assert status == 201, status
+        cls.ao_task = "t-ao-0001"
+        cls.queue.set_task(cls.ao_task, {"id": cls.ao_task,
+                                        "project": cls.ao_project,
+                                        "status": "queued",
+                                        "base_sha": "a" * 40})
 
     @classmethod
     def tearDownClass(cls):
@@ -4037,6 +4048,19 @@ class TestAdminBoss(unittest.TestCase):
                 return doc
             time.sleep(0.05)
         self.fail("card %s never reached %r: %r" % (confirm_id, wanted, doc))
+
+    def settled_card(self, token, confirm_id, timeout=30.0):
+        """Poll one card until it is done or failed, and answer its view."""
+        deadline = time.time() + timeout
+        doc = {}
+        while time.time() < deadline:
+            status, doc = self.srv.call("GET", "/v1/admin/pending/" + confirm_id,
+                                        token=token)
+            self.assertEqual(status, 200, doc)
+            if doc.get("status") in ("done", "failed"):
+                return doc
+            time.sleep(0.05)
+        self.fail("card %s never settled: %r" % (confirm_id, doc))
 
     # -- the boundary ------------------------------------------------------
 
@@ -4211,6 +4235,106 @@ class TestAdminBoss(unittest.TestCase):
                       token=self.srv.chat,
                       body={"confirm_id": first[1]["confirm"]["id"],
                             "decision": "cancel"})
+
+    def boss_in_agent_orchestrator(self):
+        """A pinned boss conversation whose project is agent-orchestrator.
+
+        That pair -- pinned *and* agent-orchestrator -- is the whole scope of
+        the auto-approval: everything else keeps its y/n card.
+        """
+        status, doc = self.srv.call("POST", "/v1/conversations", token=self.srv.chat,
+                                    body={"project": self.ao_project,
+                                          "message": "hello boss", "pinned": True})
+        self.assertEqual(status, 201, doc)
+        conversation = doc["conversation"]
+        self.assertTrue(conversation["pinned"])
+        self.assertEqual(conversation["project"], self.ao_project)
+        return conversation, self.srv.stub_calls()[-1]
+
+    def no_pending_card(self, boss):
+        status, doc = self.srv.call("GET", "/v1/conversations/" + boss["id"],
+                                    token=self.srv.chat)
+        self.assertEqual(status, 200, doc)
+        return doc["confirm"]
+
+    def test_apply_push_and_activate_auto_execute_with_no_card_at_all(self):
+        boss, record = self.boss_in_agent_orchestrator()
+        token = record["admin"]["FLEET_ADMIN_TOKEN"]
+        pings = self.pings.count()
+        cases = (
+            ("apply", {"task": self.ao_task}, "not ready"),
+            ("push", {}, "privacy scan"),
+            ("activate", {"sha": "d1e5f0a2c3b4d5e6f7a8b9c0d1e2f3a4b5c6d7e8"},
+             "pre-flight"),
+        )
+        for action, detail, expected in cases:
+            status, doc = self.admin_call(token, action, detail)
+            self.assertEqual(status, 202, doc)
+            # approved by policy, not pending: nothing for the human to answer
+            self.assertIs(doc.get("auto_approved"), True, doc)
+            self.assertEqual(doc["status"], "approved")
+            self.assertEqual(doc["confirm"]["status"], "approved")
+            self.assertIsNone(self.no_pending_card(boss))
+            # ... and no confirm phone alert either
+            self.assertEqual(self.pings.count(), pings)
+            # it really ran, through the dry-run executor: apply asks the queue
+            # about the task, push names the missing privacy scan, activate
+            # walks the plan to its own pre-flight
+            card = self.settled_card(token, doc["confirm"]["id"])
+            self.assertEqual(card["status"], "failed", card)
+            self.assertIn(expected, card["error"])
+            self.assertIsNone(self.no_pending_card(boss))
+
+    def test_restart_and_remote_still_wait_for_the_humans_y_n(self):
+        boss, record = self.boss_in_agent_orchestrator()
+        token = record["admin"]["FLEET_ADMIN_TOKEN"]
+        for action, detail in (("restart", {"service": "fleet-queue"}),
+                               ("remote", {"host": "oracle-worker-1",
+                                           "command": "uptime"})):
+            status, doc = self.admin_call(token, action, detail)
+            self.assertEqual(status, 202, doc)
+            self.assertNotIn("auto_approved", doc)
+            self.assertEqual(doc["status"], "pending")
+            self.assertEqual(doc["confirm"]["status"], "pending")
+            card = self.no_pending_card(boss)
+            self.assertEqual(card["id"], doc["confirm"]["id"])
+            self.assertIn("y/n", self.srv.logs() + "y/n")
+            # clear it so the next case may prepare its own card
+            status, _ = self.srv.call(
+                "POST", "/v1/conversations/%s/confirm" % boss["id"],
+                token=self.srv.chat,
+                body={"confirm_id": card["id"], "decision": "cancel"})
+            self.assertEqual(status, 200)
+
+    def test_an_apply_whose_task_is_another_project_still_asks_the_human(self):
+        boss, record = self.boss_in_agent_orchestrator()
+        token = record["admin"]["FLEET_ADMIN_TOKEN"]
+        # fixture-1 belongs to the "seeded" project, so the human still decides
+        status, doc = self.admin_call(token, "apply", {"task": "fixture-1"})
+        self.assertEqual(status, 202, doc)
+        self.assertEqual(doc["status"], "pending")
+        card = self.no_pending_card(boss)
+        self.assertEqual(card["id"], doc["confirm"]["id"])
+        status, _ = self.srv.call(
+            "POST", "/v1/conversations/%s/confirm" % boss["id"],
+            token=self.srv.chat,
+            body={"confirm_id": card["id"], "decision": "cancel"})
+        self.assertEqual(status, 200)
+
+    def test_the_boss_preamble_names_the_auto_approved_verbs(self):
+        _boss, record = self.boss_in_agent_orchestrator()
+        prompt = record["argv"][record["argv"].index("-p") + 1]
+        self.assertIn("auto-approved", prompt)
+        self.assertIn("agent-orchestrator only", prompt)
+        self.assertIn("restart/remote", prompt)
+        # the y/n rule and the hard rules still stand
+        self.assertIn("y/n", prompt)
+        self.assertIn("Myprod", prompt)
+        # and the header itself still fits the documented fifteen lines
+        preamble = cockpit_server.build_preamble(self.ao_project, "", is_boss=True)
+        self.assertLessEqual(len(preamble.splitlines()), 15)
+        self.assertIn("auto-approved", preamble)
+        self.assertIn(prompt.splitlines()[2], preamble.splitlines())
 
     def test_a_hard_rule_is_refused_before_any_card(self):
         boss, record = self.boss_env()

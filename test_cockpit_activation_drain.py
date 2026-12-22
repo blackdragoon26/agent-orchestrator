@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import cockpit_server
@@ -29,6 +30,10 @@ from fleet_cockpit_store import CockpitStore
 
 SHA = "c7dfa7312b9e4f6a8d5c3b1e0f9a8b7c6d5e4f3a"
 SHORT = SHA[:7]
+#: The commit the vivobook tree runs before the activation swaps it, and the
+#: one a failed health check has to put back.
+PREV = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b"
+PREV_SHORT = PREV[:7]
 CHAT = "conv-chat-0001"
 OTHER = "conv-chat-0002"
 BOSS = "conv-boss-0000"
@@ -473,6 +478,385 @@ class HelperWaitIdleTest(unittest.TestCase):
                 os.unlink(self.notices)
 
 
+class _AlertStub:
+    """A loopback ntfy that records the one rollback alert it is sent."""
+
+    def __init__(self):
+        self.alerts = []
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                stub.alerts.append({"body": body,
+                                    "authorization": self.headers.get("Authorization"),
+                                    "path": self.path})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d/fleet-topic" % self.server.server_address[1]
+
+    def wait_for(self, count=1, timeout=10.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if len(self.alerts) >= count:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class TreeRunner(FakeRunner):
+    """A command runner whose vivobook tree is a real checkout on ``PREV``."""
+
+    def __init__(self, head=PREV):
+        super().__init__()
+        self.head = str(head)
+
+    def __call__(self, argv, timeout=None):
+        if list(argv)[-1:] == ["HEAD"] and "rev-parse" in argv:
+            self.calls.append(list(argv))
+            if not self.head:
+                return admin.CommandResult(128, "", "not a git repository")
+            return admin.CommandResult(0, self.head + "\n")
+        return super().__call__(argv, timeout)
+
+
+class ActivationRollbackPlanTest(unittest.TestCase):
+    """The failed-health-check plan the activation hands its helper."""
+
+    def setUp(self):
+        self.home = temp_home()
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.notices = os.path.join(self.home, "activation_notices.json")
+
+    def executor(self, run, spawn):
+        worker = admin.AdminExecutor(ops=DrainOps(), run=run, spawn=spawn,
+                                     home=self.home, repo_root="/repos")
+        worker.drain_poll = 0.01
+        worker.configure_drain(notices_path=self.notices)
+        worker.boss_conversation = BOSS
+        return worker
+
+    def test_the_helper_is_handed_the_commit_that_ran_before(self):
+        run, spawn = TreeRunner(), FakeSpawn()
+        self.executor(run, spawn).run_risky("activate", {"sha": SHA})
+        plan = helper_payload(spawn.scripts[0])["rollback"]
+        self.assertEqual(plan["activation_sha"], SHA)
+        self.assertEqual(plan["rollback_sha"], PREV)
+        self.assertEqual(plan["rollback_tree"],
+                         os.path.join(self.home, "fleet-run"))
+        self.assertEqual(plan["rollback_hosts"],
+                         ["oracle-worker-1", "oracle-main-fleet"])
+        self.assertEqual(plan["activation_state_path"],
+                         os.path.join(self.home, admin.ACTIVATION_STATE_DIR,
+                                      admin.ACTIVATION_STATE_FILE))
+        self.assertEqual(plan["notices_path"], self.notices)
+        self.assertEqual(plan["boss_conversation"], BOSS)
+        # paths only: the alert's url and token stay in their own 0600 files
+        self.assertTrue(plan["notify_url_file"].endswith(".fleet-notify.url"))
+        self.assertTrue(plan["notify_token_file"].endswith(".fleet-notify.token"))
+        self.assertNotIn("http", json.dumps(plan))
+
+    def test_the_head_is_read_before_the_tree_is_swapped(self):
+        run, spawn = TreeRunner(), FakeSpawn()
+        self.executor(run, spawn).run_risky("activate", {"sha": SHA})
+        argv = run.argv()
+        probe = next(index for index, line in enumerate(argv)
+                     if line.endswith("rev-parse HEAD"))
+        first_swap = next(index for index, line in enumerate(argv)
+                          if "--detach %s" % SHA in line)
+        self.assertLess(probe, first_swap)
+
+    def test_a_tree_with_no_readable_head_hands_over_no_rollback(self):
+        run, spawn = TreeRunner(head=""), FakeSpawn()
+        self.executor(run, spawn).run_risky("activate", {"sha": SHA})
+        payload = helper_payload(spawn.scripts[0])
+        self.assertNotIn("rollback", payload)
+        self.assertEqual([step["do"] for step in payload["steps"]][:3],
+                         ["restart", "wait_active", "machines"])
+
+
+class HelperRollbackTest(unittest.TestCase):
+    """A cockpit that never comes back healthy is rolled back and explained.
+
+    The helper is exec'd as a module: its ``systemctl``, ``wait_active``,
+    ``get``, ``post``, ``run`` (every git/ssh argv) and its clock are replaced
+    by recorders, so what is asserted is the order -- roll back, restart the
+    cockpit, tell the boss, and only then resume everyone -- never a real host.
+    """
+
+    RUNNERS = ("vivobook", "worker1", "oracle-main")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="rollback-helper-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.board = os.path.join(self.dir, "active_turns.json")
+        self.notices = os.path.join(self.dir, "activation_notices.json")
+        self.marker = os.path.join(self.dir, "activation.json")
+        self.tree = os.path.join(self.dir, "fleet-run")
+        self.url_file = os.path.join(self.dir, "notify.url")
+        self.token_file = os.path.join(self.dir, "notify.token")
+        self.queue_token = os.path.join(self.dir, "tokens.json")
+        with open(self.queue_token, "w", encoding="utf-8") as handle:
+            handle.write("queue-token\n")
+        os.chmod(self.queue_token, 0o600)
+
+    # -- the helper ---------------------------------------------------------
+
+    def plan(self, **overrides):
+        plan = {"activation_sha": SHA, "rollback_sha": PREV,
+                "rollback_tree": self.tree,
+                "rollback_hosts": list(admin.ROLLBACK_HOSTS),
+                "activation_state_path": self.marker,
+                "notices_path": self.notices,
+                "boss_conversation": BOSS,
+                "notify_url_file": self.url_file,
+                "notify_token_file": ""}
+        plan.update(overrides)
+        return plan
+
+    def steps(self, idle=None):
+        steps = []
+        if idle is not None:
+            steps.append(dict(idle))
+        steps.append({"do": "restart", "service": "fleet-cockpit"})
+        steps.append({"do": "wait_active", "service": "fleet-cockpit"})
+        steps.append({"do": "machines", "url": "http://127.0.0.1:9/v1/machines"})
+        for runner in self.RUNNERS:
+            steps.append({"do": "resume", "runner": runner,
+                          "url": "http://127.0.0.1:9/",
+                          "token_file": self.queue_token})
+        steps.append({"do": "runners", "url": "http://127.0.0.1:9/",
+                      "token_file": self.queue_token})
+        return steps
+
+    def program(self, rollback=None, wait_active_fails=False, machines_status=401,
+                idle=None):
+        script = admin.deferred_script(
+            self.steps(idle), delay=0,
+            rollback=self.plan() if rollback is None else rollback)
+        namespace = {"__name__": "fleet_deferred_helper"}
+        exec(compile(script, "deferred", "exec"), namespace)
+        namespace["RESUME_BACKOFF"] = 0.0
+        namespace["POLL"] = 0.0
+        # One ordered trace of everything that touched the outside world.
+        self.events = []
+        attempts = {"n": 0}
+
+        def fake_systemctl(*args):
+            if args and args[0] == "restart":
+                self.events.append(("restart", args[1]))
+            return admin.CommandResult(0, "active")
+
+        def fake_wait_active(service, seconds=90):
+            attempts["n"] += 1
+            if wait_active_fails and attempts["n"] == 1:
+                raise SystemExit("%s did not come back active" % service)
+            self.events.append(("wait_active", service))
+            return "active"
+
+        def fake_run(argv, timeout=120):
+            self.events.append(("run", " ".join(argv)))
+            return 0, ""
+
+        healthy = json.dumps([
+            {"runner": runner, "online": True, "paused": False,
+             "health": {"ok": True}, "task_id": None}
+            for runner in self.RUNNERS]).encode("utf-8")
+
+        def fake_get(url, token="", timeout=15):
+            if "/v1/runners" in url:
+                self.events.append(("runners",))
+                return 200, healthy
+            self.events.append(("machines",))
+            return machines_status, b""
+
+        def fake_post(url, token, body, timeout=30):
+            self.events.append(("resume", body.get("runner")))
+            return 200, b""
+
+        class FakeTime:
+            @staticmethod
+            def sleep(_seconds):
+                return None
+
+            @staticmethod
+            def time():
+                return time.time()
+
+        namespace["systemctl"] = fake_systemctl
+        namespace["wait_active"] = fake_wait_active
+        namespace["run"] = fake_run
+        namespace["get"] = fake_get
+        namespace["post"] = fake_post
+        namespace["time"] = FakeTime
+        out = io.StringIO()
+
+        def run():
+            with contextlib.redirect_stdout(out):
+                return namespace["main"]()
+        return run, out
+
+    # -- reading the trace --------------------------------------------------
+
+    def kinds(self, kind):
+        return [event for event in self.events if event[0] == kind]
+
+    def marker_doc(self):
+        with open(self.marker, encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def notice_doc(self):
+        with open(self.notices, encoding="utf-8") as handle:
+            return json.load(handle)
+
+    # -- the rollback -------------------------------------------------------
+
+    def test_a_cockpit_that_never_comes_back_is_rolled_back(self):
+        run, out = self.program(wait_active_fails=True)
+        code = run()
+        self.assertEqual(code, 1)
+        # the vivobook tree goes back to the commit that ran before, and both
+        # remote trees follow it, each with its own runner restarted
+        self.assertIn(("run", "git -C %s checkout -q --detach %s"
+                       % (self.tree, PREV)), self.events)
+        rolled = [line for kind, line in self.kinds("run") if line.startswith("ssh")]
+        self.assertTrue([line for line in rolled
+                         if line.startswith("ssh oracle-worker-1 "
+                                            "git -C ~/fleet-run checkout")])
+        self.assertTrue([line for line in rolled
+                         if line.startswith("ssh fleet@oracle-main-fleet "
+                                            "git -C ~/fleet-run checkout")])
+        self.assertTrue([line for line in rolled
+                         if "restart fleet-queue.service" in line])
+        self.assertTrue([line for line in rolled
+                         if "restart fleet-runner.service" in line])
+        # the cockpit is restarted again, on the good build, and waited for
+        self.assertEqual(self.kinds("restart"),
+                         [("restart", "fleet-cockpit"), ("restart", "fleet-cockpit")])
+        self.assertTrue(self.kinds("wait_active"))
+        # the marker stops claiming the failed commit is applied
+        marker = self.marker_doc()
+        self.assertEqual(marker["sha"], SHA)
+        self.assertEqual(marker["state"], "rolled-back")
+        self.assertEqual(marker["rollback_sha"], PREV)
+        self.assertEqual(stat.S_IMODE(os.stat(self.marker).st_mode), 0o600)
+        # the boss conversation is owed a note that says what happened
+        notice = self.notice_doc()
+        self.assertIn(SHORT, notice["message"])
+        self.assertIn(PREV_SHORT, notice["message"])
+        self.assertIn("rolled back", notice["message"])
+        self.assertIn("health check", notice["message"])
+        self.assertEqual(notice["conversations"], [BOSS])
+        self.assertEqual(stat.S_IMODE(os.stat(self.notices).st_mode), 0o600)
+        # the rollback happens before anybody is resumed, and everyone is
+        self.assertIn("rolled back", out.getvalue())
+        resumes = [index for index, event in enumerate(self.events)
+                   if event[0] == "resume"]
+        rollback_at = next(index for index, event in enumerate(self.events)
+                           if event[0] == "run"
+                           and event[1].startswith("git -C %s checkout" % self.tree))
+        self.assertLess(rollback_at, min(resumes))
+        self.assertEqual(self.kinds("resume"),
+                         [("resume", runner) for runner in self.RUNNERS])
+
+    def test_a_machines_api_that_fails_after_the_restart_rolls_back_too(self):
+        run, out = self.program(machines_status=200)  # 200, not the 401 it needs
+        self.assertEqual(run(), 1)
+        self.assertIn(("run", "git -C %s checkout -q --detach %s"
+                       % (self.tree, PREV)), self.events)
+        self.assertEqual(self.marker_doc()["state"], "rolled-back")
+        self.assertIn("machines", self.notice_doc()["message"])
+        self.assertEqual(self.kinds("resume"),
+                         [("resume", runner) for runner in self.RUNNERS])
+
+    def test_a_drain_that_runs_out_rolls_nothing_back(self):
+        # Nothing was restarted, so nothing is rolled back -- and no false note
+        # claims otherwise.
+        now = time.time()
+        with open(self.board, "w", encoding="utf-8") as handle:
+            json.dump({"turns": {CHAT: {"thinking": True, "started_at": now,
+                                        "updated": now, "pid": os.getpid()}}},
+                      handle)
+        idle = {"do": "wait_idle", "active_turns_path": self.board,
+                "cockpit_pid": os.getpid(), "timeout": 0.05, "poll": 0.01,
+                "notices_path": self.notices, "sha": SHORT,
+                "waiting_conversations": [CHAT]}
+        run, out = self.program(idle=idle)
+        self.assertEqual(run(), 1)
+        self.assertEqual(self.kinds("restart"), [])
+        self.assertFalse([event for event in self.events
+                          if event[0] == "run"])
+        self.assertFalse(os.path.exists(self.marker))
+        self.assertFalse(os.path.exists(self.notices))
+        self.assertIn("the cockpit is not restarted", out.getvalue())
+        # ... and the fleet is still never left paused
+        self.assertEqual(self.kinds("resume"),
+                         [("resume", runner) for runner in self.RUNNERS])
+
+    def test_a_healthy_tail_rolls_nothing_back(self):
+        run, out = self.program()
+        self.assertEqual(run(), 0)
+        self.assertFalse([event for event in self.events if event[0] == "run"])
+        self.assertFalse(os.path.exists(self.marker))
+        self.assertFalse(os.path.exists(self.notices))
+        self.assertIn("done: every runner resumed", out.getvalue())
+
+    # -- the phone ----------------------------------------------------------
+
+    def test_the_rollback_alerts_the_phone_from_its_own_0600_files(self):
+        stub = _AlertStub()
+        self.addCleanup(stub.close)
+        with open(self.url_file, "w", encoding="utf-8") as handle:
+            handle.write(stub.url + "\n")
+        os.chmod(self.url_file, 0o600)
+        with open(self.token_file, "w", encoding="utf-8") as handle:
+            handle.write("ntfy-" + "t" * 20 + "\n")
+        os.chmod(self.token_file, 0o600)
+        run, out = self.program(wait_active_fails=True,
+                                rollback=self.plan(notify_token_file=self.token_file))
+        self.assertEqual(run(), 1)
+        self.assertTrue(stub.wait_for(1), out.getvalue())
+        alert = stub.alerts[0]
+        self.assertEqual(alert["path"], "/")
+        self.assertEqual(alert["body"]["topic"], "fleet-topic")
+        self.assertEqual(alert["body"]["title"], "fleet rollback")
+        self.assertEqual(alert["authorization"],
+                         "Bearer ntfy-" + "t" * 20)
+        # the message names the failure and the commit that is running again
+        self.assertIn(SHORT, alert["body"]["message"])
+        self.assertIn(PREV_SHORT, alert["body"]["message"])
+        self.assertIn("rolled back", alert["body"]["message"])
+        # neither the alert nor anything the helper wrote names the url's topic
+        self.assertNotIn("fleet-topic", out.getvalue())
+        self.assertNotIn("ntfy-" + "t" * 20, out.getvalue())
+        self.assertNotIn("fleet-topic", self.notice_doc()["message"])
+
+    def test_a_missing_url_file_is_a_rollback_with_no_alert(self):
+        run, out = self.program(wait_active_fails=True)
+        self.assertEqual(run(), 1)
+        self.assertIn("notify url file", out.getvalue())
+        self.assertEqual(self.marker_doc()["state"], "rolled-back")
+
+
 class ActivationNoticesTest(unittest.TestCase):
     """The restarted cockpit tells each waiting chat once and forgets it."""
 
@@ -547,6 +931,46 @@ class ActivationNoticesTest(unittest.TestCase):
             self.assertFalse(os.path.exists(target), document)
         self.assertEqual(cockpit_server.deliver_activation_notices(self.store, ""), 0)
         self.assertEqual(self.notes(self.first["id"]), [])
+
+    # -- the rollback's own note -------------------------------------------
+
+    def boss(self):
+        return self.store.create_conversation("alpha", "sid-boss", pinned=True,
+                                              title="boss")
+
+    def test_a_rollback_message_reaches_the_pinned_boss_conversation(self):
+        boss = self.boss()
+        message = ("Activation of %s failed its health check (wait_active: "
+                   "fleet-cockpit did not come back active) and was rolled back "
+                   "to %s. The fleet is running %s again."
+                   % (SHORT, PREV_SHORT, PREV_SHORT))
+        self.write({"sha": SHORT, "conversations": [], "message": message})
+        self.assertEqual(cockpit_server.deliver_activation_notices(
+            self.store, self.path), 1)
+        self.assertFalse(os.path.exists(self.path))
+        notes = self.notes(boss["id"])
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]["text"], message)
+        self.assertIn("rolled back", notes[0]["text"])
+        # the plain upgrade note is not invented for anybody else
+        self.assertEqual(self.notes(self.first["id"]), [])
+
+    def test_a_rollback_message_naming_the_boss_is_told_to_it_once(self):
+        boss = self.boss()
+        self.write({"sha": SHORT, "conversations": [boss["id"]],
+                    "message": "Activation of %s failed and was rolled back to "
+                               "%s." % (SHORT, PREV_SHORT)})
+        self.assertEqual(cockpit_server.deliver_activation_notices(
+            self.store, self.path), 1)
+        self.assertEqual(len(self.notes(boss["id"])), 1)
+
+    def test_a_plain_note_is_never_sent_to_the_boss_just_because_it_exists(self):
+        boss = self.boss()
+        self.write({"sha": SHORT, "conversations": [self.first["id"]]})
+        self.assertEqual(cockpit_server.deliver_activation_notices(
+            self.store, self.path), 1)
+        self.assertEqual(len(self.notes(self.first["id"])), 1)
+        self.assertEqual(self.notes(boss["id"]), [])
 
 
 if __name__ == "__main__":

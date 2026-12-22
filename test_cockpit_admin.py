@@ -725,6 +725,188 @@ class TestConfirmBoard(unittest.TestCase):
         self.assertLess(len(self.board._entries), 40)
 
 
+class _WaitsRecorder:
+    """The turn clock a board is handed: records every begin/end."""
+
+    def __init__(self):
+        self.calls = []
+
+    def begin(self, conversation_id):
+        self.calls.append(("begin", str(conversation_id)))
+
+    def end(self, conversation_id):
+        self.calls.append(("end", str(conversation_id)))
+
+
+class TestAutoPreparedCard(unittest.TestCase):
+    """A policy-approved card is born approved: no card, no phone, no wait."""
+
+    def board(self):
+        self.pings = []
+        self.waits = _WaitsRecorder()
+        return admin.ConfirmBoard(waits=self.waits,
+                                  notify=lambda card: self.pings.append(card))
+
+    def test_an_auto_card_is_approved_at_once_and_never_pending(self):
+        board = self.board()
+        card = board.prepare_auto("c-boss", "activate", "Activate c7dfa73",
+                                  {"sha": SHA})
+        self.assertEqual(card["status"], "approved")
+        self.assertIsNone(board.pending("c-boss"))
+        self.assertEqual(board.status("c-boss", card["id"])["status"], "approved")
+        self.assertEqual(board.view(board._entries[card["id"]])["status"],
+                         "approved")
+        # no phone alert and no paused turn clock: nobody has anything to answer
+        self.assertEqual(self.pings, [])
+        self.assertEqual(self.waits.calls, [])
+
+    def test_an_auto_card_is_claimed_run_and_finished_exactly_once(self):
+        board = self.board()
+        card = board.prepare_auto("c-boss", "push", "Push main", {})
+        entry, mine = board.claim("c-boss", card["id"])
+        self.assertTrue(mine)
+        self.assertEqual(entry["status"], "running")
+        self.assertFalse(board.claim("c-boss", card["id"])[1])
+        view = board.finish("c-boss", card["id"], "done", "pushed")
+        self.assertEqual((view["status"], view["output"]), ("done", "pushed"))
+        # a resolved auto card never shows up as a pending card either
+        self.assertIsNone(board.pending("c-boss"))
+
+    def test_an_auto_card_is_never_answered_by_a_second_human(self):
+        board = self.board()
+        card = board.prepare_auto("c-boss", "apply", "Apply the patch", {})
+        with self.assertRaises(admin.AdminError) as caught:
+            board.resolve("c-boss", card["id"], "cancel")
+        self.assertEqual(caught.exception.status, 409)
+
+    def test_a_pending_card_still_blocks_a_second_card(self):
+        board = self.board()
+        board.prepare("c-boss", "restart", "Restart fleet-queue on vivobook",
+                      {"service": "fleet-queue"})
+        with self.assertRaises(admin.AdminError) as caught:
+            board.prepare_auto("c-boss", "activate", "Activate c7dfa73",
+                               {"sha": SHA})
+        self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(len(self.pings), 1)   # only the human's own card
+
+
+class TestAutoApproval(unittest.TestCase):
+    """Which requests the boss conversation may run with no card at all."""
+
+    BOSS = {"id": "c-boss", "pinned": True, "project": admin.PUSH_REPO}
+    SHA = "c7dfa73315f2b3871ef9e39362a4c333a451e2ec"
+
+    def test_the_auto_approved_verbs_are_exactly_apply_push_and_activate(self):
+        self.assertEqual(admin.AUTO_APPROVE_ACTIONS,
+                         frozenset({"apply", "push", "activate"}))
+        self.assertNotIn("remote", admin.AUTO_APPROVE_ACTIONS)
+        self.assertNotIn("restart", admin.AUTO_APPROVE_ACTIONS)
+
+    def test_apply_push_and_activate_are_auto_approved_in_the_boss(self):
+        cases = (("apply", {"task": "t-ready"}),
+                 ("push", {}),
+                 ("push", {"repo": admin.PUSH_REPO, "branch": "main"}),
+                 ("activate", {"sha": self.SHA}))
+        for action, detail in cases:
+            self.assertTrue(admin.is_auto_approved(action, detail,
+                                                   conversation=self.BOSS),
+                            (action, detail))
+
+    def test_a_boss_with_no_project_is_still_auto_approved(self):
+        boss = {"id": "c-boss", "pinned": True}
+        self.assertTrue(admin.is_auto_approved("push", {}, conversation=boss))
+        self.assertTrue(admin.is_auto_approved(
+            "activate", {"sha": self.SHA}, conversation=boss))
+
+    def test_restart_and_remote_never_auto_approve(self):
+        for action in ("restart", "remote", "status", "runners", "", "PUSH"):
+            self.assertFalse(admin.is_auto_approved(action, {},
+                                                    conversation=self.BOSS),
+                             action)
+
+    def test_another_project_is_just_a_normal_card(self):
+        for project in ("bossproj", "bpfilter", "hami"):
+            boss = {"id": "c-boss", "pinned": True, "project": project}
+            self.assertFalse(admin.is_auto_approved("push", {},
+                                                    conversation=boss), project)
+        self.assertFalse(admin.is_auto_approved(
+            "apply", {"repo": "bpfilter", "task": "t-ready"},
+            conversation=self.BOSS))
+        self.assertFalse(admin.is_auto_approved(
+            "activate", {"sha": self.SHA, "repo": "hami"},
+            conversation=self.BOSS))
+
+    def test_an_unpinned_conversation_never_auto_approves(self):
+        for pinned in (False, None, "true", 1):
+            self.assertFalse(admin.is_auto_approved(
+                "push", {}, conversation={"pinned": pinned,
+                                          "project": admin.PUSH_REPO}), pinned)
+
+    def test_only_main_is_auto_pushed(self):
+        self.assertFalse(admin.is_auto_approved("push", {"branch": "dev"},
+                                                conversation=self.BOSS))
+        self.assertFalse(admin.is_auto_approved(
+            "push", {"branch": admin.PUSH_REPO}, conversation=self.BOSS))
+        self.assertTrue(admin.is_auto_approved("push", {"branch": "main"},
+                                              conversation=self.BOSS))
+
+    def test_an_apply_whose_task_belongs_elsewhere_gets_a_card(self):
+        for record in ({"id": "t-ready", "project": "bpfilter"},
+                       {"id": "t-ready", "repo": "hami"}):
+            ops = FakeOps(tasks={"t-ready": record})
+            self.assertFalse(admin.is_auto_approved(
+                "apply", {"task": "t-ready"}, conversation=self.BOSS, ops=ops),
+                record)
+        mine = FakeOps(tasks={"t-ready": {"id": "t-ready",
+                                          "project": admin.PUSH_REPO}})
+        self.assertTrue(admin.is_auto_approved(
+            "apply", {"task": "t-ready"}, conversation=self.BOSS, ops=mine))
+        self.assertEqual(mine.calls, [("task", "t-ready")])
+        # a record that names no project at all says nothing against it
+        quiet = FakeOps(tasks={"t-ready": {"id": "t-ready", "project": ""}})
+        self.assertTrue(admin.is_auto_approved(
+            "apply", {"task": "t-ready"}, conversation=self.BOSS, ops=quiet))
+
+    def test_an_unreadable_task_fails_closed_into_a_card(self):
+        ops = FakeOps(tasks={})          # every read of it is a 404
+        self.assertFalse(admin.is_auto_approved(
+            "apply", {"task": "t-gone"}, conversation=self.BOSS, ops=ops))
+
+    def test_an_apply_with_no_task_never_reaches_the_queue(self):
+        ops = FakeOps()
+        self.assertTrue(admin.is_auto_approved("apply", {}, conversation=self.BOSS,
+                                              ops=ops))
+        self.assertEqual(ops.calls, [])
+
+    def test_the_hard_rules_still_run_first(self):
+        # Every one of these is refused by check_action before anybody asks
+        # whether a human is needed -- and none of them is auto-approved.
+        refused = (
+            ("push", {"repo": "bpfilter"}),
+            ("push", {"repo": "hami"}),
+            ("push", {"repo": "Myprod"}),
+            ("push", {"branch": "dev"}),
+            ("push", {"host": "oracle-main-fleet"}),
+            ("remote", {"host": "oracle-worker-1", "command": "sudo ls"}),
+            ("remote", {"host": "oracle-main-fleet", "user": "root",
+                        "command": "ls"}),
+            ("remote", {"host": "oracle-worker-1", "command": "cat ~/.ssh/id_rsa"}),
+            ("apply", {"task": "../../etc/passwd"}),
+            ("apply", {"task": "t-ready", "message": "Generated with Claude"}),
+            ("restart", {"service": "nginx"}),
+            ("activate", {"sha": "not-a-sha"}),
+        )
+        for action, detail in refused:
+            with self.assertRaises((admin.AdminError, admin.AdminDenied),
+                                   msg="%r %r was not refused" % (action, detail)):
+                admin.check_action(action, detail)
+        # the same answers a human's card would get: a forbidden push is never
+        # auto-approved either, whatever the conversation
+        self.assertFalse(admin.is_auto_approved("push", {"repo": "bpfilter"},
+                                                conversation=self.BOSS))
+        self.assertFalse(admin.is_auto_approved("remote", {}, conversation=self.BOSS))
+
+
 class TestConfirmCardWait(unittest.TestCase):
     """A card is answerable for a whole hour, and the wait is not the agent."""
 
@@ -2041,7 +2223,10 @@ class TestActivation(unittest.TestCase):
         # must not leave the whole fleet paused with nothing swapped.
         ops = FakeOps()
         spawn = FakeSpawn()
-        run = FakeRunner([admin.CommandResult(1, "", "cp: cannot stat")])
+        # The first answer is the rollback probe (``rev-parse HEAD``, which is
+        # not a checkout here), the second the backup that fails.
+        run = FakeRunner([admin.CommandResult(0, ""),
+                          admin.CommandResult(1, "", "cp: cannot stat")])
         with self.assertRaises(admin.AdminError) as caught:
             executor(ops=ops, run=run, spawn=spawn).run_risky("activate",
                                                              {"sha": SHA})
@@ -2063,7 +2248,8 @@ class TestActivation(unittest.TestCase):
                     raise admin.AdminError(502, "the queue is down")
 
         ops = Stuck()
-        run = FakeRunner([admin.CommandResult(1, "", "no space left")])
+        run = FakeRunner([admin.CommandResult(0, ""),
+                          admin.CommandResult(1, "", "no space left")])
         with self.assertRaises(admin.AdminError) as caught:
             executor(ops=ops, run=run, spawn=FakeSpawn()).run_risky(
                 "activate", {"sha": SHA})
@@ -2613,10 +2799,16 @@ class TestDryRun(unittest.TestCase):
 
 
 class _StubCockpit:
-    """A loopback stand-in for the cockpit's own two admin routes."""
+    """A loopback stand-in for the cockpit's own two admin routes.
 
-    def __init__(self, decision="approve"):
+    ``auto`` answers the way the server answers an auto-approved action: the
+    card is already approved, nothing is pending, and the helper is expected to
+    say so instead of waiting for a human.
+    """
+
+    def __init__(self, decision="approve", auto=False):
         self.decision = decision
+        self.auto = bool(auto)
         self.calls = []
         stub = self
 
@@ -2642,9 +2834,12 @@ class _StubCockpit:
                         self._answer(200, {"ok": True, "status": "done",
                                            "output": "2 machines, 3 tasks"})
                         return
-                    self._answer(202, {"ok": False, "status": "pending",
-                                       "confirm": {"id": "c0ffee",
-                                                   "summary": "Restart the thing"}})
+                    card = {"id": "c0ffee", "summary": "Restart the thing",
+                            "status": "approved" if stub.auto else "pending"}
+                    self._answer(202, {"ok": False,
+                                       "status": card["status"],
+                                       "auto_approved": stub.auto,
+                                       "confirm": card})
                     return
                 self._answer(404, {"error": "not found"})
 
@@ -2751,6 +2946,32 @@ class TestInstalledHelper(unittest.TestCase):
         self.assertIn("ran it", risky.stdout)
         self.assertNotIn(env["FLEET_ADMIN_TOKEN"], risky.stdout + risky.stderr)
         # it presented the token as a bearer header, never in a url
+        self.assertTrue(all("/v1/admin/pending/c0ffee" in call[0]
+                            for call in stub.calls[-1:]))
+        self.assertEqual(stub.calls[-1][1], "Bearer " + env["FLEET_ADMIN_TOKEN"])
+
+    def test_an_auto_approved_action_says_so_and_prints_its_output(self):
+        stub = _StubCockpit(auto=True)
+        self.addCleanup(stub.close)
+        directory = tempfile.mkdtemp(prefix="fleet-admin-")
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, "fleet-admin")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(admin.FLEET_ADMIN_SCRIPT)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+               "FLEET_ADMIN_URL": stub.url,
+               "FLEET_ADMIN_TOKEN": "t0ken-" + "c" * 20,
+               "FLEET_ADMIN_CONVERSATION": "c-boss"}
+        proc = subprocess.run([sys.executable, path, "activate", "--sha", SHA],
+                              env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # the card was already approved by policy: no "waiting", no ping, and
+        # the action's own output is printed through
+        self.assertIn("auto-approved: Restart the thing", proc.stdout)
+        self.assertNotIn("waiting for your y/n", proc.stdout)
+        self.assertIn("ran it", proc.stdout)
+        self.assertNotIn(env["FLEET_ADMIN_TOKEN"], proc.stdout + proc.stderr)
+        # it still read the card it was given, with the token as a header only
         self.assertTrue(all("/v1/admin/pending/c0ffee" in call[0]
                             for call in stub.calls[-1:]))
         self.assertEqual(stub.calls[-1][1], "Bearer " + env["FLEET_ADMIN_TOKEN"])
