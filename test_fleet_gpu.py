@@ -282,7 +282,7 @@ case "$cmd" in
     nvidia-smi*) exec $cmd ;;
     powershell*) touch cleaned; rm -rf .fleet-gpu-run; mkdir .fleet-gpu-run ;;
     tar*) exec $cmd ;;
-    *run.cmd) line="$(tr -d '\r' < .fleet-gpu-run/run.cmd | sed -nE 's/^cmd \/d \/s \/c "(.*)"$/\1/p')"
+    *run.cmd) line="$(tr -d '\r' < .fleet-gpu-run/task.cmd | sed 1d)"
         (cd .fleet-gpu-run/src && bash -c "$line"); code=$?
         [ -e off ] && exit 255
         exit $code ;;
@@ -340,8 +340,9 @@ class SshTest(Machine):
         self.assertEqual(self.status("long"), "queued")
 
     def test_exit_codes_ssh_cannot_carry_are_changed(self):
-        text = fleet_gpu._run_cmd("echo 100%")
-        self.assertIn('cmd /d /s /c "echo 100%%"\r\n', text)
+        self.assertEqual(fleet_gpu._task_cmd('python -c "print(100%7>>1)"'),
+                         '@echo off\r\npython -c "print(100%%7>>1)"\r\n')
+        text = fleet_gpu._run_cmd()
         for code in ("255", "75"):
             self.assertIn("if %%low%%==%s set rc=1" % code, text)
 

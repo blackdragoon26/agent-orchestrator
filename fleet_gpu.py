@@ -167,12 +167,17 @@ if (Test-Path %s) { Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue
 """ % (REMOTE_DIR, REMOTE_DIR, REMOTE_DIR)
 
 
-def _run_cmd(command):
-    """run.cmd: the task's command, with an exit code ssh can carry (one byte;
-    255 means a lost connection and LOST is ours, so neither may come through)."""
+def _task_cmd(command):
+    """The command on its own line in its own file, so its quotes, > and & mean
+    what they mean at a prompt."""
+    return "@echo off\r\n" + command.replace("%", "%%") + "\r\n"
+
+
+def _run_cmd():
+    """Runs task.cmd, with an exit code ssh can carry (one byte; 255 means a lost
+    connection and LOST is ours, so neither may come through)."""
     return "\r\n".join((
-        "@echo off", 'cd /d "%~dp0src"',
-        'cmd /d /s /c "' + command.replace("%", "%%") + '"',
+        "@echo off", 'cd /d "%~dp0src"', "cmd /d /c ..\\task.cmd",
         "set rc=%errorlevel%", 'set /a "low=rc & 255"',
         "if %low%==255 set rc=1", "if %low%==" + str(LOST) + " set rc=1",
         "if not %rc%==0 if %low%==0 set rc=1", "exit %rc%", ""))
@@ -188,7 +193,8 @@ def run_there(host, command):
         archive = subprocess.run(["git", "archive", "--format=tar", "HEAD"],
                                  check=True, stdout=subprocess.PIPE).stdout
         subprocess.run(["tar", "-xf", "-", "-C", src], input=archive, check=True)
-        Path(stage, "run.cmd").write_bytes(_run_cmd(command).encode("utf-8"))
+        Path(stage, "run.cmd").write_bytes(_run_cmd().encode("utf-8"))
+        Path(stage, "task.cmd").write_bytes(_task_cmd(command).encode("utf-8"))
         packed = subprocess.run(["tar", "-cf", "-", "-C", stage, "."], check=True,
                                 stdout=subprocess.PIPE,
                                 env={**os.environ, "COPYFILE_DISABLE": "1"}).stdout

@@ -9,6 +9,12 @@ New-Item -ItemType Directory -Force $dir | Out-Null
 
 Set-Content "$dir\on.ps1" -Encoding UTF8 @'
 Start-Service sshd
+# With Tailscale, reconnect it too, so the icon is the only thing to click.
+$tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+if (Test-Path $tailscale) {
+    Start-Service Tailscale
+    & $tailscale up --timeout=30s
+}
 '@
 
 # Stopping the service leaves open sessions and their commands running, so end those too.
