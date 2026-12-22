@@ -13,25 +13,31 @@
 # host: an activation then swaps this tree, restarts this queue and this runner
 # locally instead of dialling them over ssh, and the push uses the local
 # rendezvous. --turn-timeout 3600 is the one-hour turn ceiling the cockpit runs
-# with here.
+# with here. After=fleet.slice fleet-queue.service with
+# StartLimitIntervalSec=0 starts it behind the queue and keeps it restarting
+# through a crash loop.
 #
+# --notify-url-file points at the file holding the ntfy publish URL, so the push
+# endpoint is named by *path* here and the URL itself never sits in this file.
 # Every credential is named by *file* only. %h is the systemd specifier for the
 # installing user's own home, so this file carries no literal home path, no
 # address of its own and no secret.
 
 [Unit]
 Description=Fleet cockpit (boss chats, auto-boss, admin helper)
-After=fleet.slice
+After=fleet.slice fleet-queue.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 Slice=fleet.slice
 MemoryHigh=13G
 MemoryMax=15G
+WorkingDirectory=%h/fleet-run
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=VIBE_HOME=%h/.vibe-cockpit
-ExecStart=/usr/bin/python3 -u %h/fleet-run/cockpit_server.py --host <WORKER1_TAILSCALE_IP> --host 127.0.0.1 --port 8788 --cockpit-host oracle-worker-1 --turn-timeout 3600 --home %h/.fleet-cockpit --tokens %h/.fleet-cockpit/tokens.json --queue http://<WORKER1_TAILSCALE_IP>:8787 --queue-submit-token %h/.fleet-cockpit/queue-submit.token --queue-actions-token %h/.fleet-cockpit/queue-actions.token --vibe-home %h/.vibe-cockpit --vibe-cmd %h/.local/bin/vibe --model mistral-large-4-0 --projects-root %h/cockpit-projects --runner-projects %h/.fleet-runner/projects.json --allowed-remotes %h/.fleet-runner/allowed_remotes.json --privacy-scan %h/neon-boss/privacy_scan.sh --git-identity "blackdragoon26 <sankalp.jha9643@gmail.com>" --max-turns 8 --max-tokens 90000 --time-limit 240 --runaway-seconds 25200 --runaway-tokens 12000000
+ExecStart=/usr/bin/python3 -u %h/fleet-run/cockpit_server.py --host <WORKER1_TAILSCALE_IP> --host 127.0.0.1 --port 8788 --cockpit-host oracle-worker-1 --turn-timeout 3600 --notify-url-file %h/.fleet-notify/ntfy.url --home %h/.fleet-cockpit --tokens %h/.fleet-cockpit/tokens.json --queue http://<WORKER1_TAILSCALE_IP>:8787 --queue-submit-token %h/.fleet-cockpit/queue-submit.token --queue-actions-token %h/.fleet-cockpit/queue-actions.token --vibe-home %h/.vibe-cockpit --vibe-cmd %h/.local/bin/vibe --model mistral-large-4-0 --projects-root %h/cockpit-projects --runner-projects %h/.fleet-runner/projects.json --allowed-remotes %h/.fleet-runner/allowed_remotes.json --privacy-scan %h/neon-boss/privacy_scan.sh --git-identity "blackdragoon26 <sankalp.jha9643@gmail.com>" --max-turns 8 --max-tokens 90000 --time-limit 240 --runaway-seconds 25200 --runaway-tokens 12000000
 Restart=on-failure
 RestartSec=5
 UMask=0077

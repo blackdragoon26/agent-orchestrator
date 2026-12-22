@@ -9,20 +9,27 @@
 # host itself. The token file is 0600 and is never named here beyond its path.
 # %h is the systemd specifier for the installing user's own home, so this file
 # carries no literal home path for a scan to trip over.
+#
+# StartLimitIntervalSec=0 is deliberate: the queue is the fleet's single point
+# of contact, so a crash loop must keep restarting instead of leaving the unit
+# permanently failed. The runner and the cockpit both start after this unit.
 
 [Unit]
 Description=Fleet queue (shared task queue for the worker fleet)
 After=fleet.slice
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 Slice=fleet.slice
 MemoryHigh=512M
 MemoryMax=1G
+WorkingDirectory=%h/fleet-run
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/usr/bin/python3 -u %h/fleet-run/queue_server.py --host <WORKER1_TAILSCALE_IP> --port 8787 --home %h/.fleet-queue --tokens %h/.fleet-queue/tokens.json
+ExecStart=/usr/bin/python3 -u %h/fleet-run/queue_server.py --host <WORKER1_TAILSCALE_IP> --port 8787 --home %h/.fleet-queue --tokens %h/.fleet-queue/tokens.json --require-known-project --self-review vibe
 Restart=on-failure
-RestartSec=5
+RestartSec=15
+NoNewPrivileges=yes
 UMask=0077
 
 [Install]

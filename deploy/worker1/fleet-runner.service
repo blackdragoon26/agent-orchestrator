@@ -10,20 +10,27 @@
 # specifier for the installing user's own home, so this file carries no literal
 # home path.
 #
+# It is ordered After=fleet.slice fleet-queue.service, and
+# StartLimitIntervalSec=0 keeps a crash loop restarting rather than parking the
+# unit in failed state. PATH starts with %h/.cargo/bin because the toolchain a
+# task builds with is the one installed under the runner's own home.
+#
 # KillMode=control-group with TimeoutStopSec=30 is deliberate: a task's worker
 # and the reviewer it spawns are in this unit's cgroup, and stopping the service
 # must take the whole group with it instead of leaving an orphaned build behind.
 
 [Unit]
 Description=Fleet runner (runs queued tasks on worker-1)
-After=fleet.slice
+After=fleet.slice fleet-queue.service
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 Slice=fleet.slice
 MemoryHigh=5G
 MemoryMax=6G
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h/fleet-run
+Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=VIBE_HOME=%h/.vibe-fleet
 ExecStart=/usr/bin/python3 -u %h/fleet-run/runner.py --queue http://<WORKER1_TAILSCALE_IP>:8787 --token-file %h/.fleet-runner/runner.token --providers vibe --projects %h/.fleet-runner/projects.json --home %h/.fleet-runner --heartbeat 15 --idle 10 --allowed-remotes %h/.fleet-runner/allowed_remotes.json --clone-dir %h/fleet-projects

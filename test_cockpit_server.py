@@ -5197,5 +5197,127 @@ class BossAutoHTTPTest(unittest.TestCase):
         self.assertEqual(s.call("GET", "/v1/boss/auto")[0], 401)
 
 
+class TestWorker1UnitTemplates(unittest.TestCase):
+    """The shipped worker-1 user units keep the flags the live host runs.
+
+    Nothing here talks to systemd: the templates under deploy/worker1/ are read
+    as text, so a cutover from what worker-1 runs today cannot quietly drop a
+    flag, a memory wall or an ordering edge.
+    """
+
+    UNITS = ("fleet-queue.service", "fleet-runner.service", "fleet-cockpit.service")
+    SLICE = "fleet.slice"
+    #: Built from pieces, so this file never carries the shapes it forbids.
+    FORBIDDEN_TAILSCALE_IP = re.compile(r"\b" "1" "00" r"\.")
+    FORBIDDEN_HOME = "/" "home" "/"
+    FORBIDDEN_SECRET = re.compile(r"sk-[A-Za-z0-9]{8,}")
+
+    def unit_path(self, name):
+        path = ROOT / "deploy" / "worker1" / name
+        self.assertTrue(path.is_file(), "missing shipped template: %s" % path)
+        return path
+
+    def entries(self, name, section):
+        """Every ``key=value`` under one section, as a list per key."""
+        values = {}
+        current = None
+        for line in self.unit_path(name).read_text().splitlines():
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                current = stripped[1:-1]
+            elif current == section and stripped and not stripped.startswith("#"):
+                key, sep, value = stripped.partition("=")
+                if sep:
+                    values.setdefault(key.strip(), []).append(value.strip())
+        return values
+
+    def last(self, name, section, key):
+        found = self.entries(name, section).get(key)
+        self.assertTrue(found, "%s has no %s under [%s]" % (name, key, section))
+        return found[-1]
+
+    # -- what ships -----------------------------------------------------------
+
+    def test_the_three_services_and_their_slice_ship(self):
+        for name in self.UNITS + (self.SLICE,):
+            self.unit_path(name)
+
+    def test_every_service_runs_inside_the_fleet_slice(self):
+        for name in self.UNITS:
+            self.assertEqual(self.last(name, "Service", "Slice"), self.SLICE, name)
+        self.assertIn("fleet-queue", self.unit_path(self.SLICE).read_text())
+
+    def test_the_slice_caps_the_fleet_and_the_runner_sits_under_it(self):
+        self.assertEqual(self.last(self.SLICE, "Slice", "MemoryMax"), "19G")
+        self.assertEqual(self.last(self.SLICE, "Slice", "MemoryHigh"), "17G")
+        self.assertEqual(self.last("fleet-runner.service", "Service", "MemoryMax"), "6G")
+
+    def test_the_runner_and_cockpit_start_behind_the_queue(self):
+        for name in ("fleet-runner.service", "fleet-cockpit.service"):
+            after = self.last(name, "Unit", "After").split()
+            self.assertEqual(after[0], self.SLICE, name)
+            self.assertIn("fleet-queue.service", after, name)
+
+    def test_no_unit_parks_itself_in_a_failed_state(self):
+        for name in self.UNITS:
+            self.assertEqual(self.last(name, "Unit", "StartLimitIntervalSec"), "0", name)
+
+    # -- the flags worker-1 runs with today -----------------------------------
+
+    def test_the_queue_keeps_its_live_flags(self):
+        unit = "fleet-queue.service"
+        start = self.last(unit, "Service", "ExecStart")
+        for flag in ("--host <WORKER1_TAILSCALE_IP>", "--port 8787",
+                     "--home %h/.fleet-queue",
+                     "--tokens %h/.fleet-queue/tokens.json",
+                     "--require-known-project", "--self-review vibe"):
+            self.assertIn(flag, start, unit)
+        self.assertEqual(self.last(unit, "Service", "MemoryHigh"), "512M")
+        self.assertEqual(self.last(unit, "Service", "MemoryMax"), "1G")
+        self.assertEqual(self.last(unit, "Service", "RestartSec"), "15")
+        self.assertEqual(self.last(unit, "Service", "NoNewPrivileges"), "yes")
+
+    def test_the_runner_keeps_its_live_flags(self):
+        unit = "fleet-runner.service"
+        self.assertIn("<WORKER1_TAILSCALE_IP>:8787",
+                      self.last(unit, "Service", "ExecStart"), unit)
+        self.assertEqual(self.last(unit, "Service", "MemoryHigh"), "5G")
+        self.assertEqual(self.last(unit, "Service", "MemoryMax"), "6G")
+        self.assertEqual(self.last(unit, "Service", "KillMode"), "control-group")
+        self.assertEqual(self.last(unit, "Service", "TimeoutStopSec"), "30")
+        self.assertEqual(self.last(unit, "Service", "NoNewPrivileges"), "yes")
+        # the cargo toolchain a task builds with comes first on PATH
+        paths = [value for value in self.entries(unit, "Service")["Environment"]
+                 if value.startswith("PATH=")]
+        self.assertEqual(paths, ["PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:"
+                                 "/usr/bin:/bin"])
+
+    def test_the_cockpit_keeps_its_live_flags(self):
+        unit = "fleet-cockpit.service"
+        start = self.last(unit, "Service", "ExecStart")
+        for flag in ("--cockpit-host oracle-worker-1", "--turn-timeout 3600",
+                     "--notify-url-file %h/.fleet-notify/ntfy.url",
+                     "--host <WORKER1_TAILSCALE_IP>", "--port 8788"):
+            self.assertIn(flag, start, unit)
+        self.assertEqual(self.last(unit, "Service", "MemoryHigh"), "13G")
+        self.assertEqual(self.last(unit, "Service", "MemoryMax"), "15G")
+
+    def test_every_service_runs_from_the_shared_fleet_run_tree(self):
+        for name in self.UNITS:
+            self.assertEqual(self.last(name, "Service", "WorkingDirectory"),
+                             "%h/fleet-run", name)
+
+    # -- the templates carry no host detail -----------------------------------
+
+    def test_no_template_carries_a_tailscale_address_a_home_path_or_a_secret(self):
+        for name in self.UNITS + (self.SLICE,):
+            body = self.unit_path(name).read_text()
+            self.assertIsNone(self.FORBIDDEN_TAILSCALE_IP.search(body), name)
+            self.assertNotIn(self.FORBIDDEN_HOME, body, name)
+            self.assertIsNone(self.FORBIDDEN_SECRET.search(body), name)
+        for name in self.UNITS:
+            self.assertIn("<WORKER1_TAILSCALE_IP>", self.unit_path(name).read_text(), name)
+
+
 if __name__ == "__main__":
     unittest.main()
