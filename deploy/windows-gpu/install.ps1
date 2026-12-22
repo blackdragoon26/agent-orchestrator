@@ -31,14 +31,14 @@ Add-Type -Name Power -Namespace Share -MemberDefinition '[DllImport("kernel32.dl
 schtasks /run /tn gpu-share-on | Out-Null
 [Share.Power]::SetThreadExecutionState([uint32]2147483649) | Out-Null   # stay awake
 $form = New-Object Windows.Forms.Form -Property @{
-    Text = "GPU for $Name"; ClientSize = '400,130'; StartPosition = 'CenterScreen'
+    Text = "GPU for $Name"; ClientSize = '440,130'; StartPosition = 'CenterScreen'
     FormBorderStyle = 'FixedSingle'; MaximizeBox = $false; BackColor = 'White' }
 $form.Controls.Add((New-Object Windows.Forms.Label -Property @{
-    Text = 'GPU is ON'; ForeColor = 'Green'; Location = '20,20'; AutoSize = $true
+    Text = 'GPU is ON - keep this open'; ForeColor = 'Green'; Location = '20,20'; AutoSize = $true
     Font = (New-Object Drawing.Font('Segoe UI', 18, [Drawing.FontStyle]::Bold)) }))
 $form.Controls.Add((New-Object Windows.Forms.Label -Property @{
-    Text = "$Name can use this laptop now. Close this window to stop."
-    Location = '22,75'; Size = '360,45'; Font = (New-Object Drawing.Font('Segoe UI', 10)) }))
+    Text = "$Name can use this laptop only while this window is open. You can minimize it. Closing it turns the GPU off."
+    Location = '22,75'; Size = '400,45'; Font = (New-Object Drawing.Font('Segoe UI', 10)) }))
 try { [Windows.Forms.Application]::Run($form) }
 finally { schtasks /run /tn gpu-share-off | Out-Null }
 '@
