@@ -214,6 +214,12 @@ class QueueClient:
         """POST /v1/actions {"action": "cancel", "task_id": ...}."""
         return self._request("POST", "/v1/actions", {"action": "cancel", "task_id": task_id})
 
+    def mark_applied(self, task_id):
+        """POST /v1/actions {"action": "mark_applied", "task_id": ...}: close a
+        ready task whose patch was applied to its repository (idempotent)."""
+        return self._request("POST", "/v1/actions",
+                             {"action": "mark_applied", "task_id": task_id})
+
     def add_project(self, name, url):
         """POST /v1/projects {"name", "url"} -> {"name", "url"}."""
         doc = self._request("POST", "/v1/projects", {"name": name, "url": url})

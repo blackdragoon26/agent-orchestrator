@@ -1339,16 +1339,18 @@ class TestReservedAllProject(unittest.TestCase):
         for name in ("running", "active"):
             self.assertEqual(
                 [t["id"] for t in model.filter_tasks(tasks, state_filter=name)],
-                ["q", "r", "rev", "pend", "esc"],
+                ["q", "r", "rev", "pend"],
                 name,
             )
-        # escalated is active in one place only: the tab and the badge set
-        self.assertIn("escalated", model.ACTIVE_STATES)
+        # one definition only: the tab and the badge set are the same set, and
+        # a task the fleet stopped working on is never in it
+        self.assertNotIn("escalated", model.ACTIVE_STATES)
         self.assertEqual(
             model.ACTIVE_STATES,
-            frozenset({"queued", "running", "reviewing", "review_pending",
-                       "escalated"}),
+            frozenset({"queued", "running", "reviewing", "review_pending"}),
         )
+        for finished in ("escalated", "rejected", "failed", "applied", "cancelled"):
+            self.assertNotIn(finished, model.ACTIVE_STATES)
         # the ``status:`` form is the way to one exact status, ``running`` too
         self.assertEqual(
             [t["id"] for t in model.filter_tasks(tasks, state_filter="status:running")],
@@ -1356,6 +1358,11 @@ class TestReservedAllProject(unittest.TestCase):
         )
         self.assertEqual(
             [t["id"] for t in model.filter_tasks(tasks, state_filter="status:escalated")],
+            ["esc"],
+        )
+        # an explicit status filter still selects a finished task
+        self.assertEqual(
+            [t["id"] for t in model.filter_tasks(tasks, state_filter="escalated")],
             ["esc"],
         )
         self.assertEqual(model.exact_status_filter("status:running"), "running")
@@ -1366,6 +1373,48 @@ class TestReservedAllProject(unittest.TestCase):
         self.assertEqual(model.normalize_state_filter("ACTIVE"), "running")
         self.assertEqual(model.normalize_state_filter(""), "all")
         self.assertEqual(model.normalize_state_filter("ready"), "ready")
+
+    def test_finished_states_are_never_active(self):
+        """escalated/rejected/failed/applied/cancelled are excluded from the
+        ``running`` tab (and its ``active`` alias), still selectable by their
+        own status filter, and ``applied`` is counted like every other state."""
+        tasks = [
+            {"id": "q", "project": "p", "status": "queued"},
+            {"id": "r", "project": "p", "status": "running"},
+            {"id": "rev", "project": "p", "status": "reviewing"},
+            {"id": "pend", "project": "p", "status": "review_pending"},
+            {"id": "esc", "project": "p", "status": "escalated"},
+            {"id": "rej", "project": "p", "status": "rejected"},
+            {"id": "fail", "project": "p", "status": "failed"},
+            {"id": "app", "project": "p", "status": "applied"},
+            {"id": "canc", "project": "p", "status": "cancelled"},
+        ]
+        finished = ["esc", "rej", "fail", "app", "canc"]
+        for name in ("running", "active"):
+            visible = [t["id"] for t in model.filter_tasks(tasks, state_filter=name)]
+            self.assertEqual(visible, ["q", "r", "rev", "pend"], name)
+            for task_id in finished:
+                self.assertNotIn(task_id, visible)
+        # "all" still shows everything, and each status filter picks its own row
+        self.assertEqual(len(model.filter_tasks(tasks, state_filter="all")), 9)
+        for status in ("escalated", "rejected", "failed", "applied", "cancelled"):
+            self.assertEqual(
+                [t["id"] for t in model.filter_tasks(tasks, state_filter=status)],
+                [t["id"] for t in tasks if t["status"] == status],
+            )
+            self.assertEqual(
+                [t["id"] for t in model.filter_tasks(tasks, state_filter="status:" + status)],
+                [t["id"] for t in tasks if t["status"] == status],
+            )
+            self.assertIn(status, model.STATE_FILTERS)
+        self.assertIn("applied", model.COUNTED_STATUSES)
+        # the per-status counts cover applied, and only the active states count
+        # towards the badge
+        counts = model.build_graph_state(tasks, [], now=2000.0)["counts"]
+        self.assertEqual(counts["applied"], 1)
+        self.assertEqual(counts["escalated"], 1)
+        self.assertEqual(sum(counts[status] for status in model.ACTIVE_STATES),
+                         4)
 
 
 class TestAgentsPanel(unittest.TestCase):

@@ -66,25 +66,22 @@ def _build_patch(tmp, repo, base_sha, mutate_fn):
 
 
 class _LocalQueue:
-    """In-process ThreadingHTTPServer on 127.0.0.1:0 serving /v1/tasks/<id>/export."""
+    """In-process ThreadingHTTPServer on 127.0.0.1:0 serving /v1/tasks/<id>/export
+    (GET) and /v1/actions (POST, the applied notify)."""
 
-    def __init__(self, handler_fn):
+    def __init__(self, handler_fn, post_fn=None):
         self.handler_fn = handler_fn
+        self.post_fn = post_fn or (lambda h: (200, {"ok": True}, {}))
         self.requests = []
+        self.posts = []
         outer = self
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
                 pass
 
-            def do_GET(self):
-                outer.requests.append(
-                    {
-                        "path": self.path,
-                        "auth": self.headers.get("Authorization"),
-                    }
-                )
-                status, body, extra_headers = outer.handler_fn(self)
+            def _reply(self, fn):
+                status, body, extra_headers = fn(self)
                 if isinstance(body, dict):
                     raw = json.dumps(body).encode("utf-8")
                     ctype = "application/json"
@@ -102,6 +99,31 @@ class _LocalQueue:
                 self.end_headers()
                 if raw:
                     self.wfile.write(raw)
+
+            def do_GET(self):
+                outer.requests.append(
+                    {
+                        "path": self.path,
+                        "auth": self.headers.get("Authorization"),
+                    }
+                )
+                self._reply(outer.handler_fn)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                try:
+                    body = json.loads(raw.decode("utf-8")) if raw else None
+                except ValueError:
+                    body = None
+                outer.posts.append(
+                    {
+                        "path": self.path,
+                        "auth": self.headers.get("Authorization"),
+                        "body": body,
+                    }
+                )
+                self._reply(outer.post_fn)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.thread = threading.Thread(
@@ -992,6 +1014,56 @@ class QueueApplyTest(unittest.TestCase):
         self.assertEqual(
             queue_apply.applied_ledger_path(), str(default_ledger)
         )
+
+    # 15. A successful apply closes the task in the queue too:
+    #     POST /v1/actions {"action": "mark_applied", "task_id": ...} with the
+    #     configured token, sent only after the patch landed.
+    def test_15_a_successful_apply_marks_the_task_applied_in_the_queue(self):
+        repo_ok = self._clone_repo("applied-ok")
+        rc, _, err = self._run_apply(repo=str(repo_ok))
+        self.assertEqual(rc, 0, err)
+        posts = [p for p in self.queue.posts if p["path"] == "/v1/actions"]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["auth"], "Bearer " + self.token)
+        self.assertEqual(posts[0]["body"],
+                         {"action": "mark_applied", "task_id": "task-1"})
+
+        # A failed apply (the test command fails, exit 1) tells nobody.
+        self.queue.posts.clear()
+        bad_test = self._write_projects(
+            [{"name": "sandbox", "path": str(self.repo), "test": "false"}],
+            path=self.tmp / "applied_bad_test.json",
+        )
+        repo_bad = self._clone_repo("applied-bad")
+        rc, _, _ = self._run_apply(repo=str(repo_bad), projects=str(bad_test))
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.queue.posts, [])
+
+    # 16. The notify is best effort: a queue without the action, a submit-only
+    #     token, or a queue that cannot be reached never fails the apply.
+    def test_16_a_refused_or_missing_mark_applied_never_fails_the_apply(self):
+        refusing = _LocalQueue(
+            lambda h: (self.response_status, self.response, {}),
+            post_fn=lambda h: (403, {"error": "unknown action"}, {}),
+        )
+        self.addCleanup(refusing.close)
+        repo_ok = self._clone_repo("applied-refused")
+        rc, _, err = self._run_apply(queue=refusing.url, repo=str(repo_ok))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(refusing.posts), 1)
+
+        # nothing to reach, and nothing worth raising over
+        self.assertFalse(
+            queue_apply._notify_applied("http://127.0.0.1:1", "task-1", "tok", timeout=2)
+        )
+        self.assertFalse(queue_apply._notify_applied("", "task-1", "tok"))
+        self.assertFalse(queue_apply._notify_applied("not-a-url", "task-1", "tok"))
+        # a reachable queue that accepts it answers True
+        self.assertTrue(
+            queue_apply._notify_applied(self.queue.url, "task-1", self.token)
+        )
+        self.assertEqual(self.queue.posts[-1]["body"],
+                         {"action": "mark_applied", "task_id": "task-1"})
 
 
 class _env:

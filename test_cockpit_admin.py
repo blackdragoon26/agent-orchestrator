@@ -369,6 +369,9 @@ class FakeOps(admin.AdminOps):
         self.calls.append(("preflight",))
         return True
 
+    def mark_applied(self, task_id):
+        self.calls.append(("mark_applied", task_id))
+
 
 def temp_home():
     """A throwaway home for one executor, removed when the run ends.
@@ -1764,6 +1767,44 @@ class TestApplyExecution(unittest.TestCase):
             worker.run_risky("apply", {"task": "t-ready"})
         self.assertEqual(caught.exception.status, 502)
         self.assertEqual(fixture.head(), fixture.base)
+
+    def test_the_task_is_marked_applied_once_the_commit_is_verified(self):
+        fixture = ReadyTask(self)
+        ops = fixture.ops()
+        worker = admin.AdminExecutor(ops=ops, repo_root=fixture.root,
+                                     home="/home/op")
+        out = worker.run_risky("apply", {"task": "t-ready"})
+        # the queue is told only after the commit, and last
+        self.assertEqual(ops.calls[-1], ("mark_applied", "t-ready"))
+        self.assertIn("queue: marked t-ready as applied", out)
+        self.assertEqual(out.splitlines()[0],
+                         "task t-ready: applied the reviewed patch on %s"
+                         % fixture.base[:7])
+        self.assertIn(fixture.head()[:7], out)
+
+    def test_a_queue_that_refuses_the_applied_mark_is_a_warning_only(self):
+        fixture = ReadyTask(self)
+        ops = fixture.ops()
+
+        def refuse(task_id):
+            ops.calls.append(("mark_applied", task_id))
+            raise admin.AdminError(502, "the queue is unreachable")
+
+        ops.mark_applied = refuse
+        worker = admin.AdminExecutor(ops=ops, repo_root=fixture.root,
+                                     home="/home/op")
+        out = worker.run_risky("apply", {"task": "t-ready"})
+        self.assertEqual(ops.calls[-1], ("mark_applied", "t-ready"))
+        self.assertIn("queue: warning: the queue is unreachable", out)
+        # the already-committed apply is reported, never undone
+        self.assertIn("applied the reviewed patch", out)
+        self.assertEqual(fixture.log("%an <%ae>"),
+                         "%s <%s>" % (admin.COMMIT_NAME, admin.COMMIT_EMAIL))
+        with open(fixture.path, "r", encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "one\ntwo\n")
+
+    def test_the_default_ops_marks_nothing_and_never_raises(self):
+        self.assertIsNone(admin.AdminOps().mark_applied("t-ready"))
 
 
 class TestPushExecution(unittest.TestCase):

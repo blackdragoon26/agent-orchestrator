@@ -230,8 +230,10 @@ _GLYPHS_ASCII = {
 # normalize_state_filter``), so an old caller or a remembered setting works.
 FILTER_CYCLE = fleet_tui_model.STATE_TABS
 # The active states behind the ``running`` tab and the per-project badge: one
-# definition only (``fleet_tui_model.ACTIVE_STATES``), so ``escalated`` can
-# never be active in the tab and idle in the badge (or the reverse).
+# definition only (``fleet_tui_model.ACTIVE_STATES``), so a state can never be
+# active in the tab and idle in the badge (or the reverse). A task the fleet
+# stopped working on -- escalated, rejected, failed, applied, cancelled -- is
+# not active: it is finished, and lives in the ``recent``/``all`` tabs.
 ACTIVE_FILTER_STATES = fleet_tui_model.ACTIVE_STATES
 RECENT_WINDOW_S = 24 * 3600.0
 
@@ -1030,8 +1032,9 @@ def _visible_tasks(tasks, project, state_filter, now):
     """Tasks shown under one project tab and one state filter.
 
     ``running`` (the old name ``active`` still reads as it) = queued/running/
-    reviewing/review_pending/escalated, ``recent`` = activity within the last
-    24 h, ``status:<name>`` = one exact status, ``all`` = everything.
+    reviewing/review_pending -- never escalated, rejected, failed or applied;
+    ``recent`` = activity within the last 24 h, ``status:<name>`` = one exact
+    status, ``all`` = everything.
     ``project`` is a sidebar tab label: the reserved ``all`` tab shows every
     project, while a real project named ``all`` carries the disambiguated
     label from ``fleet_tui_model.project_label``.
@@ -8284,9 +8287,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         all_machines = list(all_state.get("machines") or [])
         names = list(all_state.get("projects") or ["all"])
         # Per-project badge: the count of its active tasks (queued/running/
-        # reviewing/review_pending/escalated) over all tasks, not just the
-        # visible slice.  Keyed by the sidebar label, so a real project named
-        # ``all`` keeps its own badge next to the every-project total.
+        # reviewing/review_pending -- not escalated/rejected/failed/applied)
+        # over all tasks, not just the visible slice. Keyed by the sidebar
+        # label, so a real project named ``all`` keeps its own badge next to
+        # the every-project total.
         badges = {}
         for summary in all_summaries.values():
             if summary.get("status") in ACTIVE_FILTER_STATES:

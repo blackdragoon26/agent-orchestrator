@@ -30,16 +30,18 @@ STATE_FILTERS = (
     "ready",
     "escalated",
     "rejected",
+    "failed",
+    "applied",
     "cancelled",
 )
 
 # Every state that counts as active: the ``running`` tab, the per-project
-# badge and ``filter_tasks`` read this one set, so ``escalated`` can never be
-# active in one place and idle in another. ``fleet_tui.ACTIVE_FILTER_STATES``
-# is an alias of it, not a second copy.
-ACTIVE_STATES = frozenset(
-    {"queued", "running", "reviewing", "review_pending", "escalated"}
-)
+# badge and ``filter_tasks`` read this one set, so a state can never be active
+# in one place and idle in another. ``fleet_tui.ACTIVE_FILTER_STATES`` is an
+# alias of it, not a second copy. A task the fleet has stopped working on --
+# escalated, rejected, failed, applied, cancelled -- is never here: it finished
+# and belongs to the ``recent``/``all`` tabs and to its own status filter.
+ACTIVE_STATES = frozenset({"queued", "running", "reviewing", "review_pending"})
 
 # The three visible filter tabs, in the order ``f`` cycles them. ``active``
 # is the old internal name of the first one: it still reads as ``running``,
@@ -91,6 +93,7 @@ COUNTED_STATUSES = (
     "ready",
     "escalated",
     "rejected",
+    "applied",
     "cancelled",
 )
 
@@ -399,10 +402,11 @@ def filter_tasks(tasks, project="all", state_filter="all"):
     """Tasks visible on one project tab under one state filter.
 
     ``running`` (and its old name ``active``) means the active states from
-    ``ACTIVE_STATES`` -- queued/running/reviewing/review_pending/escalated --
-    ``all`` means everything, ``status:<name>`` matches one exact status (the
-    way to ask for a bare ``running`` row), and any other name filters by
-    exact status too.
+    ``ACTIVE_STATES`` -- queued/running/reviewing/review_pending, never a task
+    the fleet stopped working on (escalated, rejected, failed, applied,
+    cancelled) -- ``all`` means everything, ``status:<name>`` matches one
+    exact status (the way to ask for a bare ``running`` row), and any other
+    name filters by exact status too.
     """
     name = project_filter(project)
     state_filter = normalize_state_filter(state_filter) if state_filter else "all"

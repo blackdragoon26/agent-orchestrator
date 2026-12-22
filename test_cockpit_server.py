@@ -2021,6 +2021,9 @@ class _StubQueueActions:
     def requeue(self, task_id):
         self.calls.append(("requeue", task_id))
 
+    def mark_applied(self, task_id):
+        self.calls.append(("mark_applied", task_id))
+
     def task(self, task_id, timeout=None):
         self.calls.append(("task", task_id))
         return dict(self.task_doc)
@@ -4751,6 +4754,10 @@ class _AdminQueue:
         return dict(self.exported or {"patch": b"", "digest": "",
                                      "base_sha": "", "tree_id": ""})
 
+    def mark_applied(self, task_id):
+        self._maybe_reject("mark_applied")
+        self.calls.append(("mark_applied", task_id))
+
 
 class _AdminState:
     """Only what QueueAdminOps reads off the server state."""
@@ -4854,6 +4861,69 @@ class TestAdminOps(unittest.TestCase):
         out = self.ops(queue).machines()
         self.assertIn("vivobook", out)
         self.assertEqual(queue.calls, [])
+
+    def test_mark_applied_goes_through_the_queue_actions(self):
+        queue = _AdminQueue()
+        self.assertIsNone(self.ops(queue).mark_applied("t-1"))
+        self.assertEqual(queue.calls, [("mark_applied", "t-1")])
+
+    def test_a_refused_mark_applied_becomes_an_admin_error(self):
+        for rejected, expected in (
+                (cockpit_server.QueueRejected(404, "unknown task"), 404),
+                (cockpit_server.QueueRejected(409, "not ready"), 409),
+                (cockpit_server.QueueRejected(500, "nope"), 502),
+                (cockpit_server.QueueUnreachable("down"), 502)):
+            with self.subTest(rejected=rejected):
+                with self.assertRaises(cockpit_server.AdminError) as caught:
+                    self.ops(_AdminQueue(reject=rejected)).mark_applied("t-1")
+                self.assertEqual(caught.exception.status, expected)
+
+
+class TestQueueActionsMarkApplied(unittest.TestCase):
+    """``QueueActions.mark_applied`` is the typed queue action, with the
+    server-held actions token -- there is no per-task path to fall back from."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.fake_queue = FakeQueue(Path(cls._tmp.name) / "qhome")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fake_queue.stop()
+        cls._tmp.cleanup()
+
+    def queue_actions(self):
+        return cockpit_server.QueueActions(self.fake_queue.url, "tok-actions")
+
+    def test_it_posts_the_typed_action_with_the_actions_token(self):
+        before = len(self.fake_queue.calls())
+        self.queue_actions().mark_applied("fixture-1")
+        calls = self.fake_queue.calls()[before:]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((calls[0]["method"], calls[0]["path"]), ("POST", "/v1/actions"))
+        self.assertEqual(calls[0]["authorization"], "Bearer tok-actions")
+        self.assertEqual(json.loads(calls[0]["body"]),
+                         {"action": "mark_applied", "task_id": "fixture-1"})
+
+    def test_a_refusing_queue_raises_queue_rejected(self):
+        self.fake_queue.set_mode("fail_actions")
+        try:
+            with self.assertRaises(cockpit_server.QueueRejected) as caught:
+                self.queue_actions().mark_applied("fixture-1")
+            self.assertEqual(caught.exception.status, 500)
+        finally:
+            self.fake_queue.set_mode("ok")
+
+
+class TestAppliedTaskIsNotAutoBossWork(unittest.TestCase):
+    """The auto-boss watcher reacts to the states a human must handle; a task
+    closed as ``applied`` is done, so it never starts a boss turn."""
+
+    def test_applied_is_not_one_of_the_watched_states(self):
+        self.assertNotIn("applied", cockpit_server.BOSS_AUTO_PROMPTS)
+        self.assertEqual(set(cockpit_server.BOSS_AUTO_PROMPTS),
+                         {"ready", "rejected", "escalated"})
 
 
 class TestConversationAgents(unittest.TestCase):

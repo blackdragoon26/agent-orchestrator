@@ -275,6 +275,47 @@ def _fetch_export(queue_url, task_id, token, timeout=HTTP_TIMEOUT):
     return doc, patch
 
 
+def _notify_applied(queue_url, task_id, token, timeout=HTTP_TIMEOUT):
+    """Tell the queue the task is ``applied``: POST /v1/actions
+    ``{"action": "mark_applied", "task_id": ...}``. Returns True on a 2xx.
+
+    Best effort by design: the patch already landed, so a queue that predates
+    the action, a submit-only token that is refused, or a queue that cannot be
+    reached is *not* a failure -- nothing here raises, and nothing is printed.
+    """
+    if not isinstance(queue_url, str) or not queue_url.strip():
+        return False
+    parsed = urllib.parse.urlsplit(queue_url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    url = queue_url.strip().rstrip("/") + "/v1/actions"
+    body = json.dumps({"action": "mark_applied", "task_id": task_id}).encode("utf-8")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect(),
+    )
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": "Bearer " + str(token or ""),
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except urllib.error.HTTPError as error:
+        try:
+            error.close()
+        except Exception:
+            pass
+        return False
+    except Exception:
+        return False
+
+
 def _load_local_projects(projects_file):
     """Load project path map via queue_client._load_projects and also read the
     local-only optional per-entry keys ('test', 'after_apply')."""
@@ -957,6 +998,9 @@ def apply(
     # it in the applied ledger so the TUI can label the task "done" even after
     # it is cancelled in the queue.  Best-effort, never raises.
     record_applied(task_id, repo_path)
+    # ... and close the task in the queue itself. Also best-effort: the patch
+    # is in the repository whether the queue hears about it or not.
+    _notify_applied(queue_url, task_id, token, timeout=http_timeout)
     return 0
 
 

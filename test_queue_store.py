@@ -429,6 +429,91 @@ class ReviewStoreTest(unittest.TestCase):
         self.assertEqual(w["revisions"], 0)
         self.assertNotIn("patch", w)
 
+    def ready(self, s, task_id="x"):
+        """A task whose reviewed patch was accepted: status ``ready``."""
+        self.candidate(s, task_id=task_id)
+        r = s.lease_review("vivo", ["vibe"])
+        self.assertEqual(
+            s.complete_review(r["attempt_id"], "vivo", "pass", "looks right", TREE, DIGEST),
+            "ready",
+        )
+
+    def test_mark_applied_closes_a_ready_task_and_is_idempotent(self):
+        s = self.make()
+        self.ready(s)
+        s.mark_applied("x")
+        task = s.get_task("x")
+        self.assertEqual(task["status"], "applied")
+        self.assertEqual((task["cancel_requested"], task["cancel_confirmed"]), (False, True))
+        # nothing works on an applied task
+        self.assertIsNone(s.lease_work("vm", ["codex"]))
+        self.assertIsNone(s.lease_review("vivo", ["vibe"]))
+        # ... and a second, later notify (the cockpit, then queue_apply) is a no-op
+        s.mark_applied("x")
+        self.assertEqual(s.get_task("x")["status"], "applied")
+        # an applied task is final: neither requeue nor rereview accepts it
+        with self.assertRaises(ValueError):
+            s.requeue("x")
+        with self.assertRaises(ValueError):
+            s.rereview("x")
+        self.assertEqual(s.get_task("x")["status"], "applied")
+        with self.assertRaises(UnknownTask):
+            s.mark_applied("nope")
+
+    def test_mark_applied_clears_a_pending_cancel_request(self):
+        s = self.make()
+        self.ready(s)
+        # a ready task with a leftover cancel request still closes cleanly
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.execute("UPDATE tasks SET cancel_requested = 1 WHERE id = 'x'")
+            conn.commit()
+        s.mark_applied("x")
+        task = s.get_task("x")
+        self.assertEqual((task["status"], task["cancel_requested"], task["cancel_confirmed"]),
+                         ("applied", False, True))
+
+    def test_mark_applied_refuses_every_other_status(self):
+        # queued
+        s = self.make()
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="q")
+        with self.assertRaises(ValueError) as caught:
+            s.mark_applied("q")
+        self.assertEqual(str(caught.exception), "cannot mark a queued task as applied")
+
+        # running
+        s = self.make()
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="run")
+        self.assertEqual(s.lease_work("vm", ["codex"])["task_id"], "run")
+        with self.assertRaises(ValueError) as caught:
+            s.mark_applied("run")
+        self.assertIn("running", str(caught.exception))
+
+        # cancelled
+        s = self.make()
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="c")
+        s.cancel("c")
+        with self.assertRaises(ValueError) as caught:
+            s.mark_applied("c")
+        self.assertIn("cancelled", str(caught.exception))
+
+        # escalated
+        s = self.make()
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="e")
+        for _ in range(2):
+            s.lease_work("vm", ["codex"], lease_seconds=1)
+            self.clock.t += 2
+            s.expire_leases()
+        self.assertEqual(s.get_task("e")["status"], "escalated")
+        with self.assertRaises(ValueError) as caught:
+            s.mark_applied("e")
+        self.assertIn("escalated", str(caught.exception))
+
+        # review_pending: the review has not passed yet
+        s = self.make()
+        self.candidate(s, task_id="pend")
+        with self.assertRaises(ValueError):
+            s.mark_applied("pend")
+
     def rejected_once(self, s):
         self.candidate(s)
         r = s.lease_review("vivo", ["vibe"])

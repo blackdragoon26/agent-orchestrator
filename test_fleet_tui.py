@@ -312,6 +312,28 @@ def _escalated_task():
     }
 
 
+def _active_task():
+    """An in-flight task: the ``running`` tab shows it.
+
+    Same shape as :func:`_escalated_task`, one active status: a finished task
+    (escalated/rejected/failed/applied) is never visible on that tab.
+    """
+    task = _escalated_task()
+    task["id"] = "t-act"
+    task["status"] = "reviewing"
+    task["task"] = "in flight"
+    task["last_feedback"] = ""
+    return task
+
+
+def _finished_task_of(status, task_id):
+    """The escalated fixture's shape in another status (id ``task_id``)."""
+    task = _escalated_task()
+    task["id"] = task_id
+    task["status"] = status
+    return task
+
+
 def _finished_task(tid, status="cancelled", age_s=100.0, project="agent-orchestrator", now=2000.0):
     """A finished task whose current state began ``age_s`` ago."""
     return {
@@ -861,16 +883,18 @@ class TestFleetTuiLayout(unittest.TestCase):
     def test_filter_key_cycles_active_recent_all_and_changes_visible_rows(self):
         async def _run():
             app = fleet_tui.FleetTuiApp(
-                client=_client_with([_escalated_task()]),
+                client=_client_with([_active_task(), _escalated_task()]),
                 projects_file="/tmp/projects.json",
                 refresh=60.0,
                 clock=lambda: 2000.0,
             )
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
-                # Default filter is "running": escalated shows, ready does not.
+                # Default filter is "running": the in-flight task shows; the
+                # escalated and the ready one do not.
                 self.assertEqual(app.state_filter, "running")
-                self.assertEqual(len(app.query("#task-t-esc")), 1)
+                self.assertEqual(len(app.query("#task-t-act")), 1)
+                self.assertEqual(len(app.query("#task-t-esc")), 0)
                 self.assertEqual(len(app.query("#task-t-ready")), 0)
                 footer = app.query_one("#footer")
                 footer_render = footer.render()
@@ -882,20 +906,79 @@ class TestFleetTuiLayout(unittest.TestCase):
                 self.assertEqual(app.state_filter, "recent")
                 footer_text = getattr(app.query_one("#footer").render(), "plain", "")
                 self.assertIn("f: filter [recent]", footer_text)
+                # a finished task that moved recently is on the "recent" tab
+                self.assertEqual(len(app.query("#task-t-esc")), 1)
+                self.assertEqual(len(app.query("#task-t-act")), 1)
 
                 await pilot.press("f")
                 await pilot.pause(0.05)
                 self.assertEqual(app.state_filter, "all")
-                # "all" shows the ready task too ...
+                # "all" shows the ready and the escalated task too ...
                 self.assertGreaterEqual(len(app.query("#task-t-ready")), 1)
                 self.assertEqual(len(app.query("#task-t-esc")), 1)
+                self.assertEqual(len(app.query("#task-t-act")), 1)
 
                 await pilot.press("f")
                 await pilot.pause(0.05)
                 self.assertEqual(app.state_filter, "running")
-                # ... and cycling back hides it again while escalated stays.
+                # ... and cycling back hides both while the active one stays.
                 self.assertEqual(len(app.query("#task-t-ready")), 0)
-                self.assertEqual(len(app.query("#task-t-esc")), 1)
+                self.assertEqual(len(app.query("#task-t-esc")), 0)
+                self.assertEqual(len(app.query("#task-t-act")), 1)
+
+        asyncio.run(_run())
+
+    def test_failed_escalated_rejected_and_applied_are_not_on_the_running_tab(self):
+        """A task the fleet stopped working on is never "running": it is not in
+        the tab, not in the per-project badge, but still reachable through
+        "all" and through its own explicit status filter."""
+        finished = [_finished_task_of(status, "t-" + status)
+                    for status in ("escalated", "rejected", "failed", "applied")]
+        active_states = ("queued", "running", "reviewing", "review_pending")
+        active = [_finished_task_of(status, "t-" + status.replace("_", "-"))
+                  for status in active_states]
+
+        async def _run():
+            app = fleet_tui.FleetTuiApp(
+                client=_client_with(active + finished),
+                projects_file="/tmp/projects.json",
+                refresh=60.0,
+                clock=lambda: 2000.0,
+            )
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                self.assertEqual(app.state_filter, "running")
+                for status in active_states:
+                    self.assertEqual(
+                        len(app.query("#task-t-%s" % status.replace("_", "-"))), 1,
+                        status)
+                for status in ("escalated", "rejected", "failed", "applied"):
+                    self.assertEqual(len(app.query("#task-t-%s" % status)), 0, status)
+                # the badge counts only the four active states: the sample's own
+                # t-write/t-rev plus these four -- the four finished tasks add
+                # nothing (counting them would make it 10).
+                self.assertEqual(app._badge_counts.get("agent-orchestrator"), 6)
+
+                # each finished task is still reachable: "all", then its own
+                # status filter
+                await pilot.press("f")
+                await pilot.press("f")
+                await pilot.pause(0.05)
+                self.assertEqual(app.state_filter, "all")
+                for status in ("escalated", "rejected", "failed", "applied"):
+                    self.assertEqual(len(app.query("#task-t-%s" % status)), 1, status)
+                for status in ("escalated", "rejected", "applied"):
+                    await app.set_state_filter(status)
+                    await pilot.pause(0.05)
+                    self.assertEqual(len(app.query("#task-t-%s" % status)), 1, status)
+                    for other in ("escalated", "rejected", "failed", "applied"):
+                        if other != status:
+                            self.assertEqual(
+                                len(app.query("#task-t-%s" % other)), 0, other)
+                await app.set_state_filter("status:escalated")
+                await pilot.pause(0.05)
+                self.assertEqual(len(app.query("#task-t-escalated")), 1)
+                self.assertEqual(len(app.query("#task-t-applied")), 0)
 
         asyncio.run(_run())
 
@@ -1389,7 +1472,7 @@ class TestFleetTuiPolish(unittest.TestCase):
     def test_filter_key_cycles_deterministically_under_rapid_presses(self):
         async def _run():
             app = fleet_tui.FleetTuiApp(
-                client=_client_with([_escalated_task()]),
+                client=_client_with([_active_task()]),
                 projects_file="/tmp/projects.json",
                 refresh=60.0,
                 clock=lambda: 2000.0,
@@ -5771,7 +5854,7 @@ class TestFleetTuiTaskActions(unittest.TestCase):
     @staticmethod
     def _app(cockpit=None, clock=None):
         return fleet_tui.FleetTuiApp(
-            client=_client_with([_escalated_task()]),
+            client=_client_with([_active_task()]),
             projects_file="/tmp/projects.json",
             refresh=60.0,
             clock=clock or (lambda: 2000.0),
@@ -5933,7 +6016,7 @@ class TestFleetTuiTaskActions(unittest.TestCase):
             app = self._app(cockpit)
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
-                await self._select(pilot, app, "t-esc")
+                await self._select(pilot, app, "t-act")
                 await pilot.press("e")
                 self.assertTrue(await _until(
                     pilot, lambda: isinstance(app.screen, fleet_tui.NoteScreen)))
@@ -5949,22 +6032,22 @@ class TestFleetTuiTaskActions(unittest.TestCase):
                 self.assertTrue(await _until(
                     pilot, lambda: len(cockpit.calls_of("prepare_action")) == 1))
                 self.assertEqual(cockpit.calls_of("prepare_action")[0][1],
-                                 ("t-esc", "note-requeue", "more memory please"))
+                                 ("t-act", "note-requeue", "more memory please"))
                 self.assertTrue(await _until(
                     pilot, lambda: not isinstance(app.screen, fleet_tui.NoteScreen)))
                 self.assertIsNotNone(app._pending_action)
                 self.assertEqual(app._pending_action["key"], "e")
                 # the returned summary is shown before confirming
-                self.assertIn("e again to note-requeue t-esc with note: more memory please",
+                self.assertIn("e again to note-requeue t-act with note: more memory please",
                               app._status_text)
                 self.assertEqual(cockpit.calls_of("confirm_action"), [])
                 # a second e confirms
                 await pilot.press("e")
                 self.assertTrue(await _until(
                     pilot, lambda: len(cockpit.calls_of("confirm_action")) == 1))
-                self.assertEqual(cockpit.calls_of("confirm_action")[0][1][0], "t-esc")
+                self.assertEqual(cockpit.calls_of("confirm_action")[0][1][0], "t-act")
                 self.assertIsNone(app._pending_action)
-                self.assertIn("note-requeue t-esc", app._status_text)
+                self.assertIn("note-requeue t-act", app._status_text)
 
         asyncio.run(_run())
 
@@ -6051,7 +6134,7 @@ class TestFleetTuiMachines(unittest.TestCase):
 
     @staticmethod
     def _app(cockpit=None, clock=None, runners=None):
-        client = _client_with([_escalated_task()])
+        client = _client_with([_active_task()])
         if runners is not None:
             client._runners = list(runners)
         return fleet_tui.FleetTuiApp(
@@ -6196,7 +6279,7 @@ class TestFleetTuiMachines(unittest.TestCase):
                 self.assertIn("P: no machine selected", app._status_text)
                 self.assertEqual(cockpit.calls_of("prepare_machine_action"), [])
                 # a task selection is not a machine
-                chip = app.query_one("#task-t-esc")
+                chip = app.query_one("#task-t-act")
                 await pilot.click(chip)
                 await pilot.pause(0.05)
                 await pilot.press("P")

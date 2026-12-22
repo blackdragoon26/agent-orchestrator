@@ -1826,10 +1826,35 @@ class QueueStore:
                     (task_id,),
                 )
 
+    def mark_applied(self, task_id):
+        """Close a ready task as ``applied``: its patch landed in the repo.
+
+        Idempotent by design -- a task already ``applied`` is left untouched,
+        so a retried notify (the cockpit, then ``queue_apply``) never fails.
+        Only a ``ready`` task may become ``applied``: nothing else has a
+        reviewed patch to apply, and an applied task is final (``requeue`` and
+        ``rereview`` both refuse it).
+        """
+        with self._transaction() as db:
+            status = _find_task(db, task_id, "status")["status"]
+            if status == "applied":
+                return
+            if status != "ready":
+                raise ValueError(f"cannot mark a {status} task as applied")
+            db.execute(
+                """
+                UPDATE tasks SET status = 'applied', cancel_requested = 0,
+                                 cancel_confirmed = 1
+                WHERE id = ?
+                """,
+                (task_id,),
+            )
+
     def requeue(self, task_id):
         """Send a task back to the queue for a fresh worker run.
 
-        Valid from escalated, rejected or cancelled. The retry counters are
+        Valid from escalated, rejected or cancelled -- never from ``applied``,
+        whose patch is already in the repository. The retry counters are
         cleared with the interruption state, so a requeued task is not stuck
         behind an old "review unusable 3x" count: the next review gets its own
         three attempts. The worker starts from a clean tree: no earlier patch
@@ -1853,7 +1878,8 @@ class QueueStore:
         """Send a task back for REVIEW ONLY: the stored patch is reviewed again
         as it is, and no worker is asked to write the change a second time.
 
-        Valid from escalated, rejected or ready when a patch is stored. The
+        Valid from escalated, rejected or ready when a patch is stored --
+        never from ``applied``, which is final. The
         task flips to review_pending with a fresh retry count and no leftover
         feedback, so the next lease is a review of the existing patch. Every
         stored patch and every prior attempt stays for audit; nothing is

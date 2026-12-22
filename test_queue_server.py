@@ -446,6 +446,42 @@ class ReviewServerTest(ServerTest):
                                       {"action": "rereview", "task_id": "x",
                                        "paths": "a.py"})[0], 400)
 
+    def test_mark_applied_action_closes_a_ready_task(self):
+        self.make_candidate()
+        _, r = self.srv.call("POST", "/v1/lease", self.VIVO, {"providers": ["vibe"]})
+        code, body = self.srv.call("POST", f"/v1/attempts/{r['attempt_id']}/review",
+                                   self.VIVO, self.review_body())
+        self.assertEqual((code, body), (200, {"status": "ready"}))
+        code, body = self.srv.call("POST", "/v1/actions", self.ACT,
+                                   {"action": "mark_applied", "task_id": "x"})
+        self.assertEqual((code, body), (200, {"ok": True}))
+        task = self.task("x")
+        self.assertEqual((task["status"], task["cancel_requested"],
+                          task["cancel_confirmed"]), ("applied", False, True))
+        self.assertEqual(self.srv.call("POST", "/v1/lease", self.VM,
+                                       {"providers": ["codex"]})[0], 204)
+        # idempotent: the cockpit marks it, then queue_apply marks it again
+        self.assertEqual(self.srv.call("POST", "/v1/actions", self.ACT,
+                                       {"action": "mark_applied", "task_id": "x"})[0], 200)
+        self.assertEqual(self.task("x")["status"], "applied")
+        # an applied task is final
+        for action in ("requeue", "rereview"):
+            self.assertEqual(self.srv.call("POST", "/v1/actions", self.ACT,
+                                           {"action": action, "task_id": "x"})[0], 400)
+        self.assertEqual(self.task("x")["status"], "applied")
+
+    def test_mark_applied_refuses_an_unknown_or_unready_task(self):
+        self.submit()
+        self.assertEqual(self.srv.call("POST", "/v1/actions", self.ACT,
+                                       {"action": "mark_applied", "task_id": "x"})[0], 409)
+        self.assertEqual(self.task("x")["status"], "queued")
+        self.assertEqual(self.srv.call("POST", "/v1/actions", self.ACT,
+                                       {"action": "mark_applied", "task_id": "nope"})[0], 404)
+        # the typed shape is enforced like every other action
+        self.assertEqual(self.srv.call("POST", "/v1/actions", self.ACT,
+                                       {"action": "mark_applied", "task_id": "x",
+                                        "paths": "a.py"})[0], 400)
+
     def test_review_lease_across_arch_carries_the_mismatch(self):
         # a task pinned to amd64 (its writer needed that arch) is reviewed by an
         # arm64 runner: the lease is granted and records the mismatch

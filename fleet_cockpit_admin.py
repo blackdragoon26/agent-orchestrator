@@ -1644,6 +1644,15 @@ class AdminOps:
         """Raise unless every runner is online, healthy and idle."""
         raise AdminError(502, "the queue is not configured")
 
+    def mark_applied(self, task_id):
+        """Close a task as ``applied`` once its patch landed in a repository.
+
+        A no-op by default: an ops stand-in that knows no queue (a test fake,
+        an embedder) applies exactly as before, and the apply itself never
+        depends on the queue's bookkeeping.
+        """
+        return None
+
     # -- the activation drain ----------------------------------------------
     #
     # A cockpit activation restarts the server every live chat is talking to,
@@ -2139,7 +2148,11 @@ class AdminExecutor:
         return os.path.join(root, name)
 
     def _apply(self, detail):
-        """Apply a ready task's reviewed patch, then commit it signed off."""
+        """Apply a ready task's reviewed patch, then commit it signed off.
+
+        Once the commit is verified, the task is closed as ``applied`` in the
+        queue; a queue failure there is a warning line, not a failed apply.
+        """
         repo = self.repo_path(detail.get("repo") or "")
         task = detail.get("task") or ""
         if not task:
@@ -2162,9 +2175,19 @@ class AdminExecutor:
             "-c", "user.email=" + COMMIT_EMAIL,
             "commit", "-s", "-m", message]), "git commit")
         head = self._verify_head(repo)
-        return "\n".join([("task %s: applied the reviewed patch on %s"
-                           % (task, base[:7] or "the task's base")),
-                          head])
+        lines = [("task %s: applied the reviewed patch on %s"
+                  % (task, base[:7] or "the task's base")),
+                 head]
+        # The commit and its verification are final; closing the queue task is
+        # bookkeeping. A queue that refuses or cannot be reached is a warning
+        # on the answer, never a failed apply.
+        try:
+            self.ops.mark_applied(task)
+        except AdminError as error:
+            lines.append("queue: warning: %s" % error.message)
+        else:
+            lines.append("queue: marked %s as applied" % task)
+        return "\n".join(lines)
 
     def _reviewed_patch(self, task, sha=""):
         """The reviewed patch of a ``ready`` task, verified against its digest.

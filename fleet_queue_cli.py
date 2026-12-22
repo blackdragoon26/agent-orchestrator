@@ -307,11 +307,18 @@ def _cmd_requeue(args, client, projects_file, settings):
 
 
 def _cmd_cancel(args, client, projects_file, settings):
+    """Close tasks: ``--as dropped`` cancels them, ``--as applied`` marks them
+    applied -- their patch really landed in the repository."""
+    applied = getattr(args, "outcome", "dropped") == "applied"
     ids = _ids_for(args, client)
     for task_id in ids:
-        client.cancel(task_id)
-        print("cancelled %s" % task_id)
-    print("%d task(s) cancelled" % len(ids))
+        if applied:
+            client.mark_applied(task_id)
+            print("applied %s" % task_id)
+        else:
+            client.cancel(task_id)
+            print("cancelled %s" % task_id)
+    print("%d task(s) %s" % (len(ids), "applied" if applied else "cancelled"))
     return 0
 
 
@@ -824,7 +831,8 @@ def build_parser():
     target.add_argument("--id")
     target.add_argument("--status", choices=CLOSABLE_STATUSES)
     cl.add_argument("--as", dest="outcome", choices=("applied", "dropped"), default="dropped",
-                    help="parity with fleet.py close; the queue records only 'cancelled'")
+                    help="parity with fleet.py close: 'applied' marks a ready task "
+                         "applied (its patch landed), 'dropped' cancels it")
     cl.set_defaults(fn=_cmd_cancel)
 
     w = sub.add_parser("watch", help="poll one task's status until it finishes")

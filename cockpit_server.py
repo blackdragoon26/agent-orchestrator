@@ -817,6 +817,15 @@ class QueueActions:
     def requeue(self, task_id):
         self._post_task_verb(task_id, "requeue")
 
+    def mark_applied(self, task_id):
+        """POST /v1/actions {"action": "mark_applied", "task_id": ...}: close a
+        ready task whose patch landed in a repository. The typed route is the
+        only one -- there is no per-task ``/applied`` path to fall back from --
+        and it is idempotent on the queue's side."""
+        self._request("POST", "/v1/actions",
+                      {"action": "mark_applied", "task_id": task_id},
+                      self._actions_token)
+
     def list_runners(self):
         """GET /v1/runners with the actions token -> the queue's runner list
         (a bare JSON array of runner dicts)."""
@@ -2036,6 +2045,20 @@ class QueueAdminOps(AdminOps):
             if error.status == 409:
                 raise AdminError(409, "task %s is not ready" % task_id)
             raise AdminError(502, "the queue rejected the export")
+        except QueueUnreachable:
+            raise AdminError(502, "the queue is unreachable")
+
+    def mark_applied(self, task_id):
+        """Close a task as ``applied`` in the queue after its patch landed."""
+        queue = self._queue()
+        try:
+            queue.mark_applied(task_id)
+        except QueueRejected as error:
+            if error.status == 404:
+                raise AdminError(404, "unknown task")
+            if error.status == 409:
+                raise AdminError(409, "task %s is not ready to apply" % task_id)
+            raise AdminError(502, "the queue rejected the applied mark")
         except QueueUnreachable:
             raise AdminError(502, "the queue is unreachable")
 
