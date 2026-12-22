@@ -38,7 +38,8 @@ import time
 from uuid import uuid4
 
 from fleet_ai_config import (admin_boss_role, fallback_note,
-                            is_read_only_planner, runaway_tokens_for)
+                            is_read_only_planner, rollover_token_budget,
+                            runaway_tokens_for)
 from fleet_cockpit_store import atomic_write_bytes, counter, user_turn_count
 from fleet_cockpit_vibe import (CHUNK_STOP_REASONS, ConfirmWaits,
                                 ProviderUnavailableError, cached_usage,
@@ -52,9 +53,6 @@ from redact import sanitize_line, sanitize_lines
 # wall clock is far above any useful message and low enough that a stuck loop
 # cannot spend the machine's whole budget.
 DEFAULT_RUNAWAY_SECONDS = 1800.0
-# Roll the session over with this much context headroom left for the model's
-# own window (terse default, configurable).
-DEFAULT_ROLLOVER_TOKENS = 140_000
 # How many consecutive chunk stops that produced nothing may be continued
 # before the engine gives up (a broken subprocess must not loop forever).
 DEFAULT_EMPTY_CONTINUE_CAP = 2
@@ -184,7 +182,7 @@ class ChatConfig:
 
     def __init__(self, runaway_tokens=None,
                  runaway_seconds=DEFAULT_RUNAWAY_SECONDS,
-                 rollover_tokens=DEFAULT_ROLLOVER_TOKENS,
+                 rollover_tokens=None,
                  empty_continue_cap=DEFAULT_EMPTY_CONTINUE_CAP,
                  max_iterations=DEFAULT_MAX_ITERATIONS,
                  max_rollovers=DEFAULT_MAX_ROLLOVERS,
@@ -194,7 +192,8 @@ class ChatConfig:
                  agy_retry_delay=DEFAULT_AGY_RETRY_DELAY):
         self.runaway_tokens = None if runaway_tokens is None else int(runaway_tokens)
         self.runaway_seconds = float(runaway_seconds)
-        self.rollover_tokens = int(rollover_tokens)
+        # None: scaled from the answering model's window (see rollover_at).
+        self.rollover_tokens = None if rollover_tokens is None else int(rollover_tokens)
         self.empty_continue_cap = int(empty_continue_cap)
         self.max_iterations = int(max_iterations)
         self.max_rollovers = int(max_rollovers)
@@ -206,7 +205,7 @@ class ChatConfig:
             raise ValueError("runaway tokens must be positive")
         if self.runaway_seconds <= 0:
             raise ValueError("runaway seconds must be positive")
-        if self.rollover_tokens < 1:
+        if self.rollover_tokens is not None and self.rollover_tokens < 1:
             raise ValueError("rollover tokens must be positive")
         if self.empty_continue_cap < 1:
             raise ValueError("the empty continue cap must be positive")
@@ -232,6 +231,13 @@ class ChatConfig:
         if self.runaway_tokens is not None:
             return self.runaway_tokens
         return runaway_tokens_for(role)
+
+    def rollover_at(self, role=None):
+        """The session spend at which a fresh session starts: the operator's
+        --rollover-tokens when given, else scaled from ``role``'s model."""
+        if self.rollover_tokens is not None:
+            return self.rollover_tokens
+        return rollover_token_budget(role)
 
 
 def is_transient_provider_error(error):
@@ -1360,7 +1366,8 @@ class ChatEngine:
             # A session at or past the rollover threshold is replaced before
             # the next subprocess run: the user never restarts anything.
             if (rollovers < cfg.max_rollovers
-                    and session_tokens + session_spend >= cfg.rollover_tokens):
+                    and session_tokens + session_spend
+                    >= cfg.rollover_at(active_role)):
                 session_tokens = 0
                 session_spend = 0
                 rollovers += 1

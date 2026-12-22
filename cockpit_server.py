@@ -35,7 +35,6 @@ from uuid import uuid4
 
 from fleet_cockpit_chat import (
     ACTIVE_TURNS_NAME,
-    DEFAULT_ROLLOVER_TOKENS,
     DEFAULT_RUNAWAY_SECONDS,
     DEFAULT_STALE_TURN_SECONDS,
     FAILED_NOTE,
@@ -5096,11 +5095,11 @@ def build_parser():
                         help="the one hidden per-message guard: stop after this "
                              "many seconds of wall clock in a single user "
                              "message (default 1800)")
-    parser.add_argument("--rollover-tokens", type=int,
-                        default=DEFAULT_ROLLOVER_TOKENS,
+    parser.add_argument("--rollover-tokens", type=int, default=None,
                         help="start a fresh vibe session (summary carried over) "
                              "once the current session has spent this many "
-                             "tokens (default 140000)")
+                             "tokens (default: 70%% of the model's context "
+                             "window, never below 140000)")
     parser.add_argument("--turn-timeout", type=float, default=3600.0,
                         help="seconds before the cockpit kills a vibe turn's "
                              "process group (default 3600)")
@@ -5236,12 +5235,14 @@ def main(argv=None):
     # engine continues the message silently when a chunk ends.
     sys.stderr.write("cockpit_server: per-message limits are gone; the hidden "
                      "guard is %s new tokens (uncached input + output) / %ds per "
-                     "message (rollover at %d tokens per session)\n"
+                     "message (rollover %s)\n"
                      % ("pinned at %d" % chat_config.runaway_tokens
                         if chat_config.runaway_tokens is not None
                         else "scaled with the model's context window",
                         int(chat_config.runaway_seconds),
-                        chat_config.rollover_tokens))
+                        "at %d tokens per session" % chat_config.rollover_tokens
+                        if chat_config.rollover_tokens is not None
+                        else "scaled with the model's context window"))
     sys.stderr.flush()
     # The boss conversation's admin side. The helper lives in its own 0700
     # directory (never beside fleet-submit), the token map is in memory only,
