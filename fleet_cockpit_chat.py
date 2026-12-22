@@ -42,7 +42,7 @@ from fleet_ai_config import (admin_boss_role, fallback_note,
 from fleet_cockpit_store import atomic_write_bytes, counter, user_turn_count
 from fleet_cockpit_vibe import (CHUNK_STOP_REASONS, ConfirmWaits,
                                 ProviderUnavailableError, cached_usage,
-                                new_tokens)
+                                looks_provider_unavailable, new_tokens)
 from redact import sanitize_line, sanitize_lines
 
 # The one hidden per-message guard. The token half counts NEW tokens only
@@ -62,6 +62,36 @@ DEFAULT_EMPTY_CONTINUE_CAP = 2
 DEFAULT_MAX_ITERATIONS = 400
 # How many transparent session rollovers one message may make.
 DEFAULT_MAX_ROLLOVERS = 3
+# Retries of one agy attempt before the turn is handed to the fallback: two
+# retries are three attempts, and the delay between them is short enough that a
+# blip is invisible and long enough that a provider still shutting down is not
+# hammered.
+DEFAULT_AGY_RETRIES = 2
+DEFAULT_AGY_RETRY_DELAY = 2.0
+# The providers an error is retried on: the ones whose CLI talks to a network
+# the cockpit does not control (a DNS hiccup or a reset connection is worth
+# another try), never the in-process Vibe runner whose failures are final.
+RETRYABLE_PROVIDERS = ("antigravity", "agy")
+# What a retryable failure says: a network error that left the request unserved,
+# or a model the provider could not name or list. Everything else is a refusal
+# (signed out, out of quota, no CLI) that repeating only makes the human wait
+# for, so those are matched first and returned False.
+TRANSIENT_PROVIDER_MARKERS = (
+    "network", "connection", "timed out", "timeout", "dns",
+    "name or service not known", "temporary failure in name resolution",
+    "could not resolve", "econnreset", "econnrefused", "etimedout", "eai_again",
+    "socket", "tls", "ssl", "broken pipe", "502", "503", "504", "bad gateway",
+    "service unavailable", "gateway timeout", "fetch failed", "unreachable",
+    "unexpected eof",
+)
+MODEL_LIST_MARKERS = (
+    "unknown model", "model not found", "invalid model", "no such model",
+    "model list", "models list", "failed to fetch model", "could not find model",
+)
+PERMANENT_PROVIDER_MARKERS = (
+    "signed out", "out of quota", "not installed", "could not be started",
+    "no agy conversation is recorded",
+)
 # A turn entry older than this on server load is an orphan (the process that
 # owned it is gone), so it is dropped instead of shown as live forever.
 DEFAULT_STALE_TURN_SECONDS = 7200.0
@@ -159,7 +189,9 @@ class ChatConfig:
                  max_iterations=DEFAULT_MAX_ITERATIONS,
                  max_rollovers=DEFAULT_MAX_ROLLOVERS,
                  summary_messages=SUMMARY_MESSAGES,
-                 summary_chars=SUMMARY_CHARS):
+                 summary_chars=SUMMARY_CHARS,
+                 agy_retries=DEFAULT_AGY_RETRIES,
+                 agy_retry_delay=DEFAULT_AGY_RETRY_DELAY):
         self.runaway_tokens = None if runaway_tokens is None else int(runaway_tokens)
         self.runaway_seconds = float(runaway_seconds)
         self.rollover_tokens = int(rollover_tokens)
@@ -168,6 +200,8 @@ class ChatConfig:
         self.max_rollovers = int(max_rollovers)
         self.summary_messages = int(summary_messages)
         self.summary_chars = int(summary_chars)
+        self.agy_retries = int(agy_retries)
+        self.agy_retry_delay = float(agy_retry_delay)
         if self.runaway_tokens is not None and self.runaway_tokens < 1:
             raise ValueError("runaway tokens must be positive")
         if self.runaway_seconds <= 0:
@@ -182,6 +216,10 @@ class ChatConfig:
             raise ValueError("max rollovers must not be negative")
         if self.summary_messages < 1 or self.summary_chars < 1:
             raise ValueError("the summary bounds must be positive")
+        if self.agy_retries < 0:
+            raise ValueError("agy retries must not be negative")
+        if self.agy_retry_delay < 0:
+            raise ValueError("the agy retry delay must not be negative")
 
     def guard_tokens(self, role=None):
         """The message's new-token budget.
@@ -194,6 +232,35 @@ class ChatConfig:
         if self.runaway_tokens is not None:
             return self.runaway_tokens
         return runaway_tokens_for(role)
+
+
+def is_transient_provider_error(error):
+    """True when ``error`` is worth retrying on the same session and prompt.
+
+    Only two families are transient: a network error (the request never reached
+    the provider, so the same prompt may simply be sent again) and an
+    unknown-model / model-list error (the model list could not be read or the
+    model name was not found, which the next attempt may still resolve).
+
+    Every permanent refusal -- signed out, out of quota, the CLI not installed,
+    one that could not be started, a session agy has no record of -- is answered
+    False: retrying it would only make the human wait for the same answer, so
+    the turn fails over to the fallback on its very first attempt.
+    """
+    text = " ".join(str(part or "") for part in
+                    (getattr(error, "message", ""), getattr(error, "raw", "")))
+    text = text.lower()
+    if not text:
+        return False
+    for phrase in PERMANENT_PROVIDER_MARKERS:
+        if phrase in text:
+            return False
+    if looks_provider_unavailable(text):
+        return False
+    for phrase in TRANSIENT_PROVIDER_MARKERS + MODEL_LIST_MARKERS:
+        if phrase in text:
+            return True
+    return False
 
 
 def build_summary(messages, max_messages=SUMMARY_MESSAGES, max_chars=SUMMARY_CHARS,
@@ -990,7 +1057,8 @@ class ChatEngine:
 
     def __init__(self, store, vibe, turns_dir, preamble=None, config=None,
                  board=None, clock=time.time, waits=None, resolve=None,
-                 runner_factory=None, fallback=None, plan_preamble=None):
+                 runner_factory=None, fallback=None, plan_preamble=None,
+                 sleep=None):
         self.store = store
         self.vibe = vibe
         self.turns_dir = str(turns_dir)
@@ -1011,6 +1079,9 @@ class ChatEngine:
         # human's y/n is the human thinking, so the hidden guard does not count
         # it (and neither does the runner's hard kill -- see confirm_budget).
         self.waits = waits if waits is not None else ConfirmWaits(clock=clock)
+        # The backoff between two attempts at a provider that failed
+        # transiently: injectable so a test never sleeps for real.
+        self._sleep = time.sleep if sleep is None else sleep
 
     # -- which provider answers this message -------------------------------
 
@@ -1208,7 +1279,12 @@ class ChatEngine:
         A role whose provider differs from the one the stored session belongs to
         starts a fresh session on the new provider (the old session is carried
         over as a summary -- the same machinery as a rollover), and a provider
-        that cannot serve the turn at all is replaced by ``self.fallback``.
+        that cannot serve the turn at all is replaced by ``self.fallback``. A
+        provider that fails *transiently* -- a network error or an unknown model
+        -- is retried on the very same session and prompt first, at most
+        ``cfg.agy_retries`` times with ``cfg.agy_retry_delay`` between them (see
+        :func:`is_transient_provider_error`); a permanent refusal falls over at
+        once.
         """
         cfg = self.config
         runner = self.vibe if runner is None else runner
@@ -1239,6 +1315,10 @@ class ChatEngine:
         active_role = dict(role) if role else None
         transcript_note = None
         fallback_used = False
+        # How many times this message's provider has already been retried on its
+        # own session: a transient network or unknown-model failure is worth a
+        # second and third attempt before the turn is handed to the fallback.
+        attempts = 0
         if role and not create and not self._session_matches(conversation, role):
             # The session on file belongs to another provider, on another model
             # of the same provider (vibe switched from mistral-large-4-0 to
@@ -1340,14 +1420,38 @@ class ChatEngine:
                     result = runner.resume(session_id, repo, prompt, run_dir,
                                            on_step=on_step, budget=budget)
             except ProviderUnavailableError as error:
+                # Every failed attempt reaches the operator's log, retried or
+                # not: a blip that healed on its own is exactly what an operator
+                # wants to be able to read afterwards.
+                self._log_provider_error(conversation_id, error)
+                if (not fallback_used
+                        and attempts < cfg.agy_retries
+                        and str(error.provider or "") in RETRYABLE_PROVIDERS
+                        and is_transient_provider_error(error)):
+                    # A network blip or an unknown model is worth another try on
+                    # the very same session and prompt: nothing has been said
+                    # yet, so the same message simply runs again.
+                    attempts += 1
+                    if stop is None or not stop.is_set():
+                        self._sleep(cfg.agy_retry_delay)
+                    if stop is not None and stop.is_set():
+                        # The human stopped the turn during the backoff: end it
+                        # as stopped, never retried behind their back and never
+                        # switched to another provider.
+                        return finish(
+                            pieces, usage, tokens, session_ids, stopped=True,
+                            iterations=iterations, rollovers=rollovers,
+                            session_spend=session_spend,
+                            note=STOPPED_NOTE % {"reason": "stopped by you"})
+                    continue
                 # The resolved provider cannot serve this turn at all: keep the
                 # same message going on the fallback, from a carried-over
                 # summary, and say so in plain words once -- with what really
                 # went wrong, not a generic quota line.
-                self._log_provider_error(conversation_id, error)
                 if fallback_used or self.fallback is None:
                     raise
                 fallback_used = True
+                attempts = 0
                 active_role = dict(self.fallback)
                 runner = self.runner_for(active_role)
                 transcript_note = fallback_note("boss", error.provider,

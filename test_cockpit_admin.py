@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cockpit_server
@@ -2410,7 +2411,7 @@ class TestActivationGuard(unittest.TestCase):
         self.assertIn("handed to a detached helper", out)
         self.assertEqual(len(spawn.scripts), 1)
 
-    def test_a_failed_preflight_releases_the_marker(self):
+    def test_a_busy_preflight_records_the_activation_as_waiting(self):
         class Busy(admin.AdminOps):
             def runners(self):
                 return "vivobook online health=ok task=t-busy"
@@ -2426,13 +2427,19 @@ class TestActivationGuard(unittest.TestCase):
         with self.assertRaises(admin.AdminError) as caught:
             worker.run_risky("activate", {"sha": SHA})
         self.assertEqual(caught.exception.status, 409)
-        # nothing ran, so nothing is recorded: the human can fix it and retry
-        self.assertFalse(os.path.exists(worker.activation_state_path))
-        self.assertEqual(worker.activation_marker(), {})
+        # nothing ran, so nothing was swapped: the commit is only *waiting* for
+        # that runner, which is what lets the same sha be tried again
+        marker = worker.activation_marker()
+        self.assertEqual((marker["sha"], marker["state"]), (SHA, "waiting"))
+        self.assertEqual(stat.S_IMODE(
+            os.stat(worker.activation_state_path).st_mode), 0o600)
         spawn = FakeSpawn()
         out = executor(spawn=spawn, home=worker.home).run_risky(
             "activate", {"sha": SHA})
         self.assertIn("handed to a detached helper", out)
+        self.assertEqual(len(spawn.scripts), 1)
+        self.assertEqual(executor(home=worker.home).activation_marker()["state"],
+                         "applied")
 
     def test_the_marker_is_private_and_holds_no_secret(self):
         worker = executor()
@@ -2652,6 +2659,121 @@ class TestDeferredProgram(unittest.TestCase):
         self.assertIn("oracle-main", self.posted)
         self.assertIn("resumes: vivobook, oracle-main", out.getvalue())
         self.assertIn("STILL PAUSED worker1", out.getvalue())
+
+
+class TestDeferredMachinesRetry(unittest.TestCase):
+    """``machines(step)`` waits for the restarted cockpit's api to answer.
+
+    ``fleet-cockpit.service`` is ``Type=simple``: systemd reports it active as
+    soon as the process starts, seconds before its python has bound port 8788.
+    The first request after the restart is therefore a refused connection, which
+    is the restart still settling -- not a reason to roll the trees back. The
+    program is exec'd as a module and driven through its own ``machines``, with
+    a virtual clock, so nothing here opens a socket or sleeps.
+    """
+
+    URL = "http://127.0.0.1:9/v1/machines"
+
+    def program(self):
+        """Exec the helper and wire its clock and its one request to recorders."""
+        script = admin.deferred_script([{"do": "machines", "url": self.URL}],
+                                       delay=0)
+        namespace = {"__name__": "fleet_deferred_helper"}
+        exec(compile(script, "deferred", "exec"), namespace)
+        self.sleeps = []
+        self.calls = 0
+
+        class FakeTime:
+            now = 1000.0
+
+            @classmethod
+            def sleep(cls, seconds):
+                cls.now += float(seconds)
+                self.sleeps.append(float(seconds))
+
+            @classmethod
+            def time(cls):
+                return cls.now
+
+        namespace["time"] = FakeTime
+        return namespace
+
+    def answer(self, namespace, answers):
+        """Point ``get`` at a scripted list: a status, or an exception to raise."""
+        pending = list(answers)
+
+        def fake_get(url, token="", timeout=15):
+            self.calls += 1
+            answer = pending.pop(0) if len(pending) > 1 else pending[0]
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer, b""
+
+        namespace["get"] = fake_get
+
+    @staticmethod
+    def refused():
+        return SystemExit("cannot reach %s: [Errno 111] Connection refused"
+                          % TestDeferredMachinesRetry.URL)
+
+    def test_a_refused_connection_is_retried_until_the_401_arrives(self):
+        for index, failure in enumerate((
+                self.refused(),
+                urllib.error.URLError(OSError(111, "Connection refused")),
+                OSError(111, "Connection refused"))):
+            with self.subTest(failure=type(failure).__name__):
+                namespace = self.program()
+                self.answer(namespace, [failure] * 3 + [401])
+                step = {"do": "machines", "url": self.URL, "timeout": 30.0,
+                        "poll": 0.5}
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    namespace["machines"](step)
+                self.assertEqual(self.calls, 4)
+                self.assertEqual(self.sleeps, [0.5, 0.5, 0.5])
+                self.assertIn("machines: 401 bare", out.getvalue())
+
+    def test_a_port_that_never_opens_fails_after_the_timeout(self):
+        namespace = self.program()
+        self.answer(namespace, [self.refused()])
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                namespace["machines"]({"do": "machines", "url": self.URL,
+                                       "timeout": 5.0, "poll": 1.0})
+        self.assertIn("cannot reach", str(caught.exception))
+        # one last try on the deadline: five waits of one second, six requests
+        self.assertEqual(self.sleeps, [1.0] * 5)
+        self.assertEqual(self.calls, 6)
+
+    def test_the_step_defaults_wait_thirty_seconds_at_half_second_polls(self):
+        namespace = self.program()
+        self.answer(namespace, [self.refused()])
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                namespace["machines"]({"do": "machines", "url": self.URL})
+        self.assertEqual(len(self.sleeps), 60)
+        self.assertEqual(set(self.sleeps), {0.5})
+
+    def test_a_wrong_http_answer_fails_at_once(self):
+        namespace = self.program()
+        self.answer(namespace, [200])
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                namespace["machines"]({"do": "machines", "url": self.URL,
+                                       "timeout": 5.0, "poll": 1.0})
+        self.assertIn("answered 200 without a token", str(caught.exception))
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.sleeps, [])
+
+    def test_another_failure_is_never_retried(self):
+        namespace = self.program()
+        self.answer(namespace, [SystemExit("the url names no host")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                namespace["machines"]({"do": "machines", "url": self.URL})
+        self.assertIn("names no host", str(caught.exception))
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.sleeps, [])
 
 
 class TestDetachedSpawn(unittest.TestCase):

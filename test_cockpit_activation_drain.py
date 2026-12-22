@@ -329,6 +329,187 @@ class TurnGuardTest(unittest.TestCase):
         self.assertEqual(ops.set_activation_draining(False), [self.chat["id"]])
 
 
+class BusyPreflightOps(DrainOps):
+    """A queue whose pre-flight says a runner is still running a task."""
+
+    def __init__(self, busy=True):
+        super().__init__()
+        self.busy = bool(busy)
+
+    def preflight(self):
+        self.calls.append(("preflight",))
+        if self.busy:
+            raise admin.AdminError(409, "pre-flight failed: vivobook still has "
+                                        "task t-busy")
+        return True
+
+
+class BusyRunnerPreflightTest(unittest.TestCase):
+    """Phase 0 refused because a runner is busy: the commit only waits.
+
+    Nothing was paused and nothing swapped, so the activation is not a failure
+    to forget: its marker says ``waiting``, the same sha may be tried again at
+    once, and the drain still ends so no live chat is blocked behind it.
+    """
+
+    def setUp(self):
+        self.home = temp_home()
+        self.addCleanup(shutil.rmtree, self.home, True)
+
+    def executor(self, ops, spawn=None):
+        worker = admin.AdminExecutor(
+            ops=ops, run=FakeRunner(),
+            spawn=spawn if spawn is not None else FakeSpawn(),
+            home=self.home, repo_root="/repos")
+        worker.drain_poll = 0.01
+        worker.drain_timeout = 5.0
+        worker.helper_drain_timeout = 1.0
+        worker.configure_drain(
+            active_turns_path=os.path.join(self.home,
+                                           admin.ACTIVATION_STATE_DIR,
+                                           "active_turns.json"),
+            notices_path=os.path.join(self.home, "activation_notices.json"),
+            cockpit_pid=os.getpid())
+        return worker
+
+    def test_a_busy_runner_leaves_the_commit_waiting_and_retryable(self):
+        ops, spawn = BusyPreflightOps(), FakeSpawn()
+        worker = self.executor(ops, spawn)
+        with self.assertRaises(admin.AdminError) as caught:
+            worker.run_risky("activate", {"sha": SHA})
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn("still has task t-busy", caught.exception.message)
+        # nothing was paused, nothing swapped and no helper was handed anything
+        self.assertEqual([call for call in ops.calls
+                          if call[0] in ("pause", "resume")], [])
+        self.assertEqual(spawn.scripts, [])
+        # the drain ends anyway: an activation that is waiting blocks no chat
+        self.assertEqual(ops.calls[-1], ("draining", False))
+        self.assertFalse(ops.draining)
+        marker = worker.activation_marker()
+        self.assertEqual((marker["sha"], marker["state"]), (SHA, "waiting"))
+        # the very same sha is accepted again once that runner is free
+        ops.busy = False
+        out = worker.run_risky("activate", {"sha": SHA})
+        self.assertIn("handed to a detached helper", out)
+        self.assertEqual(len(spawn.scripts), 1)
+        self.assertEqual(worker.activation_marker()["state"], "applied")
+
+    def test_a_short_sha_may_retry_the_waiting_activation_too(self):
+        ops = BusyPreflightOps()
+        worker = self.executor(ops)
+        with self.assertRaises(admin.AdminError):
+            worker.run_risky("activate", {"sha": SHA})
+        ops.busy = False
+        out = worker.run_risky("activate", {"sha": SHORT})
+        self.assertIn("handed to a detached helper", out)
+
+    def test_an_in_flight_marker_still_refuses_the_duplicate(self):
+        self.executor(DrainOps()).record_activation(SHA, "in-flight")
+        ops, spawn = DrainOps(), FakeSpawn()
+        with self.assertRaises(admin.AdminError) as caught:
+            self.executor(ops, spawn).run_risky("activate", {"sha": SHA})
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn("already in flight", caught.exception.message)
+        self.assertEqual(ops.calls, [])
+        self.assertEqual(spawn.scripts, [])
+
+    def test_an_applied_marker_still_refuses_the_duplicate(self):
+        self.executor(DrainOps()).record_activation(SHA, "applied")
+        ops, spawn = DrainOps(), FakeSpawn()
+        with self.assertRaises(admin.AdminError) as caught:
+            self.executor(ops, spawn).run_risky("activate", {"sha": SHA})
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn("already applied", caught.exception.message)
+        self.assertEqual(spawn.scripts, [])
+
+
+class QueueStub:
+    """The one queue call the auto boss makes: the task list."""
+
+    def __init__(self, tasks=()):
+        self.tasks = [dict(entry) for entry in tasks]
+
+    def list_tasks(self):
+        return [dict(entry) for entry in self.tasks]
+
+    def set_status(self, task_id, status):
+        for entry in self.tasks:
+            if entry.get("id") == task_id:
+                entry["status"] = status
+                return
+
+
+class AutoBossActivationTest(unittest.TestCase):
+    """The auto boss stands down for exactly as long as an activation waits."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.admin_home = str(root / "admin-home")
+        self.store = CockpitStore(root / "home")
+        projects = root / "projects"
+        projects.mkdir()
+        repo = projects / "alpha"
+        repo.mkdir()
+        (repo / "README.md").write_text("alpha\n")
+        self.store.add_project("alpha", str(repo), None, "local")
+        self.boss = self.store.create_conversation("alpha", "sid-boss",
+                                                   pinned=True, title="boss")
+        self.queue = QueueStub([{"id": "t_a", "project": "alpha", "task": "do t_a",
+                                 "status": "queued", "created": 1.0}])
+        self.state = cockpit_server.CockpitState(
+            store=self.store, vibe=None, projects_root=str(projects),
+            turns_dir=str(root / "turns"), queue_actions=self.queue,
+            active_turns=TurnBoard(), confirms=ConfirmBoard())
+        self.worker = admin.AdminExecutor(
+            ops=BusyPreflightOps(), run=FakeRunner(), spawn=FakeSpawn(),
+            home=self.admin_home, repo_root="/repos")
+        self.worker.drain_poll = 0.01
+        self.worker.drain_timeout = 5.0
+        self.worker.helper_drain_timeout = 1.0
+        self.worker.configure_drain(
+            active_turns_path=os.path.join(self.admin_home, "active_turns.json"),
+            notices_path=os.path.join(self.admin_home, "activation_notices.json"),
+            cockpit_pid=os.getpid())
+        self.state.admin_executor = self.worker
+        self.started = []
+        self.watcher = cockpit_server.BossAutoWatcher(
+            self.state, interval=60.0, clock=lambda: 1714521600.0,
+            day=lambda: "2024-05-01", dispatch=self._dispatch)
+        self.watcher.tick()                       # seed the queue as it is
+        self.queue.set_status("t_a", "ready")     # one transition to handle
+
+    def _dispatch(self, conversation, task_id, status, text):
+        self.started.append(task_id)
+        return True
+
+    def test_a_busy_preflight_keeps_the_auto_boss_quiet_until_the_retry(self):
+        with self.assertRaises(admin.AdminError):
+            self.worker.run_risky("activate", {"sha": SHA})
+        # the commit is waiting for that runner, so no new work is queued
+        self.assertTrue(cockpit_server.activation_waiting(self.state))
+        self.assertIsNone(self.watcher.tick())
+        self.assertIsNone(self.watcher.tick())
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.store.boss_auto_state()["seen"]["t_a"], "queued")
+        # the runner is free and the same sha is activated: work resumes
+        self.worker.ops.busy = False
+        self.worker.run_risky("activate", {"sha": SHA})
+        self.assertFalse(cockpit_server.activation_waiting(self.state))
+        self.assertEqual(self.watcher.tick(), "t_a")
+        self.assertEqual(self.started, ["t_a"])
+
+    def test_a_draining_state_keeps_the_auto_boss_quiet_too(self):
+        self.state.set_activation_draining(True, sha=SHA)
+        self.assertIsNone(self.watcher.tick())
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.store.boss_auto_state()["seen"]["t_a"], "queued")
+        self.state.set_activation_draining(False)
+        self.assertEqual(self.watcher.tick(), "t_a")
+
+
 class HelperWaitIdleTest(unittest.TestCase):
     """The detached helper waits for the very last turn, then restarts."""
 

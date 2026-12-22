@@ -45,6 +45,7 @@ from fleet_cockpit_chat import (
     TurnBoard,
 )
 from fleet_cockpit_admin import (
+    ACTIVATION_STALE_AFTER,
     DEFAULT_CONFIRM_TTL,
     FLEET_ADMIN_SCRIPT,
     AdminError,
@@ -2152,6 +2153,50 @@ def boss_auto_summary(auto, message, stopped=False):
         :BOSS_AUTO_SUMMARY_CHARS]
 
 
+def activation_waiting(state):
+    """True while an activation is waiting for its moment.
+
+    Three things mean "an activation is pending": the drain is on (it is
+    waiting for the live chats to finish), the executor recorded a marker that
+    is ``in-flight`` or ``waiting`` (a runner was busy when it was asked for, or
+    it is running right now), or an ``activate`` confirmation card is still on
+    the board. A turn started in any of those would either be restarted away or
+    queue work behind a tree swap, so the autonomous boss stands down and
+    leaves its transitions pending for the tick after the activation landed. A
+    marker older than ``ACTIVATION_STALE_AFTER`` belongs to a helper that died
+    and never blocks anything.
+    """
+    draining = getattr(state, "activation_draining", None)
+    try:
+        if draining is not None and draining():
+            return True
+    except Exception:
+        return True
+    executor = getattr(state, "admin_executor", None)
+    marker = None
+    if executor is not None:
+        try:
+            marker = executor.activation_marker()
+        except Exception:
+            return True
+    if isinstance(marker, dict) and str(marker.get("state") or "") in (
+            "in-flight", "waiting"):
+        try:
+            updated = float(marker.get("updated") or 0.0)
+        except (TypeError, ValueError):
+            updated = 0.0
+        if not updated or time.time() - updated <= ACTIVATION_STALE_AFTER:
+            return True
+    confirms = getattr(state, "confirms", None)
+    if confirms is not None:
+        try:
+            if confirms.has_pending("activate"):
+                return True
+        except Exception:
+            return True
+    return False
+
+
 def start_boss_auto_turn(state, conversation, task_id, status, text):
     """Start one auto turn in the pinned boss conversation; True when it ran.
 
@@ -2159,9 +2204,15 @@ def start_boss_auto_turn(state, conversation, task_id, status, text):
     turn (human or auto) or an unanswered confirmation card is never overtaken.
     The turn carries ``auto=``, which is what keeps the generic chat-reply ping
     from firing a second time and what lets the watcher record the summary.
+
+    While an activation is waiting (see :func:`activation_waiting`) it is not
+    started either: the restart it asks for would cut the turn off, and the tick
+    that wanted it will find the task again once the activation is done.
     """
     conversation_id = str((conversation or {}).get("id") or "")
     if not conversation_id:
+        return False
+    if activation_waiting(state):
         return False
     try:
         start_async_turn(state, conversation_id, text,
@@ -2483,6 +2534,12 @@ class BossAutoWatcher:
         """True while the boss conversation must not be given another turn."""
         conversation_id = str((conversation or {}).get("id") or "")
         if not conversation_id:
+            return True
+        # A fleet update is waiting (draining, a waiting or in-flight activation
+        # marker, an activate card on the board): a turn started now would be
+        # restarted away or queue work behind a tree swap, so this tick stands
+        # down and its transitions stay pending for the tick after it landed.
+        if activation_waiting(self.state):
             return True
         turns = getattr(self.state, "active_turns", None)
         if turns is not None:

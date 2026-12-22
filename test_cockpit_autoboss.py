@@ -7,6 +7,9 @@ polling loop drives it.
 
 The rules under test are the ones that make an autonomous boss safe:
   * one turn at a time, and only while the pinned boss conversation is idle,
+  * nothing at all while a fleet activation is waiting for its moment (the
+    drain, a ``waiting``/``in-flight`` marker or an ``activate`` card), with
+    every transition left pending for the tick after it landed,
   * one task per tick, oldest first, with the rest of a burst left pending,
   * quiet mode starts nothing and marks nothing handled,
   * a daily cap with a single warning per day,
@@ -16,12 +19,13 @@ The rules under test are the ones that make an autonomous boss safe:
 Run from the repo root: python3 -m unittest -q test_cockpit_autoboss
 """
 import threading
+import time
 import unittest
 from pathlib import Path
 import tempfile
 
 import cockpit_server
-from fleet_cockpit_admin import ConfirmBoard
+from fleet_cockpit_admin import ACTIVATION_STALE_AFTER, ConfirmBoard
 from fleet_cockpit_chat import TurnBoard
 from fleet_cockpit_store import CockpitStore
 
@@ -60,6 +64,24 @@ class FakeQueue:
                 entry["status"] = status
                 return
         raise AssertionError("no such task: %s" % task_id)
+
+
+class MarkerExecutor:
+    """The one thing the auto boss asks an admin executor: its marker."""
+
+    def __init__(self, state="", sha="a" * 40, updated=None):
+        self.marker = {}
+        self.set(state, sha=sha, updated=updated)
+
+    def set(self, state, sha="a" * 40, updated=None):
+        """Record one marker, or none at all for an empty ``state``."""
+        self.marker = ({} if not state else
+                       {"sha": sha, "short": sha[:7], "state": state,
+                        "updated": time.time() if updated is None else updated})
+        return dict(self.marker)
+
+    def activation_marker(self):
+        return dict(self.marker)
 
 
 class WatcherHarness:
@@ -403,6 +425,93 @@ class ConcurrencyTest(unittest.TestCase):
                 harness.state, harness.boss, "t_a", READY, "text"))
         finally:
             lock.release()
+
+
+class ActivationAwarenessTest(unittest.TestCase):
+    """A waiting fleet activation keeps the auto boss quiet.
+
+    A turn started now would be restarted away by the activation (or would queue
+    work behind its tree swap), so the tick starts nothing *and marks nothing
+    handled*: every transition is still there for the tick that follows the
+    activation.
+    """
+
+    def harness(self, **kwargs):
+        harness = WatcherHarness(**kwargs)
+        self.addCleanup(harness.cleanup)
+        return harness
+
+    def waiting_harness(self):
+        """One seeded queue with exactly one unhandled ready transition."""
+        harness = self.harness(tasks=[task("t_a", "queued", 1.0)])
+        harness.watcher.tick()                   # seed
+        harness.queue.set_status("t_a", READY)   # now one transition to handle
+        return harness
+
+    def assert_stands_down(self, harness):
+        self.assertEqual(harness.ticks(3), [None, None, None])
+        self.assertEqual(harness.started, [])
+        # not one task was marked handled while the activation waits
+        self.assertEqual(harness.seen()["t_a"], "queued")
+        self.assertTrue(cockpit_server.activation_waiting(harness.state))
+
+    def test_a_draining_activation_stands_the_auto_boss_down(self):
+        harness = self.waiting_harness()
+        harness.state.set_activation_draining(True, sha="a" * 40)
+        self.assert_stands_down(harness)
+        # the cockpit the activation restarted has no drain any more
+        harness.state.set_activation_draining(False)
+        self.assertEqual(harness.watcher.tick(), "t_a")
+        self.assertEqual([entry["task_id"] for entry in harness.started], ["t_a"])
+
+    def test_a_waiting_activation_marker_stands_the_auto_boss_down(self):
+        harness = self.waiting_harness()
+        executor = MarkerExecutor("waiting")
+        harness.state.admin_executor = executor
+        self.assert_stands_down(harness)
+        # the same sha was activated after all: the waiting task runs now
+        executor.set("applied")
+        self.assertFalse(cockpit_server.activation_waiting(harness.state))
+        self.assertEqual(harness.watcher.tick(), "t_a")
+
+    def test_an_in_flight_activation_marker_stands_the_auto_boss_down(self):
+        harness = self.waiting_harness()
+        executor = MarkerExecutor("in-flight")
+        harness.state.admin_executor = executor
+        self.assert_stands_down(harness)
+        # forgotten (the activation failed before it swapped a tree): free again
+        executor.set("")
+        self.assertEqual(harness.watcher.tick(), "t_a")
+
+    def test_a_stale_in_flight_marker_never_blocks_the_auto_boss(self):
+        harness = self.waiting_harness()
+        harness.state.admin_executor = MarkerExecutor(
+            "in-flight", updated=time.time() - ACTIVATION_STALE_AFTER - 1.0)
+        self.assertFalse(cockpit_server.activation_waiting(harness.state))
+        self.assertEqual(harness.watcher.tick(), "t_a")
+
+    def test_a_pending_activate_card_stands_the_auto_boss_down(self):
+        harness = self.waiting_harness()
+        card = harness.state.confirms.prepare(harness.boss["id"], "activate",
+                                              "activate %s" % ("a" * 7))
+        self.assert_stands_down(harness)
+        harness.state.confirms.resolve(harness.boss["id"], card["id"], "cancel")
+        self.assertEqual(harness.watcher.tick(), "t_a")
+
+    def test_a_card_of_another_kind_is_not_an_activation(self):
+        harness = self.waiting_harness()
+        harness.state.confirms.prepare(harness.boss["id"], "task", "apply t_a")
+        # a task card blocks that conversation's own turn (see ConcurrencyTest),
+        # but it is not what makes the state read as "an activation waits"
+        self.assertFalse(cockpit_server.activation_waiting(harness.state))
+
+    def test_the_direct_start_is_refused_too(self):
+        harness = self.harness(tasks=[task("t_a", "queued", 1.0)])
+        harness.state.admin_executor = MarkerExecutor("waiting")
+        # the conversation's lock is free: the refusal is the activation's
+        self.assertFalse(cockpit_server.start_boss_auto_turn(
+            harness.state, harness.boss, "t_a", READY, "text"))
+        self.assertEqual(harness.started, [])
 
 
 class PhoneSummaryTest(unittest.TestCase):

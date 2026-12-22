@@ -1430,6 +1430,24 @@ class ConfirmBoard:
                 return None
             return self.view(entry)
 
+    def has_pending(self, kind=None):
+        """True while any card is pending, optionally only one of ``kind``.
+
+        The autonomous boss asks this with ``"activate"``: while an activation
+        card is still waiting for the human's ``y``, no new auto turn may start
+        behind it. Expired entries are dropped first, so a card nobody answered
+        stops counting the moment it expires.
+        """
+        wanted = None if kind is None else str(kind)
+        with self._lock:
+            self._expire_locked()
+            for entry in self._entries.values():
+                if entry["status"] != "pending":
+                    continue
+                if wanted is None or entry["kind"] == wanted:
+                    return True
+            return False
+
     def status(self, conversation_id, confirm_id):
         """One confirmation's full state, by id, for the helper's poll."""
         conversation_id = str(conversation_id)
@@ -1899,6 +1917,12 @@ class AdminExecutor:
         Both a short and a full sha are answered the same way: the marker's sha
         and the requested one are compared as prefixes of one another, so
         ``9a93386`` and ``9a93386299ed...`` are the same activation.
+
+        Only ``in-flight`` and ``applied`` refuse. A marker that says ``waiting``
+        was stopped by the pre-flight (a runner was still busy) before a single
+        tree was swapped, so the very same sha may be retried -- that retry
+        rewrites the marker, and the whole point of recording it was to let the
+        human (or the auto boss) try again once the runner is free.
         """
         marker = self.activation_marker()
         recorded = str(marker.get("sha") or "")
@@ -1910,6 +1934,8 @@ class AdminExecutor:
             raise AdminError(409, "activation of %s was already applied: every "
                                   "tree is at %s, so there is nothing to do"
                              % (name, name))
+        if state == "waiting":
+            return
         if state == "in-flight":
             updated = float(marker.get("updated") or 0.0)
             if updated and time.time() - updated > ACTIVATION_STALE_AFTER:
@@ -2513,7 +2539,10 @@ class AdminExecutor:
         runner is paused, so a duplicate card, a repeated poll and the next
         cockpit all refuse the same sha -- short or whole -- instead of
         swapping the trees twice. A step that fails before the first tree swap
-        releases that record and resumes what Phase 1 paused.
+        releases that record and resumes what Phase 1 paused; a Phase 0 refused
+        because a runner is busy is the one exception, and is recorded as
+        *waiting* instead, so the very same sha can be tried again once that
+        runner is free.
 
         A live chat is never cut off by an activation: before Phase 1 the
         drain is switched on and every live chat but this boss turn is waited
@@ -2529,6 +2558,9 @@ class AdminExecutor:
         tail = []
         paused = []
         swapping = False
+        # True when Phase 0 refused because a runner is still busy: nothing was
+        # paused, so the commit is waiting its turn rather than failed.
+        busy_preflight = False
         # A live chat is talking to the very server this activation restarts,
         # so it is waited for here, in place, before Phase 1 pauses a runner or
         # anything is swapped. A timeout raises before that ``try``: nothing
@@ -2554,7 +2586,14 @@ class AdminExecutor:
                     lines.append("  resumed %s" % step.runner)
                     continue
                 if step.ops_action == "preflight":
-                    self.ops.preflight()
+                    try:
+                        self.ops.preflight()
+                    except AdminError as error:
+                        # A runner that is merely busy is not a broken install:
+                        # the caller records the commit as *waiting* below, so
+                        # the same sha may be activated once it is free.
+                        busy_preflight = error.status == 409
+                        raise
                     lines.append("  " + (self.ops.runners() or "").strip())
                     continue
                 if step.ops_action == "machines":
@@ -2579,7 +2618,14 @@ class AdminExecutor:
                 # Half exchanged: the marker stays, so this commit is not
                 # activated a second time over the top of a broken swap.
                 raise
-            self.forget_activation()
+            if busy_preflight:
+                # Nothing was paused and nothing swapped: the commit is only
+                # waiting for that runner, so the marker says so and a retry of
+                # the same sha is allowed. The drain still ends here -- an
+                # activation that is waiting must never block the live chats.
+                self.record_activation(sha, "waiting")
+            else:
+                self.forget_activation()
             # Nothing is going to restart the cockpit now, so the drain ends
             # with the activation: chats may start turns again.
             self.ops.set_activation_draining(False)
@@ -2937,6 +2983,13 @@ ACTIVE = ("active", "activating", "reloading")
 #: still coming back. Nothing here may leave a runner paused.
 RESUME_RETRIES = 3
 RESUME_BACKOFF = 2.0
+#: How long the machines check waits for the restarted cockpit's api to answer,
+#: and how often it asks: ``fleet-cockpit.service`` is ``Type=simple``, so
+#: systemd reports it active the moment the process starts -- seconds before
+#: its python has bound port 8788. A refused connection there is that gap, not
+#: a broken build.
+MACHINES_TIMEOUT = 30.0
+MACHINES_POLL = 0.5
 #: The steps whose failure means the new build did not come back healthy: the
 #: cockpit was restarted and did not stay up, or the machines api it should
 #: answer did not. A ``wait_idle`` that runs out is *not* one of them -- nothing
@@ -3156,12 +3209,40 @@ def token(path):
         return handle.read().strip()
 
 
+def unreachable(error):
+    '''True when a failed request means "nothing is listening there yet".
+
+    ``get`` turns a refused or unroutable connection into a ``SystemExit``
+    whose line says ``cannot reach``; a caller that raises ``URLError`` or
+    ``OSError`` itself is saying the same thing. Every other failure is real.
+    '''
+    if isinstance(error, (urllib.error.URLError, OSError)):
+        return True
+    return "cannot reach" in str(error)
+
+
 def machines(step):
     url = str(step.get("url") or "")
     if not url:
         log("machines: not configured, skipped")
         return
-    status, _body = get(url)
+    # The cockpit is restarted as a ``Type=simple`` service, so ``active`` only
+    # means its process started: the first request can arrive before the api is
+    # listening and comes back "connection refused". That is the restart still
+    # settling, not a failed build, so this polls until the api answers or the
+    # step's own timeout runs out. Once it does answer, only a 401 proves the
+    # token gate is in place: any other status fails the step immediately.
+    timeout = float(step.get("timeout") or MACHINES_TIMEOUT)
+    poll = float(step.get("poll") or MACHINES_POLL)
+    deadline = time.time() + timeout
+    while True:
+        try:
+            status, _body = get(url)
+            break
+        except (SystemExit, urllib.error.URLError, OSError) as error:
+            if not unreachable(error) or time.time() >= deadline:
+                raise
+            time.sleep(poll)
     if status != 401:
         raise SystemExit("machines answered %s without a token, expected 401"
                          % status)

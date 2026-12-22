@@ -426,7 +426,8 @@ class EngineFixture(unittest.TestCase):
                           preamble=lambda name, repo, is_boss=False: "PRE %s" % name,
                           config=config or ChatConfig(), board=TurnBoard(),
                           resolve=lambda project: dict(role),
-                          runner_factory=factory, fallback=fallback)
+                          runner_factory=factory, fallback=fallback,
+                          sleep=lambda _seconds: None)
 
     def messages(self):
         return self.store.read_messages(self.conversation["id"])
@@ -510,11 +511,11 @@ class DispatchTest(EngineFixture):
         self.assertEqual([call["kind"] for call in agy.calls], ["create"])
         self.assertEqual([call["kind"] for call in vibe.calls], ["create"])
         self.assertIn("second", vibe.calls[0]["prompt"])
-        # the sent message is stored when its turn starts, so it precedes the
-        # switch marker written while answering it
+        # the switch notice is written when the turn starts, ahead of the user
+        # row it explains
         self.assertEqual([message["role"] for message in self.messages()],
-                         ["user", "assistant", "user", "system", "assistant"])
-        self.assertEqual(self.messages()[3]["text"], SWITCH_MARKER)
+                         ["user", "assistant", "system", "user", "assistant"])
+        self.assertEqual(self.messages()[2]["text"], SWITCH_MARKER)
         self.assertEqual(self.store.get_conversation(self.conversation["id"])["provider"],
                          "vibe")
 

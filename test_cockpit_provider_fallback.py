@@ -1,6 +1,6 @@
 """The cockpit's provider fallback, end to end.
 
-Three related outages are covered here:
+Four related outages are covered here:
 
 * a conversation from before swappable AI recorded no provider, so its session
   belongs to nobody the engine may resume: it must start a fresh session on the
@@ -10,7 +10,10 @@ Three related outages are covered here:
   never overwrites a provider that is already known;
 * a provider that cannot serve a turn logs its real error (redacted) to stderr
   and puts the real reason in the chat's plain-words note instead of a generic
-  "unavailable or out of quota" line.
+  "unavailable or out of quota" line;
+* only a *transient* agy failure -- a network error or an unknown model -- is
+  retried on the same session before the fallback answers; a signed-out or
+  out-of-quota agy fails over on its very first attempt.
 
 Everything runs in a tempfile.mkdtemp() with a fake in-process runner: no
 network, no real vibe, no agy, no sleeps.
@@ -21,6 +24,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -149,7 +153,7 @@ class EngineCase(unittest.TestCase):
     def texts(self, conversation):
         return [message["text"] for message in self.messages(conversation)]
 
-    def engine(self, runner, role=None, fallback=None, store=None):
+    def engine(self, runner, role=None, fallback=None, store=None, sleep=None):
         def resolve(project):
             return dict(role)
 
@@ -160,7 +164,7 @@ class EngineCase(unittest.TestCase):
             config=ChatConfig(), board=self.board, clock=self.clock,
             resolve=(None if role is None else resolve),
             runner_factory=(None if role is None else (lambda chosen: runner)),
-            fallback=fallback)
+            fallback=fallback, sleep=sleep)
 
     def count_writes(self):
         """Record every atomic write the store makes from here on."""
@@ -526,6 +530,217 @@ class ClaudePlannerFallbackTest(EngineCase):
         # nothing was answered, but what the human said is never dropped
         self.assertEqual([message["role"] for message in self.messages(conversation)],
                          ["user"])
+
+
+class ProviderRetryTest(EngineCase):
+    """Only a transient agy failure is retried before the fallback answers.
+
+    ``sleep`` is a recorder, so the backoff is asserted instead of endured: a
+    retried turn must really wait ``agy_retry_delay`` between two attempts, and
+    a permanent refusal must not wait at all.
+    """
+
+    CLAUDE_ROLE = {"provider": "claude", "model": "opus", "effort": "high"}
+    VIBE_ROLE = {"provider": "vibe", "model": "mistral-large-4-0",
+                 "effort": "high"}
+
+    def setUp(self):
+        super().setUp()
+        self.sleeps = []
+
+    def sleeper(self, stop=None):
+        """A fake sleep: records the delay, and can stop the turn mid-backoff."""
+        def sleep(seconds):
+            self.sleeps.append(seconds)
+            if stop is not None:
+                stop.set()
+        return sleep
+
+    def planner(self, results, provider="antigravity",
+                model="Gemini Neon (High)"):
+        runner = FakeVibe(results)
+        runner.provider = provider
+        runner.model = model
+        return runner
+
+    def engine_for(self, runners, role, fallback=None, stop=None):
+        def factory(chosen):
+            return runners[chosen["provider"]]
+
+        return ChatEngine(
+            store=self.store, vibe=runners.get("vibe"), turns_dir=str(self.turns),
+            preamble=lambda name, repo, is_boss=False: "PREAMBLE %s" % name,
+            config=ChatConfig(), board=self.board, clock=self.clock,
+            resolve=lambda project: dict(role),
+            runner_factory=factory, fallback=fallback,
+            sleep=self.sleeper(stop))
+
+    def attempt(self, session, results, fallback=(), stop=None):
+        """Run one message on a scripted agy runner and its Mistral fallback."""
+        conversation = self.store.create_conversation("proj", session)
+        agy = self.planner(list(results))
+        vibe = self.planner(list(fallback) or [finished("answered by mistral")],
+                            provider="vibe", model="mistral-large-4-0")
+        self.engine_for({"antigravity": agy, "vibe": vibe}, BOSS_ROLE,
+                        fallback=FALLBACK_ROLE, stop=stop).run(
+                            conversation["id"], "hello", stop=stop)
+        return conversation, agy, vibe
+
+    # -- permanent refusals: one attempt, no backoff -------------------------
+
+    def assert_failed_over_at_once(self, message, session):
+        self.sleeps.clear()
+        conversation, agy, vibe = self.attempt(
+            session, [ProviderUnavailableError("antigravity", message)])
+        self.assertEqual(len(agy.calls), 1)          # one attempt, no retry
+        self.assertEqual(self.sleeps, [])            # and no backoff at all
+        self.assertEqual([call["kind"] for call in vibe.calls], ["create"])
+        messages = self.messages(conversation)
+        self.assertEqual([item["role"] for item in messages],
+                         ["user", "system", "assistant"])
+        self.assertIn(message, messages[1]["text"])
+        self.assertIn("Mistral (mistral-large-4-0)", messages[1]["text"])
+        self.assertEqual(messages[2]["text"], "answered by mistral")
+
+    def test_signed_out_switches_to_mistral_immediately(self):
+        self.assert_failed_over_at_once("signed out", "session-signed-out")
+
+    def test_out_of_quota_switches_to_mistral_immediately(self):
+        self.assert_failed_over_at_once("out of quota", "session-quota")
+
+    def test_a_generic_down_error_switches_to_mistral_immediately(self):
+        self.assert_failed_over_at_once("down", "session-down")
+
+    def test_every_other_permanent_refusal_switches_immediately(self):
+        for index, message in enumerate((
+                "the agy CLI is not installed",
+                "agy could not be started",
+                "no agy conversation is recorded for this session")):
+            with self.subTest(message=message):
+                self.assert_failed_over_at_once(message,
+                                               "session-permanent-%d" % index)
+
+    # -- transient failures: retried on the same session ---------------------
+
+    def test_transient_network_errors_are_retried_until_they_heal(self):
+        for index, message in enumerate((
+                "temporary failure in name resolution",
+                "connection reset by peer",
+                "network timeout while contacting the provider")):
+            with self.subTest(message=message):
+                self.sleeps.clear()
+                conversation, agy, vibe = self.attempt(
+                    "session-net-%d" % index,
+                    [ProviderUnavailableError("antigravity", message)] * 2
+                    + [finished("answered on the third attempt")])
+                # three attempts on the very same session and prompt, two waits
+                self.assertEqual([call["kind"] for call in agy.calls],
+                                 ["create", "create", "create"])
+                self.assertEqual({call["session"] for call in agy.calls},
+                                 {conversation["session_id"]})
+                # the same prompt goes out again: nothing was said to the user
+                self.assertEqual(len({call["prompt"] for call in agy.calls}), 1)
+                self.assertEqual(self.sleeps, [2.0, 2.0])
+                self.assertEqual(vibe.calls, [])
+                messages = self.messages(conversation)
+                self.assertEqual([item["role"] for item in messages],
+                                 ["user", "assistant"])
+                self.assertEqual(messages[1]["text"],
+                                 "answered on the third attempt")
+
+    def test_a_transient_failure_that_heals_on_the_second_attempt(self):
+        conversation, agy, vibe = self.attempt(
+            "session-heal", [ProviderUnavailableError("antigravity",
+                                                      "connection refused"),
+                             finished("answered on the retry")])
+        self.assertEqual(len(agy.calls), 2)
+        self.assertEqual(self.sleeps, [2.0])
+        self.assertEqual(vibe.calls, [])
+        self.assertEqual(self.messages(conversation)[-1]["text"],
+                         "answered on the retry")
+
+    def test_three_transient_failures_fall_back_to_mistral(self):
+        conversation, agy, vibe = self.attempt(
+            "session-exhausted",
+            [ProviderUnavailableError("antigravity", "service unavailable")] * 4)
+        self.assertEqual(len(agy.calls), 3)          # 1 attempt + 2 retries
+        self.assertEqual(self.sleeps, [2.0, 2.0])
+        self.assertEqual([call["kind"] for call in vibe.calls], ["create"])
+        messages = self.messages(conversation)
+        self.assertEqual([item["role"] for item in messages],
+                         ["user", "system", "assistant"])
+        self.assertIn("service unavailable", messages[1]["text"])
+        self.assertEqual(messages[2]["text"], "answered by mistral")
+
+    def test_an_unknown_model_error_is_retried_and_can_heal(self):
+        conversation, agy, vibe = self.attempt(
+            "session-model", [ProviderUnavailableError(
+                "antigravity", "unknown model: Gemini Neon (High)"),
+                finished("answered once the model resolved")])
+        self.assertEqual(len(agy.calls), 2)
+        self.assertEqual(self.sleeps, [2.0])
+        self.assertEqual(vibe.calls, [])
+        self.assertEqual(self.messages(conversation)[-1]["text"],
+                         "answered once the model resolved")
+
+    def test_an_unknown_model_error_that_never_resolves_falls_back(self):
+        conversation, agy, vibe = self.attempt(
+            "session-model-gone", [ProviderUnavailableError(
+                "antigravity", "unknown model: Gemini Neon (High)")] * 3)
+        self.assertEqual(len(agy.calls), 3)
+        self.assertEqual(self.sleeps, [2.0, 2.0])
+        self.assertEqual([call["kind"] for call in vibe.calls], ["create"])
+        self.assertIn("unknown model",
+                      self.messages(conversation)[1]["text"])
+
+    def test_a_stop_during_the_backoff_ends_the_turn_without_falling_back(self):
+        stop = threading.Event()
+        conversation, agy, vibe = self.attempt(
+            "session-stop", [ProviderUnavailableError("antigravity",
+                                                      "connection reset")],
+            stop=stop)
+        self.assertEqual(len(agy.calls), 1)      # the retry never happened
+        self.assertEqual(self.sleeps, [2.0])     # the backoff had started
+        self.assertEqual(vibe.calls, [])         # and nothing fell over
+        messages = self.messages(conversation)
+        self.assertEqual([item["role"] for item in messages],
+                         ["user", "assistant"])
+        self.assertIn("stopped by you", messages[1]["text"])
+        self.assertIn("continue", messages[1]["text"])
+        self.assertIs(messages[1]["stopped"], True)
+
+    # -- providers that are never retried -----------------------------------
+
+    def non_retryable(self, provider, message):
+        """One transient-looking error on a provider that is never retried."""
+        if provider == "vibe":
+            role, fallback, other = self.VIBE_ROLE, self.CLAUDE_ROLE, "claude"
+        else:
+            role, fallback, other = self.CLAUDE_ROLE, FALLBACK_ROLE, "vibe"
+        conversation = self.store.create_conversation("proj",
+                                                      "session-%s" % provider)
+        primary = self.planner([ProviderUnavailableError(provider, message)],
+                               provider=provider, model=role["model"])
+        backup = self.planner([finished("answered by the other provider")],
+                             provider=other, model=fallback["model"])
+        self.engine_for({provider: primary, other: backup}, role,
+                        fallback=fallback).run(conversation["id"], "hello")
+        return conversation, primary, backup
+
+    def test_a_non_retryable_provider_is_never_retried(self):
+        for provider, message in (
+                ("vibe", "connection reset by peer"),
+                ("claude", "unknown model: opus")):
+            with self.subTest(provider=provider):
+                self.sleeps.clear()
+                conversation, primary, backup = self.non_retryable(provider,
+                                                                   message)
+                self.assertEqual(len(primary.calls), 1)
+                self.assertEqual(self.sleeps, [])
+                self.assertEqual([call["kind"] for call in backup.calls],
+                                 ["create"])
+                self.assertEqual(self.messages(conversation)[-1]["text"],
+                                 "answered by the other provider")
 
 
 if __name__ == "__main__":
