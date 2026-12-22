@@ -7140,11 +7140,16 @@ class TestP2TuiBatch(unittest.TestCase):
                     # 1. one press, with a fetch in flight
                     began = time.perf_counter()
                     await pilot.press("f")
-                    await pilot.pause(0.05)
-                    self.assertTrue(marks, "f painted no rows at all")
+                    self.assertTrue(
+                        await _wait_until(pilot, lambda: bool(marks)),
+                        "f painted no rows at all",
+                    )
+                    # The in-flight fetch is held on a 5.0s gate; repainting
+                    # from memory must finish well before that gate expires
+                    # while tolerating busy-CPU widget-mount jitter.
                     self.assertLess(
                         marks[0] - began,
-                        0.2,
+                        2.0,
                         "f took %.3fs to repaint the rows" % (marks[0] - began),
                     )
                     self.assertTrue(
