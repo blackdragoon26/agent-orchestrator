@@ -46,16 +46,29 @@ another terminal. `bin/fleet gpu check` only shows the card.
 ## Use a Windows laptop, with an icon
 
 The laptop needs its NVIDIA driver, Python, and OpenSSH Server with your key. No
-WSL, no fleet software and no token. The runner stays on an always-on Linux
+WSL, no Tailscale app, no fleet software and no token. The runner stays on an always-on Linux
 machine that can reach the laptop with `ssh`.
 
-On the laptop, once, as administrator:
+Build the small program that connects the laptop to your tailnet (it uses
+Tailscale's `tsnet` library), on any machine with Go:
 
-    powershell -ExecutionPolicy Bypass -File deploy\windows-gpu\install.ps1 -Name "<you>"
+    cd deploy/windows-gpu/tailnet
+    GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ../gpu-share.exe .
 
-This puts an icon on the desktop. While its window is open, you can `ssh` in, the
-fleet can use the card, and the laptop stays awake. Closing the window ends every
-ssh session and turns ssh off. It also starts off after a restart.
+Copy `gpu-share.exe` and `install.ps1` into one folder on the laptop. There, once,
+as administrator:
+
+    powershell -ExecutionPolicy Bypass -File install.ps1 -Name "<you>"
+
+This puts an icon on the desktop. The first time, its window shows a login link:
+open it and approve the machine `gpu-laptop` (`-Machine` picks another name). Turn
+off key expiry for it in the Tailscale admin page, or it asks again after some
+months.
+
+While the window is open, you can `ssh <user>@gpu-laptop`, the fleet can use the
+card, and the laptop stays awake. Closing it ends every ssh session and takes the
+laptop off the tailnet. It also starts off after a restart. ssh listens on the
+laptop itself only, so this window is the only way in.
 
 On the always-on machine:
 
