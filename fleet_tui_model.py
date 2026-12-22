@@ -1202,6 +1202,31 @@ def thinking_line(turn=None, now=None, index=0, ascii_only=False):
     return "%s %s" % (line, frame)
 
 
+#: The word every screen says while it waits on the network with nothing else
+#: to show, so "the app is working" and "the app is stuck" never look alike.
+LOADING_WORD = "loading..."
+
+
+def loading_line(label=None, index=0, ascii_only=False):
+    """``loading... \\u280b`` -- the one line a waiting screen paints.
+
+    Every network call the TUI makes (the first status fetch, a chat's history,
+    a message POST, the conversation list, a task log) is slower than a frame,
+    and a screen that shows nothing while it waits reads as a screen that
+    failed.  ``label`` says *what* is being waited on (``"loading chat"``,
+    ``"sending"``) and is normalised to one line ending in an ellipsis, so every
+    caller gets the same shape; ``index`` picks the frame of the same spinner
+    the live thinking line uses, so a repaint really moves and a terminal
+    without unicode (``ascii_only``) gets the ASCII frames instead of braille.
+    """
+    text = " ".join(str(label if label is not None else LOADING_WORD).split())
+    if not text:
+        text = LOADING_WORD
+    if not text.endswith("...") and not text.endswith("\u2026"):
+        text = text + "..."
+    return "%s %s" % (text, spinner_frame(index, ascii_only))
+
+
 # ---------------------------------------------------------------------------
 # The chat's queue: messages typed while a turn is already running
 # ---------------------------------------------------------------------------

@@ -2606,6 +2606,22 @@ class ConversationsScreen(Screen):
         except Exception:
             pass
 
+    async def _show_loading(self, label="loading") -> None:
+        """Say the list is being fetched, in the space the rows will fill.
+
+        The list is a network call: on the way in, and on every ``r``, the body
+        says what it waits for instead of staying empty (or showing rows that
+        no longer answer for the server). The notice is replaced by the rows --
+        or by the empty state, or by the error -- as soon as the answer lands.
+        """
+        try:
+            ascii_only = bool(getattr(self.app, "ascii_only", False))
+        except Exception:
+            ascii_only = False
+        await self._clear_body()
+        await self._show_notice(fleet_tui_model.loading_line(label,
+                                                             ascii_only=ascii_only))
+
     def _sync_selection(self) -> None:
         now = self.app._now()
         for index, row in enumerate(self.query(ConversationRow)):
@@ -2616,7 +2632,13 @@ class ConversationsScreen(Screen):
     # ------------------------------------------------------------------
 
     async def reload(self) -> None:
-        """Re-fetch the conversation list from the cockpit (off the event loop)."""
+        """Re-fetch the conversation list from the cockpit (off the event loop).
+
+        The call is a network round trip, so the body is told what it waits for
+        before it starts: an empty list that is really "still loading" never
+        reads as "you have no conversations".
+        """
+        await self._show_loading("loading conversations")
         client = self.app.cockpit()
         if client is None:
             self._conversations = []
@@ -3560,6 +3582,11 @@ class ChatScreen(Screen):
     #: through this class, so a long turn can never grow a second line.
     THINKING_CLASS = "chat-thinking"
 
+    #: The class the ``loading chat...`` row carries while the history is in
+    #: flight: its own line, so a repaint of the transcript it waits for can
+    #: never be mistaken for it (and the message rows around it stay messages).
+    LOADING_CLASS = "chat-loading"
+
     def __init__(self, conversation=None, usage=None, context_window=None,
                  quotas=None, vibe_home=None, agent_clock=None,
                  agent_fade_seconds=None, queues=None, **kwargs):
@@ -3630,6 +3657,16 @@ class ChatScreen(Screen):
         # it, so elapsed time and the step count keep ticking between polls.
         self._spinner_index = 0
         self._spinner_timer = None
+        # What this screen is waiting on the network for (``loading chat``,
+        # ``sending``): the words, the row that says it in the log, the text
+        # the status line was given, and the timer that moves the spinner. It
+        # is its own line and its own timer, so the transcript it waits for is
+        # never painted by it.
+        self._loading_label = None
+        self._loading_row = None
+        self._loading_status_text = ""
+        self._loading_index = 0
+        self._loading_timer = None
         # Messages typed while this conversation is already running a turn.
         # They are the user's, so they stay here until their turn really runs
         # (a poll, a repaint and a rollover all leave them alone), and their
@@ -3702,11 +3739,19 @@ class ChatScreen(Screen):
         # The server must know this chat is the one on screen: that is what
         # keeps a finished reply from ringing the phone while a human reads it.
         self._note_viewing()
+        # The history is a network call: until it lands the log says so, so
+        # opening a chat never paints an empty pane that looks like a bug.
+        self._begin_loading("loading chat", row=True)
         _spawn(self, self._load_transcript())
 
     def on_unmount(self) -> None:
         self._stop_polling()
         self._stop_spinner()
+        # This screen's own waiting line goes with it: its timer must not tick
+        # on a screen that is gone (nothing here touches another widget).
+        self._stop_loading_timer()
+        self._loading_row = None
+        self._loading_label = None
         # The editor belonged to this screen: a message it had open is not
         # paused forever, and a line that is empty leaves no key behind.
         for item in self._queue:
@@ -4246,6 +4291,101 @@ class ChatScreen(Screen):
             except Exception:
                 pass
 
+    # ------------------------------------------------------------------
+    # The one live loading line (a network call in flight)
+    # ------------------------------------------------------------------
+
+    def _loading_text(self, label=None) -> str:
+        """The waiting line: ``loading chat... \u280b`` / ``sending... \u280b``.
+
+        The words say what is being waited on and the frame moves, so the line
+        is alive for as long as the call takes. It is the same spinner the
+        live thinking line uses, so both read the same way, and the ASCII
+        frames are chosen for a terminal without unicode.
+        """
+        words = self._loading_label if label is None else label
+        try:
+            ascii_only = bool(getattr(self.app, "ascii_only", False))
+        except Exception:
+            ascii_only = False
+        return fleet_tui_model.loading_line(
+            words, index=self._loading_index, ascii_only=ascii_only)
+
+    def _begin_loading(self, label, row=False) -> None:
+        """Say what this screen is waiting on, until ``_end_loading``.
+
+        ``row`` paints the words as a line of the transcript (a chat whose
+        history has not arrived yet has nothing else to show); every call also
+        puts them on this screen's own status line, which is visible under the
+        input. Only those two widgets are written: this timer never repaints
+        the transcript, the canvas or the provider tags.
+        """
+        self._loading_label = _clean(str(label or "")) or "loading"
+        self._loading_index = 0
+        text = self._loading_text()
+        if row:
+            if self._loading_row is None:
+                self._loading_row = self._append_row(
+                    text, "dim italic", classes=self.LOADING_CLASS)
+            else:
+                self._replace_row(self._loading_row, text, "dim italic")
+            self._scroll_end()
+        self._loading_status_text = text
+        self._set_chat_status(text)
+        self._start_loading_timer()
+
+    def _end_loading(self, clear_status=True) -> None:
+        """The call is over: the waiting line goes, the status line with it.
+
+        Only this screen's own line is cleared: a confirmation another path
+        wrote while the call was in flight stays, because it is the newer news.
+        """
+        had = self._loading_label is not None
+        self._loading_label = None
+        self._loading_index = 0
+        self._stop_loading_timer()
+        row = self._loading_row
+        self._loading_row = None
+        if row is not None:
+            try:
+                row.remove()
+            except Exception:
+                pass
+        if clear_status and had and self._chat_status_text == self._loading_status_text:
+            self._loading_status_text = ""
+            self._set_chat_status("")
+
+    def _start_loading_timer(self) -> None:
+        if self._loading_timer is not None:
+            return
+        try:
+            self._loading_timer = self.set_interval(0.15, self._advance_loading)
+        except Exception:
+            self._loading_timer = None
+
+    def _stop_loading_timer(self) -> None:
+        timer = self._loading_timer
+        self._loading_timer = None
+        if timer is None:
+            return
+        try:
+            timer.stop()
+        except Exception:
+            pass
+
+    def _advance_loading(self) -> None:
+        """One frame of the waiting line; nothing else is repainted here."""
+        if self._loading_label is None:
+            self._stop_loading_timer()
+            return
+        self._loading_index = (self._loading_index + 1) % len(
+            fleet_tui_model.SPINNER_FRAMES)
+        text = self._loading_text()
+        if self._loading_row is not None:
+            self._replace_row(self._loading_row, text, "dim italic")
+        self._loading_status_text = text
+        self._set_chat_status(text)
+
     def _scroll_end(self) -> None:
         try:
             log = self.query_one("#chat-log")
@@ -4371,9 +4511,16 @@ class ChatScreen(Screen):
     # ------------------------------------------------------------------
 
     async def _load_transcript(self) -> None:
-        """Re-fetch the whole conversation and render it (never local state)."""
+        """Re-fetch the whole conversation and render it (never local state).
+
+        The call is a network round trip, so the screen says ``loading chat``
+        while it runs and clears that line whichever way it ends: the
+        transcript on success, the already-painted empty state and an explicit
+        error on failure.  A failed load never leaves the waiting line up.
+        """
         client = self.app.cockpit()
         if client is None:
+            self._end_loading()
             try:
                 log = self.query_one("#chat-log")
                 for child in list(log.children):
@@ -4387,19 +4534,33 @@ class ChatScreen(Screen):
                 client.get_conversation, self.conversation_id
             )
         except CockpitError as exc:
-            message = _cockpit_error_message(exc)
-            self.app._set_status("cockpit: %s" % message)
-            self._append_row("error: %s" % message, "red")
+            self._fail_load(_cockpit_error_message(exc))
             return
         except Exception as exc:
-            self.app._set_status("cockpit: %s" % (exc,))
-            self._append_row("error: %s" % _clean(str(exc)), "red")
+            self._fail_load(_clean(str(exc)))
             return
+        self._end_loading()
         await self._render_data(data)
         # A line that came back with this chat (messages queued before the
         # screen was closed) runs now that the transcript is in place: queued
         # is never lost, and it is never sent to another conversation.
         self._resume_queue()
+
+    def _fail_load(self, message) -> None:
+        """Say the history could not be read: stop waiting, then say why.
+
+        The waiting line comes down first (nothing is in flight any more), then
+        the reason is painted in the transcript -- where the history would have
+        been -- and in this screen's own status line, styled as an error, so a
+        failure never looks like an empty chat.
+        """
+        message = _clean(str(message or "")) or "unknown error"
+        self._end_loading()
+        self.app._set_status("cockpit: %s" % message)
+        self._append_row("error: %s" % message, "red")
+        self._set_chat_status("could not load this chat: %s" % message,
+                              error=True)
+        self._scroll_end()
 
     async def _render_data(self, data) -> None:
         """Clear the log and paint one whole conversation answer, then attach
@@ -4409,6 +4570,10 @@ class ChatScreen(Screen):
         # turn attached at the bottom of this method paints it again.
         self._thinking_row = None
         self._stop_spinner()
+        # The waiting line lives in the same log, so the repaint below takes its
+        # widget with the rest: the screen forgets it here, before any row of
+        # the new transcript is mounted.
+        self._loading_row = None
         # The pending card lives in the same log, so the repaint below takes its
         # widget with the rest. Forgetting only the widget would leave the
         # signature saying it is mounted: the server's own answer, applied at
@@ -4481,7 +4646,8 @@ class ChatScreen(Screen):
         # the queue itself, which no repaint ever touches.
         self._paint_queue()
         turn = data.get("turn")
-        if isinstance(turn, dict) and turn.get("thinking", True):
+        live = isinstance(turn, dict) and turn.get("thinking", True)
+        if live:
             # Leaving the screen and coming back must not hide the turn: the
             # server is the source of truth for it.
             self._attach_turn(turn)
@@ -4497,6 +4663,12 @@ class ChatScreen(Screen):
                 # The conversation answered, but a subagent or a linked worker
                 # may still be working: keep the panel true.
                 self._start_polling()
+        if not self._messages and not live and self._confirm_card is None:
+            # A genuinely empty conversation is said out loud: the fetch
+            # landed and there is nothing to show, which is a fact, not a
+            # blank pane. Its own class keeps it out of the message rows.
+            self._append_row("no messages yet - type below to start", "dim",
+                             classes="chat-empty")
         self._scroll_end()
 
     # ------------------------------------------------------------------
@@ -4612,6 +4784,9 @@ class ChatScreen(Screen):
             self._set_chat_status(COCKPIT_NOT_CONFIGURED, error=True)
             return
         self._confirm_inflight = True
+        # The decision is a network call: the status line says it is on its way
+        # until the server answers, so a press never looks unregistered.
+        self._begin_loading("sending decision")
         try:
             await asyncio.to_thread(client.resolve_confirm, self.conversation_id,
                                     confirm_id, decision)
@@ -4632,6 +4807,9 @@ class ChatScreen(Screen):
             return
         finally:
             self._confirm_inflight = False
+            # Whatever the server answered, the decision is no longer in
+            # flight: the waiting word comes down here, once.
+            self._end_loading()
         await self._clear_confirm_card()
         # The answer still names the action: "approved" alone would leave the
         # boss guessing what just went ahead.
@@ -4738,6 +4916,10 @@ class ChatScreen(Screen):
         self._send_started = time.time()
         # A new message replaces whatever the last copy said.
         self._set_chat_status("")
+        # The POST is a network round trip of its own: until the server accepts
+        # it, this screen says ``sending...`` under the input, so the wait is
+        # never a chat that looks like it ignored the message.
+        self._begin_loading("sending")
         # The user row appears immediately, then a dim, alive thinking row.
         self._turn_painted = False
         self._append_message({"role": "you", "text": text})
@@ -5317,9 +5499,12 @@ class ChatScreen(Screen):
         strictly in FIFO order.
         """
         self._sending = False
-        # The send is over, one way or another: no poll is waiting on it.
+        # The send is over, one way or another: no poll is waiting on it, and
+        # the ``sending...`` line under the input goes with it (the live
+        # ``thinking...`` row is what speaks for the turn from here).
         self._awaiting_send = False
         self._stop_spinner()
+        self._end_loading()
         self._render_badge()
 
     # ------------------------------------------------------------------
@@ -6171,6 +6356,10 @@ class SettingsScreen(Screen):
         # (role index, column index) of the cell the cursor is on.
         self._cursor = [0, 0]
         self._saving = False
+        # The first ``GET /v1/settings/ai`` is in flight: the status line says
+        # which wait this is instead of leaving the screen blank on the rows it
+        # has not read yet. Cleared by the answer, whichever way it lands.
+        self._loading = False
         # Set the moment the screen starts closing, so an answer that lands
         # after Esc paints nothing.
         self._gone = False
@@ -6186,6 +6375,9 @@ class SettingsScreen(Screen):
             yield NoSelectStatic(Text(""), id="settings-status")
 
     async def on_mount(self) -> None:
+        # The rows are a network answer: until they land the status line says
+        # which wait this is, so the screen never looks like an empty one.
+        self._loading = True
         self._repaint()
         _spawn(self, self._load())
 
@@ -6208,6 +6400,15 @@ class SettingsScreen(Screen):
 
     async def _load(self) -> None:
         """``GET /v1/settings/ai`` off the UI thread, then paint the rows."""
+        try:
+            await self._read_settings()
+        finally:
+            # Whatever the server answered, the screen is no longer waiting:
+            # the answer (or the error) is what the status line says from here.
+            self._loading = False
+            self._repaint()
+
+    async def _read_settings(self) -> None:
         client = self._client()
         if client is None or not callable(getattr(client, "get_ai_settings", None)):
             self._error = COCKPIT_NOT_CONFIGURED
@@ -6565,6 +6766,11 @@ class SettingsScreen(Screen):
             # on screen at 80 cells.
             hint += "  R: reset"
         status = self._error or self._status
+        if not status and self._loading:
+            # Nothing to report yet and nothing read yet: the one word that
+            # tells "still loading" apart from "there is nothing here".
+            status = fleet_tui_model.loading_line("loading settings",
+                                                 ascii_only=ascii_only)
         self._paint("#settings-scope", _truncate(title, inner, ascii_only),
                     style="bold")
         self._paint("#settings-head", _truncate(head, inner, ascii_only),
@@ -6768,6 +6974,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._apply_in_flight_task = None
         self._detail_plain = ""
         self._status_text = ""
+        # What the dashboard is waiting on the network for, when it has nothing
+        # else to show (the first status/runners/projects fetch of a session
+        # that started with an empty cache): the words, and the spinner frame
+        # the animation tick advances. Only the ``#status`` line is written
+        # from these -- never the canvas, the logos or the rows.
+        self._loading_label = None
+        self._loading_index = 0
         # The selected task's info strip (writer, reviewer, tokens, folder) on
         # its own full-width line above the task list.
         self._task_info_plain = ""
@@ -7255,6 +7468,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         except RuntimeError:
             return
         self._fetch_task = loop.create_task(self._fetch_and_apply())
+        # A session whose first paint had nothing to show says what it waits
+        # for, on the status line only, until the answer is applied.
+        self._begin_loading("loading fleet status")
 
     def _on_animation_timer(self) -> None:
         # Redraw the graph canvas in place; never remount anything here.
@@ -7264,6 +7480,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # The "updated Xs ago" age on the top line is recomputed from
         # self._updated_ts here -- never a network call.
         self._render_summary()
+        # The waiting line's spinner moves here too: one frame of the status
+        # line, and nothing else is touched (no canvas, no logo, no rows).
+        if self._loading_label is not None:
+            self._loading_index = (self._loading_index + 1) % len(
+                fleet_tui_model.SPINNER_FRAMES)
+            self._render_status()
         # A pending task action never survives a 30 s idle: expire it
         # client-side too (best-effort abort) and drop the status line.
         if self._pending_action is not None and not self._pending_fresh():
@@ -7338,9 +7560,53 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             history.push(machine.get("cpu"))
 
     def _set_status(self, text) -> None:
+        # A real message is the newer news: it takes the line back from the
+        # generic waiting word (which only ever stands in for "nothing yet").
+        if _clean(text):
+            self._loading_label = None
         self._status_text = _clean(text)
         self._render_status()
         self._render_footer()
+
+    def _has_view_data(self) -> bool:
+        """True when the dashboard already has rows or machines to look at."""
+        try:
+            return bool(self._all_summaries) or bool(self._drawn_machines)
+        except Exception:
+            return False
+
+    def _begin_loading(self, label="loading") -> None:
+        """Say ``loading...`` on the status line while a fetch has nothing yet.
+
+        Only armed when the dashboard has nothing to show: with rows (or a
+        cached snapshot) already on screen the fetch is a refresh, and the
+        "updated Xs ago" age is what tells the human it is moving. An explicit
+        message already on the line (a confirmation, an error) wins over the
+        generic word, and the line it writes is a fixed one-line widget that
+        already exists, so this can never change the layout, the canvas or a
+        mounted logo.
+        """
+        if self._has_view_data() or self._status_text:
+            return
+        self._loading_label = _clean(str(label or "")) or "loading"
+        self._loading_index = 0
+        self._render_status()
+
+    def _end_loading(self) -> None:
+        """The fetch landed: the waiting word leaves the status line."""
+        if self._loading_label is None:
+            return
+        self._loading_label = None
+        self._loading_index = 0
+        self._render_status()
+
+    def _status_line(self) -> str:
+        """What ``#status`` says right now: the news, or what we wait for."""
+        if self._loading_label is not None:
+            return fleet_tui_model.loading_line(
+                self._loading_label, index=self._loading_index,
+                ascii_only=self.ascii_only)
+        return self._status_text
 
     def _render_status(self) -> None:
         """Paint the stored status text into ``#status`` (one dim line)."""
@@ -7352,7 +7618,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             width = int(self.screen.size.width) - 2
         except Exception:
             width = 0
-        status.update(Text(_truncate(self._status_text, width, self.ascii_only)))
+        status.update(Text(_truncate(self._status_line(), width, self.ascii_only)))
 
     # ------------------------------------------------------------------
     # The autonomous boss watcher's badge and quiet switch
@@ -7541,6 +7807,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
 
     async def _apply_payload(self, payload) -> None:
         """UI thread: apply a finished fetch payload to the widgets."""
+        # The fetch is over whichever way it ended: the waiting line comes down
+        # before anything is painted, so the answer (or the error) is what the
+        # status line says from here.
+        self._end_loading()
         boss_auto = payload.get("boss_auto")
         if boss_auto is not None or "boss_auto" in payload:
             self._boss_auto = boss_auto if isinstance(boss_auto, dict) else None
@@ -9041,6 +9311,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         if client is None:
             self._set_status(COCKPIT_NOT_CONFIGURED)
             return
+        # The tail is a network call: say so on the status line while it is in
+        # flight, so pressing ``l`` is never a press that seems to do nothing.
+        self._set_status("loading the log of %s..." % _clean(str(task_id)))
         try:
             result = await asyncio.to_thread(client.task_log, task_id)
         except CockpitError as exc:
@@ -9052,6 +9325,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         result = result if isinstance(result, dict) else {}
         log_text = str(result.get("log") or "")
         truncated = bool(result.get("truncated"))
+        # The log screen is on top now and owns the screen: the dashboard's own
+        # status line is behind it, so it must not keep claiming to load.
+        self._set_status("")
         self.push_screen(LogScreen(task_id, log_text, truncated))
 
     # ------------------------------------------------------------------
