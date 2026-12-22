@@ -3046,9 +3046,9 @@ def deferred_script(steps, delay=DEFERRED_DELAY, rollback=None):
     # substituted as a *python string literal* holding that text, so a step value
     # that is a boolean, a null, a quote or a newline stays inside the literal
     # instead of turning into python source.
-    return _DEFERRED_PROGRAM.replace("__PAYLOAD__",
-                                     json.dumps(json.dumps(payload,
-                                                           sort_keys=True)))
+    program = _DEFERRED_PROGRAM.replace("__RUNNERS__", repr(ACTIVATION_RUNNERS))
+    return program.replace("__PAYLOAD__",
+                           json.dumps(json.dumps(payload, sort_keys=True)))
 
 
 _DEFERRED_PROGRAM = r"""#!/usr/bin/env python3
@@ -3081,6 +3081,7 @@ import urllib.parse
 import urllib.request
 
 PAYLOAD = json.loads(__PAYLOAD__)
+RUNNERS = __RUNNERS__
 POLL = 1.0
 ACTIVE = ("active", "activating", "reloading")
 #: Every resume is retried a few times with a short backoff: this helper is
@@ -3392,7 +3393,12 @@ def runners(step):
     entries = json.loads(body.decode("utf-8") or "[]")
     if not isinstance(entries, list) or not entries:
         raise SystemExit("the queue lists no runner at all")
-    for entry in entries:
+    # Only the runners an activation restarts: a GPU laptop may well be off.
+    listed = {entry.get("runner"): entry for entry in entries}
+    for name in RUNNERS:
+        entry = listed.get(name)
+        if entry is None:
+            raise SystemExit("runner %s is not listed" % name)
         health = entry.get("health")
         ok = isinstance(health, dict) and health.get("ok") is True
         if not entry.get("online") or entry.get("paused") or not ok:

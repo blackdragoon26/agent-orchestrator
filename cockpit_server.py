@@ -45,6 +45,7 @@ from fleet_cockpit_chat import (
 )
 from fleet_cockpit_admin import (
     ACTIVATION_FOLLOWUP_CHARS,
+    ACTIVATION_RUNNERS,
     ACTIVATION_STALE_AFTER,
     COCKPIT_HOSTS,
     DEFAULT_CONFIRM_TTL,
@@ -1942,8 +1943,9 @@ class QueueAdminOps(AdminOps):
         self._act(runner, "resume")
 
     def preflight(self):
-        """Refuse unless there are runners and every one is online, healthy and
-        idle.
+        """Refuse unless every runner an activation restarts
+        (``ACTIVATION_RUNNERS``) is listed, online, healthy and idle. Others, like
+        a GPU laptop that is often off, do not count.
 
         An empty list is a failure, not a pass: a queue that lists no machine
         would otherwise let an activation pause nothing, restart everything and
@@ -1954,8 +1956,12 @@ class QueueAdminOps(AdminOps):
         runners = self._runners()
         if not runners:
             raise AdminError(409, "pre-flight failed: the queue lists no machine")
-        for runner in runners:
-            name = runner.get("runner")
+        listed = {runner.get("runner"): runner for runner in runners}
+        for name in ACTIVATION_RUNNERS:
+            runner = listed.get(name)
+            if runner is None:
+                problems.append("%s is not listed" % name)
+                continue
             if not runner.get("online"):
                 problems.append("%s is offline" % name)
             health = runner.get("health")

@@ -4808,10 +4808,22 @@ class TestAdminOps(unittest.TestCase):
             with self.assertRaises(cockpit_server.AdminError) as caught:
                 self.ops(queue).preflight()
             self.assertIn("health is not ok", caught.exception.message)
-        healthy = _AdminQueue(runners=[{"runner": "vivobook", "online": True,
-                                        "paused": False,
-                                        "health": {"ok": True}, "task_id": None}])
-        self.assertTrue(self.ops(healthy).preflight())
+        self.assertTrue(self.ops(_AdminQueue(runners=self.fleet())).preflight())
+
+    def fleet(self):
+        return [{"runner": name, "online": True, "paused": False,
+                 "health": {"ok": True}, "task_id": None}
+                for name in ("vivobook", "worker1", "oracle-main")]
+
+    def test_preflight_ignores_a_gpu_runner_but_not_a_missing_normal_one(self):
+        for state in ({"online": False, "task_id": None, "health": None},
+                      {"online": True, "task_id": "t-gpu", "health": {"ok": True}}):
+            gpu = {"runner": "gpu-laptop", "paused": False, **state}
+            self.assertTrue(self.ops(_AdminQueue(runners=self.fleet() + [gpu])).preflight())
+            with self.assertRaises(cockpit_server.AdminError) as caught:
+                self.ops(_AdminQueue(runners=self.fleet()[1:] + [gpu])).preflight()
+            self.assertEqual(caught.exception.message,
+                             "pre-flight failed: vivobook is not listed")
 
     def test_preflight_refuses_a_busy_or_offline_machine(self):
         for runner, expected in (
