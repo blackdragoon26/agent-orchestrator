@@ -1,0 +1,28 @@
+# Keeps the GPU runner for a Windows laptop going on an always-on Linux machine, as
+# a systemd *user* unit. It waits while the laptop is off (docs/gpu-runner.md).
+#
+# Replace every <...>, install as ~/.config/systemd/user/fleet-gpu.service, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now fleet-gpu.service
+#
+# KillMode=mixed lets the runner hand a running task back before it stops.
+
+[Unit]
+Description=Fleet GPU runner (uses a laptop's GPU over ssh)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/<fleet-checkout>
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/<fleet-checkout>/bin/fleet gpu plug --ssh fleet-gpu@<laptop> --queue <queue-url> --project <name> --repo https://<host>/<owner>/<repo> --token-file %h/.fleet-gpu.token
+Restart=on-failure
+RestartSec=30
+KillMode=mixed
+TimeoutStopSec=120
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

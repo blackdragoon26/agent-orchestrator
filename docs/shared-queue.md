@@ -132,6 +132,8 @@ Runner (one per machine; token file mode 0600):
 - Exclusions come from `config/exclusions.json` (or `FLEET_EXCLUSIONS`) through
   `guardrails.py`.
 
+A machine with a GPU that comes and goes: see `docs/gpu-runner.md`.
+
 Export a ready task (submit token):
 
     python3 queue_export.py --queue http://<tailscale-ip>:8787 --token-file ~/.fleet-submit.token \
