@@ -4,6 +4,11 @@
 # "HOME unset" from failing, and "$@" passes every argument through unchanged.
 set -eu
 cli=$(python3 -c 'import os, sys; print(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))), "fleet_queue_cli.py"))' "$0")
+# `fleet gpu` runs on the GPU machine, which holds no client config or token.
+if [ "${1:-}" = "gpu" ]; then
+    shift
+    exec python3 "$(dirname "$cli")/fleet_gpu.py" "$@"
+fi
 # `fleet tui` needs textual: use the dedicated tui venv interpreter when it
 # exists, otherwise fall back to plain python3 (which then reports the
 # missing textual import itself).

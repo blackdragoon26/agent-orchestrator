@@ -1,0 +1,291 @@
+"""fleet gpu: plug and unplug a GPU machine, with fake nvidia-smi and amd-smi.
+Run from the repo root: python3 -m unittest -v test_fleet_gpu
+"""
+import contextlib
+import io
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import fleet_gpu
+import fleet_testenv
+from test_runner import ROOT, WithQueue, git
+
+URL = "https://example.com/acme/sandbox"
+AMD = [{"gpu": 0, "asic": {"market_name": "AMD Instinct MI300X"},
+        "vram": {"type": "HBM", "size": {"value": 196592, "unit": "MB"}}}]
+# fleet_gpu in a real process, with "clone" and "fetch" pointed at a local repo.
+DRIVER = """
+import subprocess, sys
+import fleet_gpu, runner
+src = sys.argv.pop(1)
+def clone(url, dest):
+    subprocess.run(["git", "clone", "-q", src, dest], check=True)
+    subprocess.run(["git", "-C", dest, "remote", "set-url", "origin", url], check=True)
+runner._default_clone = clone
+runner._default_fetch = lambda repo: subprocess.run(
+    ["git", "-C", repo, "fetch", "-q", src], check=True)
+sys.exit(fleet_gpu.main())
+"""
+
+
+def fake_smi(folder, tool, output, code=0):
+    folder.mkdir(exist_ok=True)
+    (folder / (tool + ".out")).write_text(output)
+    path = folder / tool
+    path.write_text('#!/bin/sh\ncat "%s"\nexit %d\n' % (folder / (tool + ".out"), code))
+    path.chmod(0o755)
+
+
+class DetectTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.bin = Path(tmp.name) / "smi"
+        self.bin.mkdir()
+        (self.bin / "cat").symlink_to(shutil.which("cat"))
+        patcher = mock.patch.dict(os.environ, {"PATH": str(self.bin)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_nvidia_card_and_memory(self):
+        fake_smi(self.bin, "nvidia-smi", "NVIDIA GeForce RTX 4060 Laptop GPU, 8188\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(fleet_gpu.main(["check"]), 0)
+        self.assertEqual(out.getvalue(),
+                         "GPU ok: nvidia, NVIDIA GeForce RTX 4060 Laptop GPU (8188 MiB)\n")
+
+    def test_amd_card_in_both_json_shapes(self):
+        for doc in (AMD, {"gpu_data": AMD}):
+            fake_smi(self.bin, "amd-smi", json.dumps(doc))
+            self.assertEqual(fleet_gpu.detect(), ("amd", [("AMD Instinct MI300X", 196592)]))
+
+    def test_a_card_that_does_not_work_is_refused(self):
+        for tool, output, code in (("nvidia-smi", "driver mismatch", 9),
+                                   ("nvidia-smi", "No devices were found\n", 0),
+                                   ("nvidia-smi", "Card, [N/A]\n", 0),
+                                   ("nvidia-smi", "", 0),
+                                   ("amd-smi", "not json", 0),
+                                   ("amd-smi", "[]", 0),
+                                   ("amd-smi", '{"gpu_data": [{"asic": {}}]}', 0)):
+            with self.subTest(tool=tool, output=output):
+                fake_smi(self.bin, tool, output, code)
+                with self.assertRaises(fleet_gpu.GpuError):
+                    fleet_gpu.detect()
+                (self.bin / tool).unlink()
+        with self.assertRaisesRegex(fleet_gpu.GpuError, "neither"):
+            fleet_gpu.detect()
+
+
+class Machine(WithQueue):
+    def setUp(self):
+        super().setUp()
+        self.user = self.tmp / "user"
+        self.user.mkdir()
+        self.bin = self.tmp / "smi"
+        fake_smi(self.bin, "nvidia-smi", "Test Card, 8188\n")
+        self.gpu_env = {k: v for k, v in self.env.items() if k not in fleet_gpu.LOGIN_ENV}
+        self.gpu_env.update(HOME=str(self.user), PYTHONPATH=str(ROOT),
+                            PATH="%s%s%s" % (self.bin, os.pathsep, self.env["PATH"]))
+
+    def command(self, *args):
+        return [sys.executable, "-u", "-c", DRIVER, str(self.repo), *args]
+
+    def plug(self, *extra, rented=False):
+        """A plugged-in machine: (process, its output file)."""
+        out = self.tmp / ("plug-%d.out" % time.monotonic_ns())
+        args = ["plug", "--queue", self.url, "--project", "sandbox", "--repo", URL,
+                "--idle", "0.2", *extra]
+        args += ["--rented"] if rented else ["--token-file", str(self.token_file)]
+        with out.open("w") as handle:
+            proc = subprocess.Popen(self.command(*args), env=self.gpu_env, text=True,
+                                    stdin=subprocess.PIPE, stdout=handle, stderr=handle)
+        self.addCleanup(self.reap, proc)
+        proc.stdin.write(self.token + "\n" if rented else "")
+        proc.stdin.close()
+        self.until(lambda: "plugged in" in out.read_text() or proc.poll() is not None)
+        self.assertIn("plugged in", out.read_text())
+        return proc, out
+
+    def reap(self, proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(10)
+
+    def until(self, check, timeout=30):
+        deadline = time.time() + timeout
+        while not check():
+            self.assertLess(time.time(), deadline, "timed out")
+            time.sleep(0.05)
+
+    def unplug(self):
+        return subprocess.run(self.command("unplug"), env=self.gpu_env, timeout=60,
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
+
+    def status(self, task_id):
+        return self.store().get_task(task_id)["status"]
+
+    def seen(self):
+        return {entry["runner"]: entry for entry in self.store().list_runners()}["vm"]
+
+    def start_long_task(self):
+        """A GPU task whose command is running now; returns the command's pid."""
+        pidfile = self.tmp / "command.pid"
+        self.submit("long", require_tags=["gpu"],
+                    task='gpu-run: echo $$ > "%s"; exec sleep 60' % pidfile)
+        self.until(lambda: pidfile.exists() and pidfile.read_text().strip())
+        return int(pidfile.read_text())
+
+
+class PlugTest(Machine):
+    def test_only_gpu_tasks_run_and_the_result_comes_back(self):
+        self.submit("early", require_tags=["gpu", "nvidia"], paths="gpu-result.txt",
+                    task="gpu-run: echo hello; touch junk; echo x >> README.md; exit 3\nMore words.")
+        self.submit("normal", task="gpu-run: echo no")
+        self.submit("amd-only", require_tags=["gpu", "amd"], task="gpu-run: echo no")
+        self.assertEqual(self.status("early"), "queued")  # no GPU online: it waits
+        # A commit made after the machine cloned is fetched, not refused.
+        self.plug()
+        self.until(lambda: self.status("early") == "review_pending")
+        (self.repo / "later.txt").write_text("later\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "later")
+        self.submit("newer", base=git(self.repo, "rev-parse", "HEAD"), require_tags=["gpu"],
+                    task="gpu-run: cat later.txt")
+        self.until(lambda: self.status("newer") == "review_pending")
+        patch = self.store().get_patch("early").decode()
+        self.assertEqual(patch.count("diff --git"), 1)
+        for text in ("gpu-result.txt", "+gpu: Test Card (8188 MiB)", "+exit code: 3", "+hello"):
+            self.assertIn(text, patch)
+        self.assertEqual(self.status("normal"), "queued")
+        self.assertEqual(self.status("amd-only"), "queued")
+        seen = self.seen()
+        self.assertEqual((seen["tags"], seen["opt_in_tags"], seen["roles"], seen["providers"]),
+                         (["gpu", "nvidia"], ["gpu"], ["work"], ["gpu"]))
+        self.assertEqual(seen["projects"], {"sandbox": ["work"]})
+        self.assertEqual(seen["health"]["gpu"], "Test Card (8188 MiB)")
+
+    def test_the_result_is_reviewed_on_a_machine_without_a_gpu(self):
+        self.submit("x", require_tags=["gpu"], paths="gpu-result.txt", task="gpu-run: echo hi")
+        self.plug()
+        self.until(lambda: self.status("x") == "review_pending")
+        (self.tmp / "fake-workers.json").write_text(json.dumps(
+            {"workers": [fleet_testenv.fake_worker("vibe")]}))
+        done = self.run_once(self.url, "vibe", token_file=self.reviewer_token_file)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.status("x"), "ready")
+
+    def test_the_launcher_needs_no_client_config(self):
+        done = subprocess.run([str(ROOT / "bin" / "fleet"), "gpu", "check"], env=self.gpu_env,
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual((done.returncode, done.stdout),
+                         (0, "GPU ok: nvidia, Test Card (8188 MiB)\n"), done.stderr)
+
+    def test_unplug_hands_the_running_task_back(self):
+        proc, out = self.plug()
+        pid = self.start_long_task()
+        done = self.unplug()
+        self.assertEqual((done.returncode, done.stdout), (0, "unplugged\n"), done.stderr)
+        self.assertEqual(proc.wait(10), 0)
+        task = self.store().get_task("long")
+        self.assertEqual(task["status"], "queued")
+        self.assertEqual([a["status"] for a in task["attempts"]], ["released"])
+        with self.assertRaises(ProcessLookupError):
+            for _ in range(100):
+                os.kill(pid, 0)
+                time.sleep(0.05)
+        self.assertIn("task long is back in the queue", out.read_text())
+        self.assertFalse(self.seen()["health"]["ok"])
+        self.assertEqual(self.unplug().stdout, "not plugged in\n")
+
+    def test_a_card_that_stops_working_takes_no_more_tasks(self):
+        self.plug()
+        fake_smi(self.bin, "nvidia-smi", "", 9)
+        self.until(lambda: self.seen()["health"]["ok"] is False)
+        self.submit("x", require_tags=["gpu"], task="gpu-run: true")
+        time.sleep(1)
+        self.assertEqual(self.status("x"), "queued")
+
+    def test_rented_machine_saves_nothing(self):
+        fake_smi(self.bin, "amd-smi", json.dumps(AMD))
+        (self.bin / "nvidia-smi").unlink()
+        self.submit("plain", require_tags=["gpu"], task="gpu-run: echo no")
+        self.submit("ok", require_tags=["gpu", "rented"], task="gpu-run: env")
+        proc, _ = self.plug(rented=True)
+        self.until(lambda: self.status("ok") == "review_pending")
+        self.assertEqual(self.status("plain"), "queued")
+        self.assertNotIn(self.token, self.store().get_patch("ok").decode())
+        for path in self.user.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(self.token.encode(), path.read_bytes(), path)
+        proc.send_signal(signal.SIGHUP)  # what a closed ssh session sends
+        self.assertEqual(proc.wait(30), 0)
+        self.assertEqual([p.name for p in self.user.iterdir()], [".fleet-gpu.lock"])
+
+    def test_refusals(self):
+        base = ["plug", "--queue", self.url, "--project", "sandbox", "--repo", URL]
+        token = ["--token-file", str(self.token_file)]
+
+        def refused(args, why, stdin=""):
+            done = subprocess.run(self.command(*args), env=self.gpu_env, input=stdin,
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertIn(why, done.stderr)
+            self.assertNotIn(self.token, done.stdout + done.stderr)
+
+        refused(base, "--token-file")
+        refused(base + token + ["--rented"], "--token-file")
+        refused(base[:-1] + ["https://user:pw@example.com/a/b"] + token, "no login")
+        refused(base + ["--rented"], "refused this machine", stdin="wrong\n")
+        self.gpu_env["GH_TOKEN"] = "x"
+        refused(base + ["--rented"], "GH_TOKEN", stdin=self.token + "\n")
+        fake_smi(self.bin, "nvidia-smi", "", 9)
+        refused(base + token, "nvidia-smi failed")
+
+    def test_the_queue_enforces_the_limits_of_a_rented_token(self):
+        """The documented runner_policy holds whatever the machine claims."""
+        store = type(self.store())(str(self.qhome / "queue.db"), runner_policy={
+            "vm": {"opt_in_tags": ["gpu", "rented"], "roles": ["work"]}})
+        self.submit("normal")
+        self.submit("plain", require_tags=["gpu"])
+        claims = {"tags": ["gpu", "rented"], "opt_in_tags": None, "roles": ["work", "review"]}
+        self.assertIsNone(store.lease_work("vm", ["gpu"], **claims))
+        self.assertIsNone(store.lease_review("vm", ["gpu"], **claims))
+        self.submit("ok", require_tags=["gpu", "rented"])
+        self.assertEqual(store.lease_work("vm", ["gpu"], **claims)["task_id"], "ok")
+
+
+class LostMachineTest(Machine):
+    LEASE = 2
+
+    def test_power_loss_mid_task_queues_it_again(self):
+        proc, _ = self.plug()
+        pid = self.start_long_task()
+        proc.kill()  # no goodbye
+        proc.wait(10)
+        os.kill(pid, signal.SIGKILL)
+        time.sleep(2.5)
+        self.store().expire_leases()
+        self.assertEqual(self.status("long"), "queued")
+        left = self.user / ".fleet-gpu" / "work"
+        self.assertEqual(len(list(left.iterdir())), 1)
+        (self.tmp / "command.pid").unlink()
+        self.plug()  # power is back: it cleans up and takes the task again
+        self.until(lambda: self.status("long") == "running")
+        self.assertEqual(len(self.store().get_task("long")["attempts"]), 2)
+        self.until(lambda: (self.tmp / "command.pid").exists())
+        self.assertEqual(self.unplug().returncode, 0)
+        self.assertEqual(list(left.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

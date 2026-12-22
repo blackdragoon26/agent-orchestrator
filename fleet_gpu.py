@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""Plug a GPU machine into the shared queue, and unplug it (docs/gpu-runner.md).
+
+    fleet gpu check
+    fleet gpu plug --queue URL --project NAME --repo HTTPS_URL --token-file FILE
+    fleet gpu plug --queue URL --project NAME --repo HTTPS_URL --rented
+    fleet gpu unplug
+
+plug stays in the foreground and is a normal pull runner (runner.py) with fixed
+limits: work only, never reviews, one task at a time, one repo, and only tasks
+that ask for the "gpu" tag. It needs no AI login: workers/gpu_run.sh runs the
+command a task names and sends the output back as gpu-result.txt.
+"""
+
+import argparse
+import fcntl
+import getpass
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import runner
+
+HOME = "~/.fleet-gpu"
+LOCK = "~/.fleet-gpu.lock"
+SMI_TIMEOUT = 30
+UNPLUG_TIMEOUT = 120
+# Logins a rented machine must not hold while it is plugged in.
+LOGIN_FILES = ("~/.config/gh/hosts.yml", "~/.git-credentials", "~/.netrc",
+               "~/.claude/.credentials.json", "~/.codex/auth.json", "~/.vibe/.env")
+LOGIN_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY",
+             "OPENAI_API_KEY", "MISTRAL_API_KEY", "GEMINI_API_KEY")
+
+
+class GpuError(Exception):
+    """A plain-words reason why this machine cannot join."""
+
+
+def _say(text):
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass  # the terminal is gone (a dropped ssh session): still clean up
+
+
+# -- the card ----------------------------------------------------------------
+
+def _smi(argv):
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, errors="replace",
+                              stdin=subprocess.DEVNULL, timeout=SMI_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise GpuError("%s did not run (%s)" % (argv[0], type(error).__name__))
+    if proc.returncode != 0:
+        raise GpuError("%s failed (exit %d)" % (argv[0], proc.returncode))
+    return proc.stdout
+
+
+def _nvidia_cards():
+    text = _smi(["nvidia-smi", "--query-gpu=name,memory.total",
+                 "--format=csv,noheader,nounits"])
+    cards = []
+    for line in filter(str.strip, text.splitlines()):
+        name, _, memory = line.rpartition(",")
+        if not name.strip() or not memory.strip().isdigit():
+            raise GpuError("nvidia-smi gave no usable card")
+        cards.append((name.strip(), int(memory)))
+    return cards
+
+
+def _amd_cards():
+    text = _smi(["amd-smi", "static", "--asic", "--vram", "--json"])
+    cards = []
+    try:
+        doc = json.loads(text)
+        # Newer releases wrap the list in {"gpu_data": [...]}.
+        for gpu in doc["gpu_data"] if isinstance(doc, dict) else doc:
+            size = gpu["vram"]["size"]
+            memory = int(size["value"]) * (1024 if size["unit"].upper().startswith("G") else 1)
+            name = str(gpu["asic"].get("market_name") or "N/A")
+            cards.append(("AMD GPU (model not reported)" if name == "N/A" else name, memory))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise GpuError("amd-smi gave no usable card")
+    return cards
+
+
+def detect():
+    """(vendor, [(card name, memory in MiB), ...]) or GpuError."""
+    reasons = []
+    for tool, vendor, read in (("nvidia-smi", "nvidia", _nvidia_cards),
+                               ("amd-smi", "amd", _amd_cards)):
+        if shutil.which(tool) is None:
+            continue
+        try:
+            cards = read()
+            if cards and all(memory > 0 for _, memory in cards):
+                return vendor, cards
+            reasons.append("%s found no card" % tool)
+        except GpuError as error:
+            reasons.append(str(error))
+    raise GpuError("; ".join(reasons) or "neither nvidia-smi nor amd-smi is installed")
+
+
+def describe(cards):
+    return ", ".join("%s (%d MiB)" % card for card in cards)
+
+
+# -- the runner --------------------------------------------------------------
+
+class GpuRunner(runner.Runner):
+    """runner.Runner plus three things: the card is checked before every lease,
+    its one repo is always fetched, and unplugging hands the task back."""
+
+    gpu = ""
+
+    def _capacity_short(self):
+        try:
+            detect()
+        except GpuError as error:
+            return "GPU not working: %s" % error
+        return super()._capacity_short()
+
+    def _health_payload(self, ok, **extra):
+        return super()._health_payload(ok, gpu=self.gpu, **extra)
+
+    def _lease_health(self):
+        return {**super()._lease_health(), "gpu": self.gpu}
+
+    def _maybe_fetch_origin(self, repo):
+        try:
+            self.fetch_fn(repo)
+        except Exception as error:
+            sys.stderr.write("fleet gpu: git fetch failed (%s)\n" % type(error).__name__)
+        return True
+
+    def _run_adapter(self, proc, work_limit, state):
+        try:
+            return super()._run_adapter(proc, work_limit, state)
+        except KeyboardInterrupt:
+            state.kill(proc)
+            raise
+
+    def handle(self, lease):
+        try:
+            return super().handle(lease)
+        except KeyboardInterrupt:
+            # A clean unplug: the task is queued again now, not when the lease
+            # runs out, and it does not count as a lost attempt.
+            if self._valid_lease(lease):
+                status, _ = self.post("/v1/attempts/%s/release" % lease["attempt_id"], {})
+                _say("task %s %s" % (lease["task_id"], "is back in the queue" if status == 200
+                      else "goes back to the queue when its lease runs out"))
+            raise
+
+
+def _refuse_logins():
+    found = [path for path in LOGIN_FILES if os.path.exists(os.path.expanduser(path))]
+    found += [name for name in LOGIN_ENV if os.environ.get(name)]
+    if found:
+        raise GpuError("a rented machine must hold no logins; remove: " + ", ".join(found))
+
+
+def _token(args):
+    if args.token_file:
+        token = runner._load_token(os.path.expanduser(args.token_file))
+    elif sys.stdin.isatty():
+        token = getpass.getpass("runner token (not shown, not saved): ").strip()
+    else:
+        token = sys.stdin.readline().strip()
+    if not token:
+        raise GpuError("no runner token")
+    return token
+
+
+def _clone(url, dest):
+    """The one repo, over https. An existing clone must be of the same repo."""
+    if os.path.isdir(dest):
+        proc = subprocess.run(["git", "-C", dest, "remote", "get-url", "origin"],
+                              capture_output=True, text=True, env=runner.clean_git_env())
+        if proc.stdout.strip() != url:
+            raise GpuError("%s holds another repo; move it away first" % dest)
+        return
+    try:
+        runner._default_clone(url, dest)
+    except BaseException as error:
+        shutil.rmtree(dest, ignore_errors=True)
+        if isinstance(error, KeyboardInterrupt):
+            raise
+        raise GpuError("could not clone the repo (%s)" % error)
+
+
+def _lock():
+    """The open lock file, or None when a plugged-in runner holds it."""
+    handle = open(os.path.expanduser(LOCK), "a+", encoding="utf-8")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
+def _interrupt(signum, frame):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
+def cmd_check(args):
+    vendor, cards = detect()
+    _say("GPU ok: %s, %s" % (vendor, describe(cards)))
+    return 0
+
+
+def cmd_plug(args):
+    if args.rented == bool(args.token_file):
+        raise GpuError("give --token-file on your own machine, or --rented "
+                       "(which asks for the token and never saves it)")
+    if not runner._PROJECT.fullmatch(args.project) or args.project in (".", ".."):
+        raise GpuError("invalid project name")
+    if not runner.is_valid_remote_url(args.repo):
+        raise GpuError("--repo must be a plain https:// URL with no login in it")
+    if args.rented:
+        _refuse_logins()
+    vendor, cards = detect()
+    _say("GPU ok: %s, %s" % (vendor, describe(cards)))
+    token = _token(args)
+    lock = _lock()
+    if lock is None:
+        raise GpuError("already plugged in; run: fleet gpu unplug")
+    home = None
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, _interrupt)
+        lock.truncate(0)
+        lock.write(str(os.getpid()))
+        lock.flush()
+        if args.rented:
+            home = tempfile.mkdtemp(prefix=".fleet-gpu-rented-", dir=os.path.expanduser("~"))
+        else:
+            home = os.path.expanduser(HOME)
+            os.makedirs(home, mode=0o700, exist_ok=True)
+        repo = os.path.join(home, "repos", args.project)
+        os.makedirs(os.path.dirname(repo), exist_ok=True)
+        # The lock is ours, so any worktree here is left over from a power loss.
+        shutil.rmtree(os.path.join(home, "work"), ignore_errors=True)
+        _clone(args.repo, repo)
+        rented = ["rented"] if args.rented else []
+        machine = GpuRunner(SimpleNamespace(
+            queue=args.queue, token=token, home=home, heartbeat=15, idle=args.idle, pool=1,
+            providers=["gpu"], reviews={},
+            adapters={"gpu": runner.RUNNER_DIR / "workers" / "gpu_run.sh"},
+            projects={args.project: {"path": repo, "roles": ["work"],
+                                     "acceptance_prefix": None}},
+            arch=runner._normalize_arch(platform.machine()), roles=["work"],
+            tags=["gpu", vendor] + rented, opt_in_tags=["gpu"] + rented,
+            _defer_auto_load=True))
+        machine.gpu = describe(cards)
+        os.environ["FLEET_GPU"] = machine.gpu
+        status, _ = machine.post("/v1/runners/health", machine._health_payload(True))
+        if status != 200:
+            raise GpuError("the queue cannot be reached" if status is None
+                           else "the queue refused this machine (status %s)" % status)
+        _say("plugged in: %s, only tasks tagged %s. Ctrl-C or 'fleet gpu unplug' to leave."
+             % (args.project, "+".join(machine.opt_in_tags)))
+        try:
+            machine.run(False)
+        except KeyboardInterrupt:
+            machine.post("/v1/runners/health",
+                         machine._health_payload(False, state="offline"))
+            raise
+    except KeyboardInterrupt:
+        _say("unplugged")
+        return 0
+    finally:
+        if args.rented and home:
+            shutil.rmtree(home, ignore_errors=True)
+        lock.close()
+
+
+def cmd_unplug(args):
+    deadline = time.monotonic() + UNPLUG_TIMEOUT
+    asked = False
+    while True:
+        lock = _lock()
+        if lock is not None:
+            lock.close()
+            print("unplugged" if asked else "not plugged in")
+            return 0
+        pid = Path(os.path.expanduser(LOCK)).read_text(encoding="utf-8").strip()
+        if not asked and re.fullmatch(r"[1-9]\d*", pid):
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            asked = True
+        if time.monotonic() >= deadline:
+            raise GpuError("still stopping after %d s" % UNPLUG_TIMEOUT)
+        time.sleep(0.2)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="fleet gpu", description="Plug in a GPU machine")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check", help="show the card and its memory").set_defaults(fn=cmd_check)
+    plug = sub.add_parser("plug", help="check the card, then take GPU tasks until unplugged")
+    plug.add_argument("--queue", required=True, metavar="URL")
+    plug.add_argument("--project", required=True, help="the project's name on the queue")
+    plug.add_argument("--repo", required=True, metavar="HTTPS_URL")
+    plug.add_argument("--token-file", help="this runner's token (mode 0600), own machine only")
+    plug.add_argument("--rented", action="store_true",
+                      help="save no token, refuse logins, delete the clone on the way out")
+    plug.add_argument("--idle", type=float, default=30, help=argparse.SUPPRESS)
+    plug.set_defaults(fn=cmd_plug)
+    sub.add_parser("unplug", help="stop and hand a running task back").set_defaults(fn=cmd_unplug)
+    args = parser.parse_args(argv)
+    try:
+        return args.fn(args)
+    except GpuError as error:
+        sys.stderr.write("fleet gpu: %s\n" % error)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
