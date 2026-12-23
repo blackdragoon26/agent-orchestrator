@@ -8,6 +8,7 @@ that ask for a GPU. With no GPU online those tasks wait in the queue.
 | plug in with | `--token-file` | `--rented` |
 | takes tasks tagged | `gpu` | `gpu` and `rented` |
 | also has the tag | `nvidia` | `amd` |
+| system tag | `linux`, or `windows` with `--ssh` | `linux` |
 | after unplugging | keeps its clone in `~/.fleet-gpu` | deletes its clone and logs |
 
 Needed on the machine: Linux, Python 3.10+, git, this repo, and a working
@@ -92,7 +93,8 @@ To keep the runner going, use `deploy/gpu/fleet-gpu.service`.
 While it cannot use the card it says why (off, wrong key, unknown host key, no
 `nvidia-smi`, broken driver) and tries again. For each task it copies the commit's
 files over and runs the command as `fleet-gpu` with `cmd.exe`, so a `gpu-run:` line
-must be a Windows command. It means what it means at a normal prompt: `%VAR%` is
+must be a Windows command: also give the task `--require-tag windows` if you have
+Linux GPU machines too. It means what it means at a normal prompt: `%VAR%` is
 replaced, and an unknown `%NAME%` stays as it is. If the laptop goes away mid task,
 the task goes back in the queue.
 
@@ -146,7 +148,8 @@ A command that runs past `--work-limit` is stopped and leaves no result.
 
 ## When the machine goes away
 
-- Unplugged: the running task is back in the queue at once.
+- Unplugged: the command is stopped, then its task is back in the queue. If the
+  laptop cannot be reached, the runner keeps the task until it can stop the command.
 - Power or network lost: the task is back in the queue when its lease runs out
   (two minutes by default).
 - Lost twice in the same task: it is `escalated`, so a person decides.

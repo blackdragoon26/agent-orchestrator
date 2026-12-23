@@ -239,15 +239,23 @@ $null = $run.Handle
 $run.WaitForExit()
 exit $run.ExitCode
 """ % (REMOTE_DIR, REMOTE_DIR)
+# Without task.txt a _START that has not noted its id yet runs nothing.
 _STOP = """
 Set-Location $HOME
+Remove-Item %s\\task.txt -ErrorAction SilentlyContinue
 $id = Get-Content %s\\pid -ErrorAction SilentlyContinue
 if ($id -and $id -ne $PID -and (Get-Process -Id $id -ErrorAction SilentlyContinue).Name -eq 'powershell') {
     Stop-Process -Force -Id $id
     Start-Sleep 1
+    if (Get-Process -Id $id -ErrorAction SilentlyContinue) { exit 1 }
 }
 if (Test-Path %s) { Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue }
-""" % (REMOTE_DIR, REMOTE_DIR, REMOTE_DIR)
+""" % ((REMOTE_DIR,) * 4)
+
+
+def _stop_there(host):
+    """True when the machine answered and no command runs there any more."""
+    return _powershell(host, _STOP + "exit 0\n") == 0
 
 
 def _run_cmd():
@@ -295,7 +303,7 @@ def run_there(host, command):
                           stdin=subprocess.DEVNULL).returncode
     if code == 255:
         return LOST
-    _powershell(host, _STOP)
+    _stop_there(host)  # the command is over: this only tidies up
     return code
 
 
@@ -307,6 +315,7 @@ class GpuRunner(runner.Runner):
 
     gpu = ""
     host = None
+    _attempt = None
 
     def _capacity_short(self):
         if _hold.pending:  # asked to leave while a task was starting or reporting
@@ -336,21 +345,45 @@ class GpuRunner(runner.Runner):
 
     def _run_adapter(self, proc, work_limit, state):
         try:
-            _hold.on = False
-            if _hold.pending:
-                raise KeyboardInterrupt
-            return super()._run_adapter(proc, work_limit, state)
+            try:
+                _hold.on = False
+                if _hold.pending:
+                    raise KeyboardInterrupt
+                return super()._run_adapter(proc, work_limit, state)
+            finally:
+                _hold.on = True
         except KeyboardInterrupt:
             state.kill(proc)
             raise
         finally:
-            _hold.on = True
-            if self.host and state.killed.is_set():
-                _powershell(self.host, _STOP)
+            if state.killed.is_set():
+                self._wait_stopped(proc)
+
+    def _wait_stopped(self, proc):
+        """Keep the task until its command is known to have stopped, however long
+        that takes: once it is handed back, another machine may run it."""
+        said = False
+        while not self._stopped(proc):
+            status, _ = self.post("/v1/attempts/%s/heartbeat" % self._attempt, {})
+            if status == 409:
+                return  # the queue already took it away
+            if not said:
+                _say("cannot tell yet whether the command has stopped; keeping its task until it has")
+                said = True
+            self.sleep(min(self.idle, self.heartbeat))
+
+    def _stopped(self, proc):
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            return False
+        return self._group_gone(proc) and (not self.host or _stop_there(self.host))
 
     def _report_result(self, lease, attempt_id, worktree, base_sha, code,
                        cancel_confirmed=False):
         if code == LOST and not cancel_confirmed:
+            if self.host:
+                _stop_there(self.host)  # it may only have been a short break
             _say("lost the connection to the GPU machine; task %s is back in the queue" % lease["task_id"])
             ok = self.release_attempt(attempt_id)
             self.sleep(self.idle)
@@ -361,6 +394,7 @@ class GpuRunner(runner.Runner):
     def handle(self, lease):
         # Only _run_adapter may be interrupted: it knows which command to stop.
         _hold.on = True
+        self._attempt = lease.get("attempt_id") if isinstance(lease, dict) else None
         try:
             return super().handle(lease)
         except KeyboardInterrupt:
@@ -372,6 +406,10 @@ class GpuRunner(runner.Runner):
                       else "goes back to the queue when its lease runs out"))
             raise
         finally:
+            # A command that was killed could not remove its own temporary files.
+            tmp = os.path.join(self.home, "tmp")
+            shutil.rmtree(tmp, ignore_errors=True)
+            os.makedirs(tmp, exist_ok=True)
             _hold.on = False
 
 
@@ -429,8 +467,8 @@ _hold = SimpleNamespace(on=False, pending=False)
 def _interrupt(signum, frame):
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, signal.SIG_IGN)
+    _hold.pending = True  # also when Python loses the exception below
     if _hold.on:
-        _hold.pending = True
         return
     raise KeyboardInterrupt
 
@@ -453,9 +491,6 @@ def cmd_plug(args):
         raise GpuError("--ssh needs USER@MACHINE and does not go with --rented")
     if args.rented:
         _refuse_logins()
-    vendor, cards = wait_for(args.ssh, args.idle) if args.ssh else detect()
-    _say("GPU ok: %s, %s" % (vendor, describe(cards)))
-    token = _token(args)
     lock = _lock()
     if lock is None:
         raise GpuError("already plugged in; run: fleet gpu unplug")
@@ -466,6 +501,9 @@ def cmd_plug(args):
         lock.truncate(0)
         lock.write(str(os.getpid()))
         lock.flush()
+        vendor, cards = wait_for(args.ssh, args.idle) if args.ssh else detect()
+        _say("GPU ok: %s, %s" % (vendor, describe(cards)))
+        token = _token(args)
         if args.rented:
             home = tempfile.mkdtemp(prefix=".fleet-gpu-rented-", dir=os.path.expanduser("~"))
         else:
@@ -488,7 +526,8 @@ def cmd_plug(args):
                                      "acceptance_prefix": None}},
             arch="amd64" if args.ssh else runner._normalize_arch(platform.machine()),
             roles=["work"],
-            tags=["gpu", vendor] + rented, opt_in_tags=["gpu"] + rented,
+            tags=["gpu", vendor, "windows" if args.ssh else "linux"] + rented,
+            opt_in_tags=["gpu"] + rented,
             _defer_auto_load=True))
         machine.gpu = describe(cards)
         machine.host = args.ssh
