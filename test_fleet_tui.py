@@ -73,6 +73,16 @@ else:
     events = sys.modules["textual.events"]
     Offset = sys.modules["textual.geometry"].Offset
 
+#: ``PIL.Image.Image`` when Pillow is installed, else ``None``: the logo tests
+#: patch ``_pil_available`` to say what the code may assume, so the real class
+#: has to be resolved here, once, without that patch.
+try:
+    from PIL import Image as _PIL_MODULE
+
+    PIL_IMAGE = _PIL_MODULE.Image
+except Exception:
+    PIL_IMAGE = None
+
 import fleet_ai_config
 import fleet_tui
 import fleet_tui_cache
@@ -2564,7 +2574,13 @@ class TestImagesFallback(unittest.TestCase):
                 self.assertIsNone(fleet_tui._logo_widget_class())
 
     def test_a_placed_logo_has_an_explicit_non_zero_size(self):
-        """A 0x0 widget renders nothing at all: the size is always set."""
+        """A 0x0 widget renders nothing at all: the size is always set.
+
+        ``offset_x``/``offset_y`` is the stub/legacy shape of a style object;
+        the real Textual one (a single ``offset`` pair) is covered by the
+        running-app test below.
+        """
+
         class Styles:
             position = None
             width = 0
@@ -2580,7 +2596,8 @@ class TestImagesFallback(unittest.TestCase):
         self.assertGreater(widget.styles.height, 0)
         self.assertEqual((widget.styles.offset_x, widget.styles.offset_y), (3, 7))
         self.assertEqual(widget.styles.position, "absolute")
-        # a Textual without per-widget offsets says so instead of guessing
+        # a style object with neither shape says so instead of guessing: the
+        # caller keeps the text badge, so a bare glyph is never exposed
         class NoOffsets:
             position = None
             width = 0
@@ -2588,12 +2605,185 @@ class TestImagesFallback(unittest.TestCase):
 
         self.assertFalse(fleet_tui._place_logo(
             types.SimpleNamespace(styles=NoOffsets()), 0, 0))
+        self.assertFalse(fleet_tui._place_logo(types.SimpleNamespace(), 0, 0))
+
+    @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+    def test_a_placed_logo_lands_on_the_real_textual_styles(self):
+        """Real ``RenderStyles`` carries ``offset``/``position``/``overlay``.
+
+        Asking for ``offset_x``/``offset_y`` -- attributes no real Textual has
+        -- made ``_place_logo`` answer False on every terminal, which is why
+        the logos never replaced the text badges on iTerm2 or kitty.
+        """
+
+        class LogoApp(fleet_tui.App):
+            def compose(self):
+                yield fleet_tui.Static(fleet_tui.Text("logo"), id="logo")
+
+        async def _run():
+            app = LogoApp()
+            async with app.run_test(size=(40, 12)) as pilot:
+                widget = app.query_one("#logo", fleet_tui.Static)
+                # the real style object, with nothing monkey-patched onto it
+                self.assertFalse(hasattr(widget.styles, "offset_x"))
+                self.assertTrue(fleet_tui._place_logo(widget, 5, 3))
+                await pilot.pause(0.02)
+                self.assertEqual(
+                    (float(widget.styles.offset.x.value),
+                     float(widget.styles.offset.y.value)),
+                    (5.0, 3.0),
+                )
+                self.assertEqual(str(widget.styles.position), "absolute")
+                self.assertEqual(str(widget.styles.overlay), "screen")
+                self.assertEqual(
+                    (float(widget.styles.width.value),
+                     float(widget.styles.height.value)),
+                    (float(fleet_tui.LOGO_WIDTH), float(fleet_tui.LOGO_HEIGHT)),
+                )
+                # ... and the cells it claims are the cells it lands on
+                region = widget.region
+                self.assertEqual(
+                    (region.x, region.y, region.width, region.height),
+                    (5, 3, fleet_tui.LOGO_WIDTH, fleet_tui.LOGO_HEIGHT),
+                )
+
+        asyncio.run(_run())
+
+    def test_the_tty_check_needs_both_streams(self):
+        for stdin_tty, stdout_tty, expected in ((True, True, True),
+                                                (True, False, False),
+                                                (False, True, False)):
+            with mock.patch.object(
+                sys, "stdin",
+                types.SimpleNamespace(isatty=lambda tty=stdin_tty: tty),
+            ):
+                with mock.patch.object(
+                    sys, "stdout",
+                    types.SimpleNamespace(isatty=lambda tty=stdout_tty: tty),
+                ):
+                    self.assertIs(fleet_tui._stdio_is_a_tty(), expected)
+        # a stream without ``isatty`` is not a terminal either
+        with mock.patch.object(sys, "stdin", types.SimpleNamespace()):
+            self.assertFalse(fleet_tui._stdio_is_a_tty())
+
+    def _prime(self, env=None, ascii_only=False, tty=True):
+        """Run ``_prime_textual_image`` with a recorded widget-module import."""
+        base = dict(self.CLEAN_GRAPHICS_ENV)
+        base["FLEET_TUI_IMAGES"] = ""
+        base.update(env or {})
+        calls = []
+
+        def fake_import():
+            calls.append("widget")
+            return types.SimpleNamespace(AutoImage=object)
+
+        with mock.patch.dict(os.environ, base):
+            with mock.patch.object(fleet_tui, "textual_image", object()):
+                with mock.patch.object(fleet_tui, "_import_textual_image_widget",
+                                       fake_import):
+                    with mock.patch.object(fleet_tui, "_stdio_is_a_tty",
+                                           lambda: tty):
+                        primed = fleet_tui._prime_textual_image(
+                            ascii_only=ascii_only)
+        return primed, calls
+
+    def test_textual_image_is_primed_before_the_app_runs(self):
+        """``textual_image.widget`` must be imported before Textual owns the tty.
+
+        The import probes the terminal for a graphics protocol; done later --
+        from inside the running app, which is what the first logo sync does --
+        the probe never gets its answer and every logo renders as text.
+        """
+        for env in ({"TERM": "xterm-kitty"}, {"TERM_PROGRAM": "iTerm.app"},
+                    {"FLEET_TUI_IMAGES": "1"}):
+            self.assertEqual(self._prime(env), (True, ["widget"]), env)
+
+    def test_no_terminal_probe_where_none_can_work(self):
+        # a pipe, CI, a unit test: never write an escape query to stdout
+        self.assertEqual(self._prime({"TERM": "xterm-kitty"}, tty=False),
+                         (False, []))
+        # ``--ascii`` is a promise about the output: no images, no probe
+        self.assertEqual(self._prime({"TERM": "xterm-kitty"}, ascii_only=True),
+                         (False, []))
+        # FLEET_TUI_IMAGES=0 forces the badge path, probe included
+        self.assertEqual(
+            self._prime({"TERM": "xterm-kitty", "FLEET_TUI_IMAGES": "0"}),
+            (False, []))
+        # a terminal that reports no graphics protocol
+        self.assertEqual(self._prime({"TERM": "screen-256color"}), (False, []))
+        # no textual-image at all
+        with mock.patch.dict(os.environ, {"TERM": "xterm-kitty"}):
+            with mock.patch.object(fleet_tui, "textual_image", None):
+                with mock.patch.object(fleet_tui, "_stdio_is_a_tty",
+                                       lambda: True):
+                    self.assertFalse(fleet_tui._prime_textual_image())
+        # an import that fails is still not fatal
+        with mock.patch.dict(os.environ, {"TERM": "xterm-kitty"}):
+            with mock.patch.object(fleet_tui, "textual_image", object()):
+                with mock.patch.object(fleet_tui, "_stdio_is_a_tty",
+                                       lambda: True):
+                    with mock.patch.object(
+                        fleet_tui, "_import_textual_image_widget",
+                        mock.Mock(side_effect=ImportError("no widget")),
+                    ):
+                        self.assertFalse(fleet_tui._prime_textual_image())
+
+    @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+    def test_run_tui_primes_textual_image_before_app_run(self):
+        """The prime happens on the real entry point, right before ``app.run``."""
+        order = []
+
+        def fake_prime(ascii_only=False):
+            order.append(("prime", bool(ascii_only)))
+            return True
+
+        def fake_run(self):
+            order.append(("run", bool(self.ascii_only)))
+
+        with mock.patch.object(fleet_tui, "_prime_textual_image", fake_prime):
+            with mock.patch.object(fleet_tui.FleetTuiApp, "run", fake_run):
+                self.assertEqual(
+                    fleet_tui.run_tui(_FakeClient(), projects_file=None,
+                                      ascii_only=False,
+                                      cache_dir=tempfile.mkdtemp(
+                                          prefix="prime-cache-")),
+                    0,
+                )
+        self.assertEqual(order, [("prime", False), ("run", False)])
 
     def test_logo_helpers_return_none_when_textual_image_missing(self):
         with mock.patch.object(fleet_tui, "textual_image", None):
             self.assertIsNone(fleet_tui._logo_widget_class())
             self.assertIsNone(fleet_tui._logo_renderable(object()))
             self.assertIsNone(fleet_tui._logo_renderable(None))
+
+    def test_a_logo_image_is_the_image_itself(self):
+        """``textual_image.widget`` takes the image, not a renderable wrapper.
+
+        Wrapping it in ``textual_image.renderable.Image`` is what made the real
+        widget constructor raise, and the badge fallback then hid it.
+        """
+        sentinel = object()
+        wrapper = mock.Mock(side_effect=AssertionError("wrapped in a renderable"))
+        with mock.patch.object(fleet_tui, "_logo_renderable", wrapper):
+            with mock.patch.object(fleet_tui, "_provider_pil_image",
+                                   lambda info, size=64: sentinel):
+                self.assertIs(fleet_tui._logo_image("vibe"), sentinel)
+                self.assertFalse(wrapper.called,
+                                 "the logo image must not be wrapped")
+            # a provider with no image stays no image (the badges stay on)
+            with mock.patch.object(fleet_tui, "_provider_pil_image",
+                                   lambda info, size=64: None):
+                self.assertIsNone(fleet_tui._logo_image("vibe"))
+        if PIL_IMAGE is not None:
+            image = fleet_tui._logo_image("vibe")
+            self.assertIsNotNone(image)
+            self.assertIsInstance(image, PIL_IMAGE)
+            # ... while the renderable wrapper is still a different object, for
+            # a caller that really wants one
+            renderable = fleet_tui._logo_renderable(image)
+            if renderable is not None:
+                self.assertIsNot(renderable, image)
 
     @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
     def test_images_mode_and_sync_logos_never_raise(self):
@@ -7553,6 +7743,10 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
 
     NOW = 2000.0
     BADGES = ("\u25c6", "\u2726", "\u2733")
+    #: Stands in for a rendered provider logo: a widget holding this exact
+    #: object got the image itself, while a ``textual_image.renderable.Image``
+    #: wrapper (what ``_logo_renderable`` builds) would be a different object.
+    LOGO_IMAGE = object()
 
     def _app(self, client=None, **kwargs):
         kwargs.setdefault("projects_file", "/tmp/projects.json")
@@ -7570,19 +7764,36 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
         return getattr(app.query_one("#graph").render(), "plain", "")
 
     def _logo_class(self, offsets=True):
-        """A fake textual-image widget class; ``offsets=False`` models a
-        Textual without per-widget offsets."""
+        """A fake textual-image widget class.
+
+        ``offsets=False`` is a stub widget whose style object carries neither
+        ``offset`` nor ``offset_x``/``offset_y``: the mount must then keep the
+        text badges (and never mounts the stub, so it needs only the two
+        attributes the logo path touches).  Nothing is monkey-patched onto a
+        real ``Static``: the style object is the installed Textual's own.
+        """
+        if not offsets:
+
+            class NoOffsetLogo:
+                def __init__(self, image=None, runner=None, provider=None,
+                             **kwargs):
+                    self.logo_image = image
+                    self.logo_runner = runner
+                    self.logo_provider = provider
+                    self.is_mounted = False
+                    self.styles = types.SimpleNamespace(
+                        position=None, width=0, height=0)
+
+            return NoOffsetLogo
 
         class Logo(fleet_tui.Static):
-            def __init__(self, renderable=None, runner=None, provider=None, **kwargs):
+            def __init__(self, image=None, runner=None, provider=None, **kwargs):
                 super().__init__(fleet_tui.Text("logo"))
                 self.logo_runner = runner
                 self.logo_provider = provider
-                if offsets:
-                    # RenderStyles accepts the attributes on this Textual, the
-                    # way a version with per-widget offsets would.
-                    self.styles.offset_x = 0
-                    self.styles.offset_y = 0
+                #: What textual-image was handed: the PIL image itself, or a
+                #: renderable wrapper (which the real widget rejects).
+                self.logo_image = image
 
         return Logo
 
@@ -7717,7 +7928,7 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
 
     def test_no_per_widget_offsets_keep_the_provider_tag(self):
         patches = self._patches(
-            self._logo_class(offsets=False), pil_image=object()
+            self._logo_class(offsets=False), pil_image=self.LOGO_IMAGE
         )
 
         async def check(app, pilot):
@@ -7750,7 +7961,7 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
         self._run_with(patches, check)
 
     def test_a_clean_mount_suppresses_the_provider_tag(self):
-        patches = self._patches(self._logo_class(), pil_image=object())
+        patches = self._patches(self._logo_class(), pil_image=self.LOGO_IMAGE)
 
         async def check(app, pilot):
             self.assertEqual(app._images_mode(), "logos")
@@ -7760,6 +7971,14 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
                 "a mounted logo must suppress the text tag it covers",
             )
             self.assertTrue(app._logo_widgets)
+            for widget in app._logo_widgets.values():
+                # the widget got the image itself, never a renderable wrapper
+                self.assertIs(widget.logo_image, self.LOGO_IMAGE)
+                # a zero-sized logo draws nothing at all
+                self.assertGreater(widget.region.width, 0)
+                self.assertGreater(widget.region.height, 0)
+                self.assertEqual(widget.region.width, fleet_tui.LOGO_WIDTH)
+                self.assertEqual(widget.region.height, fleet_tui.LOGO_HEIGHT)
             plain = self._plain(app)
             self.assertNotIn("vibe", plain)
             self.assertNotIn("gemini", plain)
@@ -7795,7 +8014,7 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
         single logo for its two rows and the uncovered row showed the bare
         badge glyph.  Every slot row must carry its own logo instead.
         """
-        patches = self._patches(self._logo_class(), pil_image=object())
+        patches = self._patches(self._logo_class(), pil_image=self.LOGO_IMAGE)
 
         async def check(app, pilot):
             self.assertEqual(app._images_mode(), "logos")
@@ -7808,18 +8027,20 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
             self.assertEqual(set(app._logo_widgets), set(ports))
             self.assertEqual(len(app._logo_widgets), len(ports))
             # ... each on its own row (a shared offset would cover one row)
-            offsets = [
-                int(widget.styles.offset_y) for widget in app._logo_widgets.values()
-            ]
-            self.assertEqual(len(set(offsets)), len(ports), offsets)
+            rows = [widget.region.y for widget in app._logo_widgets.values()]
+            self.assertEqual(len(set(rows)), len(ports), rows)
             region = canvas.content_region
             box_y = canvas._boxes["worker1"]["rect"][1]
             for agent_id, y in ports.items():
                 widget = app._logo_widgets[agent_id]
                 self.assertTrue(widget.is_mounted)
-                self.assertEqual(
-                    int(widget.styles.offset_y), region.y + box_y + y
-                )
+                # the cells it claims (real Textual ``styles.offset``) are the
+                # cells it really lands on
+                self.assertEqual(widget.region.y, region.y + box_y + y)
+                self.assertEqual(widget.region.width, fleet_tui.LOGO_WIDTH)
+                self.assertGreater(widget.region.width, 0)
+                self.assertGreater(widget.region.height, 0)
+                self.assertIs(widget.logo_image, self.LOGO_IMAGE)
                 self.assertEqual(widget.logo_provider, "vibe")
             # every badge glyph painted in the graph is covered by a logo
             badge = fleet_tui_model.provider_info("vibe")["badge"]
@@ -11232,6 +11453,10 @@ class TestMapProviderLogos(unittest.TestCase):
     """The map's provider boxes carry real textual-image badges (iTerm2)."""
 
     NOW = 2000.0
+    #: Stands in for a rendered logo when Pillow is not installed: a widget
+    #: holding this exact object was handed the image itself, not a
+    #: ``textual_image.renderable.Image`` wrapper.
+    LOGO_IMAGE = object()
 
     def _app(self):
         cache_dir = tempfile.mkdtemp(prefix="maplogo-cache-")
@@ -11242,16 +11467,21 @@ class TestMapProviderLogos(unittest.TestCase):
 
     @staticmethod
     def _logo_class():
-        """A fake textual-image widget class (no PIL, no protocol, no drawing)."""
+        """A fake textual-image widget class (no protocol, no drawing).
+
+        Nothing is monkey-patched onto its style object: it is the installed
+        Textual's real ``RenderStyles``, which carries ``offset`` and has no
+        ``offset_x``/``offset_y`` at all.
+        """
 
         class Logo(fleet_tui.Static):
-            def __init__(self, renderable=None, runner=None, provider=None,
+            def __init__(self, image=None, runner=None, provider=None,
                          **kwargs):
                 super().__init__(fleet_tui.Text("logo"))
                 self.logo_runner = runner
                 self.logo_provider = provider
-                self.styles.offset_x = 0
-                self.styles.offset_y = 0
+                #: What textual-image was handed by the app.
+                self.logo_image = image
 
         return Logo
 
@@ -11260,8 +11490,26 @@ class TestMapProviderLogos(unittest.TestCase):
         """A style length in cells (Textual keeps a width as a ``Scalar``)."""
         return float(getattr(scalar, "value", scalar))
 
+    def _fake_logo_image(self, provider):
+        """One logo image per provider: the real PIL image, or a sentinel.
+
+        Real Pillow logos when Pillow is installed, so the mounted widget can
+        be checked for receiving a ``PIL.Image.Image`` itself; a sentinel
+        otherwise, which a wrapped image would not be either.
+        """
+        cache = getattr(self, "_logo_image_cache", None)
+        if cache is None:
+            cache = self._logo_image_cache = {}
+        if provider not in cache:
+            image = None
+            if fleet_tui._pil_available():
+                image = fleet_tui._provider_pil_image(
+                    fleet_tui_model.provider_info(provider))
+            cache[provider] = image if image is not None else self.LOGO_IMAGE
+        return cache[provider]
+
     def _patches(self, env=None):
-        """textual-image + Pillow + an iTerm2 terminal, all faked."""
+        """textual-image + a graphics terminal, all faked."""
         graphics = {"TERM": "xterm", "TERM_PROGRAM": "iTerm.app",
                     "LC_TERMINAL": "iTerm2", "FLEET_TUI_IMAGES": ""}
         graphics.update(env or {})
@@ -11270,8 +11518,7 @@ class TestMapProviderLogos(unittest.TestCase):
             mock.patch.dict(os.environ, graphics),
             mock.patch.object(fleet_tui, "_logo_widget_class", self._logo_class),
             mock.patch.object(fleet_tui, "_pil_available", lambda: True),
-            mock.patch.object(fleet_tui, "_logo_image",
-                              lambda provider: ("renderable", provider)),
+            mock.patch.object(fleet_tui, "_logo_image", self._fake_logo_image),
         ]
 
     def _run_with(self, patches, check, ascii_only=False):
@@ -11323,14 +11570,29 @@ class TestMapProviderLogos(unittest.TestCase):
                 widget = screen._logo_widgets[box["key"]]
                 self.assertTrue(widget.is_mounted)
                 self.assertEqual(widget.logo_provider, box["key"])
-                # the badge cells the map itself named -- not a guess
-                self.assertEqual(int(widget.styles.offset_x),
-                                 region.x + box["badge_x"])
-                self.assertEqual(int(widget.styles.offset_y),
-                                 region.y + box["badge_y"])
+                # the widget got the image itself: handing the real
+                # textual-image widget a renderable is what raised and left
+                # the text badges in place (the iTerm2 report)
+                self.assertIs(widget.logo_image,
+                              self._logo_image_cache[box["key"]])
+                if PIL_IMAGE is not None:
+                    self.assertIsInstance(widget.logo_image, PIL_IMAGE)
+                # the badge cells the map itself named -- not a guess: the
+                # widget's real ``styles.offset`` pair is where it lands
+                expected = (region.x + box["badge_x"],
+                            region.y + box["badge_y"])
+                self.assertEqual(
+                    (float(widget.styles.offset.x.value),
+                     float(widget.styles.offset.y.value)),
+                    (float(expected[0]), float(expected[1])),
+                )
+                self.assertEqual(str(widget.styles.position), "absolute")
+                self.assertEqual((widget.region.x, widget.region.y), expected)
                 # a zero-sized widget renders nothing: the size is explicit
                 self.assertGreater(self._cells(widget.styles.width), 0)
                 self.assertGreater(self._cells(widget.styles.height), 0)
+                self.assertGreater(widget.region.width, 0)
+                self.assertGreater(widget.region.height, 0)
             # the coloured text badge is still painted underneath
             self.assertIn("mistral", screen.map_text())
 

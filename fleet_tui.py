@@ -689,6 +689,23 @@ def _logo_widget_class():
         return None
 
 
+def _make_logo_widget(logo_cls, image, **kwargs):
+    """A ``logo_cls`` widget for ``image`` (a PIL image), or raise.
+
+    The real widget classes take the ``PIL.Image.Image`` itself, so that is
+    always tried first; only a ``TypeError`` from that -- a release that wants a
+    rendered object instead -- falls back to the ``textual_image.renderable``
+    wrapper.  Any other failure reaches the caller, which keeps the badge.
+    """
+    try:
+        return logo_cls(image, **kwargs)
+    except TypeError:
+        renderable = _logo_renderable(image)
+        if renderable is None:
+            raise
+        return logo_cls(renderable, **kwargs)
+
+
 #: The cells one provider logo covers.  Never zero: ``textual-image`` draws
 #: nothing at all for a widget whose box is 0x0 cells, which is how a "working"
 #: logo path ends up showing text only (the iTerm2 report).
@@ -699,17 +716,33 @@ LOGO_HEIGHT = 1
 def _place_logo(widget, x, y, width=LOGO_WIDTH, height=LOGO_HEIGHT):
     """Place ``widget`` over cells ``(x, y)`` with an explicit cell size.
 
-    Returns False when this Textual has no per-widget offsets (the caller then
-    keeps the coloured text badge instead of a logo it cannot position).  The
-    size is always set explicitly -- a logo left to layout collapses to nothing
-    -- and the offset is what puts it exactly over the badge cell it replaces.
+    Returns False when this Textual cannot offset a widget at all (the caller
+    then keeps the coloured text badge instead of a logo it cannot position).
+    The size is always set explicitly -- a logo left to layout collapses to
+    nothing -- and the offset is what puts it exactly over the badge cell it
+    replaces.
+
+    Real Textual (``RenderStyles``) carries ``offset`` (a pair) plus
+    ``position``/``overlay``; ``offset_x``/``offset_y`` never existed there, and
+    checking for them was why every logo silently stayed a text badge.  The
+    per-axis attributes are only the fallback for stub style objects.
     """
     styles = getattr(widget, "styles", None)
     if styles is None:
         return False
-    if not hasattr(styles, "offset_x") or not hasattr(styles, "offset_y"):
-        return False
     try:
+        if hasattr(styles, "offset"):
+            styles.position = "absolute"
+            if hasattr(styles, "overlay"):
+                # Overlay on the screen layer: a logo is painted over text the
+                # frame already drew, so no scrolling/clipping may push it away.
+                styles.overlay = "screen"
+            styles.width = max(1, int(width))
+            styles.height = max(1, int(height))
+            styles.offset = (int(x), int(y))
+            return True
+        if not (hasattr(styles, "offset_x") and hasattr(styles, "offset_y")):
+            return False
         styles.position = "absolute"
         styles.width = max(1, int(width))
         styles.height = max(1, int(height))
@@ -744,11 +777,63 @@ def _images_supported(ascii_only=False):
     return True
 
 
+def _stdio_is_a_tty():
+    """True when both stdin and stdout are the human's terminal."""
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except Exception:
+        return False
+
+
+def _import_textual_image_widget():
+    """Import ``textual_image.widget``; the import itself is the terminal probe."""
+    from textual_image import widget
+
+    return widget
+
+
+def _prime_textual_image(ascii_only=False):
+    """Import ``textual_image.widget`` before Textual claims the terminal.
+
+    ``textual-image`` asks the terminal which graphics protocol it speaks while
+    its widget module is imported (a cursor-position query on stdin/stdout).
+    Imported from inside the running app -- which is what the first logo sync
+    would otherwise do -- the answer can no longer arrive, the package falls
+    back to a text protocol and every logo renders as text.  Priming it here
+    makes the probe run on a terminal that still answers.
+
+    Never raises, and never touches a terminal that is not the human's: a
+    non-tty stdin/stdout (a pipe, CI, a unit test), ``--ascii``,
+    ``FLEET_TUI_IMAGES=0`` and a terminal that reports no graphics protocol all
+    leave the module unimported.  Returns True when the module was primed.
+    """
+    if ascii_only or textual_image is None:
+        return False
+    if _images_env_forced_off():
+        return False
+    if not (_terminal_reports_graphics() or _images_env_forced_on()):
+        return False
+    if not _stdio_is_a_tty():
+        return False
+    try:
+        _import_textual_image_widget()
+    except Exception:
+        return False
+    return True
+
+
 def _logo_image(provider):
-    """The renderable logo of one provider, or ``None`` when it cannot render."""
+    """The logo image of one provider, or ``None`` when it cannot render.
+
+    A ``textual_image.widget`` class takes the ``PIL.Image.Image`` itself; the
+    ``textual_image.renderable.Image`` wrapper (``_logo_renderable``) is what a
+    plain ``Static`` would display, and handing it to the image widget raises on
+    the real package -- which the badge fallback then swallowed, so no logo was
+    ever mounted on iTerm2 or kitty.
+    """
     try:
         info = fleet_tui_model.provider_info(provider)
-        return _logo_renderable(_provider_pil_image(info))
+        return _provider_pil_image(info)
     except Exception:
         return None
 
@@ -7046,7 +7131,9 @@ class MapScreen(Screen):
                 try:
                     widget = self._logo_widgets.get(key)
                     if widget is None or not widget.is_mounted:
-                        widget = logo_cls(self._logo_images[key], provider=key)
+                        widget = _make_logo_widget(
+                            logo_cls, self._logo_images[key], provider=key
+                        )
                         if not _place_logo(widget, x, y, width, height):
                             await self._remove_logos()
                             return
@@ -10545,15 +10632,16 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         ``wanted`` maps a slot key (the row's unique ``agent_id``) to
         ``(runner, provider, x, y)``.  Runs in a worker thread (PIL work is
         file/image I/O-ish and must not block the UI thread); returns
-        ``{slot_key: renderable}`` -- one image per slot, so two pooled rows
-        of one provider each get their own.
+        ``{slot_key: PIL image}`` -- one image per slot, so two pooled rows
+        of one provider each get their own.  The image itself is what the
+        ``textual-image`` widget takes, so it is never wrapped here.
         """
         images = {}
         for key, value in wanted.items():
             try:
-                renderable = _logo_image(value[1])
-                if renderable is not None:
-                    images[str(key)] = renderable
+                image = _logo_image(value[1])
+                if image is not None:
+                    images[str(key)] = image
             except Exception:
                 continue
         return images
@@ -10633,12 +10721,14 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             for key, value in wanted.items():
                 runner, provider, x, y = value
                 try:
-                    renderable = images.get(key)
+                    image = images.get(key)
                     widget = self._logo_widgets.get(key)
                     if widget is None or not widget.is_mounted:
-                        widget = logo_cls(renderable, runner=runner, provider=provider)
+                        widget = _make_logo_widget(
+                            logo_cls, image, runner=runner, provider=provider
+                        )
                         if not _place_logo(widget, x, y):
-                            # No per-widget offset support: keep the badges.
+                            # No per-widget offsets: keep the badges.
                             await self._remove_logos()
                             canvas.set_provider_tags(True)
                             return
@@ -10651,12 +10741,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                             await _remove_widget(widget)
                             return
                         self._logo_widgets[key] = widget
-                    else:
-                        try:
-                            widget.styles.offset_x = x
-                            widget.styles.offset_y = y
-                        except Exception:
-                            pass
+                    elif not _place_logo(widget, x, y):
+                        # It cannot be moved to its new slot: tags back on.
+                        await self._remove_logos()
+                        canvas.set_provider_tags(True)
+                        return
                     keep.add(key)
                 except Exception:
                     # A mount that failed mid-way: no half-logo, no bare glyph.
@@ -10883,5 +10972,8 @@ def run_tui(
         splash=_splash_default() if splash is None else bool(splash),
         splash_seconds=splash_seconds,
     )
+    # ``textual-image`` must probe the terminal for its graphics protocol
+    # before Textual owns stdin/stdout, or every logo silently renders as text.
+    _prime_textual_image(ascii_only=app.ascii_only)
     app.run()
     return 0
