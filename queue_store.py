@@ -1788,8 +1788,7 @@ class QueueStore:
             for task_id, expired in affected:
                 task = db.execute(
                     """
-                    SELECT status, cancel_requested, interruptions,
-                           EXISTS (SELECT 1 FROM patches WHERE task_id = tasks.id) AS has_patch
+                    SELECT status, cancel_requested, interruptions
                     FROM tasks WHERE id = ?
                     """,
                     (task_id,),
@@ -1805,7 +1804,7 @@ class QueueStore:
                         status = "cancelled"
                         # Lease expiry cancels without the runner's confirmed result.
                         cancelled_now = True
-                    elif task["has_patch"]:
+                    elif status == "reviewing":
                         status = "review_pending"
                     else:
                         status = "queued"

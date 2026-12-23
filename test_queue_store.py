@@ -1183,6 +1183,49 @@ class TasksTableMigrationTest(unittest.TestCase):
         self.assertEqual(a["task_id"], "x")
 
 
+class ExpiredRedoTest(unittest.TestCase):
+    """A run that dies goes back to a worker, also when an older patch exists."""
+
+    TREE = "b" * 40
+    OLD = b"diff --git a/x b/x\n1\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.now = 1_000_000.0
+        self.s = QueueStore(os.path.join(tmp.name, "q.db"), clock=lambda: self.now)
+        self.s.submit(project="p", base_sha="a" * 40, task="t", task_id="x")
+        work = self.s.lease_work("vm", ["codex"])
+        self.s.complete_work(work["attempt_id"], "vm", 0, self.OLD, self.TREE)
+
+    def review(self, verdict):
+        lease = self.s.lease_review("vivo", ["vibe"])
+        self.s.complete_review(lease["attempt_id"], "vivo", verdict, "broken", self.TREE,
+                               hashlib.sha256(self.OLD).hexdigest())
+
+    def expire(self):
+        self.now += 121
+        self.assertEqual(self.s.expire_leases(), ["x"])
+        return self.s.get_task("x")["status"]
+
+    def test_an_expired_redo_runs_again_with_the_rejected_patch(self):
+        self.review("reject")
+        self.s.lease_work("vm", ["codex"])
+        self.assertEqual(self.expire(), "queued")
+        again = self.s.lease_work("vm", ["codex"])
+        self.assertEqual((again["patch"], again["last_feedback"]), (self.OLD, "broken"))
+
+    def test_an_expired_requeued_run_never_revives_the_old_patch(self):
+        self.review("escalate")
+        self.s.requeue("x")
+        self.s.lease_work("vm", ["codex"])
+        self.assertEqual(self.expire(), "queued")
+
+    def test_an_expired_review_is_still_reviewed_again(self):
+        self.s.lease_review("vivo", ["vibe"])
+        self.assertEqual(self.expire(), "review_pending")
+
+
 if __name__ == "__main__":
     unittest.main()
 
