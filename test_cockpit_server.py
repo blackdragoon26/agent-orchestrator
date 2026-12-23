@@ -1128,8 +1128,12 @@ class CockpitServerTest(unittest.TestCase):
         self.assertIn("fleet queue", preamble)
         # one literal, copy-pasteable heredoc template for the first tool call
         self.assertIn('fleet-submit --repo convproj --task-file - --paths "a.py b.py" '
-                      '--acceptance "<cmd>" <<\'BRIEF\'', preamble)
+                      '--acceptance "<cmd>" --title "<short task name>" '
+                      '<<\'BRIEF\'', preamble)
         self.assertIn("very first tool call", preamble)
+        # the boss always passes a short human-readable name for the task
+        self.assertIn("--title", preamble)
+        self.assertIn("short task name", preamble)
         self.assertIn("Do not run git, grep, cat, ls, ps or curl", preamble)
         self.assertIn("inside the BRIEF", preamble)
         self.assertIn("report that id", preamble)
@@ -1538,8 +1542,10 @@ class ChatTurnOverHTTPTest(unittest.TestCase):
         # the literal command template, the first-call rule and the ban on
         # exploring before queueing
         self.assertIn('fleet-submit --repo preambleproj --task-file - --paths "a.py b.py" '
-                      '--acceptance "<cmd>" <<\'BRIEF\'', prompt)
+                      '--acceptance "<cmd>" --title "<short task name>" '
+                      '<<\'BRIEF\'', prompt)
         self.assertIn("very first tool call", prompt)
+        self.assertIn("short task name", prompt)
         self.assertIn("Do not run git, grep, cat, ls, ps or curl", prompt)
         self.assertIn("the fleet workers do the reading and the coding", prompt)
         self.assertIn("inside the BRIEF", prompt)
@@ -3983,6 +3989,42 @@ class _FleetSubmitHarness(unittest.TestCase):
         self.assertEqual(self.spooled(), [{"session": "s1", "task_id": "t_new"}])
 
 
+class FleetSubmitTitleTest(_FleetSubmitHarness):
+    """``--title`` / ``--short-name``: one short name, on the task's payload."""
+
+    def _submitted(self):
+        bodies = [json.loads(call["body"]) for call in self.queue.calls()
+                  if call["path"] == "/v1/tasks"]
+        self.assertEqual(len(bodies), 1, bodies)
+        return bodies[0]
+
+    def _run(self, *extra):
+        proc = subprocess.run(self.argv(*extra), capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, env=self.env, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "t_new\n")
+        return proc
+
+    def test_title_travels_as_the_tasks_short_name(self):
+        self._run("--title", "  panel   wrap\n fix ")
+        # one line, whitespace collapsed, never the brief itself
+        self.assertEqual(self._submitted()["short_name"], "panel wrap fix")
+
+    def test_short_name_is_the_same_flag(self):
+        self._run("--short-name", "panel-wrap")
+        self.assertEqual(self._submitted()["short_name"], "panel-wrap")
+
+    def test_an_over_long_title_is_capped_not_refused(self):
+        self._run("--title", "x" * 500)
+        name = self._submitted()["short_name"]
+        self.assertEqual(len(name), 80)
+        self.assertEqual(name, "x" * 80)
+
+    def test_no_title_adds_no_field(self):
+        self._run()
+        self.assertNotIn("short_name", self._submitted())
+
+
 class FleetSubmitScriptTest(_FleetSubmitHarness):
     """The real embedded fleet-submit script, run as its own process against a
     fake queue: it must record the new task id on the spool under the same
@@ -4123,6 +4165,42 @@ class TestCockpitCLIDefaults(unittest.TestCase):
                 self.parse("--cockpit-host", "oracle-main-fleet")
 
 
+class CockpitHostMachineTest(unittest.TestCase):
+    """``--cockpit-host`` names the machine its turns run on, readably."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.srv = Cockpit(tmp / "hostmachine",
+                          extra_args=["--cockpit-host", "oracle-worker-1"])
+        cls.srv.wait_listening()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls._tmp.cleanup()
+
+    def test_a_turn_reports_the_readable_cockpit_host(self):
+        s = self.srv
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "hostproj", "url": None})
+        self.assertIn(status, (200, 201), doc)
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "hostproj", "message": "hello"})
+        self.assertEqual(status, 201, doc)
+        conv_id = doc["conversation"]["id"]
+        status, doc = s.call("GET", "/v1/conversations/%s" % conv_id, token=s.chat)
+        self.assertEqual(status, 200, doc)
+        own = [agent for agent in doc["agents"]
+               if agent["role"] in ("chat", "boss")]
+        self.assertTrue(own, doc["agents"])
+        for agent in own:
+            # the runner name the fleet leases work to, not the kernel's own
+            # oracle-worker-1 / openclaw-server host name
+            self.assertEqual(agent["machine"], "worker1")
+
+
 class TestPreambleArchLine(unittest.TestCase):
     """Both headers say how to pin an amd64 task, and stay inside their cap."""
 
@@ -4137,6 +4215,23 @@ class TestPreambleArchLine(unittest.TestCase):
         preamble = cockpit_server.build_preamble("proj", "", is_boss=True)
         self.assertIn("--arch amd64", preamble)
         self.assertIn("offline", preamble)
+        self.assertLessEqual(len(preamble.splitlines()), 15)
+
+
+class TestPreambleTitleLine(unittest.TestCase):
+    """Both headers tell the session to name the task it queues."""
+
+    def test_the_coding_header_asks_for_a_short_task_name(self):
+        preamble = cockpit_server.build_preamble("proj", "")
+        self.assertIn('--title "<short task name>"', preamble)
+        self.assertIn("short human-readable --title", preamble)
+        self.assertLessEqual(len(preamble.splitlines()), 15)
+
+    def test_the_boss_header_asks_for_it_too(self):
+        preamble = cockpit_server.build_preamble("proj", "", is_boss=True)
+        self.assertIn('--title "<short task name>"', preamble)
+        self.assertIn("short human-readable --title", preamble)
+        # ... and the header still fits the documented fifteen lines
         self.assertLessEqual(len(preamble.splitlines()), 15)
 
 
@@ -5238,7 +5333,8 @@ class TestConversationAgents(unittest.TestCase):
             self.assertEqual(set(agent), {"id", "role", "provider", "model",
                                           "effort", "machine", "status",
                                           "activity", "steps", "started_at",
-                                          "finished_at", "task_id"})
+                                          "finished_at", "task_id",
+                                          "short_name"})
         # the task the queue no longer knows is skipped, not guessed at
         self.assertEqual(len(agents), 2)
 

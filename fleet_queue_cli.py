@@ -205,6 +205,11 @@ def _cmd_submit(args, client, projects_file, settings):
         if value is not None:
             line[key] = value
     task = _queue_task(line, args.repo, projects_file, args.base)
+    # ``--title`` and ``--short-name`` are two spellings of the one short
+    # human-readable task name the fleet view shows.
+    short_name = getattr(args, "short_name", None)
+    if short_name:
+        task["short_name"] = " ".join(str(short_name).split())
     if args.work_limit is not None:
         task["work_limit"] = args.work_limit
     if args.writer:
@@ -801,6 +806,10 @@ def build_parser():
                    help="only runners on this arch (amd64, arm64, x86_64, aarch64) may take it")
     s.add_argument("--require-tag", action="append", dest="require_tags", default=None,
                    metavar="TAG", help="runner must carry this tag; repeatable")
+    s.add_argument("--title", "--short-name", dest="short_name", default=None,
+                   metavar="NAME",
+                   help="short human-readable task name shown by the fleet view "
+                        "(one line; --short-name is the same flag)")
     s.set_defaults(fn=_cmd_submit)
 
     sb = sub.add_parser("submit-batch")

@@ -1183,5 +1183,36 @@ class ReadOnlyPlannerTest(unittest.TestCase):
         self.assertIn("CODING sandbox", self.claude.calls[0]["prompt"])
 
 
+class MachineNameTest(EngineFixture):
+    """A turn says the readable machine name, never the kernel's host name."""
+
+    def test_the_host_names_fold_onto_the_runner_names(self):
+        import fleet_cockpit_chat
+        readable = fleet_cockpit_chat.readable_machine
+        self.assertEqual(readable("openclaw-server"), "worker1")
+        self.assertEqual(readable("oracle-worker-1"), "worker1")
+        self.assertEqual(readable("oracle-main-fleet"), "oracle-main")
+        self.assertEqual(readable("vivobook"), "vivobook")
+        self.assertEqual(readable("mini-mac"), "mini-mac")
+        self.assertEqual(readable(None), "")
+
+    def test_a_board_built_for_a_cockpit_host_reports_it_readably(self):
+        board = TurnBoard(clock=self.clock, machine="oracle-worker-1")
+        self.assertEqual(board.machine, "worker1")
+        board.start("c1", role="boss", provider="vibe",
+                    model="mistral-large-4-0")
+        self.assertEqual(board.agents("c1")[0]["machine"], "worker1")
+
+    def test_a_turn_started_by_the_engine_uses_the_board_machine(self):
+        board = TurnBoard(clock=self.clock, machine="oracle-main-fleet")
+        self.board = board
+        conversation = self.conversation()
+        engine, _vibe = self.engine([finished("done")])
+        engine.run(conversation["id"], "hello")
+        agent = board.agents(conversation["id"])[0]
+        self.assertEqual(agent["machine"], "oracle-main")
+        self.assertNotIn("oracle-main-fleet", agent["machine"])
+
+
 if __name__ == "__main__":
     unittest.main()

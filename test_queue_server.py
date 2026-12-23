@@ -1007,3 +1007,35 @@ class HandleErrorLogTest(unittest.TestCase):
         text = self.capture(lambda: self.server().handle_error(object(), ("127.0.0.1", 1)))
         self.assertEqual(len(text.splitlines()), 1)
         self.assertFalse(text.lstrip().startswith("Traceback"))
+
+
+class ShortTaskNameServerTest(ServerTest):
+    """``short_name`` (and its ``title`` spelling) over HTTP."""
+
+    def test_a_submit_carries_the_short_name_back_on_both_payloads(self):
+        code, _ = self.submit(short_name="panel-wrap")
+        self.assertEqual(code, 201)
+        self.assertEqual(self.task("x")["short_name"], "panel-wrap")
+        code, tasks = self.srv.call("GET", "/v1/tasks", self.SUB)
+        self.assertEqual(code, 200)
+        self.assertEqual([task["short_name"] for task in tasks], ["panel-wrap"])
+
+    def test_title_is_the_same_field(self):
+        code, _ = self.submit(title="  panel  wrap ")
+        self.assertEqual(code, 201)
+        self.assertEqual(self.task("x")["short_name"], "panel wrap")
+
+    def test_a_task_without_one_still_carries_the_field(self):
+        self.submit()
+        self.assertEqual(self.task("x")["short_name"], "")
+
+    def test_a_malformed_short_name_is_refused(self):
+        for bad in (1, True, ["panel"], {"a": 1}):
+            code, body = self.submit(short_name=bad)
+            self.assertEqual(code, 400, body)
+            self.assertIn("short_name", body["error"])
+
+    def test_an_over_long_name_is_capped_not_refused(self):
+        code, _ = self.submit(short_name="x" * 500)
+        self.assertEqual(code, 201)
+        self.assertEqual(len(self.task("x")["short_name"]), 80)

@@ -614,12 +614,13 @@ def build_preamble(project_name, repo, is_boss=False, repos=None):
                  "(projects and tasks over HTTP).")
     lines.append("Queue the work with fleet-submit. When the user asks to create "
                  "or queue a task, call it on your very first tool call, exactly "
-                 "like this:")
+                 "like this, and always pass a short human-readable --title (a "
+                 "few words, never the brief) so the fleet view can name it:")
     lines.append("Add --arch amd64 when the task builds or tests on amd64: the "
                  "queue routes it to vivobook and waits while that machine is "
                  "offline.")
     lines.append('fleet-submit --repo %s --task-file - --paths "a.py b.py" '
-                 '--acceptance "<cmd>" <<\'BRIEF\''
+                 '--acceptance "<cmd>" --title "<short task name>" <<\'BRIEF\''
                  % (repos[0].get("name") if repos else project_name))
     lines.append("<the brief: what to change, where, and how to check it>")
     lines.append("BRIEF")
@@ -692,15 +693,16 @@ def _boss_preamble(project_name, repo, repos=None):
         "Commits are blackdragoon26 <sankalp.jha9643@gmail.com>, always "
         "signed off (-s), never with AI attribution.",
         'fleet-submit --repo %s --task-file - --paths "a.py b.py" '
-        '--acceptance "<cmd>" <<\'BRIEF\''
+        '--acceptance "<cmd>" --title "<short task name>" <<\'BRIEF\''
         % (repos[0].get("name") if repos else project_name),
         "Add --arch amd64 when the task builds or tests on amd64: the queue "
         "routes it to vivobook and waits while that machine is offline.",
         "<the brief: what to change, where, and how to check it>",
         "BRIEF",
-        "Queue the work with fleet-submit on your very first tool call; do not "
-        "run git, grep, cat, ls or curl, and do not read repository files "
-        "before queueing.",
+        "Queue the work with fleet-submit on your very first tool call and "
+        "always pass a short human-readable --title (a few words, never the "
+        "brief) so the fleet view can name the task; do not run git, grep, "
+        "cat, ls or curl, and do not read repository files before queueing.",
         "Put any \"check whether X is supported\" instruction inside the BRIEF; "
         "the worker investigates it.",
         "As soon as fleet-submit prints the task id, report that id and stop.",
@@ -1385,6 +1387,16 @@ def _ai_identity(ai, role):
     return tuple(_ai_field(cfg, key) for key in ("provider", "model", "effort"))
 
 
+def _task_short_name(task):
+    """The short human-readable name the boss queued one task under, or ""."""
+    task = task if isinstance(task, dict) else {}
+    for key in ("short_name", "title"):
+        value = task.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())
+    return ""
+
+
 def _attempt_agent(task, attempt, role):
     """One worker/critic attempt as an agent entry (fields as agent_view)."""
     provider, model, effort = _ai_identity(task.get("ai"), role)
@@ -1392,7 +1404,9 @@ def _attempt_agent(task, attempt, role):
         "id": ATTEMPT_AGENT_PREFIX + str(attempt.get("id") or ""),
         "role": role,
         "provider": str(attempt.get("provider") or "") or provider,
-        "model": model,
+        # The model the attempt recorded, else the one the task's role config
+        # names: the panel shows the real model, never the provider word.
+        "model": str(attempt.get("model") or "") or model,
         "effort": effort,
         "machine": str(attempt.get("runner") or ""),
         "status": _attempt_status(attempt),
@@ -1401,6 +1415,7 @@ def _attempt_agent(task, attempt, role):
         "started_at": attempt.get("started"),
         "finished_at": attempt.get("ended"),
         "task_id": str(task.get("id") or ""),
+        "short_name": _task_short_name(task),
     }
 
 
@@ -1431,6 +1446,7 @@ def _task_agent_entries(task):
             "started_at": None,
             "finished_at": None,
             "task_id": task_id,
+            "short_name": _task_short_name(task),
         })
     for attempt in attempts:
         role = "critic" if str(attempt.get("kind") or "") == "review" else "worker"
@@ -1620,7 +1636,7 @@ FLEET_SUBMIT_SCRIPT = r'''#!/usr/bin/env python3
 """fleet-submit -- submit one task to the fleet queue from a cockpit session.
 
 Usage: fleet-submit --repo NAME --task-file - --paths P --acceptance C
-                    [--arch amd64|arm64]
+                    [--arch amd64|arm64] [--title "short task name"]
 
 Reads the task brief from --task-file ("-" means stdin), POSTs it to the
 queue's submit path with the submit token the cockpit server holds (the
@@ -1631,8 +1647,10 @@ path outside the repo's top level, a task text over 8000 characters, and an
 --arch that is not one of amd64, arm64, x86_64 or aarch64. --repo names one
 repository: a project's own name, or the name of one repository inside a
 multi-repo project, so a task always runs in exactly one work tree. --arch pins
-the task to a machine of that architecture (amd64 is vivobook). Never use git,
-fleet or curl to create a task; use this helper.
+the task to a machine of that architecture (amd64 is vivobook). --title (also
+spelled --short-name) is the short human-readable name the fleet view shows for
+this task: one line, capped at 80 characters, never the brief itself. Never use
+git, fleet or curl to create a task; use this helper.
 """
 import argparse
 import fcntl
@@ -1645,6 +1663,9 @@ import urllib.error
 import urllib.request
 
 MAX_TASK_CHARS = 8000
+#: How long a short task name may be: it is a label on one row of the fleet
+#: view, not a second brief.
+MAX_TITLE_CHARS = 80
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 SHA = re.compile(r"[0-9a-f]{40}")
 #: The architectures a task may be pinned to, with every spelling that means
@@ -1657,6 +1678,22 @@ ARCHES = {"amd64": "amd64", "x86_64": "amd64",
 def fail(message):
     sys.stderr.write("fleet-submit: %s\n" % message)
     raise SystemExit(2)
+
+
+def checked_title(raw):
+    """One short task name: a single sanitized line, capped, or "".
+
+    It becomes a label on a running-agent row, so it is flattened to one line,
+    stripped of control characters and cut at ``MAX_TITLE_CHARS``; an empty
+    value means the task simply has no name (the view then falls back).
+    """
+    text = " ".join(str(raw or "").split())
+    text = "".join(ch for ch in text if ch.isprintable()).strip()
+    if not text:
+        return ""
+    if len(text) > MAX_TITLE_CHARS:
+        text = text[:MAX_TITLE_CHARS].strip()
+    return text
 
 
 def checked_arch(raw):
@@ -1784,11 +1821,18 @@ def main():
     parser.add_argument("--arch", default="",
                         help="require an architecture: amd64/x86_64 or "
                              "arm64/aarch64 (amd64 tasks run on vivobook)")
+    # One flag, two spellings: --title reads best in prose, --short-name says
+    # exactly what the field is. Either one sets the same short task name.
+    parser.add_argument("--title", "--short-name", dest="short_name",
+                        default="",
+                        help="a short human-readable name for the task "
+                             "(one line, at most 80 characters)")
     args = parser.parse_args()
 
     # Before anything else can reach the queue: an unknown architecture is a
     # refusal, never a task the queue would have to guess about.
     arch = checked_arch(args.arch)
+    short_name = checked_title(args.short_name)
 
     queue_url = os.environ.get("FLEET_QUEUE_URL", "").strip().rstrip("/")
     token_file = os.environ.get("FLEET_QUEUE_SUBMIT_TOKEN_FILE", "").strip()
@@ -1847,6 +1891,10 @@ def main():
     # machine that builds and tests on it instead of placing it anywhere.
     if arch:
         payload["require_arch"] = arch
+    # The short name the human queued this work under: it is what the fleet
+    # view names the task by while it runs.
+    if short_name:
+        payload["short_name"] = short_name
     # Which worker and critic this task should run on (from the cockpit's live
     # settings): the queue routes by it and falls back to Mistral when the
     # named provider is down, out of quota or served by no online runner.
@@ -5662,7 +5710,11 @@ def main(argv=None):
         # window the board keeps a live turn alive for.
         stale_after=max(DEFAULT_STALE_TURN_SECONDS,
                         chat_config.runaway_seconds + args.turn_timeout
-                        + args.confirm_ttl))
+                        + args.confirm_ttl),
+        # The machine this cockpit runs on, as the agents panel shows it:
+        # ``--cockpit-host`` normalized to its readable name, so the kernel's
+        # ``openclaw-server`` never reaches a panel.
+        machine=args.cockpit_host)
     # The confirm-wait clock: while a plain-words card is pending the human is
     # thinking, so that time is taken out of the message's guard and the
     # runner does not hard-kill the turn that is waiting on the answer.

@@ -36,6 +36,9 @@ _AI_ROLES = ("worker", "critic")
 _PROVIDER_ALIASES = {"agy": "antigravity"}
 _UNSET = object()
 _TIMEOUT = 30.0
+#: How long a short task name may be: it labels one row of the fleet view, so
+#: it is capped rather than trusted to be short.
+SHORT_NAME_CHARS = 80
 
 
 _SCHEMA = """
@@ -61,6 +64,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     require_tags TEXT,
     ai TEXT,
     fallback_note TEXT,
+    short_name TEXT,
     redo INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS attempts (
@@ -138,7 +142,7 @@ _TASK_FIELDS = """
     id, project, base_sha, task, paths, acceptance, work_limit,
     status, revisions, priority, created, last_feedback, cancel_requested,
     cancel_confirmed, review_retries, writer, require_arch, require_tags,
-    ai, fallback_note
+    ai, fallback_note, short_name
 """
 
 
@@ -187,6 +191,25 @@ def _validate_arch(value, field="arch"):
     if normalized is None:
         raise ValueError(f"{field} must be one of amd64, arm64")
     return normalized
+
+
+def _validate_short_name(value):
+    """One short task name: a single sanitized line, capped, or ``None``.
+
+    The name is a label on one row of the fleet view, never a second brief: it
+    is flattened to one line, stripped of control characters and cut at
+    ``SHORT_NAME_CHARS``.  Anything that is not a string is refused (the
+    server answers 400), and an empty result stores no name at all.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("short_name must be a string")
+    text = " ".join(value.split())
+    text = "".join(ch for ch in text if ch.isprintable()).strip()
+    if not text:
+        return None
+    return text[:SHORT_NAME_CHARS].strip() or None
 
 
 def _validate_name_list(value, field):
@@ -550,6 +573,9 @@ def _task_dict(row):
     task["require_tags"] = _parse_list(task.get("require_tags"))
     task["ai"] = _parse_ai(task.get("ai"))
     task["fallback_note"] = task.get("fallback_note") or ""
+    # One short human-readable name, or "" when the submitting session gave
+    # none: every payload carries the field, so a client never has to guess.
+    task["short_name"] = task.get("short_name") or ""
     task["attempts"] = []
     return task
 
@@ -785,6 +811,11 @@ class QueueStore:
                     # the worker is handed the rejected patch. An explicit
                     # requeue clears it; revisions only counts rejects.
                     ("redo", "INTEGER NOT NULL DEFAULT 0"),
+                    # The short human-readable name the submitting session gave
+                    # the task: one line, shown wherever the task or its
+                    # running agent is listed. A database from before this
+                    # column keeps working (the ALTER adds it as NULL).
+                    ("short_name", "TEXT"),
                 ):
                     if col not in task_columns:
                         db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_type}")
@@ -864,7 +895,8 @@ class QueueStore:
 
     def submit(self, project, base_sha, task, paths="", acceptance="", work_limit=1800,
                task_id=None, priority=0, require_known_project=None,
-               writer=None, require_arch=None, require_tags=None, ai=None):
+               writer=None, require_arch=None, require_tags=None, ai=None,
+               short_name=None):
         if not _matches(_PROJECT, project) or project in (".", ".."):
             raise ValueError("invalid project")
         if not _matches(_SHA, base_sha):
@@ -885,6 +917,9 @@ class QueueStore:
         encoded_tags = None if require_tags is None else json.dumps(require_tags)
         ai = _validate_ai(ai)
         encoded_ai = None if ai is None else json.dumps(ai)
+        # The short human-readable name the submitting session gave the task:
+        # one sanitized line, capped, or nothing at all.
+        short_name = _validate_short_name(short_name)
         enforce_known = (self._require_known_project if require_known_project is None
                          else bool(require_known_project))
 
@@ -906,12 +941,13 @@ class QueueStore:
                 """
                 INSERT INTO tasks (id, project, base_sha, task, paths, acceptance,
                                    work_limit, priority, created,
-                                   writer, require_arch, require_tags, ai)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   writer, require_arch, require_tags, ai,
+                                   short_name)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (task_id, project, base_sha, task, paths, acceptance,
                  work_limit, priority, self._clock(),
-                 writer, require_arch, encoded_tags, encoded_ai),
+                 writer, require_arch, encoded_tags, encoded_ai, short_name),
             )
         return task_id
 

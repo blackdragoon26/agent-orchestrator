@@ -2470,19 +2470,124 @@ class TestImagesFallback(unittest.TestCase):
             os.environ.pop("FLEET_TUI_IMAGES", None)
             self.assertFalse(fleet_tui._images_env_forced_off())
 
+    #: A terminal that draws no images, with every variable that could name one
+    #: cleared, so an inherited environment never decides what is asserted.
+    CLEAN_GRAPHICS_ENV = {"TERM": "xterm", "TERM_PROGRAM": "", "LC_TERMINAL": "",
+                          "KITTY_WINDOW_ID": "", "ITERM_SESSION_ID": "",
+                          "ITERM_PROFILE": ""}
+
+    def _detects(self, **extra):
+        env = dict(self.CLEAN_GRAPHICS_ENV)
+        env.update(extra)
+        with mock.patch.dict(os.environ, env):
+            return fleet_tui._terminal_reports_graphics()
+
+    def _protocol(self, **extra):
+        env = dict(self.CLEAN_GRAPHICS_ENV)
+        env.update(extra)
+        with mock.patch.dict(os.environ, env):
+            return fleet_tui._terminal_graphics_protocol()
+
     def test_terminal_graphics_detection(self):
-        with mock.patch.dict(os.environ, {"TERM": "xterm-kitty"}):
-            os.environ.pop("KITTY_WINDOW_ID", None)
-            self.assertTrue(fleet_tui._terminal_reports_graphics())
-        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "TERM_PROGRAM": "iTerm.app"}):
-            os.environ.pop("KITTY_WINDOW_ID", None)
-            self.assertTrue(fleet_tui._terminal_reports_graphics())
-        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "TERM_PROGRAM": "vscode"}):
-            os.environ.pop("KITTY_WINDOW_ID", None)
-            self.assertFalse(fleet_tui._terminal_reports_graphics())
-        with mock.patch.dict(os.environ, {"TERM": "xterm"}):
-            os.environ["KITTY_WINDOW_ID"] = "1"
-            self.assertTrue(fleet_tui._terminal_reports_graphics())
+        self.assertTrue(self._detects(TERM="xterm-kitty"))
+        self.assertTrue(self._detects(KITTY_WINDOW_ID="1"))
+        self.assertFalse(self._detects(TERM_PROGRAM="vscode"))
+        self.assertFalse(self._detects(TERM="xterm-256color"))
+
+    def test_iterm2_is_detected_locally_and_over_ssh_and_tmux(self):
+        """The iTerm2 bug: only TF_PROGRAM was asked, and ssh/tmux drops it."""
+        self.assertTrue(self._detects(TERM_PROGRAM="iTerm.app"))
+        self.assertTrue(self._detects(TERM_PROGRAM="iTerm2"))
+        # over ssh or tmux TERM_PROGRAM is often gone; these survive
+        self.assertTrue(self._detects(LC_TERMINAL="iTerm2"))
+        self.assertTrue(self._detects(ITERM_SESSION_ID="w0t0p0:ABC-123"))
+        self.assertTrue(self._detects(ITERM_PROFILE="Default"))
+        self.assertEqual(self._protocol(LC_TERMINAL="iTerm2"), "iterm")
+        self.assertEqual(self._protocol(TERM="xterm-kitty"), "kitty")
+        self.assertEqual(self._protocol(), "")
+        # a plain terminal is still badges, however it is spelled
+        self.assertFalse(self._detects(TERM="screen-256color",
+                                       TERM_PROGRAM="tmux"))
+
+    def test_the_images_env_can_force_either_path(self):
+        with mock.patch.dict(os.environ, {"FLEET_TUI_IMAGES": "1"}):
+            self.assertTrue(fleet_tui._images_env_forced_on())
+            self.assertFalse(fleet_tui._images_env_forced_off())
+        with mock.patch.dict(os.environ, {"FLEET_TUI_IMAGES": "0"}):
+            self.assertFalse(fleet_tui._images_env_forced_on())
+            self.assertTrue(fleet_tui._images_env_forced_off())
+
+    def test_a_forced_on_env_skips_an_undetected_terminal(self):
+        """``FLEET_TUI_IMAGES=1`` is the fix for a terminal nothing detects."""
+        clean = dict(self.CLEAN_GRAPHICS_ENV)
+        clean.update({"FLEET_TUI_IMAGES": "1"})
+        with mock.patch.dict(os.environ, clean):
+            with mock.patch.object(fleet_tui, "textual_image", object()):
+                with mock.patch.object(fleet_tui, "_logo_widget_class",
+                                       lambda: object):
+                    with mock.patch.object(fleet_tui, "_pil_available",
+                                           lambda: True):
+                        self.assertTrue(fleet_tui._images_supported())
+        # ... and ``=0`` wins even on a graphics terminal
+        forced_off = {"TERM": "xterm-kitty", "FLEET_TUI_IMAGES": "0"}
+        with mock.patch.dict(os.environ, forced_off):
+            with mock.patch.object(fleet_tui, "textual_image", object()):
+                with mock.patch.object(fleet_tui, "_logo_widget_class",
+                                       lambda: object):
+                    with mock.patch.object(fleet_tui, "_pil_available",
+                                           lambda: True):
+                        self.assertFalse(fleet_tui._images_supported())
+
+    def test_the_logo_widget_uses_the_real_textual_image_api(self):
+        """``AutoImage`` first, then the per-protocol widgets of this terminal."""
+        class AutoImage:
+            pass
+
+        class SixelImage:
+            pass
+
+        module = types.SimpleNamespace(AutoImage=AutoImage)
+        with mock.patch.object(fleet_tui, "textual_image",
+                               types.SimpleNamespace(widget=module)):
+            self.assertIs(fleet_tui._logo_widget_base(), AutoImage)
+            module.SixelImage = SixelImage
+            del module.AutoImage
+            # an iTerm2 release without the auto widget falls back to sixel,
+            # which is the protocol iTerm2 actually draws
+            with mock.patch.dict(os.environ, {"TERM": "xterm",
+                                              "TERM_PROGRAM": "iTerm.app"}):
+                self.assertIs(fleet_tui._logo_widget_base(), SixelImage)
+            # a package with none of them is badges, never a bare glyph
+            with mock.patch.object(fleet_tui, "textual_image",
+                                   types.SimpleNamespace(widget=types.SimpleNamespace())):
+                self.assertIsNone(fleet_tui._logo_widget_base())
+                self.assertIsNone(fleet_tui._logo_widget_class())
+
+    def test_a_placed_logo_has_an_explicit_non_zero_size(self):
+        """A 0x0 widget renders nothing at all: the size is always set."""
+        class Styles:
+            position = None
+            width = 0
+            height = 0
+            offset_x = None
+            offset_y = None
+
+        widget = types.SimpleNamespace(styles=Styles())
+        self.assertTrue(fleet_tui._place_logo(widget, 3, 7))
+        self.assertEqual((widget.styles.width, widget.styles.height),
+                         (fleet_tui.LOGO_WIDTH, fleet_tui.LOGO_HEIGHT))
+        self.assertGreater(widget.styles.width, 0)
+        self.assertGreater(widget.styles.height, 0)
+        self.assertEqual((widget.styles.offset_x, widget.styles.offset_y), (3, 7))
+        self.assertEqual(widget.styles.position, "absolute")
+        # a Textual without per-widget offsets says so instead of guessing
+        class NoOffsets:
+            position = None
+            width = 0
+            height = 0
+
+        self.assertFalse(fleet_tui._place_logo(
+            types.SimpleNamespace(styles=NoOffsets()), 0, 0))
 
     def test_logo_helpers_return_none_when_textual_image_missing(self):
         with mock.patch.object(fleet_tui, "textual_image", None):
@@ -5556,7 +5661,7 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                 self._agent("attempt:worker_9", role="worker", provider="claude",
                             model="sonnet", effort="medium", machine="worker1",
                             status="queued", activity="queued", steps=None,
-                            started_at=None),
+                            short_name="panel-wrap", started_at=None),
             ])
             app = self._app(cockpit)
             async with app.run_test(size=(80, 24)) as pilot:
@@ -5568,13 +5673,17 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                     and len(screen.query(fleet_tui.AgentLine)) == 2))
                 lines = list(screen.query(fleet_tui.AgentLine))
                 boss, worker = (_widget_plain(line) for line in lines)
-                # dot, role, provider/model/effort, machine, activity, step
-                self.assertTrue(boss.startswith("\u25cf boss agy/Neon/high @vivobook"), boss)
+                # symbol, real model, job, readable machine, short task name,
+                # activity, elapsed -- one compact line, in that order
+                self.assertTrue(
+                    boss.startswith("\u25cf Gemini Neon (High) boss @vivobook"), boss)
                 self.assertIn("bash: fleet-submit", boss)
-                self.assertIn("step 4", boss)
-                self.assertTrue(worker.startswith("\u25cb worker claude/sonnet/medium @worker1"), worker)
+                self.assertTrue(boss.endswith("5s"), boss)
+                self.assertTrue(worker.startswith("\u25cb sonnet worker @worker1"), worker)
+                self.assertIn("panel-wrap", worker)
                 self.assertIn("queued", worker)
-                self.assertNotIn("step", worker)
+                # a queued agent has no clock yet: no duration is invented
+                self.assertNotIn("0s", worker)
                 # every line fits the 80-column terminal, no wrapping
                 for line in lines:
                     self.assertLessEqual(len(_widget_plain(line)), 78)
@@ -5593,6 +5702,7 @@ class TestFleetTuiChatAgents(unittest.TestCase):
             cockpit.add_conversation(conv, messages=[])
             cockpit.add_agents("c3", [
                 self._agent("turn:c3", status="done", activity="done", steps=3,
+                            started_at=self.NOW - 65.0,
                             finished_at=self.NOW - 5.0),
             ])
             app = self._app(cockpit)
@@ -5606,7 +5716,12 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                 line = screen.query(fleet_tui.AgentLine).first()
                 self.assertIn("chat-agent-done", line.classes)
                 self.assertIn("dim", str(line.styles.text_style))
-                self.assertIn("\u2713 chat", _widget_plain(line))
+                # done: the check symbol, the real model, the job ...
+                self.assertIn("\u2713 deepseek-v4-1-flash-1017 chat",
+                              _widget_plain(line))
+                # ... and the clock stopped when the agent finished: 60 s
+                # worked, even though the row is still fading out
+                self.assertIn("@vivobook done 1m00s", _widget_plain(line))
                 # past the fade window the same answer draws nothing
                 screen._agent_clock = lambda: self.NOW + 60.0
                 await screen._apply_agents(cockpit.agents["c3"])
@@ -5946,7 +6061,11 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                     pilot, lambda: app.screen is screen
                     and len(screen.query(fleet_tui.AgentLine)) == 1))
                 text = _widget_plain(screen.query(fleet_tui.AgentLine).first())
-                self.assertTrue(text.startswith("* chat"), text)
+                # ascii symbol for a running agent, then the same fields
+                self.assertTrue(
+                    text.startswith("* deepseek-v4-1-flash-1017 chat @vivobook"),
+                    text)
+                self.assertIn("thinking", text)
                 self.assertTrue(text.isascii())
 
         asyncio.run(_run())
@@ -10971,6 +11090,289 @@ class TestChatInputBox(unittest.TestCase):
         self.assertGreaterEqual(fleet_tui.ChatTextArea.MIN_LINES, 2)
         self.assertGreaterEqual(fleet_tui.ChatTextArea.MIN_HISTORY_LINES, 2)
         self.assertLessEqual(fleet_tui.ChatTextArea.MAX_SCREEN_SHARE, 0.5)
+
+
+class TestReadableMachineNames(unittest.TestCase):
+    """``openclaw-server`` is what the kernel answers, not a name to show."""
+
+    def test_the_metrics_line_names_the_machine_readably(self):
+        for runner, shown in (("openclaw-server", "worker1"),
+                              ("oracle-worker-1", "worker1"),
+                              ("oracle-main-fleet", "oracle-main"),
+                              ("mini-mac", "mini-mac")):
+            line = fleet_tui._machine_metrics_line(
+                {"runner": runner, "load1": 1.0, "cpu_count": 4})
+            self.assertIn(shown, line)
+            self.assertNotIn("openclaw-server", line)
+            self.assertNotIn("oracle-worker-1", line)
+
+    def test_the_actor_names_the_machine_readably(self):
+        self.assertEqual(fleet_tui._actor("openclaw-server", "vibe"),
+                         "worker1/vibe")
+        self.assertEqual(fleet_tui._actor("oracle-main-fleet", "claude",
+                                          "claude-sonnet-4-6"),
+                         "oracle-main/claude/claude-sonnet-4-6")
+
+    def test_the_task_info_line_leads_with_the_short_name(self):
+        summary = {"id": "t1", "short_name": "panel-wrap",
+                   "worker_runner": "openclaw-server", "worker_provider": "vibe",
+                   "worker_model": "mistral-large-4-0", "tokens": 14200}
+        line = fleet_tui._task_info_line(summary, "~/src/fleet", 140)
+        self.assertTrue(line.startswith("panel-wrap"), line)
+        self.assertIn("writer worker1/vibe/mistral-large-4-0", line)
+        self.assertIn("14.2k tok", line)
+        self.assertNotIn("openclaw-server", line)
+        # a task without a name spends no cells on one
+        bare = fleet_tui._task_info_line({"worker_runner": "worker1"}, "-", 140)
+        self.assertNotIn("panel-wrap", bare)
+        self.assertTrue(bare.strip())
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestUnifiedAgentRowInTheDashboard(unittest.TestCase):
+    """The dashboard's running-agent rows are the same one compact line."""
+
+    NOW = 2000.0
+
+    def _app(self):
+        cache_dir = tempfile.mkdtemp(prefix="agentrow-cache-")
+        self.addCleanup(shutil.rmtree, cache_dir, True)
+        return fleet_tui.FleetTuiApp(
+            client=_FakeClient(), projects_file="/tmp/projects.json",
+            refresh=600.0, clock=lambda: self.NOW, cache_dir=cache_dir)
+
+    def test_a_live_slot_is_one_line_with_every_field(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                line = app._slot_agent_line(
+                    {"role": "worker", "task_id": "t1", "status": "running",
+                     "model": "mistral-large-4-0", "short_name": "panel-wrap",
+                     "elapsed_s": 12.0},
+                    "openclaw-server")
+                self.assertEqual(
+                    line, "\u25cf mistral-large-4-0 worker @worker1 panel-wrap "
+                          "writing 12s")
+                self.assertNotIn("openclaw-server", line)
+                # a review slot says reviewing, with its own model and clock
+                review = app._slot_agent_line(
+                    {"role": "review", "task_id": "t1", "status": "running",
+                     "model": "claude-sonnet-4-6", "short_name": "panel-wrap",
+                     "elapsed_s": 245.0}, "vivobook")
+                self.assertIn("review", review)
+                self.assertIn("reviewing", review)
+                self.assertIn("claude-sonnet-4-6", review)
+                self.assertIn("4m05s", review)
+                # an idle slot invents neither a model nor a duration
+                idle = app._slot_agent_line(
+                    {"role": "idle", "task_id": None}, "vivobook")
+                self.assertEqual(idle, "\u25cb idle @vivobook")
+        asyncio.run(_run())
+
+    def test_the_agent_details_start_with_that_line(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                # a machine the fleet calls worker1, by its host name
+                app._all_machines = [{
+                    "runner": "openclaw-server", "arch": "arm64",
+                    "online": True, "paused": False, "health_ok": True,
+                    "slots": [{"agent_id": "openclaw-server:vibe",
+                               "provider": "vibe", "role": "worker",
+                               "task_id": "t1", "attempt_id": "a1",
+                               "status": "running", "elapsed_s": 12.0,
+                               "model": "mistral-large-4-0",
+                               "short_name": "panel-wrap"}],
+                }]
+                app._drawn_machines = list(app._all_machines)
+                lines = app._agent_lines("openclaw-server", "vibe")
+                self.assertIn("mistral-large-4-0", lines[0])
+                self.assertIn("@worker1", lines[0])
+                self.assertIn("panel-wrap", lines[0])
+                self.assertIn("writing", lines[0])
+                self.assertIn("12s", lines[0])
+                self.assertNotIn("\n", lines[0])
+                self.assertNotIn("openclaw-server", "\n".join(lines))
+                # the machine panel's running rows are the same one line
+                runner = "\n".join(app._runner_lines("openclaw-server"))
+                self.assertNotIn("openclaw-server", runner)
+                self.assertIn("panel-wrap", runner)
+                self.assertIn("mistral-large-4-0", runner)
+        asyncio.run(_run())
+
+    def test_the_graph_box_title_is_the_readable_name(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                canvas = app.query_one("#graph")
+                canvas.set_data(
+                    [{"runner": "openclaw-server", "online": True,
+                      "health_ok": True, "paused": False,
+                      "slots": [{"provider": "vibe", "role": "worker",
+                                 "task_id": "t1",
+                                 "agent_id": "openclaw-server:vibe"}]}],
+                    [])
+                await pilot.pause(0.05)
+                plain = getattr(canvas.render(), "plain", "")
+                self.assertIn("worker1", plain)
+                self.assertNotIn("openclaw-server", plain)
+                # the slot identity is still the runner's own: arrows, clicks
+                # and logos keep naming the box and the row the fleet knows
+                self.assertIn("openclaw-server", canvas._boxes)
+                self.assertIn("openclaw-server:vibe",
+                              canvas._boxes["openclaw-server"]["ports"])
+        asyncio.run(_run())
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestMapProviderLogos(unittest.TestCase):
+    """The map's provider boxes carry real textual-image badges (iTerm2)."""
+
+    NOW = 2000.0
+
+    def _app(self):
+        cache_dir = tempfile.mkdtemp(prefix="maplogo-cache-")
+        self.addCleanup(shutil.rmtree, cache_dir, True)
+        return fleet_tui.FleetTuiApp(
+            client=_FakeClient(), projects_file="/tmp/projects.json",
+            refresh=600.0, clock=lambda: self.NOW, cache_dir=cache_dir)
+
+    @staticmethod
+    def _logo_class():
+        """A fake textual-image widget class (no PIL, no protocol, no drawing)."""
+
+        class Logo(fleet_tui.Static):
+            def __init__(self, renderable=None, runner=None, provider=None,
+                         **kwargs):
+                super().__init__(fleet_tui.Text("logo"))
+                self.logo_runner = runner
+                self.logo_provider = provider
+                self.styles.offset_x = 0
+                self.styles.offset_y = 0
+
+        return Logo
+
+    @staticmethod
+    def _cells(scalar):
+        """A style length in cells (Textual keeps a width as a ``Scalar``)."""
+        return float(getattr(scalar, "value", scalar))
+
+    def _patches(self, env=None):
+        """textual-image + Pillow + an iTerm2 terminal, all faked."""
+        graphics = {"TERM": "xterm", "TERM_PROGRAM": "iTerm.app",
+                    "LC_TERMINAL": "iTerm2", "FLEET_TUI_IMAGES": ""}
+        graphics.update(env or {})
+        return [
+            mock.patch.object(fleet_tui, "textual_image", object()),
+            mock.patch.dict(os.environ, graphics),
+            mock.patch.object(fleet_tui, "_logo_widget_class", self._logo_class),
+            mock.patch.object(fleet_tui, "_pil_available", lambda: True),
+            mock.patch.object(fleet_tui, "_logo_image",
+                              lambda provider: ("renderable", provider)),
+        ]
+
+    def _run_with(self, patches, check, ascii_only=False):
+        async def _run():
+            started = []
+            try:
+                for patch in patches:
+                    patch.start()
+                    started.append(patch)
+                app = self._app()
+                async with app.run_test(size=(140, 44)) as pilot:
+                    await pilot.pause(0.1)
+                    app.push_screen(fleet_tui.MapScreen(
+                        state_provider=app._map_state,
+                        ascii_only=ascii_only,
+                        histories=app._map_history))
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        screen = app.screen
+                        if (isinstance(screen, fleet_tui.MapScreen)
+                                and screen._frame_obj is not None
+                                and not screen._logo_pending):
+                            break
+                        await pilot.pause(0.05)
+                    await check(app, pilot)
+            finally:
+                for patch in reversed(started):
+                    patch.stop()
+
+        asyncio.run(_run())
+
+    def test_the_map_mounts_a_logo_over_every_provider_box(self):
+        async def check(app, pilot):
+            screen = app.screen
+            self.assertIsInstance(screen, fleet_tui.MapScreen)
+            self.assertEqual(screen._images_mode(), "logos")
+            deadline = time.monotonic() + 2.0
+            while (time.monotonic() < deadline
+                   and len(screen._logo_widgets) < len(fleet_tui_map.PROVIDER_ORDER)):
+                await pilot.pause(0.05)
+            providers = [box for box in screen._frame_obj.boxes
+                         if box["kind"] == "provider"]
+            self.assertEqual(sorted(box["key"] for box in providers),
+                             sorted(fleet_tui_map.PROVIDER_ORDER))
+            self.assertEqual(sorted(screen._logo_widgets),
+                             sorted(fleet_tui_map.PROVIDER_ORDER))
+            region = screen.query_one("#map-body").content_region
+            for box in providers:
+                widget = screen._logo_widgets[box["key"]]
+                self.assertTrue(widget.is_mounted)
+                self.assertEqual(widget.logo_provider, box["key"])
+                # the badge cells the map itself named -- not a guess
+                self.assertEqual(int(widget.styles.offset_x),
+                                 region.x + box["badge_x"])
+                self.assertEqual(int(widget.styles.offset_y),
+                                 region.y + box["badge_y"])
+                # a zero-sized widget renders nothing: the size is explicit
+                self.assertGreater(self._cells(widget.styles.width), 0)
+                self.assertGreater(self._cells(widget.styles.height), 0)
+            # the coloured text badge is still painted underneath
+            self.assertIn("mistral", screen.map_text())
+
+        self._run_with(self._patches(), check)
+
+    def test_the_images_env_still_forces_the_text_badges(self):
+        async def check(app, pilot):
+            screen = app.screen
+            self.assertEqual(screen._images_mode(), "badges")
+            await pilot.pause(0.1)
+            self.assertEqual(screen._logo_widgets, {})
+            # the picture keeps its own coloured badges
+            self.assertIn("mistral", screen.map_text())
+            self.assertIn("gemini", screen.map_text())
+
+        self._run_with(self._patches({"FLEET_TUI_IMAGES": "0"}), check)
+
+    def test_ascii_mode_keeps_the_text_badges(self):
+        """``--ascii`` is a promise about the output: no images at all."""
+
+        async def check(app, pilot):
+            screen = app.screen
+            self.assertEqual(screen._images_mode(), "badges")
+            await pilot.pause(0.1)
+            self.assertEqual(screen._logo_widgets, {})
+            self.assertIn("mistral", screen.map_text())
+            self.assertTrue(screen.map_text().isascii())
+
+        self._run_with(self._patches(), check, ascii_only=True)
+
+    def test_no_textual_image_keeps_the_text_badges(self):
+        patches = self._patches()
+        patches[0] = mock.patch.object(fleet_tui, "textual_image", None)
+
+        async def check(app, pilot):
+            screen = app.screen
+            self.assertEqual(screen._images_mode(), "badges")
+            await pilot.pause(0.1)
+            self.assertEqual(screen._logo_widgets, {})
+            self.assertIn("mistral", screen.map_text())
+
+        self._run_with(patches, check)
 
 
 if __name__ == "__main__":

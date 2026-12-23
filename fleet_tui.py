@@ -495,7 +495,8 @@ def _machine_metrics_line(machine, ascii_only=False):
     machine = machine or {}
     bars = fleet_tui_model.metrics_bars(machine, cells=4)
     name = _truncate(
-        _clean(str(machine.get("runner") or "?")), 12, ascii_only
+        fleet_tui_model.readable_machine(machine.get("runner")) or "?", 12,
+        ascii_only,
     )
     return "  ".join(
         [
@@ -516,15 +517,47 @@ def _images_env_forced_off():
     return os.environ.get("FLEET_TUI_IMAGES", "").strip() == "0"
 
 
+def _images_env_forced_on():
+    """``FLEET_TUI_IMAGES=1`` asks for images even where detection cannot tell.
+
+    A terminal the environment does not name -- tmux over ssh into a Mac, a
+    wrapper that drops ``TERM_PROGRAM`` -- is exactly the case the variable is
+    for: the human can say "this terminal draws images" when nothing else can.
+    """
+    return os.environ.get("FLEET_TUI_IMAGES", "").strip() == "1"
+
+
 def _terminal_reports_graphics():
-    """True when the terminal advertises kitty graphics or iTerm2 inline images."""
+    """True when the terminal advertises kitty graphics or iTerm2 inline images.
+
+    iTerm2 is asked by every name it answers with, because the most common way
+    to run the dashboard is not a local shell: inside tmux or over ssh the
+    ``TERM_PROGRAM`` variable iTerm2 sets locally is often gone, while
+    ``LC_TERMINAL``, ``ITERM_SESSION_ID`` and ``ITERM_PROFILE`` survive (they
+    are what the terminal itself exports into the session).  Kitty is the same
+    idea from the other side: ``TERM=xterm-kitty`` locally, ``KITTY_WINDOW_ID``
+    once a kitty window is really behind the session.
+    """
     term = os.environ.get("TERM", "").lower()
     program = os.environ.get("TERM_PROGRAM", "").lower()
+    lc_terminal = os.environ.get("LC_TERMINAL", "").lower()
     if "kitty" in term or os.environ.get("KITTY_WINDOW_ID"):
         return True
-    if program.startswith("iterm"):
+    if "iterm" in program or "iterm" in lc_terminal:
+        return True
+    if os.environ.get("ITERM_SESSION_ID") or os.environ.get("ITERM_PROFILE"):
         return True
     return False
+
+
+def _terminal_graphics_protocol():
+    """``"iterm"``, ``"kitty"`` or ``""``: what this terminal can draw."""
+    term = os.environ.get("TERM", "").lower()
+    if "kitty" in term or os.environ.get("KITTY_WINDOW_ID"):
+        return "kitty"
+    if _terminal_reports_graphics():
+        return "iterm"
+    return ""
 
 
 def _pil_available():
@@ -594,17 +627,52 @@ def _logo_renderable(pil_image):
         return None
 
 
+#: The widget classes ``textual-image`` may ship, best first.  ``AutoImage``
+#: renders through whatever protocol the terminal speaks (kitty's terminal
+#: graphics protocol, sixel in iTerm2) and is what the package's own docs use;
+#: ``Image`` is the older name of the auto widget, and the protocol-specific
+#: classes are the fallback for a release that ships only those.
+_LOGO_WIDGET_NAMES = ("AutoImage", "Image", "TGPImage", "SixelImage",
+                      "HalfcellImage", "UnicodeImage")
+#: iTerm2 draws sixel images (and has no terminal graphics protocol), so a
+#: release without the auto widget is asked for the sixel one before kitty's.
+_ITERM_WIDGET_NAMES = ("AutoImage", "Image", "SixelImage", "HalfcellImage",
+                       "UnicodeImage", "TGPImage")
+
+
+def _logo_widget_base():
+    """The ``textual-image`` widget class to subclass here, or ``None``.
+
+    Read off the real package (``textual_image.widget``): the auto class when
+    it exists, else the one that speaks this terminal's protocol.
+    """
+    if textual_image is None:
+        return None
+    module = getattr(textual_image, "widget", None)
+    if module is None:
+        try:
+            from textual_image import widget as module
+        except Exception:
+            return None
+    names = _ITERM_WIDGET_NAMES if _terminal_graphics_protocol() == "iterm" \
+        else _LOGO_WIDGET_NAMES
+    for name in names:
+        candidate = getattr(module, name, None)
+        if isinstance(candidate, type):
+            return candidate
+    return None
+
+
 def _logo_widget_class():
     """A textual-image ``Image`` widget subclass that forwards clicks, or None."""
     if textual_image is None:
         return None
-    try:
-        from textual_image.widget import Image as _Image
-    except Exception:
+    base = _logo_widget_base()
+    if base is None:
         return None
     try:
 
-        class ProviderLogo(_Image):
+        class ProviderLogo(base):
             def __init__(self, *args, runner=None, provider=None, **kwargs):
                 self.logo_runner = runner
                 self.logo_provider = provider
@@ -617,6 +685,70 @@ def _logo_widget_class():
                     await select(self.logo_runner, self.logo_provider)
 
         return ProviderLogo
+    except Exception:
+        return None
+
+
+#: The cells one provider logo covers.  Never zero: ``textual-image`` draws
+#: nothing at all for a widget whose box is 0x0 cells, which is how a "working"
+#: logo path ends up showing text only (the iTerm2 report).
+LOGO_WIDTH = 2
+LOGO_HEIGHT = 1
+
+
+def _place_logo(widget, x, y, width=LOGO_WIDTH, height=LOGO_HEIGHT):
+    """Place ``widget`` over cells ``(x, y)`` with an explicit cell size.
+
+    Returns False when this Textual has no per-widget offsets (the caller then
+    keeps the coloured text badge instead of a logo it cannot position).  The
+    size is always set explicitly -- a logo left to layout collapses to nothing
+    -- and the offset is what puts it exactly over the badge cell it replaces.
+    """
+    styles = getattr(widget, "styles", None)
+    if styles is None:
+        return False
+    if not hasattr(styles, "offset_x") or not hasattr(styles, "offset_y"):
+        return False
+    try:
+        styles.position = "absolute"
+        styles.width = max(1, int(width))
+        styles.height = max(1, int(height))
+        styles.offset_x = int(x)
+        styles.offset_y = int(y)
+    except Exception:
+        return False
+    return True
+
+
+def _images_supported(ascii_only=False):
+    """True when real provider logos can be drawn here (badges otherwise).
+
+    A graphics terminal and an importable ``textual_image`` are not enough:
+    the path must be usable end to end (a logo *widget* class and Pillow for
+    the image), otherwise the coloured text tag stays -- a bare badge glyph
+    must never be exposed by a probe that only guesses.  ``--ascii`` is a
+    promise about the output, so it keeps the text badges too.
+    """
+    if ascii_only:
+        return False
+    if _images_env_forced_off():
+        return False
+    if textual_image is None:
+        return False
+    if not (_terminal_reports_graphics() or _images_env_forced_on()):
+        return False
+    if _logo_widget_class() is None:
+        return False
+    if not _pil_available():
+        return False
+    return True
+
+
+def _logo_image(provider):
+    """The renderable logo of one provider, or ``None`` when it cannot render."""
+    try:
+        info = fleet_tui_model.provider_info(provider)
+        return _logo_renderable(_provider_pil_image(info))
     except Exception:
         return None
 
@@ -860,7 +992,7 @@ def _short_home(path):
 
 def _actor(runner, provider=None, model=None):
     """``vivobook/vibe`` (plus ``/model``) for one attempt's machine."""
-    runner = str(runner or "").strip()
+    runner = fleet_tui_model.readable_machine(runner)
     provider = str(provider or "").strip()
     model = str(model or "").strip()
     if not runner and not provider and not model:
@@ -876,13 +1008,15 @@ def _actor(runner, provider=None, model=None):
 
 
 def _task_info_line(summary, work_folder="-", width=0, ascii_only=False):
-    """The task's one compact info line: the four fields, clipped to ``width``.
+    """The task's one compact info line: its fields, clipped to ``width``.
 
-    ``writer vivobook/vibe · review oracle/claude · 14.2k tok · ~/…/fleet-run``
-    -- the writer and reviewer name the machine and provider (and the model
-    only when an attempt recorded one), the token count is the total across
-    the task's attempts and the folder is the project's checkout path.  Every
-    field stays on the line; one the queue never recorded reads ``-``.
+    ``panel-wrap · writer worker1/vibe/mistral-large-4-0 · review … · 14.2k tok
+    · ~/…/fleet-run`` -- the short task name the boss gave the task leads, the
+    writer and reviewer name the readable machine, the provider and the model
+    the attempt recorded, the token count is the total across the task's
+    attempts and the folder is the project's checkout path.  Every field stays
+    on the line; one the queue never recorded reads ``-`` (or, for the short
+    name, is absent: the queue has no name for that task).
     """
     summary = summary or {}
     try:
@@ -909,13 +1043,21 @@ def _task_info_line(summary, work_folder="-", width=0, ascii_only=False):
         ("", _fmt_tokens(summary.get("tokens"))),
         ("", work_folder),
     ]
+    short_name = fleet_tui_model.agent_short_name(summary)
+    if short_name:
+        # The short name the boss gave the task leads the line: it is the name
+        # the human queued the work under, and a task without one simply does
+        # not spend the cells.
+        parts.insert(0, ("", short_name))
     wide = _info_line(parts, 1 << 16, ascii_only)
     if len(wide) <= width:
         return wide
     # The panel is narrow: the labels would eat the values, so they go first
-    # and the fixed order (writer, reviewer, tokens, folder) speaks for itself.
+    # and the fixed order (short name, writer, reviewer, tokens, folder)
+    # speaks for itself.  The tokens and the folder shrink last.
     return _info_line(
-        [("", value) for _label, value in parts], width, ascii_only, keep=(2, 3)
+        [("", value) for _label, value in parts], width, ascii_only,
+        keep=(len(parts) - 2, len(parts) - 1),
     )
 
 
@@ -1626,7 +1768,11 @@ class GraphCanvas(NoSelectStatic):
         ``{"cells": [(ch, style)], "port": provider-or-None, "y": None}``.
         """
         machine = machine or {}
-        name = _clean(str(machine.get("runner") or "?"))
+        # ``runner`` is the machine's identity (arrows, clicks and logos name
+        # it); the title is what a human calls the box: ``worker1``, never the
+        # kernel's own ``openclaw-server``.
+        runner = _clean(str(machine.get("runner") or "?"))
+        name = fleet_tui_model.readable_machine(runner) or "?"
         # A paused machine's box says so with the state word in its title
         # (never a new glyph): "vivobook paused".
         title = name
@@ -1646,7 +1792,7 @@ class GraphCanvas(NoSelectStatic):
             # Arrows, clicks and logos all name it, so two rows of the same
             # provider are never confused for one another.
             agent_id = str(
-                slot.get("agent_id") or "%s:%s" % (name, provider)
+                slot.get("agent_id") or "%s:%s" % (runner, provider)
             )
             info = fleet_tui_model.provider_info(provider, ascii_only=self._ascii)
             # What the slot is doing right now: a worker slot is "writing",
@@ -1661,6 +1807,11 @@ class GraphCanvas(NoSelectStatic):
             else:
                 status = "idle"
                 word = ""
+            # How long it has been at it: the same duration the one-line agent
+            # view shows, so a glance at the box answers "since when" too.
+            elapsed = _fmt_duration(slot.get("elapsed_s"))
+            if word and elapsed != "-":
+                word = "%s %s" % (word, elapsed)
             dot = fleet_tui_model.state_dot(status, self._ascii)
             if status == "running":
                 color = "#4ade80"
@@ -1802,7 +1953,10 @@ class GraphCanvas(NoSelectStatic):
                 border = "#facc15"
             else:
                 border = "#64748b"
-            title = _clean(runner)
+            # The box says what a human calls the machine -- ``worker1``, never
+            # the kernel's own ``openclaw-server`` -- while ``runner`` stays the
+            # box's identity for clicks, arrows and logos.
+            title = fleet_tui_model.readable_machine(runner) or "?"
             if machine.get("paused"):
                 # the state word, not a new glyph: "vivobook paused"
                 title = "%s %s" % (title, fleet_tui_model.state_word("paused"))
@@ -6709,6 +6863,14 @@ class MapScreen(Screen):
         self._splash_timer = None
         self._dismissed = False
         self._frame_obj = None
+        # Real provider logos (``textual-image``) over the provider boxes, keyed
+        # by the provider.  Empty is the normal state: the coloured text badge
+        # the frame already drew is the fallback.
+        self._logo_widgets = {}
+        self._logo_images = {}
+        self._logo_signature = None
+        self._logo_pending = False
+        self._logo_run = 0
 
     def compose(self) -> ComposeResult:
         yield NoSelectStatic(Text(""), id="map-body")
@@ -6781,6 +6943,10 @@ class MapScreen(Screen):
             self.query_one("#map-body", Static).update(_map_text(frame))
         except Exception:
             pass
+        # The provider badges are images when this terminal can draw them and
+        # ``textual-image`` is usable; otherwise the frame's own coloured text
+        # badge is already painted and stays.
+        self._schedule_logos()
 
     def on_resize(self, event) -> None:
         """Repaint for the new viewport: the picture is drawn to exact cells."""
@@ -6796,6 +6962,126 @@ class MapScreen(Screen):
             return
         self._frame += 1
         self._paint()
+
+    # ------------------------------------------------------------------
+    # Optional provider logos (textual-image); text badges otherwise
+    # ------------------------------------------------------------------
+
+    def _images_mode(self):
+        """``"logos"`` when real logos should render here, else ``"badges"``."""
+        return "logos" if _images_supported(self.ascii_only) else "badges"
+
+    def _schedule_logos(self) -> None:
+        """Mount the frame's provider logos without blocking the paint.
+
+        The map repaints on a timer, so this only ever hands the work to the
+        app's own loop: a pass already on its way swallows the tick, and the
+        pass itself does nothing when the boxes did not move (a mounted logo
+        stays mounted, exactly where it is).
+        """
+        if self._logo_pending:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._logo_pending = True
+        self._logo_run += 1
+        try:
+            loop.create_task(self._sync_logos(self._logo_run))
+        except Exception:
+            self._logo_pending = False
+
+    async def _sync_logos(self, run=None) -> None:
+        """Put a real ``textual-image`` badge over every provider box.
+
+        Best effort throughout: no ``textual-image``, no Pillow, a terminal
+        that draws no images, ``FLEET_TUI_IMAGES=0`` or an image that will not
+        render all leave the coloured text badge the frame already painted.
+        The cells come from the frame itself (``MapFrame.boxes``), so a logo
+        always lands exactly on the box it belongs to.
+        """
+        self._logo_pending = False
+        try:
+            if not _images_supported(self.ascii_only):
+                await self._remove_logos()
+                return
+            body = self.query_one("#map-body")
+            region = body.content_region
+            boxes = [
+                box for box in (getattr(self._frame_obj, "boxes", ()) or ())
+                if box.get("kind") == "provider" and box.get("key")
+            ]
+            if not boxes:
+                await self._remove_logos()
+                return
+            wanted = {}
+            for box in boxes:
+                key = str(box.get("key") or "")
+                wanted[key] = (
+                    int(region.x + int(box.get("badge_x", box.get("x", 0) + 1))),
+                    int(region.y + int(box.get("badge_y", box.get("y", 0) + 1))),
+                    max(1, int(box.get("badge_width", LOGO_WIDTH))),
+                    max(1, int(box.get("badge_height", LOGO_HEIGHT))),
+                )
+            if (self._logo_signature == tuple(sorted(wanted.items()))
+                    and set(self._logo_widgets) == set(wanted)):
+                return
+            logo_cls = _logo_widget_class()
+            if logo_cls is None:
+                await self._remove_logos()
+                return
+            for key in wanted:
+                if not self._logo_images.get(key):
+                    self._logo_images[key] = await asyncio.to_thread(
+                        _logo_image, key
+                    )
+            if any(not self._logo_images.get(key) for key in wanted):
+                # A provider with no usable logo: mounting the others would
+                # replace three good badges with two, so all stay text.
+                await self._remove_logos()
+                return
+            keep = set()
+            for key, (x, y, width, height) in wanted.items():
+                try:
+                    widget = self._logo_widgets.get(key)
+                    if widget is None or not widget.is_mounted:
+                        widget = logo_cls(self._logo_images[key], provider=key)
+                        if not _place_logo(widget, x, y, width, height):
+                            await self._remove_logos()
+                            return
+                        result = self.mount(widget)
+                        if result is not None:
+                            await result
+                        self._logo_widgets[key] = widget
+                    elif not _place_logo(widget, x, y, width, height):
+                        await self._remove_logos()
+                        return
+                    keep.add(key)
+                except Exception:
+                    await self._remove_logos()
+                    return
+            for key in [k for k in self._logo_widgets if k not in keep]:
+                try:
+                    await _remove_widget(self._logo_widgets.pop(key))
+                except Exception:
+                    self._logo_widgets.pop(key, None)
+            self._logo_signature = tuple(sorted(wanted.items()))
+        except Exception:
+            try:
+                await self._remove_logos()
+            except Exception:
+                self._logo_widgets = {}
+
+    async def _remove_logos(self) -> None:
+        """Drop every mounted logo (the text badges are untouched beneath)."""
+        for key, widget in list(getattr(self, "_logo_widgets", {}).items()):
+            try:
+                await _remove_widget(widget)
+            except Exception:
+                pass
+        self._logo_widgets = {}
+        self._logo_signature = None
 
     # ------------------------------------------------------------------
     # Dismissal (any key/click on the splash, ``g``/Esc/``q`` on the map)
@@ -6865,6 +7151,10 @@ class MapScreen(Screen):
     def on_unmount(self) -> None:
         self._dismissed = True
         self._stop_timers()
+        # The screen's children go with it; the bookkeeping must not outlive
+        # them, or a reopened map would reuse a widget that is already gone.
+        self._logo_widgets = {}
+        self._logo_signature = None
 
 
 # The roles the settings screen edits, in display order, and the three columns
@@ -9421,7 +9711,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 roles.add(str(role))
         projects = sorted((raw.get("projects") or {}).keys())
         lines = [
-            _kv("runner", runner),
+            # The readable name, never the kernel's own host name.
+            _kv("runner", fleet_tui_model.readable_machine(runner) or "-"),
             _kv("arch", machine.get("arch") or "?"),
             self._machine_state_line(machine),
             # the precise numbers behind the glance bars
@@ -9438,23 +9729,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         for slot in machine.get("slots") or []:
             slot = slot or {}
             if slot.get("task_id"):
-                provider_text = slot.get("provider") or "?"
-                label = slot.get("attempt_label")
-                if label:
-                    # A pooled runner has several live attempts of the same
-                    # provider: the attempt suffix tells the lines apart.
-                    provider_text = "%s %s" % (provider_text, label)
-                lines.append(
-                    _kv(
-                        "slot",
-                        "%s %s (%s)"
-                        % (
-                            provider_text,
-                            slot.get("role") or "idle",
-                            _fmt_duration(slot.get("elapsed_s")),
-                        ),
-                    )
-                )
+                # One compact line per running agent, then the task it came
+                # from: the same seven fields the chat's agents panel shows.
+                lines.append(_kv("running", self._slot_agent_line(slot, runner)))
                 lines.append(_kv("task", slot.get("task_id")))
                 if slot.get("task_id") not in active:
                     active.append(slot.get("task_id"))
@@ -9462,6 +9739,44 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             lines.append("")
             lines.extend(self._task_lines(task_id))
         return lines
+
+    def _slot_agent_line(self, slot, runner, provider=None):
+        """One running agent as its one compact line (the unified view).
+
+        ``● mistral-large-4-0 worker @worker1 panel-wrap writing 12s``: the
+        status symbol, the real model name, the job, the readable machine, the
+        short task name the boss set and what the agent is doing and for how
+        long.  An idle slot says only what it knows -- never an invented model
+        or a made-up duration.
+        """
+        slot = slot or {}
+        provider = str(provider or slot.get("provider") or "")
+        role = _clean(str(slot.get("role") or ""))
+        live = bool(slot.get("task_id"))
+        status = str(slot.get("status") or "")
+        if status not in fleet_tui_model.AGENT_STATUS_DOTS:
+            # ``launching``, ``idle`` and any other word a live row can carry
+            # read as the one symbol the panel knows: running while it works,
+            # the hollow queued dot when there is nothing to work on.
+            status = "running" if live else "queued"
+        agent = {
+            "status": status,
+            "model": slot.get("model") or "",
+            "role": role,
+            "machine": runner,
+            "short_name": slot.get("short_name") or "",
+            "activity": ("reviewing" if role == "review"
+                         else ("writing" if role == "worker" else "")),
+            "elapsed": slot.get("elapsed_s"),
+        }
+        line = fleet_tui_model.agent_line(agent, self.ascii_only, now=self._now())
+        label = _clean(str(slot.get("attempt_label") or ""))
+        if label:
+            # A pooled runner has several live attempts of one provider: the
+            # attempt suffix is what tells two rows apart.
+            line = "%s %s:%s" % (line, provider, label) if provider else (
+                "%s %s" % (line, label))
+        return line
 
     def _agent_lines(self, runner, provider, agent_id=None):
         machine = None
@@ -9491,10 +9806,14 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         machine = machine or {}
         slot = slot or {}
         label = slot.get("attempt_label")
-        agent_text = "%s:%s" % (runner, provider)
+        agent_text = "%s:%s" % (fleet_tui_model.readable_machine(runner) or "?",
+                                provider)
         if label:
             agent_text = "%s:%s" % (agent_text, label)
+        # The one line that says who is working, on what, and for how long --
+        # the same order the chat's agents panel uses.
         lines = [
+            self._slot_agent_line(slot, runner, provider=provider),
             _kv("agent", agent_text),
             _kv("model", "%s (%s)" % (info["label"], info["brand"])),
             _kv("arch", machine.get("arch") or "?"),
@@ -9620,12 +9939,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             and str(summary.get("id")) in applied_ids
         )
         state_word = fleet_tui_model.state_word(status, summary.get("id"), applied_ids)
+        # The machine a task ran on reads as its readable name here too.
         writer_desc = "%s (%s)" % (
-            summary.get("worker_runner") or "-",
+            fleet_tui_model.readable_machine(summary.get("worker_runner")) or "-",
             summary.get("worker_provider") or "-",
         )
         reviewer_desc = "%s (%s)" % (
-            summary.get("reviewer_runner") or "-",
+            fleet_tui_model.readable_machine(summary.get("reviewer_runner")) or "-",
             summary.get("reviewer_provider") or "-",
         )
         age = _fmt_ago(summary.get("age_s"))
@@ -9657,6 +9977,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             _kv("revs", summary.get("revisions") or 0),
             _kv("age", age),
         ]
+        short_name = fleet_tui_model.agent_short_name(summary)
+        if short_name:
+            # The short human-readable name the boss queued the task under:
+            # the same name the running-agent line and the info strip carry.
+            lines.insert(1, _kv("name", short_name))
         running = _live_attempt_s(summary)
         if running is not None:
             # Only while an attempt is live: its running duration.
@@ -10152,7 +10477,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         if self._images_mode() == "logos":
             images = "logos via textual-image (kitty/iTerm2) replace the tags"
         else:
-            images = "coloured text tags (no graphics protocol or FLEET_TUI_IMAGES=0)"
+            # Say what is missing, so an iTerm2 over tmux/ssh (where only
+            # FLEET_TUI_IMAGES=1 can tell us the terminal draws images) is a
+            # fixable line rather than a mystery.
+            images = ("coloured text tags (no graphics terminal detected or "
+                      "textual-image/Pillow missing; FLEET_TUI_IMAGES=1 forces "
+                      "images, FLEET_TUI_IMAGES=0 forces tags)")
         lines = [
             "keys",
             "  ?/esc  close this help",
@@ -10204,18 +10534,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         enough: the path must be usable end to end (a logo *widget* class and
         Pillow for the image), otherwise the coloured text tag stays -- a
         bare badge glyph must never be exposed by a probe that only guesses.
+        ``--ascii`` keeps the text badges on every screen.
         """
-        if _images_env_forced_off():
-            return "badges"
-        if textual_image is None:
-            return "badges"
-        if not _terminal_reports_graphics():
-            return "badges"
-        if _logo_widget_class() is None:
-            return "badges"
-        if not _pil_available():
-            return "badges"
-        return "logos"
+        return "logos" if _images_supported(
+            ascii_only=bool(getattr(self, "ascii_only", False))) else "badges"
 
     def _build_logo_images(self, wanted):
         """Render the provider logo images for the wanted slots.
@@ -10228,10 +10550,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         """
         images = {}
         for key, value in wanted.items():
-            provider = value[1]
             try:
-                info = fleet_tui_model.provider_info(provider)
-                renderable = _logo_renderable(_provider_pil_image(info))
+                renderable = _logo_image(value[1])
                 if renderable is not None:
                     images[str(key)] = renderable
             except Exception:
@@ -10317,17 +10637,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                     widget = self._logo_widgets.get(key)
                     if widget is None or not widget.is_mounted:
                         widget = logo_cls(renderable, runner=runner, provider=provider)
-                        styles = widget.styles
-                        if not hasattr(styles, "offset_x") or not hasattr(styles, "offset_y"):
+                        if not _place_logo(widget, x, y):
                             # No per-widget offset support: keep the badges.
                             await self._remove_logos()
                             canvas.set_provider_tags(True)
                             return
-                        styles.position = "absolute"
-                        styles.width = 2
-                        styles.height = 1
-                        styles.offset_x = x
-                        styles.offset_y = y
                         result = root.mount(widget)
                         if result is not None:
                             await result

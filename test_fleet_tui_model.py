@@ -1495,19 +1495,61 @@ class TestAgentsPanel(unittest.TestCase):
         return agent
 
     def test_one_line_carries_every_field(self):
+        """Symbol, real model, job, machine, short name, activity, elapsed."""
         line = model.agent_line(self._agent(
-            role="boss", provider="antigravity", model="Gemini Neon (High)",
-            activity="bash: fleet-submit", steps=4))
+            role="boss", provider="antigravity", model="gemini-3-pro",
+            short_name="panel-wrap", activity="bash: fleet-submit"),
+            now=self.NOW)
         self.assertEqual(
-            line, "\u25cf boss agy/Neon/high @vivobook bash: fleet-submit step 4")
+            line, "\u25cf gemini-3-pro boss @vivobook panel-wrap "
+                  "bash: fleet-submit 5s")
+        # ... and every field of that line is really there, in that order
+        parts = line.split(" ")
+        self.assertEqual(parts[0], "\u25cf")
+        self.assertEqual(parts[1], "gemini-3-pro")
+        self.assertEqual(parts[2], "boss")
+        self.assertEqual(parts[3], "@vivobook")
+        self.assertLess(line.index("panel-wrap"), line.index("bash: fleet-submit"))
+        self.assertTrue(line.endswith(" 5s"), line)
+        self.assertEqual(line.count("\n"), 0)
+
+    def test_the_model_is_the_real_one_not_the_provider_word(self):
+        for provider, name in (("vibe", "mistral-large-4-0"),
+                               ("claude", "claude-sonnet-4-6"),
+                               ("antigravity", "gemini-3-pro")):
+            line = model.agent_line({"role": "worker", "provider": provider,
+                                     "model": name}, now=self.NOW)
+            self.assertIn(name, line)
+            self.assertNotIn(provider + " ", line)
+        # a title is accepted as the other spelling of the short name
+        self.assertEqual(
+            model.agent_line({"role": "chat", "title": "tidy the rows"},
+                             now=self.NOW),
+            "\u25cf chat tidy the rows")
+
+    def test_the_elapsed_comes_from_the_start_or_the_server(self):
+        for now in (None, self.NOW):
+            self.assertIsNone(model.agent_elapsed({}, now=now))
+        self.assertEqual(model.agent_elapsed({"started_at": self.NOW - 12.0},
+                                             now=self.NOW), 12.0)
+        # the server's own figure wins, and a clock skew never goes negative
+        self.assertEqual(model.agent_elapsed({"elapsed": 4.0,
+                                              "started_at": self.NOW},
+                                             now=self.NOW), 4.0)
+        self.assertEqual(model.agent_elapsed({"started_at": self.NOW + 60.0},
+                                             now=self.NOW), 0.0)
+        self.assertEqual(model.agent_line({"role": "chat",
+                                           "started_at": self.NOW - 245.0},
+                                          now=self.NOW), "\u25cf chat 4m05s")
 
     def test_unknown_parts_are_absent_not_empty_slashes(self):
         self.assertEqual(model.agent_line({"id": "x", "role": "worker",
                                            "status": "queued"}), "\u25cb worker")
         self.assertEqual(model.agent_line({"role": "chat", "provider": "agy",
                                            "model": "Neon", "effort": "",
-                                           "machine": "", "activity": ""}),
-                         "\u25cf chat agy/Neon")
+                                           "machine": "", "activity": ""},
+                                          now=self.NOW),
+                         "\u25cf Neon chat")
         self.assertEqual(model.agent_triple({"provider": "agy", "model": "Neon"}),
                          "agy/Neon")
 
@@ -1643,7 +1685,12 @@ class TestAgentsPanel(unittest.TestCase):
                 self.assertNotIn("\n", row["text"])
         wide = model.agents_panel(agents, now=self.NOW, width=140)[0]["text"]
         self.assertNotIn("\u2026", wide)
-        self.assertIn("step 123", wide)
+        # the full one-line view survives a wide panel: real model, job,
+        # readable machine, activity and how long
+        self.assertIn("Gemini Neon (High)", wide)
+        self.assertIn("boss", wide)
+        self.assertIn("@oracle-main", wide)
+        self.assertIn("bash: fleet-submit", wide)
         clipped = model.agents_panel(agents, now=self.NOW, width=30,
                                      ascii_only=True)[0]["text"]
         self.assertTrue(clipped.endswith("..."), clipped)
@@ -1658,6 +1705,64 @@ class TestAgentsPanel(unittest.TestCase):
         self.assertEqual(model.agent_log_header(
             {"role": "chat", "status": "done"}, ascii_only=True), "chat | done")
         self.assertEqual(model.agent_log_header({}), "agent")
+
+
+class TestReadableMachineNames(unittest.TestCase):
+    """No screen says ``openclaw-server``: the host name is not a runner name."""
+
+    def test_the_host_names_map_onto_the_runner_names(self):
+        self.assertEqual(model.readable_machine("openclaw-server"), "worker1")
+        self.assertEqual(model.readable_machine("oracle-worker-1"), "worker1")
+        self.assertEqual(model.readable_machine("oracle-main-fleet"), "oracle-main")
+        self.assertEqual(model.readable_machine("vivobook"), "vivobook")
+        # a custom runner name the fleet was told about is never rewritten
+        self.assertEqual(model.readable_machine("mini-mac"), "mini-mac")
+        self.assertEqual(model.readable_machine(None), "")
+        self.assertEqual(model.readable_machine("  openclaw-server  "), "worker1")
+
+    def test_neither_the_agent_line_nor_the_log_header_leaks_it(self):
+        agent = {"role": "worker", "status": "running",
+                 "machine": "openclaw-server"}
+        self.assertNotIn("openclaw-server", model.agent_line(agent))
+        self.assertIn("@worker1", model.agent_line(agent))
+        self.assertNotIn("openclaw-server", model.agent_log_header(agent))
+
+    def test_the_machine_row_of_a_slot_is_readable_too(self):
+        runners = [{"runner": "oracle-worker-1", "online": True, "paused": False,
+                    "providers": ["vibe"]}]
+        tasks = [{"id": "t1", "status": "running", "short_name": "panel-wrap",
+                  "ai": {"worker": {"provider": "vibe",
+                                    "model": "mistral-large-4-0"}},
+                  "attempts": [{"id": "a1", "kind": "worker",
+                                "runner": "oracle-worker-1", "provider": "vibe",
+                                "status": "running", "started": 990.0}]}]
+        state = model.build_graph_state(tasks, runners, now=1000.0)
+        machine = state["machines"][0]
+        slot = machine["slots"][0]
+        # the identity stay the runner's own (arrows, clicks, logos)
+        self.assertEqual(machine["runner"], "oracle-worker-1")
+        self.assertEqual(slot["agent_id"], "oracle-worker-1:vibe")
+        # ... while every displayed name is the readable one
+        self.assertEqual(slot["model"], "mistral-large-4-0")
+        self.assertEqual(slot["short_name"], "panel-wrap")
+        self.assertEqual(model.agent_line({
+            "status": slot["status"], "model": slot["model"],
+            "role": slot["role"], "machine": machine["runner"],
+            "short_name": slot["short_name"], "activity": "writing",
+            "elapsed": slot["elapsed_s"],
+        }, now=1000.0),
+            "\u25cf mistral-large-4-0 worker @worker1 panel-wrap writing 10s")
+
+    def test_a_task_summary_carries_its_short_name(self):
+        tasks = [{"id": "t1", "status": "queued", "short_name": "panel-wrap",
+                  "attempts": [], "created": 990.0}]
+        summary = model.build_graph_state(tasks, [], now=1000.0)["tasks"][0]
+        self.assertEqual(summary["short_name"], "panel-wrap")
+        # a task queued without one says so instead of inventing a name
+        bare = model.build_graph_state(
+            [{"id": "t2", "status": "queued", "attempts": [], "created": 990.0}],
+            [], now=1000.0)["tasks"][0]
+        self.assertEqual(bare["short_name"], "")
 
 
 if __name__ == "__main__":

@@ -167,8 +167,18 @@ class QueueClient:
             raise QueueError(0, self._clean("cannot reach the queue at %s: %s"
                                             % (self.url, error))) from None
 
-    def submit(self, task):
-        """POST /v1/tasks with a queue task dict; returns the task id."""
+    def submit(self, task, short_name=None):
+        """POST /v1/tasks with a queue task dict; returns the task id.
+
+        ``short_name`` (the short human-readable task name, also spelled
+        ``--title``) is stamped onto the task when it was passed here instead
+        of in the dict; nothing is added when neither says one.
+        """
+        if short_name is not None:
+            if not isinstance(task, dict):
+                raise QueueError(0, self._clean("a task must be an object"))
+            task = dict(task)
+            task["short_name"] = " ".join(str(short_name).split())
         doc = self._request("POST", "/v1/tasks", task)
         if not isinstance(doc, dict) or not isinstance(doc.get("id"), str):
             raise QueueError(0, self._clean("malformed answer from POST /v1/tasks"))
@@ -285,12 +295,13 @@ def task_from_fleet(line, repo, projects_file):
     `line` is a raw jsonl line (or an already-parsed object) with the fields
     cmd_submit_batch in fleet.py accepts — required `task`, optional `id`,
     `paths`, `acceptance`, `work_limit` — plus `priority`, `writer`,
-    `require_arch`, and `require_tags`. `repo` is the task's repository:
+    `require_arch`, `require_tags` and `short_name` (the short human-readable
+    task name, also spelled `title`). `repo` is the task's repository:
     project is the name whose path in projects_file equals the repo's real path
     (never guessed; an unknown repo raises ValueError) and base_sha is
     git rev-parse HEAD of the repo. id, task, acceptance, paths, priority,
-    work_limit, writer, require_arch, and require_tags are copied when present
-    and not None.
+    work_limit, writer, require_arch, require_tags and short_name are copied
+    when present and not None.
     """
     if isinstance(line, (str, bytes)):
         try:
@@ -315,7 +326,11 @@ def task_from_fleet(line, repo, projects_file):
                          % (repo, projects_file))
     queue_task = {"project": project, "base_sha": _git_head(repo_real), "task": task_text}
     for key in ("id", "acceptance", "paths", "priority",
-                "work_limit", "writer", "require_arch", "require_tags"):
+                "work_limit", "writer", "require_arch", "require_tags",
+                "short_name"):
         if key in obj and obj[key] is not None:
             queue_task[key] = obj[key]
+    # ``title`` is the other spelling of the same field.
+    if "short_name" not in queue_task and obj.get("title") is not None:
+        queue_task["short_name"] = obj["title"]
     return queue_task

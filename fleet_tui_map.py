@@ -3,19 +3,24 @@
 
 Stdlib only: nothing here imports textual, rich, PIL or an image protocol, so
 the picture renders under a bare Python and can never break the dashboard on a
-missing dependency.  Every cell is a plain character -- ASCII, Unicode box
-drawing or a block element -- so the same screen reads identically in Termux,
-iTerm2 and any UTF-8 terminal, and an ASCII fallback keeps it readable without
-UTF-8 at all.  No Nerd Font glyph, no wide emoji, so nothing shifts by a cell.
+missing dependency.  It reads the shared data model (``fleet_tui_model``,
+itself stdlib only) for the two things both screens must say identically: the
+readable machine name and the one-line description of a running agent.  Every
+cell is a plain character -- ASCII, Unicode box drawing or a block element --
+so the same screen reads identically in Termux, iTerm2 and any UTF-8 terminal,
+and an ASCII fallback keeps it readable without UTF-8 at all.  No Nerd Font
+glyph, no wide emoji, so nothing shifts by a cell.
 
 The topology runs top to bottom::
 
     you  ->  queue  ->  one box per runner machine  ->  one rounded box per
     provider (mistral / gemini / claude)
 
-Machine boxes carry the name, an online dot and a rolling cpu sparkline;
-running tasks are dots walking the edges (``frame`` advances them); providers
-carry a text badge in their brand colour.
+Machine boxes carry the readable name, an online dot and a rolling cpu
+sparkline; running tasks are dots walking the edges (``frame`` advances them);
+providers carry a text badge in their brand colour.  ``MapFrame.boxes`` names
+the cells of every box, so the dashboard can lay a real ``textual-image``
+logo over a provider box without re-deriving the geometry.
 
 Public API:
 
@@ -30,6 +35,8 @@ Public API:
 """
 
 import math
+
+import fleet_tui_model
 
 __all__ = [
     "MAP_COLORS",
@@ -142,6 +149,10 @@ _LIVE_ATTEMPT_STATES = ("launching", "running", "reviewing")
 # The map has no help panel of its own, so its hint only advertises the keys
 # it really binds (``g``, Esc and ``q`` all close it).
 _HINT_DEFAULT = "g/esc: close"
+
+# How many in-flight agents the frame reports on its ``running`` lines: the
+# picture is a glance, so a fleet of twenty never turns it into a log.
+RUNNING_LINES_MAX = 6
 
 
 # ----------------------------------------------------------------------
@@ -275,12 +286,16 @@ def _live_attempts(task):
 
 
 def _active_tasks(tasks, now=None):
-    """``[{task_id, runner, provider, kind}]`` for every attempt still in flight.
+    """``[{task_id, runner, provider, kind, model, short_name, ...}]`` for every
+    attempt still in flight.
 
     A task that carries its placement on itself (``runner``/``provider`` with
     no attempt list at all) counts too: the shape varies between payloads, the
-    dot on the machine must not.
+    dot on the machine must not.  Each entry carries what the one-line agent
+    view names it by -- the real model, the short task name and the live
+    duration -- so the map and the dashboard say the same thing about it.
     """
+    reference = _number(now)
     active = []
     for task in tasks or []:
         if not isinstance(task, dict):
@@ -295,12 +310,9 @@ def _active_tasks(tasks, now=None):
                 continue
             placed = True
             active.append(
-                {
-                    "task_id": task_id,
-                    "runner": runner,
-                    "provider": str(attempt.get("provider") or ""),
-                    "kind": str(attempt.get("kind") or "worker"),
-                }
+                _active_entry(task, attempt, task_id, runner,
+                              str(attempt.get("provider") or ""),
+                              str(attempt.get("kind") or "worker"), reference)
             )
         if placed or "attempts" in task or "active_attempts" in task:
             continue
@@ -308,14 +320,40 @@ def _active_tasks(tasks, now=None):
         runner = str(task.get("runner") or "")
         if runner:
             active.append(
-                {
-                    "task_id": task_id,
-                    "runner": runner,
-                    "provider": str(task.get("provider") or ""),
-                    "kind": str(task.get("kind") or "worker"),
-                }
+                _active_entry(task, {}, task_id, runner,
+                              str(task.get("provider") or ""),
+                              str(task.get("kind") or "worker"), reference)
             )
     return active
+
+
+def _active_entry(task, attempt, task_id, runner, provider, kind, now=None):
+    """One in-flight attempt as the map (and its one-line view) reads it."""
+    role = "critic" if str(kind) == "review" else "worker"
+    ai = task.get("ai") if isinstance(task.get("ai"), dict) else {}
+    model = str(attempt.get("model") or "").strip()
+    if not model:
+        model = str((ai.get(role) or {}).get("model") or "").strip() if isinstance(
+            ai.get(role), dict) else ""
+    started = _number(attempt.get("started"))
+    elapsed = None
+    if started is not None and now is not None:
+        elapsed = max(0.0, now - started)
+    short_name = task.get("short_name")
+    if not isinstance(short_name, str) or not short_name.strip():
+        short_name = task.get("title")
+    return {
+        "task_id": task_id,
+        "runner": runner,
+        "provider": provider,
+        "kind": str(kind),
+        "role": role,
+        "model": model,
+        "machine": runner,
+        "short_name": " ".join(short_name.split()) if isinstance(short_name, str) else "",
+        "activity": "reviewing" if role == "critic" else "writing",
+        "elapsed": elapsed,
+    }
 
 
 def provider_brand(provider):
@@ -337,8 +375,11 @@ def build_map_state(tasks, runners, now=None):
 
     ``tasks`` and ``runners`` are exactly what the client returned (or what the
     local snapshot cache holds), so this never touches the network.  Returns
-    ``{you, queue: {running, queued}, machines: [{name, online, paused, cpu}],
-    active: [{task_id, runner, provider, brand, kind}], providers: [...]}``.
+    ``{you, queue: {running, queued}, machines: [{name, display, online,
+    paused, cpu}], active: [...], providers: [...]}``.  ``name`` is the
+    runner's own identity (the history and the running dots are keyed by it);
+    ``display`` is the readable name a human reads, so ``openclaw-server``
+    never reaches the picture.
     """
     machines = []
     for runner in runners or []:
@@ -350,6 +391,7 @@ def build_map_state(tasks, runners, now=None):
         machines.append(
             {
                 "name": name,
+                "display": fleet_tui_model.readable_machine(name),
                 "online": bool(runner.get("online")),
                 "paused": bool(runner.get("paused")),
                 "cpu": _cpu_fraction(runner),
@@ -395,14 +437,22 @@ class MapFrame:
     ``dots`` are the ``(row, col)`` cells carrying a moving task dot, so a
     caller can paint colours (and tests can prove the animation moved) without
     this module knowing anything about rich or textual.
+
+    ``boxes`` are the picture's own rectangles -- ``{"kind", "key", "x", "y",
+    "width", "height", "label"}`` in cell coordinates -- and ``running`` is one
+    compact line per in-flight agent (``fleet_tui_model.agent_line``).  They
+    are what a screen needs to lay a real image over a provider box, or to list
+    the running agents beside the picture, without re-deriving the geometry.
     """
 
-    __slots__ = ("lines", "spans", "dots")
+    __slots__ = ("lines", "spans", "dots", "boxes", "running")
 
-    def __init__(self, lines=(), spans=(), dots=()):
+    def __init__(self, lines=(), spans=(), dots=(), boxes=(), running=()):
         self.lines = tuple(lines)
         self.spans = tuple(spans)
         self.dots = tuple(dots)
+        self.boxes = tuple(boxes)
+        self.running = tuple(running)
 
     @property
     def plain(self):
@@ -668,12 +718,18 @@ def render_map(state, width=80, height=24, frame=0, ascii_only=False,
     y += title_h + 1                      # blank line under the title
 
     center = width // 2
+    # Every box this frame draws, in cell coordinates: a screen lays real
+    # ``textual-image`` logos over the provider boxes from these rectangles
+    # instead of re-deriving the geometry.
+    boxes = []
 
     # ``you``
     you_x, you_w, _ = _boxes_in_row(width, 1, gap=2, max_w=min(44, width - 4))[0]
     _box(canvas, you_x, y, you_w, glyphs)
     canvas.put(y + 1, you_x + 1, _center_pad("you", you_w - 2))
     canvas.color(y + 1, you_x + 1, you_x + you_w - 1, MAP_COLORS["you"])
+    boxes.append({"kind": "you", "key": "you", "label": "you",
+                  "x": you_x, "y": y, "width": you_w, "height": 3})
     y += 3
 
     you_row = y                          # the edge from ``you`` down to ``queue``
@@ -690,6 +746,9 @@ def render_map(state, width=80, height=24, frame=0, ascii_only=False,
         queue_w - 2,
     ))
     canvas.color(y + 1, queue_x + 1, queue_x + queue_w - 1, MAP_COLORS["queue"])
+    boxes.append({"kind": "queue", "key": "queue",
+                  "label": _queue_text(state.get("queue"), glyphs),
+                  "x": queue_x, "y": y, "width": queue_w, "height": 3})
     y += 3
 
     trunk_row = y                        # ``queue`` down to the branch line
@@ -717,12 +776,17 @@ def render_map(state, width=80, height=24, frame=0, ascii_only=False,
             x, boxw, box_center = geometry[index]
             _box(canvas, x, y, boxw, glyphs)
             name = str(machine.get("name") or "?")
+            # The box says what a human calls the machine: ``worker1``, never
+            # the kernel's own ``openclaw-server``.
+            display = str(machine.get("display") or "").strip()
+            if not display:
+                display = fleet_tui_model.readable_machine(name) or "?"
             online = bool(machine.get("online")) and not machine.get("paused")
             dot = glyphs["on"] if online else glyphs["off"]
             inner = boxw - 2
             area = max(4, inner - 2)
             # Reserve room for a short sparkline so the name never eats it.
-            name_text = _truncate(name, max(4, area - 5), ascii_only)
+            name_text = _truncate(display, max(4, area - 5), ascii_only)
             left = dot + " " + name_text
             bars = _spark_bars(machine, histories, ascii_only)
             spare = area - len(left) - 1
@@ -737,6 +801,8 @@ def render_map(state, width=80, height=24, frame=0, ascii_only=False,
                 canvas.color(y + 1, spark_start, spark_start + len(spark),
                              MAP_COLORS["spark"])
             machine_cells.setdefault(name, (boxw, box_center, branch_row))
+            boxes.append({"kind": "machine", "key": name, "label": display,
+                          "x": x, "y": y, "width": boxw, "height": 3})
             drawn += 1
         y += 3
 
@@ -761,9 +827,20 @@ def render_map(state, width=80, height=24, frame=0, ascii_only=False,
         x, boxw, _ = provider_boxes[index]
         _box(canvas, x, y, boxw, glyphs, rounded=True)
         mark = PROVIDER_MARKS_ASCII[key] if ascii_only else PROVIDER_MARKS[key]
-        canvas.put(y + 1, x + 1, _center_pad(mark + " " + key, boxw - 2))
+        label = mark + " " + key
+        canvas.put(y + 1, x + 1, _center_pad(label, boxw - 2))
         for offset in range(3):
             canvas.color(y + offset, x, x + boxw, PROVIDER_COLORS[key])
+        # Where a real logo goes: the cells the mark and the name occupy, named
+        # so the map screen can mount a ``textual-image`` widget over exactly
+        # those cells (the text badge underneath is the fallback).
+        offset = max(0, (boxw - 2 - len(label)) // 2)
+        boxes.append({
+            "kind": "provider", "key": key, "label": key,
+            "x": x, "y": y, "width": boxw, "height": 3,
+            "badge_x": x + 1 + offset, "badge_y": y + 1,
+            "badge_width": 2, "badge_height": 1,
+        })
     y += 3
 
     # The hint line (the last row, when the terminal is tall enough).
@@ -804,4 +881,11 @@ def render_map(state, width=80, height=24, frame=0, ascii_only=False,
     lines = canvas.lines()[:height]
     spans = [span for span in canvas.spans if span[0] < len(lines)]
     kept_dots = [dot for dot in dots if dot[0] < len(lines)]
-    return MapFrame(lines=lines, spans=spans, dots=kept_dots)
+    # One compact line per in-flight agent, in the one order every screen uses
+    # (symbol, model, job, machine, short task name, activity, how long).
+    running = tuple(
+        fleet_tui_model.agent_line(entry, ascii_only)
+        for entry in active[:RUNNING_LINES_MAX]
+    )
+    return MapFrame(lines=lines, spans=spans, dots=kept_dots,
+                    boxes=boxes, running=running)

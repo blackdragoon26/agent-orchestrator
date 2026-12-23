@@ -19,6 +19,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cockpit_server
 import fleet_cockpit_chat
@@ -593,9 +594,12 @@ class AgentViewTest(unittest.TestCase):
                            "started_at": 1.0, "finished_at": None})
         self.assertEqual(set(view), {"id", "role", "provider", "model", "effort",
                                      "machine", "status", "activity", "steps",
-                                     "started_at", "finished_at", "task_id"})
+                                     "started_at", "finished_at", "task_id",
+                                     "short_name"})
         self.assertEqual(view["steps"], 3)
         self.assertIsNone(view["task_id"])
+        # a chat turn has no short task name: the field says so, empty
+        self.assertEqual(view["short_name"], "")
 
     def test_a_view_never_invents_a_number(self):
         view = agent_view({"id": "task:1", "status": "queued"})
@@ -658,7 +662,8 @@ class QueueAgentsTest(unittest.TestCase):
             self.assertEqual(set(agent), {"id", "role", "provider", "model",
                                           "effort", "machine", "status",
                                           "activity", "steps", "started_at",
-                                          "finished_at", "task_id"})
+                                          "finished_at", "task_id",
+                                          "short_name"})
 
     def test_a_queued_task_is_an_agent_without_an_attempt(self):
         self.store.record_task(self.conversation["id"], "t2")
@@ -847,6 +852,99 @@ class StubQueue:
         if self.reject is not None:
             raise self.reject
         return self.logs.get(task_id, ("log of %s" % task_id, False))
+
+
+class ShortTaskNameAgentsTest(QueueAgentsTest):
+    """The short name the boss queued a task under reaches the running agents."""
+
+    def test_a_worker_and_a_critic_carry_the_tasks_short_name(self):
+        self.store.record_task(self.conversation["id"], "t1")
+        self.queue.docs["t1"] = {
+            "id": "t1", "status": "reviewing", "short_name": "panel-wrap",
+            "ai": {"worker": {"provider": "vibe",
+                              "model": "mistral-large-4-0"},
+                   "critic": {"provider": "claude",
+                              "model": "claude-sonnet-4-6"}},
+            "attempts": [
+                {"id": "worker_abc", "kind": "worker", "runner": "worker1",
+                 "provider": "vibe", "status": "running", "started": 10.0,
+                 "ended": None, "exit_code": 0, "verdict": None},
+                {"id": "review_def", "kind": "review", "runner": "vivobook",
+                 "provider": "claude", "status": "running", "started": 11.0,
+                 "ended": None, "verdict": None},
+            ],
+        }
+        worker, critic = self.agents()
+        self.assertEqual(worker["short_name"], "panel-wrap")
+        self.assertEqual(critic["short_name"], "panel-wrap")
+        # the real model is what the panel names, never the provider word
+        self.assertEqual(worker["model"], "mistral-large-4-0")
+        self.assertEqual(critic["model"], "claude-sonnet-4-6")
+        model = __import__("fleet_tui_model")
+        line = model.agent_line(worker, now=20.0)
+        self.assertIn("mistral-large-4-0", line)
+        self.assertIn("worker", line)
+        self.assertIn("@worker1", line)
+        self.assertIn("panel-wrap", line)
+        self.assertIn("writing", line)
+        self.assertIn("10s", line)
+        self.assertNotIn("\n", line)
+        review = model.agent_line(critic, now=20.0)
+        self.assertIn("claude-sonnet-4-6", review)
+        self.assertIn("critic", review)
+        self.assertIn("reviewing", review)
+        self.assertIn("panel-wrap", review)
+
+    def test_a_queued_task_carries_it_too(self):
+        self.store.record_task(self.conversation["id"], "t2")
+        self.queue.docs["t2"] = {"id": "t2", "status": "queued",
+                                 "short_name": "tidy the rows", "attempts": []}
+        agent = self.agents()[0]
+        self.assertEqual(agent["short_name"], "tidy the rows")
+        model = __import__("fleet_tui_model")
+        line = model.agent_line(agent)
+        self.assertIn("tidy the rows", line)
+        self.assertNotIn("\n", line)
+
+    def test_a_task_without_a_name_says_so(self):
+        self.store.record_task(self.conversation["id"], "t3")
+        self.queue.docs["t3"] = {"id": "t3", "status": "queued", "attempts": []}
+        self.assertEqual(self.agents()[0]["short_name"], "")
+
+
+class ReadableMachineNameTest(unittest.TestCase):
+    """``socket.gethostname()`` answers ``openclaw-server`` on worker1."""
+
+    def test_the_host_names_fold_onto_the_readable_one(self):
+        readable = fleet_cockpit_chat.readable_machine
+        self.assertEqual(readable("openclaw-server"), "worker1")
+        self.assertEqual(readable("oracle-worker-1"), "worker1")
+        self.assertEqual(readable("oracle-main-fleet"), "oracle-main")
+        self.assertEqual(readable("vivobook"), "vivobook")
+        # a custom runner name is preserved
+        self.assertEqual(readable("mini-mac"), "mini-mac")
+        self.assertEqual(readable(None), "")
+
+    def test_local_machine_prefers_the_cockpit_host_and_never_the_hostname(self):
+        with mock.patch.object(fleet_cockpit_chat.socket, "gethostname",
+                               lambda: "openclaw-server"):
+            with mock.patch.dict(os.environ, {"FLEET_RUNNER": "",
+                                              "FLEET_RUNNER_NAME": "",
+                                              "HOSTNAME": ""}):
+                self.assertEqual(fleet_cockpit_chat.local_machine(), "worker1")
+                # the cockpit's own --cockpit-host wins, normalized
+                self.assertEqual(
+                    fleet_cockpit_chat.local_machine("oracle-worker-1"), "worker1")
+                self.assertEqual(
+                    fleet_cockpit_chat.local_machine("vivobook"), "vivobook")
+
+    def test_a_board_remembers_the_cockpit_host(self):
+        board = TurnBoard(clock=FakeClock(), machine="oracle-worker-1")
+        self.assertEqual(board.machine, "worker1")
+        board.start("c1", role="boss", provider="vibe", model="mistral-large-4-0")
+        agent = board.agents("c1")[0]
+        self.assertEqual(agent["machine"], "worker1")
+        self.assertNotIn("openclaw-server", agent["machine"])
 
 
 if __name__ == "__main__":

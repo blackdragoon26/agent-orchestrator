@@ -1187,6 +1187,86 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class ShortTaskNameTest(unittest.TestCase):
+    """The short human-readable task name: stored, capped and echoed back.
+
+    The boss sets it when it queues the work (``fleet-submit --title``) and
+    every screen names the task by it, so both task payloads have to carry it
+    -- including the ones a database created before the column existed
+    answers.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = str(Path(tmp.name) / "queue.db")
+        self.store = QueueStore(self.path, clock=Clock())
+
+    def submit(self, **kw):
+        args = dict(project="sandbox", base_sha=SHA, task="do it")
+        args.update(kw)
+        return self.store.submit(**args)
+
+    def test_it_round_trips_into_both_payloads(self):
+        tid = self.submit(short_name="panel-wrap")
+        self.assertEqual(self.store.get_task(tid)["short_name"], "panel-wrap")
+        listed = [task for task in self.store.list_tasks() if task["id"] == tid]
+        self.assertEqual(listed[0]["short_name"], "panel-wrap")
+
+    def test_a_task_without_one_carries_an_empty_field(self):
+        self.assertEqual(self.store.get_task(self.submit())["short_name"], "")
+
+    def test_it_is_one_sanitized_capped_line(self):
+        tid = self.submit(short_name="  panel \n wrap\t fix  ")
+        self.assertEqual(self.store.get_task(tid)["short_name"],
+                         "panel wrap fix")
+        capped = self.store.get_task(self.submit(short_name="x" * 500))
+        self.assertEqual(len(capped["short_name"]), queue_store.SHORT_NAME_CHARS)
+        # whitespace is not a name
+        blank = self.store.get_task(self.submit(short_name="   \n  "))
+        self.assertEqual(blank["short_name"], "")
+
+    def test_a_non_string_name_is_refused(self):
+        for bad in (1, True, ["x"], {"a": 1}, 1.5):
+            with self.assertRaises(ValueError, msg=bad):
+                self.submit(short_name=bad)
+
+    def test_a_pre_column_database_gains_the_column_and_keeps_working(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = str(Path(tmp.name) / "old.db")
+        tasks_ddl = [part for part in queue_store._SCHEMA.split(";")
+                     if "CREATE TABLE IF NOT EXISTS tasks" in part][0]
+        body = tasks_ddl[tasks_ddl.index("(") + 1:tasks_ddl.rindex(")")]
+        columns = [line.strip().rstrip(",") for line in body.splitlines()
+                   if line.strip()]
+        kept = [column for column in columns
+                if not column.startswith("short_name")]
+        self.assertEqual(len(kept), len(columns) - 1)
+        old_ddl = ("CREATE TABLE IF NOT EXISTS tasks (\n    "
+                   + ",\n    ".join(kept) + "\n)")
+        self.assertNotIn("short_name", old_ddl)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute(old_ddl)
+            db.execute(
+                "INSERT INTO tasks (id, project, base_sha, task, paths, acceptance,"
+                " work_limit, status, priority, created)"
+                " VALUES ('x', 'sandbox', ?, 'do it', 'a.py', 'true', 1800,"
+                " 'queued', ?, 1.0)",
+                (SHA, queue_store._encode_priority(0)))
+            db.commit()
+        store = QueueStore(path, clock=Clock())      # the ALTER runs here
+        with closing(sqlite3.connect(path)) as db:
+            added = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
+        self.assertIn("short_name", added)
+        self.assertEqual(store.get_task("x")["short_name"], "")
+        tid = store.submit("sandbox", SHA, "do it", short_name="panel-wrap")
+        self.assertEqual(store.get_task(tid)["short_name"], "panel-wrap")
+        # an old row still leases, and the new one really carries its name
+        self.assertEqual(store.lease_work("vm", ["codex"])["task_id"], "x")
+        self.assertEqual(store.get_task(tid)["status"], "queued")
+
+
 class AiRoutingTest(unittest.TestCase):
     """Task 4c: a task's worker/critic role decides where it runs, and a
     provider that cannot serve it is replaced by Mistral with a plain note."""
