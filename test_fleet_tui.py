@@ -9,6 +9,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.error
 from unittest import mock
 
 
@@ -3184,6 +3185,11 @@ class _FakeCockpit:
         # The boss conversation's pending plain-words cards, by conversation.
         self.confirms = {}
         self._next_confirm = 0
+        # The autonomous boss watcher's own status (None means "no such call
+        # answered"), and a switch that makes the whole server unreachable, as
+        # a restart does: every call then raises a status-0 CockpitError.
+        self.boss_auto = None
+        self.offline = False
         # Which provider/model/effort each role runs on: the server's own
         # catalog plus the two scopes (global defaults, project overrides). A
         # save gate holds a PUT in flight, like a slow server.
@@ -3196,6 +3202,10 @@ class _FakeCockpit:
         self.calls.append((name, tuple(args), threading.get_ident()))
 
     def _maybe_raise(self, name):
+        if self.offline:
+            # A cockpit that is restarting: nothing answers at all (status 0),
+            # exactly what a refused/reset connection looks like.
+            raise fleet_tui.CockpitError(0, "connection refused (%s)" % name)
         error = self.errors.get(name)
         if not error:
             return
@@ -3204,6 +3214,12 @@ class _FakeCockpit:
                 raise error.pop(0)
             raise error[0]
         raise error
+
+    def boss_auto_status(self):
+        """The autonomous boss watcher's status (None when not configured)."""
+        self._record("boss_auto_status", ())
+        self._maybe_raise("boss_auto_status")
+        return dict(self.boss_auto) if isinstance(self.boss_auto, dict) else None
 
     def calls_of(self, name):
         return [call for call in self.calls if call[0] == name]
@@ -4508,8 +4524,10 @@ class TestFleetTuiCockpit(unittest.TestCase):
             cockpit.add_conversation(
                 _cockpit_conversation("c1", "alpha", "chat one", 30.0), messages=[]
             )
+            # A real answer from a live cockpit (500), not a disconnect: the
+            # message is reported and the typed text kept, exactly as before.
             cockpit.errors["send_message"] = fleet_tui.CockpitError(
-                0, "cannot reach cockpit"
+                500, "cannot reach cockpit"
             )
             app = self._app(cockpit)
             async with app.run_test(size=(140, 44)) as pilot:
@@ -11635,6 +11653,368 @@ class TestMapProviderLogos(unittest.TestCase):
             self.assertIn("mistral", screen.map_text())
 
         self._run_with(patches, check)
+
+
+class TestFleetTuiDisconnectErrors(unittest.TestCase):
+    """``_is_disconnect_error``: a restart is transient, an app error is not.
+
+    The TUI has to tell "the cockpit is being restarted" (retry: it will come
+    back) from "the cockpit answered and said no" (404 gone, 401 unauthorized:
+    retrying only repeats the same answer), because only the first one becomes
+    the ``disconnected`` state.
+    """
+
+    def _queue_error(self, status):
+        import queue_client
+
+        return queue_client.QueueError(status, "queue is not answering")
+
+    def test_a_cockpit_or_queue_that_cannot_be_reached_is_a_disconnect(self):
+        cases = [
+            fleet_tui.CockpitError(0, "connection refused"),
+            fleet_tui.CockpitError(502, "bad gateway"),
+            fleet_tui.CockpitError(503, "service unavailable"),
+            fleet_tui.CockpitError(504, "gateway timeout"),
+            self._queue_error(0),
+            self._queue_error(502),
+            self._queue_error(503),
+            self._queue_error(504),
+        ]
+        for exc in cases:
+            self.assertTrue(fleet_tui._is_disconnect_error(exc), exc)
+
+    def test_a_raw_socket_failure_is_a_disconnect(self):
+        cases = [
+            OSError("connection refused"),
+            ConnectionResetError("connection reset by peer"),
+            TimeoutError("timed out"),
+            urllib.error.URLError("name resolution failed"),
+        ]
+        for exc in cases:
+            self.assertTrue(fleet_tui._is_disconnect_error(exc), exc)
+
+    def test_application_errors_are_never_disconnects(self):
+        for status in (400, 401, 403, 404, 409, 500):
+            self.assertFalse(
+                fleet_tui._is_disconnect_error(
+                    fleet_tui.CockpitError(status, "a real answer")),
+                status,
+            )
+            self.assertFalse(
+                fleet_tui._is_disconnect_error(self._queue_error(status)), status)
+
+    def test_nothing_and_a_plain_failure_are_not_disconnects(self):
+        self.assertFalse(fleet_tui._is_disconnect_error(None))
+        self.assertFalse(fleet_tui._is_disconnect_error(RuntimeError("boom")))
+        self.assertFalse(fleet_tui._is_disconnect_error(
+            fleet_tui.CockpitError(None, "no status at all")))
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiCockpitRestart(unittest.TestCase):
+    """A cockpit restart: say ``disconnected``, then reload what was missed.
+
+    Every case here is a real Textual run: the dashboard notices the outage on
+    its refresh (and retries on its own), and an open chat -- loading, mid-turn
+    or simply idle -- shows ``disconnected``, keeps its transcript, and paints
+    the whole conversation again the moment the cockpit answers.
+    """
+
+    NOW = 2000.0
+
+    def _app(self, cockpit, refresh=60.0):
+        app = fleet_tui.FleetTuiApp(
+            client=_FakeClient(),
+            projects_file="/tmp/projects.json",
+            refresh=refresh,
+            clock=lambda: self.NOW,
+            cockpit_client=cockpit,
+        )
+        # Fast and deterministic: the armed retry fires within a pause.
+        app._reconnect_delay = 0.05
+        return app
+
+    def _cockpit(self, cid="c1", title="chat one", messages=None):
+        cockpit = _FakeCockpit(now=self.NOW)
+        conv = _cockpit_conversation(cid, "alpha", title, 30.0)
+        cockpit.add_conversation(conv, messages=messages or [])
+        return cockpit, conv
+
+    def _screen(self, conv, **kwargs):
+        kwargs.setdefault("vibe_home", "/tmp")
+        screen = fleet_tui.ChatScreen(conversation=conv, **kwargs)
+        screen._poll_delay = 0.02
+        screen._reconnect_delay = 0.02
+        return screen
+
+    def test_the_dashboard_says_disconnected_and_reconnects_by_itself(self):
+        async def _run():
+            cockpit, _conv = self._cockpit()
+            cockpit.boss_auto = {"quiet": False, "daily_count": 1, "daily_cap": 10}
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                await pilot.pause(0.1)
+                self.assertFalse(app._cockpit_disconnected)
+                self.assertEqual(app.boss_auto_badge_text(), "AUTO 1/10")
+                self.assertNotIn("disconnected", app._status_line())
+                rows_before = len(app.query(fleet_tui.ProjectRow))
+
+                # the cockpit goes away (an activation, a service restart)
+                cockpit.offline = True
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertTrue(app._cockpit_disconnected)
+                self.assertIn("disconnected", app._status_line())
+                self.assertIn("disconnected", app._summary_text())
+                # the last good data stays on screen instead of blanking
+                self.assertEqual(len(app.query(fleet_tui.ProjectRow)), rows_before)
+                self.assertEqual(app.boss_auto_badge_text(), "AUTO 1/10")
+
+                # it answers again, with news the outage hid
+                cockpit.projects = [
+                    {"name": "gamma", "repo": "gamma", "url": None, "kind": "git",
+                     "ready": True, "conversations": 0},
+                ]
+                cockpit.boss_auto = {"quiet": True, "daily_count": 4, "daily_cap": 10}
+                cockpit.offline = False
+                # no manual refresh: the armed retry is what reconnects
+                self.assertTrue(await _until(
+                    pilot, lambda: not app._cockpit_disconnected))
+                self.assertNotIn("disconnected", app._status_line())
+                self.assertNotIn("disconnected", app._summary_text())
+                self.assertEqual(app.boss_auto_badge_text(), "QUIET 4/10")
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any(p.get("name") == "gamma"
+                                for p in app._projects_raw)))
+
+        asyncio.run(_run())
+
+    def test_an_application_error_is_not_a_disconnect(self):
+        async def _run():
+            cockpit, _conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                # a live cockpit that answers "no" is not an outage
+                cockpit.errors["list_projects"] = fleet_tui.CockpitError(
+                    401, "unauthorized")
+                cockpit.errors["boss_auto_status"] = fleet_tui.CockpitError(
+                    401, "unauthorized")
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertFalse(app._cockpit_disconnected)
+                self.assertNotIn("disconnected", app._status_line())
+                self.assertIsNone(app._reconnect_timer)
+
+        asyncio.run(_run())
+
+    def test_an_initial_load_during_a_restart_waits_and_then_loads(self):
+        async def _run():
+            cockpit, conv = self._cockpit(
+                messages=[{"role": "assistant", "text": "before", "ts": self.NOW}])
+            cockpit.offline = True
+            app = self._app(cockpit)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+                self.assertTrue(await _until(
+                    pilot, lambda: "disconnected" in screen._chat_status_text))
+                # it did not give up: a retry timer is armed, nothing is lost
+                self.assertTrue(screen._disconnected)
+                self.assertIsNotNone(screen._reconnect_timer)
+                self.assertIn("disconnected",
+                              "\n".join(_chat_lines(app)))
+
+                # the cockpit comes back, with a reply that landed meanwhile
+                cockpit.messages["c1"] = [
+                    {"role": "assistant", "text": "before", "ts": self.NOW},
+                    {"role": "assistant", "text": "while away", "ts": self.NOW},
+                ]
+                cockpit.offline = False
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("while away" in line for line in _chat_lines(app))))
+                self.assertFalse(screen._disconnected)
+                self.assertEqual(screen._chat_status_text, "")
+                self.assertIsNone(screen._reconnect_timer)
+                self.assertFalse(any("disconnected" in line
+                                     for line in _chat_lines(app)))
+
+        asyncio.run(_run())
+
+    def test_a_turn_survives_a_restart_and_paints_what_it_missed(self):
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+                cockpit.turn_gate = threading.Event()
+                await screen._send("first ask")
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any(line.startswith("thinking...")
+                                for line in _chat_lines(app))))
+
+                # the cockpit restarts in the middle of the turn
+                cockpit.offline = True
+                self.assertTrue(await _until(
+                    pilot, lambda: "disconnected" in screen._chat_status_text))
+                # the turn, and the message that started it, stay on screen
+                self.assertTrue(any("first ask" in line for line in _chat_lines(app)))
+                self.assertTrue(any(line.startswith("thinking...")
+                                    for line in _chat_lines(app)))
+
+                # while it was away: a message, a pending card, the reply
+                cockpit.messages["c1"].append(
+                    {"role": "assistant", "text": "a note while away",
+                     "ts": self.NOW})
+                cockpit.add_confirm("c1", "restart runner vivobook")
+                cockpit.offline = False
+                cockpit.turn_gate.set()
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: not screen._disconnected
+                    and any("pong: first ask" in line
+                            for line in _chat_lines(app))))
+                self.assertNotIn("disconnected", screen._chat_status_text)
+                lines = _chat_lines(app)
+                self.assertTrue(any("a note while away" in line for line in lines),
+                                lines)
+                # the pending confirm card that arrived meanwhile is painted
+                def _has_card():
+                    try:
+                        screen.query_one("#confirm-card")
+                        return True
+                    except Exception:
+                        return False
+
+                self.assertTrue(await _until(pilot, _has_card))
+                self.assertEqual(screen._confirm_summary,
+                                 "restart runner vivobook")
+
+        asyncio.run(_run())
+
+    def test_an_idle_chat_follows_a_restart_and_loads_what_it_missed(self):
+        async def _run():
+            cockpit, conv = self._cockpit(
+                messages=[{"role": "assistant", "text": "hi", "ts": self.NOW}])
+            app = self._app(cockpit)
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("hi" in line for line in _chat_lines(app))))
+                self.assertIsNone(screen._poll_timer)
+
+                # the cockpit restarts while the chat just sits there
+                cockpit.offline = True
+                await app._rebuild()
+                self.assertTrue(await _until(
+                    pilot, lambda: "disconnected" in screen._chat_status_text))
+                self.assertTrue(screen._disconnected)
+
+                # a reply lands during the outage
+                cockpit.messages["c1"].append(
+                    {"role": "assistant", "text": "reply while away",
+                     "ts": self.NOW})
+                cockpit.offline = False
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("reply while away" in line
+                                for line in _chat_lines(app))))
+                self.assertFalse(screen._disconnected)
+                self.assertNotIn("disconnected", screen._chat_status_text)
+
+        asyncio.run(_run())
+
+    def test_a_message_sent_while_disconnected_runs_after_the_reconnect(self):
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+                cockpit.offline = True
+                await app._rebuild()
+                self.assertTrue(await _until(
+                    pilot, lambda: "disconnected" in screen._chat_status_text))
+
+                # the user types and sends anyway: nothing is dropped
+                await pilot.press(*list("sent while away"))
+                await pilot.press("enter")
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("sent while away" in line
+                                for line in _chat_lines(app))))
+                # the send could not land (one attempt, no reply), so the
+                # message waits in this chat's queue instead of vanishing
+                self.assertEqual(len(cockpit.calls_of("send_message")), 1)
+                self.assertEqual([item.get("text") for item in screen._queue],
+                                 ["sent while away"])
+                self.assertIn("disconnected", screen._chat_status_text)
+                self.assertFalse(any("pong: sent while away" in line
+                                     for line in _chat_lines(app)))
+
+                cockpit.offline = False
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("send_message")) == 2))
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("pong: sent while away" in line
+                                for line in _chat_lines(app))))
+                self.assertEqual(screen._queue, [])
+
+        asyncio.run(_run())
+
+    def test_a_404_is_not_a_disconnect_and_does_not_loop(self):
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause(0.1)
+                cockpit.errors["get_conversation"] = fleet_tui.CockpitError(
+                    404, "no such conversation")
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: "could not load this chat" in screen._chat_status_text))
+                self.assertNotIn("disconnected", screen._chat_status_text)
+                self.assertFalse(screen._disconnected)
+                self.assertIsNone(screen._reconnect_timer)
+
+                # a 401 on a send is a real answer too: reported, text kept
+                cockpit.errors.pop("get_conversation", None)
+                cockpit.errors["send_message"] = fleet_tui.CockpitError(
+                    401, "unauthorized")
+                await pilot.press(*list("keep me"))
+                await pilot.press("enter")
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("error: unauthorized - keep typing to retry" in line
+                                for line in _chat_lines(app))))
+                self.assertNotIn("disconnected", screen._chat_status_text)
+                self.assertFalse(screen._disconnected)
+                self.assertIsNone(screen._reconnect_timer)
+                self.assertEqual(
+                    screen.query_one("#chat-input").text, "keep me")
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

@@ -79,6 +79,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 from urllib.parse import urlparse
 
 from rich.text import Text
@@ -196,6 +197,7 @@ __all__ = [
     "CockpitError",
     "COCKPIT_NOT_CONFIGURED",
     "sanitize_id",
+    "_is_disconnect_error",
 ]
 
 # Per-status colors: green = ok, yellow = in progress, red = needs the
@@ -2608,6 +2610,42 @@ def _cockpit_error_message(exc):
     return _clean(str(message))
 
 
+#: The HTTP-ish statuses that mean "the service is not answering right now"
+#: rather than "the request was wrong": 0 is no response at all (refused,
+#: reset, timed out, DNS/socket failure) and 502/503/504 are the answers a
+#: proxy in front of a restarting cockpit gives.  Every application error
+#: (400, 401, 403, 404, 409) is a real answer from a live cockpit and keeps
+#: its own handling.
+_TRANSIENT_STATUSES = frozenset({0, 502, 503, 504})
+
+
+def _is_disconnect_error(exc):
+    """True when ``exc`` means the cockpit/queue is away, not that we erred.
+
+    A restart (an activation, a service restart) shows up either as a
+    ``CockpitError``/``QueueError`` with status 0 (nothing answered) or a
+    proxy's 502/503/504, or as a raw socket failure that never became an
+    HTTP answer at all (``OSError``, ``TimeoutError``, ``urllib.error.URLError``
+    and their subclasses).  Those are transient: the caller keeps retrying.
+    An application error such as 404 (the conversation is gone) or 401 (the
+    token is wrong) is *not* one of them -- retrying would never help.
+    """
+    if exc is None:
+        return False
+    status = getattr(exc, "status", None)
+    if status is not None and not isinstance(status, bool):
+        try:
+            code = int(status)
+        except (TypeError, ValueError):
+            code = None
+        if code is not None:
+            return code in _TRANSIENT_STATUSES
+    try:
+        return isinstance(exc, (OSError, TimeoutError, urllib.error.URLError))
+    except Exception:  # pragma: no cover - defensive only
+        return False
+
+
 def _spawn(owner, coro):
     """Run a screen's network call as a task instead of awaiting it in a handler.
 
@@ -4272,6 +4310,11 @@ class ChatScreen(Screen):
     #: the contract of the cockpit API; tests set ``_poll_delay`` to 0.
     POLL_INTERVAL = 1.0
 
+    #: How often a disconnected screen retries the cockpit while it is away.
+    #: Short enough that a restart is followed within a second or two; tests
+    #: set ``_reconnect_delay`` to 0 for a deterministic run.
+    RECONNECT_INTERVAL = 1.0
+
     #: The class the live ``thinking...`` row carries. Every path that
     #: repaints it (a spinner tick, a poll, a step change) finds that one row
     #: through this class, so a long turn can never grow a second line.
@@ -4297,6 +4340,24 @@ class ChatScreen(Screen):
         self._poll_timer = None
         # One poll in flight at a time: a slow one is never stacked.
         self._polling = False
+        # A cockpit that restarted (an activation, a service restart) does not
+        # end this chat: the screen says ``disconnected``, keeps the
+        # transcript and the draft it already has, and one reconnect timer
+        # retries until the cockpit answers, then repaints the whole
+        # conversation so nothing that happened during the outage is lost.
+        self._disconnected = False
+        self._reconnect_delay = self.RECONNECT_INTERVAL
+        self._reconnect_timer = None
+        # One reconnect fetch in flight at a time, like ``_polling``.
+        self._reconnecting = False
+        # The transcript row that says the cockpit is away (one row only,
+        # never one per failed retry), and whether a transcript was ever
+        # painted (so a repaint never races the first one).
+        self._disconnected_row = None
+        self._transcript_loaded = False
+        # One transcript repaint at a time (see ``_render_data``): a reconnect,
+        # a finished turn and a stop may all ask for one at once.
+        self._render_lock = asyncio.Lock()
         self._thinking_row = None
         self._turn = None
         # The chat's own one-line status (copy confirmations, clipboard
@@ -4514,6 +4575,9 @@ class ChatScreen(Screen):
         self._store_draft()
         self._stop_polling()
         self._stop_spinner()
+        # The reconnect timer belongs to this screen too: a chat that is gone
+        # must not keep asking the cockpit for a conversation nobody shows.
+        self._stop_reconnect()
         # This screen's own waiting line goes with it: its timer must not tick
         # on a screen that is gone (nothing here touches another widget).
         self._stop_loading_timer()
@@ -5274,6 +5338,148 @@ class ChatScreen(Screen):
         self.app.push_screen(AgentLogScreen(self.conversation_id, agent))
 
     # ------------------------------------------------------------------
+    # A cockpit that went away, and the reconnect that follows it
+    # ------------------------------------------------------------------
+
+    def note_cockpit_disconnected(self) -> None:
+        """The dashboard saw the cockpit go away: say so here too.
+
+        Called by ``FleetTuiApp`` on the refresh cycle that found the cockpit
+        unreachable, so an *idle* chat (no turn to poll) still shows
+        ``disconnected`` and starts retrying instead of looking healthy until
+        the user happens to send something.
+        """
+        if not self.conversation_id:
+            return
+        self._mark_disconnected()
+
+    def note_cockpit_reconnected(self) -> None:
+        """The dashboard saw the cockpit answer again: reload right now.
+
+        The full transcript is re-fetched, not a step line: a reply, an
+        auto-boss turn, a pending confirm card or a live agent that happened
+        during the restart is painted as soon as the cockpit answers.
+        """
+        if not self.conversation_id or not self.is_mounted:
+            return
+        if self._polling or self._reconnecting:
+            # A call of ours is already in flight; it repaints on reconnect.
+            return
+        _spawn(self, self._reconnect_once())
+
+    def _mark_disconnected(self) -> None:
+        """Say ``disconnected`` and keep retrying; never touch what is shown.
+
+        The transcript, the pending card and whatever the user typed stay
+        exactly as they are -- a restart of the cockpit is no reason to lose a
+        draft or a reply -- and one timer retries until the cockpit answers.
+        """
+        already = self._disconnected and "disconnected" in self._chat_status_text
+        self._disconnected = True
+        if not already:
+            self._set_chat_status("disconnected - reconnecting...", error=True)
+            self._show_disconnected_row()
+        self._start_reconnect()
+
+    def _clear_disconnected(self) -> None:
+        """The cockpit answers again: drop the ``disconnected`` state."""
+        was = self._disconnected
+        self._disconnected = False
+        self._stop_reconnect()
+        if was and "disconnected" in self._chat_status_text:
+            self._set_chat_status("")
+
+    def _show_disconnected_row(self) -> None:
+        """One yellow transcript row saying the cockpit is away.
+
+        Only while there is no transcript to keep (a chat whose first load
+        never landed): once messages are on screen the status line speaks for
+        the outage and the log is left alone. One row only, never one per
+        failed retry.
+        """
+        if self._disconnected_row is not None or self._transcript_loaded:
+            return
+        if self._messages:
+            return
+        self._disconnected_row = self._append_row(
+            "disconnected - reconnecting...", "yellow",
+            classes="chat-msg chat-offline")
+
+    def _start_reconnect(self) -> None:
+        """Start the one reconnect timer (idempotent: never two of them)."""
+        if self._reconnect_timer is not None:
+            return
+        try:
+            delay = float(getattr(self, "_reconnect_delay",
+                                  self.RECONNECT_INTERVAL) or 0.0)
+        except (TypeError, ValueError):
+            delay = self.RECONNECT_INTERVAL
+        try:
+            self._reconnect_timer = self.set_interval(
+                max(0.01, delay), self._reconnect_once)
+        except Exception:
+            self._reconnect_timer = None
+
+    def _stop_reconnect(self) -> None:
+        timer = self._reconnect_timer
+        self._reconnect_timer = None
+        if timer is None:
+            return
+        try:
+            timer.stop()
+        except Exception:
+            pass
+
+    async def _reconnect_once(self) -> None:
+        """One reconnect attempt: repaint the whole chat when it lands.
+
+        Single-flight with the turn poll (each refuses to start while the
+        other has a call in flight, and both run the call off the UI thread),
+        so a restart can never stack two requests. A transient failure keeps
+        the ``disconnected`` line and the timer; a real answer from a live
+        cockpit (404 gone, 401 unauthorized) ends the retrying, because the
+        same call would only fail the same way again.
+        """
+        if self._reconnecting or self._polling:
+            return
+        try:
+            client = self.app.cockpit()
+        except Exception:
+            client = None
+        if client is None or not self.conversation_id:
+            self._stop_reconnect()
+            return
+        self._reconnecting = True
+        try:
+            try:
+                data = await asyncio.to_thread(
+                    client.get_conversation, self.conversation_id
+                )
+            except Exception as exc:
+                if _is_disconnect_error(exc):
+                    self._mark_disconnected()
+                    return
+                self._stop_reconnect()
+                self._clear_disconnected()
+                self._set_chat_status(
+                    "could not load this chat: %s" % _cockpit_error_message(exc),
+                    error=True,
+                )
+                return
+            if not self.is_mounted:
+                return
+            self._clear_disconnected()
+            # Everything that happened while the cockpit was away is painted:
+            # the whole answer, not a step line.
+            await self._render_data(data or {})
+            if not self._sending:
+                self._resume_queue()
+        finally:
+            # The flag is held through the repaint, so a second attempt can
+            # never start while the rows of this one are still being mounted.
+            self._reconnecting = False
+
+    # ------------------------------------------------------------------
     # Transcript
     # ------------------------------------------------------------------
 
@@ -5301,9 +5507,17 @@ class ChatScreen(Screen):
                 client.get_conversation, self.conversation_id
             )
         except CockpitError as exc:
+            if _is_disconnect_error(exc):
+                # The cockpit restarted while this chat opened: say
+                # ``disconnected``, keep the screen, and retry by itself.
+                self._fail_disconnected_load()
+                return
             self._fail_load(_cockpit_error_message(exc))
             return
         except Exception as exc:
+            if _is_disconnect_error(exc):
+                self._fail_disconnected_load()
+                return
             self._fail_load(_clean(str(exc)))
             return
         self._end_loading()
@@ -5312,6 +5526,18 @@ class ChatScreen(Screen):
         # screen was closed) runs now that the transcript is in place: queued
         # is never lost, and it is never sent to another conversation.
         self._resume_queue()
+
+    def _fail_disconnected_load(self) -> None:
+        """The history could not be read because the cockpit is away.
+
+        Not a permanent failure: the waiting line comes down, the status line
+        says ``disconnected`` and the reconnect timer keeps asking until the
+        cockpit answers, then ``_render_data`` paints the whole transcript
+        (including anything that happened during the restart).
+        """
+        self._end_loading()
+        self._mark_disconnected()
+        self._scroll_end()
 
     def _fail_load(self, message) -> None:
         """Say the history could not be read: stop waiting, then say why.
@@ -5330,6 +5556,18 @@ class ChatScreen(Screen):
         self._scroll_end()
 
     async def _render_data(self, data) -> None:
+        """Paint one whole conversation answer, one repaint at a time.
+
+        A reconnect, a turn's end and a stop can all want the transcript at
+        the same moment. Painting is not idempotent when two runs interleave
+        (each clears the log before mounting its rows), so the runs are
+        serialized here: the last one to finish is a complete transcript,
+        never half of two.
+        """
+        async with self._render_lock:
+            await self._paint_data(data)
+
+    async def _paint_data(self, data) -> None:
         """Clear the log and paint one whole conversation answer, then attach
         to its live turn (if the server is still working on it)."""
         # The live line is part of what is being repainted: forget it (and its
@@ -5337,6 +5575,12 @@ class ChatScreen(Screen):
         # turn attached at the bottom of this method paints it again.
         self._thinking_row = None
         self._stop_spinner()
+        # This answer came from a cockpit that is answering: whatever the
+        # screens said about it being away is over, and the offline row (if
+        # one was painted before the first load landed) goes with the log.
+        self._clear_disconnected()
+        self._disconnected_row = None
+        self._transcript_loaded = True
         # The waiting line lives in the same log, so the repaint below takes its
         # widget with the rest: the screen forgets it here, before any row of
         # the new transcript is mounted.
@@ -6047,6 +6291,12 @@ class ChatScreen(Screen):
             except (TypeError, ValueError):
                 status = 0
             message = _cockpit_error_message(exc)
+            if _is_disconnect_error(exc):
+                # The cockpit restarted while this message was on its way: the
+                # message is never dropped -- it goes to the front of this
+                # chat's queue and runs as soon as the cockpit answers.
+                self._abandon_send_for_disconnect(text, user_row=user_row)
+                return
             if status == 409:
                 turn = None
                 payload = getattr(exc, "payload", None)
@@ -6086,6 +6336,9 @@ class ChatScreen(Screen):
             self._scroll_end()
             return
         except Exception as exc:
+            if _is_disconnect_error(exc):
+                self._abandon_send_for_disconnect(text, user_row=user_row)
+                return
             self._finish_send()
             self._retire_thinking(
                 "error: %s - keep typing to retry" % _clean(str(exc)), "red",
@@ -6234,7 +6487,7 @@ class ChatScreen(Screen):
         slower than the interval must not stack (that would spawn duplicate
         repaints), and a poll that lands after the screen is gone must not
         touch its widgets."""
-        if self._polling:
+        if self._polling or self._reconnecting:
             return
         client = self.app.cockpit()
         if client is None or not self.conversation_id:
@@ -6255,15 +6508,36 @@ class ChatScreen(Screen):
                 self._stop_polling()
                 self._finish_send()
                 self._retire_thinking("error: this conversation is gone", "red")
+                return
+            if _is_disconnect_error(exc):
+                # The cockpit restarted mid-turn: never give up on the turn.
+                # Say ``disconnected``, keep the transcript and the turn on
+                # screen, and keep polling -- the answer that lands once the
+                # cockpit is back is painted whole (below).
+                self._mark_disconnected()
+                self._start_polling()
             # Any other failure keeps the line as it is and retries.
             return
-        except Exception:
+        except Exception as exc:
+            if _is_disconnect_error(exc):
+                self._mark_disconnected()
+                self._start_polling()
             return
         finally:
             self._polling = False
         if not self.is_mounted:
             return
         data = data or {}
+        if self._disconnected:
+            # The cockpit answered again: nothing that happened during the
+            # restart may be missed, so the whole transcript is repainted --
+            # messages, finished turns, auto-boss replies, a pending confirm
+            # card and the live agents -- not just the step line.
+            self._clear_disconnected()
+            await self._render_data(data)
+            if not self._sending:
+                self._resume_queue()
+            return
         # A risky admin action parks the turn on the human's answer: the card
         # appears and clears here, while thinking... keeps counting.
         await self._apply_confirm(data.get("confirm"))
@@ -6472,6 +6746,26 @@ class ChatScreen(Screen):
             self.query_one("#chat-input", ChatTextArea).text = text
         except Exception:
             pass
+
+    def _abandon_send_for_disconnect(self, text, user_row=None) -> None:
+        """Keep a message the disconnect interrupted; it runs after reconnect.
+
+        The optimistic rows go (the queue paints its own), the message goes to
+        the front of this conversation's queue, and the screen says
+        ``disconnected``. Nothing the user typed is dropped, and the reconnect
+        releases the queue the moment the cockpit answers again.
+        """
+        if user_row is not None:
+            try:
+                user_row.remove()
+            except Exception:
+                pass
+        self._end_loading()
+        self._clear_thinking()
+        self._finish_send()
+        self._enqueue(text, front=True)
+        self._mark_disconnected()
+        self._scroll_end()
 
     def _schedule_retry(self, text, thinking, user_row=None) -> None:
         def fire():
@@ -7905,6 +8199,17 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # Single-flight background fetch: the asyncio task currently fetching
         # + deriving off the UI thread (None when idle).
         self._fetch_task = None
+        # Whether the cockpit (or the queue) could not be reached on the last
+        # refresh -- an activation or a service restart, not an application
+        # error.  While it is true the dashboard keeps the last good data on
+        # screen, says ``disconnected``, and retries on its own timer until the
+        # cockpit answers again (then it clears and every open chat reloads).
+        self._cockpit_disconnected = False
+        # How often a one-shot retry is armed while disconnected, so a restart
+        # is followed within a second or two even when ``refresh_interval`` is
+        # long.  Tests set it small for a deterministic run.
+        self._reconnect_delay = 0.5
+        self._reconnect_timer = None
         # One repaint at a time.  Painting a view awaits a mount, so two
         # repaints that start together (a tab click and a background fetch
         # landing at the same moment) get interleaved: the older one then
@@ -7933,6 +8238,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._tasks_raw = []
         self._runners_raw = []
         self._projects_raw = []
+        # The cockpit's own project records from the last refresh that could
+        # read them: kept so a restart never shrinks the sidebar.
+        self._cockpit_projects_raw = []
         # One rolling cpu history per machine for the map's sparkline, owned
         # here (not by a screen) so it survives opening and closing the map.
         # Sampled only when new runner data is applied, never per animation
@@ -8606,13 +8914,112 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._loading_index = 0
         self._render_status()
 
+    # ------------------------------------------------------------------
+    # A cockpit (or queue) that went away: ``disconnected`` and the reconnect
+    # ------------------------------------------------------------------
+
+    def _set_cockpit_disconnected(self, disconnected) -> None:
+        """Record the cockpit's reachability and follow the transition.
+
+        True -> the last good data stays on screen, ``disconnected`` is
+        painted on the status line and the summary, a retry is armed at
+        ``_reconnect_delay`` pace, and every open chat is told so an idle one
+        shows it too. False after a True -> the state clears, the cycle that
+        just answered has already refreshed projects / boss-auto / tasks /
+        runners, and the open chats are told to reload their transcripts so
+        nothing that happened during the restart is lost.
+        """
+        disconnected = bool(disconnected)
+        if disconnected == self._cockpit_disconnected:
+            if disconnected:
+                # Still away: keep the next retry armed (the transition armed
+                # the first one; this keeps the loop going until it answers).
+                self._arm_reconnect()
+            return
+        self._cockpit_disconnected = disconnected
+        if disconnected:
+            self._arm_reconnect()
+        else:
+            self._disarm_reconnect()
+            self._set_status("cockpit reconnected")
+        for screen in self._chat_screens():
+            handler = getattr(
+                screen,
+                "note_cockpit_disconnected" if disconnected
+                else "note_cockpit_reconnected",
+                None,
+            )
+            if not callable(handler):
+                continue
+            try:
+                handler()
+            except Exception:
+                logger.debug("chat reconnect notify failed", exc_info=True)
+        self._render_summary()
+        self._render_status()
+        self._render_footer()
+
+    def _chat_screens(self):
+        """Every ``ChatScreen`` currently on the stack (never raises)."""
+        try:
+            stack = list(getattr(self, "screen_stack", None) or [])
+        except Exception:
+            return []
+        return [screen for screen in stack if isinstance(screen, ChatScreen)]
+
+    def _arm_reconnect(self) -> None:
+        """Arm one retry of the whole refresh while the cockpit is away.
+
+        The regular refresh timer keeps running too; this only makes the
+        reconnect prompt when ``refresh_interval`` is long. One timer, never a
+        second one stacked on top of it.
+        """
+        if self._reconnect_timer is not None:
+            return
+        try:
+            delay = float(getattr(self, "_reconnect_delay", 0.5) or 0.0)
+        except (TypeError, ValueError):
+            delay = 0.5
+        try:
+            self._reconnect_timer = self.set_timer(
+                max(0.01, delay), self._reconnect_tick)
+        except Exception:
+            self._reconnect_timer = None
+
+    def _disarm_reconnect(self) -> None:
+        timer = self._reconnect_timer
+        self._reconnect_timer = None
+        if timer is None:
+            return
+        try:
+            timer.stop()
+        except Exception:
+            pass
+
+    def _reconnect_tick(self) -> None:
+        """One armed retry: run a refresh now (single-flight, never stacked)."""
+        self._reconnect_timer = None
+        if not self._cockpit_disconnected:
+            return
+        self._on_refresh_timer()
+
     def _status_line(self) -> str:
         """What ``#status`` says right now: the news, or what we wait for."""
         if self._loading_label is not None:
-            return fleet_tui_model.loading_line(
+            line = fleet_tui_model.loading_line(
                 self._loading_label, index=self._loading_index,
                 ascii_only=self.ascii_only)
-        return self._status_text
+        else:
+            line = self._status_text
+        if self._cockpit_disconnected:
+            # The outage is the news while it lasts: whatever else the line
+            # says, it also says ``disconnected`` (the dashboard keeps its
+            # last good data instead of blanking). The note goes first, so a
+            # long error beside it can never push it off a narrow line.
+            sep = "|" if self.ascii_only else "·"
+            note = "disconnected - reconnecting..."
+            line = ("%s %s %s" % (note, sep, line)) if line else note
+        return line
 
     def _render_status(self) -> None:
         """Paint the stored status text into ``#status`` (one dim line)."""
@@ -8734,6 +9141,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         state_filter = self._state_filter
         tasks, runners, projects = [], [], []
         errors = []
+        # The first transient failure of this cycle (a restarted cockpit or a
+        # queue that is momentarily gone): the UI thread turns it into the
+        # ``disconnected`` state instead of just a refresh error.
+        probe = {}
         client = self.client
         if client is not None:
             calls = (
@@ -8748,6 +9159,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                     value = fn()
                 except Exception as exc:
                     errors.append("%s failed: %s" % (label, exc))
+                    if "disconnect" not in probe and _is_disconnect_error(exc):
+                        probe["disconnect"] = exc
                     continue
                 if target == "tasks":
                     tasks = list(value or [])
@@ -8760,15 +9173,26 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             # good snapshot) untouched; the UI marks the age stale.  The auto
             # boss badge is read here too: it is the cockpit's own status, so
             # a broken queue client never blanks it.
+            boss_auto = self._fetch_boss_auto(probe)
             return {"errors": errors, "cache_ok": True,
-                    "boss_auto": self._fetch_boss_auto()}
+                    "boss_auto": boss_auto,
+                    "disconnected": "disconnect" in probe}
         if not projects:
             projects = self._read_projects_file()
         # The cockpit's own project records carry the repository list that
         # keeps a multi-repo project on one sidebar line; they are folded into
         # the queue's registry, never fetched in place of it.
-        projects = fleet_tui_model.merge_projects(projects,
-                                                  self._fetch_cockpit_projects())
+        cockpit_projects = self._fetch_cockpit_projects(probe)
+        if not cockpit_projects and "disconnect" in probe:
+            # A cockpit that is restarting has no records to answer with: the
+            # last good ones stay merged, so the sidebar (and everything else
+            # on screen) does not shrink while the outage lasts.
+            cockpit_projects = list(self._cockpit_projects_raw)
+        projects = fleet_tui_model.merge_projects(projects, cockpit_projects)
+        if cockpit_projects:
+            self._cockpit_projects_raw = [
+                dict(entry) for entry in cockpit_projects if isinstance(entry, dict)
+            ]
         # The applied ledger is read once per refresh, here in the worker
         # thread (same thread rules as the detail lines), never on the UI
         # thread; a missing/corrupt ledger reads as empty.
@@ -8795,16 +9219,19 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "errors": [],
             "cache_ok": cache_ok,
             "applied_ids": applied_ids,
-            "boss_auto": self._fetch_boss_auto(),
+            "boss_auto": self._fetch_boss_auto(probe),
+            "disconnected": "disconnect" in probe,
         }
 
-    def _fetch_cockpit_projects(self):
+    def _fetch_cockpit_projects(self, probe=None):
         """The cockpit's project records, best effort (never raises).
 
         Runs in the worker thread like every other network call. No cockpit, a
         client without the call (an older server, a test double) or a failed
         call simply leaves the queue's registry alone: the dashboard's own
-        refresh is never failed by it.
+        refresh is never failed by it. A *transient* failure (the cockpit
+        restarting: status 0 or a 502/503/504) is recorded in ``probe`` so the
+        UI thread can say ``disconnected`` instead of ignoring it.
         """
         client = self.cockpit()
         lister = getattr(client, "list_projects", None)
@@ -8812,17 +9239,21 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             return []
         try:
             projects = lister()
-        except Exception:
+        except Exception as exc:
+            if isinstance(probe, dict) and "disconnect" not in probe:
+                if _is_disconnect_error(exc):
+                    probe["disconnect"] = exc
             return []
         return [dict(entry) for entry in projects or [] if isinstance(entry, dict)]
 
-    def _fetch_boss_auto(self):
+    def _fetch_boss_auto(self, probe=None):
         """The autonomous boss watcher's status, best effort (never raises).
 
         Runs in the worker thread like every other network call. A client
         without the call (an older server, a test double) or one that fails
         simply means the badge stays dark: the dashboard's own refresh is never
-        failed by it.
+        failed by it. A transient failure is recorded in ``probe`` (see
+        ``_fetch_cockpit_projects``).
         """
         client = self.cockpit()
         status = getattr(client, "boss_auto_status", None)
@@ -8830,7 +9261,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             return None
         try:
             doc = status()
-        except Exception:
+        except Exception as exc:
+            if isinstance(probe, dict) and "disconnect" not in probe:
+                if _is_disconnect_error(exc):
+                    probe["disconnect"] = exc
             return None
         return doc if isinstance(doc, dict) else None
 
@@ -8841,8 +9275,22 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # status line says from here.
         self._end_loading()
         boss_auto = payload.get("boss_auto")
-        if boss_auto is not None or "boss_auto" in payload:
+        disconnected = bool(payload.get("disconnected"))
+        if (boss_auto is not None or "boss_auto" in payload) and not (
+            boss_auto is None and disconnected
+        ):
+            # A None while the cockpit is away is not an answer: the last good
+            # badge stays up with the rest of the last good data instead of
+            # blanking while the restart lasts.
             self._boss_auto = boss_auto if isinstance(boss_auto, dict) else None
+        # A transient failure (the cockpit or the queue is away: a restart)
+        # is not the same news as a broken call. It sets the dashboard's
+        # ``disconnected`` state -- the last good data stays on screen, the
+        # status line and the summary say so, a retry is armed, and every open
+        # chat is told (so an idle one shows it too). A cycle that answers
+        # again clears the state, refreshes what it just fetched, and tells
+        # the open chats to reload the transcript they missed.
+        self._set_cockpit_disconnected(disconnected)
         errors = payload.get("errors") or []
         if errors:
             # Keep the last good data and the old timestamp; only the age
@@ -9411,6 +9859,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         text = "%s shared %s %d online %s %d writing %s %d reviewing" % (
             self._queue_label(), sep, online, sep, writing, sep, reviewing,
         )
+        if self._cockpit_disconnected:
+            # The outage is said in the top line too: the counts beside it are
+            # the last good ones, and the human has to know that. It comes
+            # before the escalation count, so a narrow line drops the latter
+            # first and never hides the outage.
+            text += "%s disconnected" % sep
         if escalated:
             text += "%s %d escalated" % (sep, escalated)
         return _clean(text)
@@ -10126,6 +10580,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     # ------------------------------------------------------------------
 
     def action_quit(self) -> None:
+        # Nothing retries a cockpit nobody is watching any more.
+        self._disarm_reconnect()
         self.exit(0)
 
     async def action_cycle_project(self) -> None:
