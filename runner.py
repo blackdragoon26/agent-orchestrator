@@ -37,6 +37,7 @@ from pathlib import Path
 import fleet_ai_config
 import guardrails
 import preflight
+import queue_commits
 import redact
 
 RUNNER_DIR = Path(__file__).resolve().parent
@@ -1694,15 +1695,24 @@ class Runner:
         except PermissionError:
             return self._report_placement(attempt_id, "excluded")
         with self._repo_lock(repo):
-            base_ok = (self._git(repo, "cat-file", "-e", "%s^{commit}" % base_sha).returncode == 0)
-            if not base_ok:
-                fetched = self._maybe_fetch_origin(repo)
-                base_ok = (
-                    fetched
-                    and self._git(repo, "cat-file", "-e", "%s^{commit}" % base_sha).returncode == 0
-                )
+            def has_base():
+                return (self._git(repo, "cat-file", "-e",
+                                  "%s^{commit}" % base_sha).returncode == 0
+                        # an earlier pack may have left half of it
+                        and (lease.get("commits_b64") is None
+                             or queue_commits.complete(repo, base_sha)))
+
+            base_ok = has_base() or (self._maybe_fetch_origin(repo) and has_base())
+            why = ""
+            if not base_ok and lease.get("commits_b64") is not None:
+                # The base is on no remote: the submitter sent its commits.
+                try:
+                    queue_commits.unpack(repo, base_sha, lease["commits_b64"])
+                    base_ok = True
+                except queue_commits.PackError as error:
+                    why = ": %s" % error
         if not base_ok:
-            return self._report_placement(attempt_id, "base commit missing")
+            return self._report_placement(attempt_id, "base commit missing" + why)
 
         worktree = os.path.join(self.home, "work", attempt_id)
         try:

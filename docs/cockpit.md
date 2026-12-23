@@ -270,7 +270,8 @@ deploy-side state, not a repo file:
 It reads the task brief from `--task-file` (`-` is stdin), resolves `NAME`
 against the cockpit's own `projects.json`, computes `base_sha` with
 `git -C <repo> rev-parse HEAD`, and POSTs
-`{"project", "base_sha", "task", "paths", "acceptance"}` to the queue's
+`{"project", "base_sha", "task", "paths", "acceptance"}` (plus `commits_b64`
+when the base is not on origin, see `docs/shared-queue.md`) to the queue's
 `/v1/tasks` submit path with the **submit token the server already holds**
 (the token file named by `$FLEET_QUEUE_SUBMIT_TOKEN_FILE`; the token itself
 never enters the vibe environment, argv or a log). It prints **only the new

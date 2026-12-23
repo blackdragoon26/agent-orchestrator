@@ -1934,8 +1934,8 @@ def main():
                              "(one line, at most 80 characters)")
     parser.add_argument("--base", default="HEAD",
                         help="git ref or commit to base the task on "
-                             "(default: HEAD; must be reachable on origin "
-                             "for remote repos)")
+                             "(default: HEAD; commits that are not pushed "
+                             "are sent along with the task)")
     args = parser.parse_args()
 
     # Before anything else can reach the queue: an unknown architecture is a
@@ -2029,24 +2029,24 @@ def main():
             fail("cannot resolve the repo's HEAD")
         fail("cannot resolve --base %r in %s" % (base_ref, args.repo))
 
-    # For remote repos, workers clone/fetch origin (the operator's fork):
-    # refuse early when base_sha is not on origin so a worker never fails later
-    # with "base commit missing".
-    if origin_url.startswith("https://"):
-        def on_origin(sha):
-            try:
-                proc = run_git_cmd(["branch", "-r", "--contains", sha,
-                                    "--list", "origin/*"])
-            except (OSError, subprocess.SubprocessError):
-                return False
-            return proc.returncode == 0 and bool(proc.stdout.strip())
-
-        if not on_origin(base_sha):
-            fetch_origin_once()
-            if not on_origin(base_sha):
-                fail("commit %s is not on origin (%s); push the branch to "
-                     "your fork first so workers can fetch it"
-                     % (base_sha[:10], origin_url))
+    # Workers only fetch origin (the operator's fork). Commits it does not have
+    # yet travel with the task, so a task can build on work nobody pushed.
+    commits = None
+    if origin_url:
+        module_dir = os.environ.get("FLEET_AI_MODULE", "").strip()
+        if module_dir and module_dir not in sys.path:
+            sys.path.insert(0, module_dir)
+        try:
+            import queue_commits
+            commits = queue_commits.unpushed(repo, base_sha)
+        except (ImportError, ValueError) as error:
+            problem = ("commit %s is not on origin and cannot be sent with the "
+                       "task: %s" % (base_sha[:10], error))
+            # Another kind of origin was never checked here: a runner on this
+            # machine may well have the commit, so that one is only told.
+            if origin_url.startswith("https://"):
+                fail(problem)
+            sys.stderr.write("warning: %s\n" % problem)
 
     token = read_token(token_file)
     payload = {
@@ -2056,6 +2056,8 @@ def main():
         "paths": " ".join(paths),
         "acceptance": args.acceptance or "",
     }
+    if commits:
+        payload["commits_b64"] = commits
     # Which machine this task needs: the queue holds an ``amd64`` task for a
     # machine that builds and tests on it instead of placing it anywhere.
     if arch:

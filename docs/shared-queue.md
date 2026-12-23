@@ -31,6 +31,20 @@ tree id and sha256 digest) -> `reviewing` (review lease) -> `ready`.
 Leases last `--lease-seconds` (default 120) and runners heartbeat. A usage limit
 benches the provider for every runner until the given time.
 
+## Tasks from unpushed commits
+
+Runners get code by fetching `origin`. When `base_sha` is on no branch that `origin` has now,
+`fleet submit`, `submit-batch` and `fleet-submit` add `commits_b64`: a git pack of only
+the objects `origin` lacks (`queue_commits.py`, at most 4 MB). The queue keeps it once per
+project and base, the work and review leases carry it, and task lists never show it. A runner that
+still misses the base after its fetch unpacks it into its clone, without creating a branch.
+Nothing is pushed. So a second task can start from the first one's patch as soon as that
+patch is committed in the submitter's checkout.
+
+The pack is stored in `queue.db` and so ends up in its backups. A runner older than this
+feature ignores it and reports `base commit missing`, as before. An older queue server
+refuses it with `unknown keys`, so update the queue server before the command line.
+
 ## Review rule
 
 A review lease goes to a provider other than the one that wrote the patch.

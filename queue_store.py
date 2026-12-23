@@ -135,6 +135,12 @@ CREATE TABLE IF NOT EXISTS placement_failures (
     reason TEXT NOT NULL,
     PRIMARY KEY (task_id, runner)
 );
+CREATE TABLE IF NOT EXISTS base_commits (
+    project TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    pack BLOB NOT NULL,
+    PRIMARY KEY (project, base_sha)
+);
 CREATE INDEX IF NOT EXISTS queue_order
     ON tasks(priority DESC, created, id)
     WHERE status = 'queued' AND cancel_requested = 0;
@@ -151,6 +157,13 @@ _TASK_FIELDS = """
     require_machine, mode, report, source_conversation,
     ai, fallback_note, short_name
 """
+
+
+def _unpushed_commits(db, project, base_sha):
+    """The lease's ``commits`` when some task brought them for this base."""
+    row = db.execute("SELECT pack FROM base_commits WHERE project = ? AND base_sha = ?",
+                     (project, base_sha)).fetchone()
+    return {} if row is None else {"commits": row["pack"]}
 
 
 class StaleAttempt(Exception):
@@ -975,7 +988,9 @@ class QueueStore:
                task_id=None, priority=0, require_known_project=None,
                writer=None, require_arch=None, require_tags=None, ai=None,
                short_name=None, require_machine=None, mode="code",
-               source_conversation=None):
+               source_conversation=None, commits=None):
+        """Queue one task. ``commits`` is a git pack of the part of base_sha
+        that is on no remote; both leases of the task carry it."""
         if not _matches(_PROJECT, project) or project in (".", ".."):
             raise ValueError("invalid project")
         if not _matches(_SHA, base_sha):
@@ -987,6 +1002,8 @@ class QueueStore:
         if (not isinstance(work_limit, int) or isinstance(work_limit, bool)
                 or not 1 <= work_limit <= 86400):
             raise ValueError("work_limit must be an int in 1..86400")
+        if commits is not None and not (isinstance(commits, bytes) and commits):
+            raise ValueError("commits must be bytes")
         if task_id is not None:
             _validate_name(task_id, "task_id")
         priority = _encode_priority(priority)
@@ -1035,6 +1052,11 @@ class QueueStore:
                  require_machine, mode, source_conversation,
                  encoded_ai, short_name),
             )
+            if commits is not None:
+                # Once per base: a batch shares it, and so does a task that is
+                # made from this one later.
+                db.execute("INSERT OR REPLACE INTO base_commits (project, base_sha, pack)"
+                           " VALUES (?, ?, ?)", (project, base_sha, commits))
         return task_id
 
     def register_project(self, name, url):
@@ -1273,6 +1295,7 @@ class QueueStore:
                     if rejected is not None and rejected["patch"] else {})
             return {
                 **redo,
+                **_unpushed_commits(db, task["project"], task["base_sha"]),
                 "attempt_id": attempt_id,
                 "task_id": task["task_id"],
                 "kind": "worker",
@@ -1476,6 +1499,7 @@ class QueueStore:
                     "UPDATE tasks SET status = 'reviewing' WHERE id = ?", (candidate["task_id"],)
                 )
                 return {
+                    **_unpushed_commits(db, candidate["project"], candidate["base_sha"]),
                     "attempt_id": attempt_id,
                     "task_id": candidate["task_id"],
                     "kind": "review",
