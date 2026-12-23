@@ -1244,6 +1244,18 @@ def _task_activity_ts(task):
     return best
 
 
+def _newest_first(task):
+    """Sort key: latest activity first; a task nobody started counts from its
+    creation, one without any time goes last."""
+    stamp = _task_activity_ts(task)
+    if stamp is None:
+        try:
+            stamp = float((task or {}).get("created"))
+        except (TypeError, ValueError):
+            stamp = 0.0
+    return -stamp
+
+
 def _slot_keys(machines):
     """The unique slot id of every provider row in a machines payload.
 
@@ -1269,7 +1281,8 @@ def _visible_tasks(tasks, project, state_filter, now, groups=None):
     ``running`` (the old name ``active`` still reads as it) = queued/running/
     reviewing/review_pending -- never escalated, rejected, failed or applied;
     ``recent`` = activity within the last 24 h, ``status:<name>`` = one exact
-    status, ``all`` = everything.
+    status, ``all`` = everything. ``running`` keeps the queue's order, every
+    other filter lists the newest activity first.
     ``project`` is a sidebar tab label: the reserved ``all`` tab shows every
     project, while a real project named ``all`` carries the disambiguated
     label from ``fleet_tui_model.project_label``. ``groups``
@@ -1301,6 +1314,8 @@ def _visible_tasks(tasks, project, state_filter, now, groups=None):
             if status != state_filter:
                 continue
         visible.append(task)
+    if state_filter != "running":
+        visible.sort(key=_newest_first)
     return visible
 
 
@@ -9903,6 +9918,14 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             if result is not None:
                 await result
             rows[tid] = row
+        # Rows that stayed mounted may stand in another view's order.
+        shown = list(container.query(TaskChip))
+        for index, summary in enumerate(wanted):
+            row = rows[str((summary or {}).get("id"))]
+            if index < len(shown) and shown[index] is not row and row in shown:
+                container.move_child(row, before=shown[index])
+                shown.remove(row)
+                shown.insert(index, row)
 
     def _highlight_selection(self) -> None:
         sel = self.selected or {}
