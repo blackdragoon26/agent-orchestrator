@@ -17,7 +17,7 @@ class AttemptResult(TypedDict):
 
 
 def list_runners() -> list[str]:
-    """Return the configured always-on runner IDs from DESIGN.md.
+    """Return the configured always-on runner IDs.
 
     This static inventory carries no live availability or capability data.
     The on-demand Mac can be added when it is explicitly enabled.

@@ -2,7 +2,7 @@
 
 Fleet is the controller in `fleet.py`: it queues tasks in SQLite, runs a worker adapter in a disposable `fleet-wt-*` git worktree, captures the result as a patch bound to (base commit, tree id, digest), has a reviewer review the integrated result, and exports the approved patch. You apply and commit it yourself; the tool never pushes or publishes anything.
 
-Run the examples from the directory containing `fleet.py`. Use the same `FLEET_HOME` for submission, execution, status, and export. One `FLEET_HOME` is the shared queue across machines; `control_server.py` serves its task status over HTTP on the control plane (control.sankalpjha.dev) and `status_page.py` renders a static snapshot of it.
+Run the examples from the directory containing `fleet.py`. Use the same `FLEET_HOME` for submission, execution, status, and export. One `FLEET_HOME` is the shared queue across machines; `control_server.py` serves its task status over HTTP on the control plane and `status_page.py` renders a static snapshot of it.
 
 Only `fleet.py`, `gc.py`, `metrics.py`, and `status_page.py` are argparse CLIs: they print their options with `--help`. The other scripts are not. `budget.py --help` just runs its report (and creates `budget.db`); `config_validate.py`, `guardrails.py`, `memory.py`, and `events.py` ignore extra arguments and run their own main; `preflight.py` takes positional arguments.
 

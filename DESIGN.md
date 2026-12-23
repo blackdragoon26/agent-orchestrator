@@ -1,9 +1,13 @@
-# agent-orchestrator — design (v4)
+# Design of the first version
+
+This is the plan behind `fleet.py`, the old local system, kept because the code still
+refers to it. How the fleet works today is in [README.md](README.md),
+[docs/shared-queue.md](docs/shared-queue.md) and [docs/cockpit.md](docs/cockpit.md).
 
 A personal, loosely coupled system where cheaper worker AIs do real
-engineering work across Sankalp's machines, every worker's idle quota gets
+engineering work across the owner's machines, every worker's idle quota gets
 spent on real backlog so none rots unused, and output is reviewed and
-non-slop. Sankalp stays in the loop and applies/pushes everything himself.
+non-slop. The owner stays in the loop and applies/pushes everything himself.
 This is an efficiency tool, not full autonomy.
 
 ## What changed from v2 (after a Codex critique pass)
@@ -15,7 +19,7 @@ recover. Work already launched can finish and record its result while Claude
 is unavailable.
 
 ## Cast
-- **You (Sankalp).** Set goals and preferences. Apply patches, commit, push,
+- **You (the owner).** Set goals and preferences. Apply patches, commit, push,
   open PRs from a trusted checkout. Approve consequential scope changes.
   Final say.
 - **Boss (Claude, planner).** Turns a request into a task with a pinned Git
@@ -26,7 +30,7 @@ is unavailable.
 - **Controller (plain software, no model in its path).** The spine. Persists
   jobs and attempts in SQLite, reserves estimated budget, matches
   capability, issues leases, records results, enforces review and retry
-  rules. Survives restarts. Lives on oracle-main.
+  rules. Survives restarts.
 - **Runner + Worker (Codex / Gemini / Vibe).** The runner makes an isolated
   checkout and invokes a worker CLI through a thin adapter; the worker edits
   that checkout; the runner captures the patch, logs, and any usage. One
@@ -87,12 +91,12 @@ launch.
 - Pick a worker by capability first; use an approaching reset as a
   tie-breaker among suitable workers.
 - Fair-use burn: when a window would reset with fuel left, surface it to
-  Sankalp ("this window wastes X in Y hours, here is the real backlog I would
+  the owner ("this window wastes X in Y hours, here is the real backlog I would
   spend it on") and get his yes before spending. Do not auto-spend. Never
   invent make-work. Idle when the backlog is empty. (Codex argued exhausting
   quota is busywork; true only if the work is invented. Real backlog spent
   early, with the human's ok, is not waste.)
-- Ping Sankalp instead of auto-spending when Claude's own reset is at stake
+- Ping the owner instead of auto-spending when Claude's own reset is at stake
   or a large amount is about to be wasted.
 
 ## Fallback providers
@@ -128,16 +132,12 @@ launch.
   `fleet.py`). Adapter paths still resolve relative to `fleet.py`'s folder
   unless absolute, and `ORCH_WORKER_CMD` still overrides everything.
 
-## Machines (4, plus a future phone)
-- **Control plane: oracle-main (arm64, always-on).** Controller, durable
-  state (SQLite), artifact storage, status UI via control.sankalpjha.dev
-  (Clerk-gated). Reuse poolctl for machine comms.
-- **Runners (always-on):** vivobook (amd64), oracle-main, oracle-worker-1
-  (arm64).
-- **Mac (arm64, on-demand only).** Opportunistic runner when in use; never
-  always-on. Hard exclusions: the protected Mac work folder and the protected Mac
-  VM. Never touched.
-- **Phone:** out of scope.
+## Machines
+- **Control plane:** one always-on machine with the controller, its SQLite state, the
+  artifacts and a status page behind a login.
+- **Runners:** a few always-on machines, amd64 and arm64.
+- **Laptop:** an opportunistic runner when in use, never always-on, with hard exclusions
+  for work folders.
 
 ## Loose coupling (hard requirement)
 Add a worker = one adapter + one registry entry + a working CLI on an
@@ -151,7 +151,7 @@ repo. Not agent-playbooks, not a DB.
   `<project>` is the basename of the target repo's top-level directory. A
   project name must be a single path component (no `/`, no `..`, not empty);
   anything else is a `ValueError`, so a name can never escape `memory/`.
-- `brief.md` is written by Sankalp: goals, conventions, things never to do.
+- `brief.md` is written by the owner: goals, conventions, things never to do.
   If missing, it is created from a fixed template with empty sections
   (`## Goals`, `## Conventions`, `## Never`). An existing brief is never
   overwritten by code.
@@ -175,7 +175,7 @@ Things the fleet must never touch, enforced in code, not by prompt.
   `{"paths": [<path prefixes>], "processes": [<name patterns>],
   "placeholders": [<labelled entries not yet filled in>]}`.
   Paths may start with `~`, which expands to the current user's home.
-- Seed paths (vivobook): `/mnt/backup`, `/etc`, `/boot`, `~/.ssh`,
+- Seed paths: `/mnt/backup`, `/etc`, `/boot`, `~/.ssh`,
   `~/.config/gh`, `~/Job`. Mac entries stay as clearly labelled
   placeholders (the protected Mac work folder and the protected Mac VM)
   until their real paths are filled in.
@@ -195,9 +195,7 @@ Things the fleet must never touch, enforced in code, not by prompt.
   against the worktree) before it can become `ready`.
 
 ## Phase 1 (minimal, proves the loop end to end on one machine)
-Adapted to the real assets: use vivobook + Codex first, because Codex is
-authed there and expiring, so it is the asset to drain.
-- One machine (vivobook), one repo, one worker (Codex, proven noninteractive),
+- One machine, one repo, one worker (Codex, proven noninteractive),
   one fresh Claude review per candidate, one active job. SQLite job state,
   artifacts on disk, local dispatch. Small status view behind the Clerk gate
   later.
