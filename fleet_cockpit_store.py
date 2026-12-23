@@ -704,6 +704,19 @@ class CockpitStore:
             self._save(self.conversations_path, doc)
             return dict(entry)
 
+    def find_conversation_for_task(self, task_id):
+        """Return the newest conversation that recorded ``task_id``, or None."""
+        if not isinstance(task_id, str) or not task_id:
+            return None
+        with self._lock:
+            doc = self._load(self.conversations_path, "conversations")
+            found = None
+            for candidate in doc["conversations"]:
+                tasks = candidate.get("tasks")
+                if isinstance(tasks, list) and task_id in tasks:
+                    found = candidate
+            return dict(found) if found is not None else None
+
     def delete_conversation(self, conversation_id):
         with self._lock:
             doc = self._load(self.conversations_path, "conversations")

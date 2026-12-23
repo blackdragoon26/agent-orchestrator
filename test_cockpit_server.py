@@ -5371,7 +5371,7 @@ class TestAppliedTaskIsNotAutoBossWork(unittest.TestCase):
     def test_applied_is_not_one_of_the_watched_states(self):
         self.assertNotIn("applied", cockpit_server.BOSS_AUTO_PROMPTS)
         self.assertEqual(set(cockpit_server.BOSS_AUTO_PROMPTS),
-                         {"ready", "rejected", "escalated"})
+                         {"ready", "done", "rejected", "escalated"})
 
 
 class TestConversationAgents(unittest.TestCase):

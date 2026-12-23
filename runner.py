@@ -109,6 +109,16 @@ WORKER_PROMPT = (
     "files unrelated to the task."
 )
 
+REPORT_WORKER_PROMPT = (
+    "Task (READ-ONLY REPORT MODE): %(task)s\n"
+    "Focus area: %(paths)s\n"
+    "Acceptance: %(acceptance)s\n"
+    "Do NOT edit, create, or delete files in the repository. Do not commit or push.\n"
+    "Investigate and print your clear, complete report on stdout."
+)
+
+REPORT_MAX_CHARS = 32000
+
 
 def clean_git_env(environ=None):
     """Copy environ with every GIT_* variable removed and GIT_TERMINAL_PROMPT=0."""
@@ -1713,10 +1723,12 @@ class Runner:
             revisions = revisions if (isinstance(revisions, int)
                                       and not isinstance(revisions, bool)) else 0
             feedback = lease.get("last_feedback")
-            prompt = WORKER_PROMPT % {
+            is_report = str(lease.get("mode") or "code") == "report"
+            prompt_tmpl = REPORT_WORKER_PROMPT if is_report else WORKER_PROMPT
+            prompt = prompt_tmpl % {
                 "task": lease["task"], "paths": lease["paths"] or "(repo)",
                 "acceptance": lease["acceptance"] or "(none given)"}
-            continued = revisions > 0 and self._apply_rejected(
+            continued = (not is_report) and revisions > 0 and self._apply_rejected(
                 lease, worktree, base_sha, attempt_dir)
             if revisions > 0 and feedback:
                 prompt += ("\n\nThis is a REVISION. A previous attempt was rejected.\n"
@@ -1783,6 +1795,42 @@ class Runner:
             # attempt as cancelled. cancel_confirmed is true only when the
             # adapter's process group was verified gone.
             cancel_confirmed = self._group_gone(proc) if state.cancel else False
+            report_text = None
+            if is_report:
+                if state.cancel:
+                    report_text = ""
+                elif code != 0:
+                    tail_err = redact.redact((err_s or out_s).strip())
+                    report_text = (
+                        "report worker exited %d: %s" % (code, tail_err[-400:])
+                        if tail_err else "report worker exited %d" % code
+                    )
+                else:
+                    acceptance = str(lease.get("acceptance") or "").strip()
+                    if acceptance:
+                        acc_proc, acc_state, acc_code, acc_out = self._run_acceptance(
+                            attempt_id, worktree, acceptance, lease["work_limit"])
+                        if acc_state.stale:
+                            return 0
+                        if acc_state.cancel:
+                            cancel_confirmed = self._group_gone(acc_proc)
+                            report_text = ""
+                        elif acc_code != 0:
+                            code = acc_code
+                            excerpt = redact.redact(acceptance_excerpt(acc_out, 400))
+                            report_text = (
+                                "acceptance failed (exit %d): %s" % (acc_code, excerpt)
+                                if excerpt else "acceptance failed (exit %d)" % acc_code
+                            )
+                    if report_text is None:
+                        cleaned = redact.redact(out_s.strip())
+                        if len(cleaned) > REPORT_MAX_CHARS:
+                            prefix = "[...truncated...]\n"
+                            cleaned = prefix + cleaned[-(REPORT_MAX_CHARS - len(prefix)):]
+                        report_text = cleaned
+            if report_text is not None:
+                return self._report_result(lease, attempt_id, worktree, base_sha, code,
+                                           cancel_confirmed, report=report_text)
             return self._report_result(lease, attempt_id, worktree, base_sha, code,
                                        cancel_confirmed)
         finally:
@@ -1894,7 +1942,7 @@ class Runner:
         return dropped
 
     def _report_result(self, lease, attempt_id, worktree, base_sha, code,
-                       cancel_confirmed=False):
+                       cancel_confirmed=False, report=None):
         self._git(worktree, "add", "-A")
         # Clear junk and out-of-paths scratch/log files are dropped from the
         # index before the patch is captured: the tree, the patch and its
@@ -1918,6 +1966,8 @@ class Runner:
                     "tree_id": tree_id,
                     "cancel_confirmed": cancel_confirmed,
                     "dropped_files": dropped}
+        if report is not None:
+            body["report"] = report
         ok = self.report("/v1/attempts/%s/result" % attempt_id, body)
         return 0 if ok else 1
 

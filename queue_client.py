@@ -327,6 +327,7 @@ def task_from_fleet(line, repo, projects_file):
     queue_task = {"project": project, "base_sha": _git_head(repo_real), "task": task_text}
     for key in ("id", "acceptance", "paths", "priority",
                 "work_limit", "writer", "require_arch", "require_tags",
+                "require_machine", "mode", "source_conversation",
                 "short_name"):
         if key in obj and obj[key] is not None:
             queue_task[key] = obj[key]

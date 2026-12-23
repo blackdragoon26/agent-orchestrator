@@ -637,9 +637,10 @@ def build_preamble(project_name, repo, is_boss=False, repos=None):
                  "or queue a task, call it on your very first tool call, exactly "
                  "like this, and always pass a short human-readable --title (a "
                  "few words, never the brief) so the fleet view can name it:")
-    lines.append("Add --arch amd64 when the task builds or tests on amd64: the "
-                 "queue routes it to vivobook and waits while that machine is "
-                 "offline.")
+    lines.append("Add --arch amd64 (routes to vivobook), --machine <name> "
+                 "(pins to one machine; waits while offline), or --report "
+                 "(read-only/report task, finishes as done with no code "
+                 "changes and returns its report).")
     lines.append('fleet-submit --repo %s --task-file - --paths "a.py b.py" '
                  '--acceptance "<cmd>" --title "<short task name>" <<\'BRIEF\''
                  % (repos[0].get("name") if repos else project_name))
@@ -650,8 +651,10 @@ def build_preamble(project_name, repo, is_boss=False, repos=None):
                  "reading and the coding.")
     lines.append("Put any \"check whether X is supported\" or \"find how Y works\" "
                  "instruction inside the BRIEF; the worker investigates it.")
-    lines.append("As soon as fleet-submit prints the task id, report that id to "
-                 "the user and stop.")
+    lines.append("Long jobs: as soon as fleet-submit prints the task id, "
+                 "report that id to the user and stop immediately "
+                 "-- never sit waiting, sleeping or polling for a job to "
+                 "finish; you will be woken automatically when it finishes.")
     return "\n".join(lines[:15 + len(repos or ())])
 
 
@@ -716,8 +719,9 @@ def _boss_preamble(project_name, repo, repos=None):
         'fleet-submit --repo %s --task-file - --paths "a.py b.py" '
         '--acceptance "<cmd>" --title "<short task name>" <<\'BRIEF\''
         % (repos[0].get("name") if repos else project_name),
-        "Add --arch amd64 when the task builds or tests on amd64: the queue "
-        "routes it to vivobook and waits while that machine is offline.",
+        "Add --arch amd64 (routes to vivobook), --machine <name> (pins to one "
+        "machine; waits while offline), or --report (read-only/report task, "
+        "finishes as done with no code changes and returns its report).",
         "<the brief: what to change, where, and how to check it>",
         "BRIEF",
         "Queue the work with fleet-submit on your very first tool call and "
@@ -726,7 +730,10 @@ def _boss_preamble(project_name, repo, repos=None):
         "cat, ls or curl, and do not read repository files before queueing.",
         "Put any \"check whether X is supported\" instruction inside the BRIEF; "
         "the worker investigates it.",
-        "As soon as fleet-submit prints the task id, report that id and stop.",
+        "Long jobs: as soon as fleet-submit prints the task id, report that id "
+        "and stop immediately -- never sit waiting, sleeping or polling for a "
+        "long job to finish; the chat will be woken automatically when it "
+        "finishes.",
     ])
     return "\n".join(lines[:15 + len(repos or ())])
 
@@ -1082,14 +1089,27 @@ def _task_log_text(task):
         "task %s" % (task.get("id") or "?"),
         "project %s" % (task.get("project") or "?"),
         "status %s" % (task.get("status") or "?"),
+    ]
+    mode = str(task.get("mode") or "code")
+    if mode != "code":
+        lines.append("mode %s" % mode)
+    if task.get("require_machine"):
+        lines.append("require_machine %s" % task.get("require_machine"))
+    if task.get("waiting_reason"):
+        lines.append("waiting_reason %s" % task.get("waiting_reason"))
+    lines.extend([
         "revisions %s" % (task.get("revisions") or 0),
         "base_sha %s" % (task.get("base_sha") or "?"),
         "paths %s" % (task.get("paths") or ""),
         "acceptance %s" % (task.get("acceptance") or ""),
         "last_feedback %s" % (task.get("last_feedback") or ""),
         "task %s" % (task.get("task") or ""),
-        "attempts:",
-    ]
+    ])
+    report = task.get("report")
+    if isinstance(report, str) and report.strip():
+        lines.append("report:")
+        lines.append(report.strip())
+    lines.append("attempts:")
     for attempt in task.get("attempts") or []:
         if not isinstance(attempt, dict):
             continue
@@ -1285,24 +1305,39 @@ def conversation_tasks(state, conversation, limit=TASKS_SHOWN_MAX,
             # simply unknown, so every recorded id is kept.
             return [{"id": task_id, "status": "unknown"} for task_id in ids]
         by_id = {str(doc.get("id")): doc for doc in docs if isinstance(doc, dict)}
-        return [{"id": task_id,
-                 "status": str(by_id[task_id].get("status") or "unknown")}
-                for task_id in ids if task_id in by_id]
+        out = []
+        for task_id in ids:
+            if task_id not in by_id:
+                continue
+            doc = by_id[task_id]
+            entry = {"id": task_id,
+                     "status": str(doc.get("status") or "unknown")}
+            waiting = doc.get("waiting_reason")
+            if isinstance(waiting, str) and waiting.strip():
+                entry["waiting_reason"] = waiting.strip()
+            out.append(entry)
+        return out
     queue = state.queue_actions
     out = []
     for task_id in ids:
         status = "unknown"
+        waiting = ""
         if queue is not None:
             try:
                 doc = queue.task(task_id)
                 status = str(doc.get("status") or "unknown")
+                if isinstance(doc.get("waiting_reason"), str):
+                    waiting = doc["waiting_reason"].strip()
             except QueueRejected as error:
                 if error.status == 404:
                     continue  # gone: skip it
                 status = "unknown"
             except QueueUnreachable:
                 status = "unknown"
-        out.append({"id": task_id, "status": status})
+        entry = {"id": task_id, "status": status}
+        if waiting:
+            entry["waiting_reason"] = waiting
+        out.append(entry)
     return out
 
 
@@ -1368,11 +1403,14 @@ def _attempt_status(attempt):
     return "failed"
 
 
-def _attempt_activity(role, attempt):
+def _attempt_activity(role, attempt, task=None):
     """What one attempt is doing, in the panel's words."""
     status = _attempt_status(attempt)
+    is_report = isinstance(task, dict) and str(task.get("mode") or "code") == "report"
     if status == "running":
-        return "reviewing the patch" if role == "critic" else "writing the patch"
+        if role == "critic":
+            return "reviewing the patch"
+        return "running report" if is_report else "writing the patch"
     if status == "done":
         if role == "critic":
             verdict = attempt.get("verdict")
@@ -1383,6 +1421,9 @@ def _attempt_activity(role, attempt):
                         decision = " ".join(verdict[key].split())[:20]
                         break
             return ("verdict %s" % decision) if decision else "reviewed the patch"
+        if is_report:
+            tstatus = str((task or {}).get("status") or "").lower()
+            return "report ready" if tstatus == "done" else ("failed (%s)" % (tstatus or "done"))
         return "patch ready"
     return "stopped (%s)" % (str(attempt.get("status") or "unknown"),)
 
@@ -1431,7 +1472,7 @@ def _attempt_agent(task, attempt, role):
         "effort": effort,
         "machine": str(attempt.get("runner") or ""),
         "status": _attempt_status(attempt),
-        "activity": _attempt_activity(role, attempt),
+        "activity": _attempt_activity(role, attempt, task=task),
         "steps": None,
         "started_at": attempt.get("started"),
         "finished_at": attempt.get("ended"),
@@ -1454,15 +1495,16 @@ def _task_agent_entries(task):
         # Nothing has picked it up yet: it is still an agent of this
         # conversation, waiting for a runner.
         provider, model, effort = _ai_identity(task.get("ai"), "worker")
+        waiting = str(task.get("waiting_reason") or "").strip()
         entries.append({
             "id": TASK_AGENT_PREFIX + task_id,
             "role": "worker",
             "provider": provider,
             "model": model,
             "effort": effort,
-            "machine": "",
+            "machine": str(task.get("require_machine") or ""),
             "status": "queued",
-            "activity": "queued",
+            "activity": waiting or "queued",
             "steps": None,
             "started_at": None,
             "finished_at": None,
@@ -1600,10 +1642,11 @@ def append_submit_spool_line(spool_path, session, task_id):
             os.close(fd)
 
 
-def drain_submit_spool(state, session_id):
+def drain_submit_spool(state, session_id=None, conversation_id=None):
     """Remove and return the task ids fleet-submit recorded for one vibe
-    session id ({"session", "task_id"} lines of the submit spool). Lines of
-    other sessions (and unparseable ones) are kept. Never raises.
+    session id or conversation id ({"session", "conversation", "task_id"} lines
+    of the submit spool). Lines of other sessions (and unparseable ones) are
+    kept. Never raises.
 
     The read-drain-rewrite runs under the cross-process flock as well as
     state.spool_lock: fleet-submit appends from its own process, and a line
@@ -1611,6 +1654,8 @@ def drain_submit_spool(state, session_id):
     without the shared lock. Losing the lock (a missing or unwritable home,
     a failing flock) is not fatal either: the drain reports no submitted
     task ids and leaves the spool alone."""
+    if not session_id and not conversation_id:
+        return []
     with state.spool_lock:
         path = os.path.join(state.store.home, SUBMIT_SPOOL_NAME)
         try:
@@ -1630,8 +1675,15 @@ def drain_submit_spool(state, session_id):
                     except ValueError:
                         kept.append(line)
                         continue
-                    if (isinstance(entry, dict) and entry.get("session") == session_id
-                            and isinstance(entry.get("task_id"), str)):
+                    matched = (
+                        isinstance(entry, dict)
+                        and isinstance(entry.get("task_id"), str)
+                        and (
+                            (conversation_id and entry.get("conversation") == conversation_id)
+                            or (session_id and entry.get("session") == session_id)
+                        )
+                    )
+                    if matched:
                         submitted.append(entry["task_id"])
                     else:
                         kept.append(line)
@@ -1646,6 +1698,27 @@ def drain_submit_spool(state, session_id):
             return []
 
 
+def sync_conversation_tasks(state, conversation):
+    """Drain any tasks this conversation already queued via fleet-submit
+    (even mid-turn) and record them on the conversation. Returns the
+    refreshed conversation dict."""
+    if not isinstance(conversation, dict):
+        return conversation
+    conv_id = str(conversation.get("id") or "")
+    session_id = conversation.get("session_id")
+    if not conv_id:
+        return conversation
+    drained = drain_submit_spool(state, session_id=session_id,
+                                 conversation_id=conv_id)
+    updated = conversation
+    for task_id in drained:
+        try:
+            updated = state.store.record_task(conv_id, task_id)
+        except (ValueError, UnknownConversation, StoreError):
+            pass
+    return updated
+
+
 # -- fleet-submit: the guarded task submit helper inside the session ----------
 #
 # Deployed by the server as <vibe-home>/bin/fleet-submit (0755). It reads its
@@ -1656,9 +1729,9 @@ def drain_submit_spool(state, session_id):
 FLEET_SUBMIT_SCRIPT = r'''#!/usr/bin/env python3
 """fleet-submit -- submit one task to the fleet queue from a cockpit session.
 
-Usage: fleet-submit --repo NAME --task-file - --paths P --acceptance C
-                    [--arch amd64|arm64] [--title "short task name"]
-                    [--base REF]
+Usage: fleet-submit --repo NAME --task-file - [--paths P] [--acceptance C]
+                    [--arch amd64|arm64] [--machine NAME] [--report]
+                    [--title "short task name"] [--base REF]
 
 Reads the task brief from --task-file ("-" means stdin), POSTs it to the
 queue's submit path with the submit token the cockpit server holds (the
@@ -1838,11 +1911,21 @@ def main():
     parser.add_argument("--repo", required=True, help="cockpit project name")
     parser.add_argument("--task-file", required=True,
                         help="task brief file, or '-' for stdin")
-    parser.add_argument("--paths", required=True, help="comma/space separated paths inside the repo")
+    parser.add_argument("--paths", default="",
+                        help="comma/space separated paths inside the repo "
+                             "(optional with --report)")
     parser.add_argument("--acceptance", default="", help="acceptance criteria")
     parser.add_argument("--arch", default="",
                         help="require an architecture: amd64/x86_64 or "
                              "arm64/aarch64 (amd64 tasks run on vivobook)")
+    parser.add_argument("--machine", "--require-machine", dest="machine",
+                        default="",
+                        help="pin the task to one machine/runner by name "
+                             "(e.g. vivobook, worker1, oracle-main)")
+    parser.add_argument("--report", "--read-only", dest="report",
+                        action="store_true",
+                        help="read-only report mode: finishes as done with no "
+                             "code changes and returns its report")
     # One flag, two spellings: --title reads best in prose, --short-name says
     # exactly what the field is. Either one sets the same short task name.
     parser.add_argument("--title", "--short-name", dest="short_name",
@@ -1858,6 +1941,9 @@ def main():
     # Before anything else can reach the queue: an unknown architecture is a
     # refusal, never a task the queue would have to guess about.
     arch = checked_arch(args.arch)
+    machine = str(args.machine or "").strip()
+    if machine and not NAME.fullmatch(machine):
+        fail("invalid --machine name")
     short_name = checked_title(args.short_name)
     base_ref = str(args.base or "HEAD").strip()
     if (not base_ref or base_ref.startswith("-")
@@ -1895,7 +1981,7 @@ def main():
         if checked is None:
             fail("path %r is outside the repo's top level" % chunk)
         paths.append(checked)
-    if not paths:
+    if not paths and not args.report:
         fail("--paths is empty")
 
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -1974,6 +2060,13 @@ def main():
     # machine that builds and tests on it instead of placing it anywhere.
     if arch:
         payload["require_arch"] = arch
+    if machine:
+        payload["require_machine"] = machine
+    if args.report:
+        payload["mode"] = "report"
+    conversation = os.environ.get("FLEET_COCKPIT_CONVERSATION", "").strip()
+    if conversation:
+        payload["source_conversation"] = conversation
     # The short name the human queued this work under: it is what the fleet
     # view names the task by while it runs.
     if short_name:
@@ -2014,9 +2107,14 @@ def main():
 
     spool = os.environ.get("FLEET_COCKPIT_SPOOL", "").strip()
     session = os.environ.get("FLEET_COCKPIT_SESSION", "").strip()
-    if spool and session:
+    if spool and (session or conversation):
         try:
-            line = json.dumps({"session": session, "task_id": task_id}) + "\n"
+            rec = {"task_id": task_id}
+            if session:
+                rec["session"] = session
+            if conversation:
+                rec["conversation"] = conversation
+            line = json.dumps(rec) + "\n"
             # The cockpit server drains this same file from another process
             # (read, then rewrite), so the append must hold the same
             # exclusive flock on <spool>.lock that drain_submit_spool holds
@@ -2442,11 +2540,26 @@ BOSS_AUTO_PROMPTS = {
     "ready": "[auto] %s is ready, handle it (verify, apply/test/push/activate; "
              "apply, push and activate are auto-approved for agent-orchestrator "
              "only, everything else still waits for a y/n card).",
+    "done": "[auto] %s is done (report).",
     "rejected": "[auto] %s is rejected, investigate why it failed and requeue a "
                 "fixed task if appropriate.",
     "escalated": "[auto] %s is escalated, investigate why it escalated and "
                  "handle or requeue if appropriate.",
 }
+#: Prompts for waking a non-boss project chat when its own task finishes.
+CHAT_AUTO_PROMPTS = {
+    "ready": "[auto] %s is ready (reviewed and passed). Summarize the result "
+             "for the user or queue follow-up work if needed.",
+    "done": "[auto] %s is done (report).",
+    "rejected": "[auto] %s is rejected, investigate why it failed and requeue a "
+                "fixed task if appropriate.",
+    "escalated": "[auto] %s is escalated, investigate why it escalated and "
+                 "handle or requeue if appropriate.",
+}
+#: Maximum report text embedded directly in an auto wake message.
+AUTO_REPORT_PROMPT_CHARS = 8000
+#: Project whose tasks always wake the pinned boss conversation.
+BOSS_AUTO_OWN_PROJECT = "agent-orchestrator"
 #: How many auto boss turns one day may start before the watcher stands down.
 BOSS_AUTO_DEFAULT_CAP = 10
 #: How much of a finished auto turn's answer rides along in its summary line.
@@ -2682,13 +2795,6 @@ class BossAutoWatcher:
                 # burst waits, untouched, for the human to turn quiet off.
                 self._write(doc)
                 return None
-            conversation = self._boss_conversation()
-            if conversation is None:
-                return None
-            if self._busy(conversation):
-                # Leave everything pending; not one task is marked seen.
-                self._write(doc)
-                return None
             if doc["daily_count"] >= self.daily_cap:
                 if doc["cap_notified_day"] != day:
                     doc["cap_notified_day"] = day
@@ -2698,9 +2804,22 @@ class BossAutoWatcher:
                     return None
                 self._write(doc)
                 return None
-            task_id, status = transitions[0]
+            picked = None
+            for task_id, status, task in transitions:
+                conversation = self._target_conversation(task)
+                if conversation is None:
+                    continue
+                if self._busy(conversation):
+                    continue
+                picked = (conversation, task_id, status, task)
+                break
+            if picked is None:
+                # Leave everything pending; not one task is marked seen.
+                self._write(doc)
+                return None
+            conversation, task_id, status, task = picked
             self._in_flight = True
-            started = self._start(conversation, task_id, status)
+            started = self._start(conversation, task_id, status, task=task)
             if not started:
                 self._in_flight = False
                 self._write(doc)
@@ -2793,7 +2912,7 @@ class BossAutoWatcher:
         self._write(doc)
 
     def _transitions(self, snapshot, seen):
-        """Every actionable move, oldest first: [(task id, status), ...]."""
+        """Every actionable move, oldest first: [(task id, status, task), ...]."""
         found = []
         for task in snapshot:
             task_id = _auto_task_id(task)
@@ -2804,9 +2923,9 @@ class BossAutoWatcher:
                 continue
             if seen.get(task_id) == status:
                 continue
-            found.append((_auto_task_created(task), task_id, status))
+            found.append((_auto_task_created(task), task_id, status, task))
         found.sort(key=lambda entry: (entry[0], entry[1]))
-        return [(task_id, status) for _created, task_id, status in found]
+        return [(task_id, status, task) for _created, task_id, status, task in found]
 
     def _remember(self, doc, snapshot, started=None, status=None):
         """Record the passive states, plus the one task this tick handled.
@@ -2876,9 +2995,59 @@ class BossAutoWatcher:
                 return True
         return False
 
-    def _start(self, conversation, task_id, status):
+    def _target_conversation(self, task):
+        """Which conversation to wake for ``task``.
+
+        ``agent-orchestrator`` tasks always wake the pinned boss conversation.
+        Every other project wakes the chat that started the task, falling back
+        to the boss conversation only when that chat is gone or unknown.
+        """
+        task = task if isinstance(task, dict) else {}
+        project = str(task.get("project") or "")
+        if project == BOSS_AUTO_OWN_PROJECT:
+            return self._boss_conversation()
+        task_id = _auto_task_id(task)
+        origin_id = str(task.get("source_conversation") or "").strip()
+        if origin_id:
+            try:
+                return self.store.get_conversation(origin_id)
+            except Exception:
+                pass
+        if task_id and hasattr(self.store, "find_conversation_for_task"):
+            try:
+                found = self.store.find_conversation_for_task(task_id)
+                if found is not None:
+                    return found
+            except Exception:
+                pass
+        return self._boss_conversation()
+
+    def _auto_prompt(self, conversation, task_id, status, task=None):
+        """The message that wakes ``conversation`` for ``task_id``."""
+        if status == "done":
+            report = str((task or {}).get("report") or "").strip()
+            if not report:
+                queue = getattr(self.state, "queue_actions", None)
+                if queue is not None and hasattr(queue, "task"):
+                    try:
+                        full = queue.task(task_id)
+                        if isinstance(full, dict):
+                            report = str(full.get("report") or "").strip()
+                    except Exception:
+                        pass
+            if len(report) > AUTO_REPORT_PROMPT_CHARS:
+                prefix = "[...truncated...]\n"
+                report = prefix + report[-(AUTO_REPORT_PROMPT_CHARS - len(prefix)):]
+            if report:
+                return "[auto] %s is done (report):\n\n%s" % (task_id, report)
+            return "[auto] %s is done (report)." % task_id
+        prompts = (BOSS_AUTO_PROMPTS if (conversation or {}).get("pinned")
+                   else CHAT_AUTO_PROMPTS)
+        return prompts[status] % task_id
+
+    def _start(self, conversation, task_id, status, task=None):
         """Start one auto turn; False when it did not start."""
-        text = BOSS_AUTO_PROMPTS[status] % task_id
+        text = self._auto_prompt(conversation, task_id, status, task=task)
         dispatch = self._dispatch
         try:
             if dispatch is not None:
@@ -4063,7 +4232,8 @@ def run_turn(state, conversation, text, stop=None, finish_board=True):
     # recorded on the conversation that created them (newest last). A message
     # that rolled its session over may have submitted from either session.
     for session_id in run.session_ids or [conversation.get("session_id")]:
-        for task_id in drain_submit_spool(state, session_id):
+        for task_id in drain_submit_spool(state, session_id=session_id,
+                                          conversation_id=conversation["id"]):
             try:
                 store.record_task(conversation["id"], task_id)
             except (ValueError, UnknownConversation, StoreError):
@@ -4604,6 +4774,9 @@ def get_conversation(handler, body, role, groups):
     # polling and goes idle without ever showing the reply.
     turn = state.active_turns.view(groups[0])
     conversation = state.store.get_conversation(groups[0])
+    # Drain any tasks submitted mid-turn so the Agents box and tasks line see
+    # newly queued jobs immediately while the chat is still working.
+    conversation = sync_conversation_tasks(state, conversation)
     messages = state.store.read_messages(groups[0])
     # The boss's pending plain-words card, or None. It lives on the server, so
     # leaving the chat screen and coming back shows the same card. A
@@ -4648,6 +4821,7 @@ def conversation_agent_log(handler, body, role, groups):
     """
     state = handler.server.state
     conversation = state.store.get_conversation(groups[0])
+    conversation = sync_conversation_tasks(state, conversation)
     agent_id = urllib.parse.unquote(groups[1])
     handler._reply(200, agent_log_view(state, conversation, agent_id))
 

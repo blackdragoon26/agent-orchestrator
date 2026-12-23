@@ -957,6 +957,9 @@ class SessionEnvMixin:
     def _env(self):
         env = super()._env()
         env.update(self._submit_env)
+        conversation = getattr(self._local, "conversation", None)
+        if conversation:
+            env["FLEET_COCKPIT_CONVERSATION"] = conversation
         session = getattr(self._local, "session", None)
         if session:
             env["FLEET_COCKPIT_SESSION"] = session

@@ -216,6 +216,10 @@ def _cmd_submit(args, client, projects_file, settings):
         task["writer"] = args.writer
     if args.require_arch:
         task["require_arch"] = _normalize_require_arch(args.require_arch)
+    if getattr(args, "require_machine", None):
+        task["require_machine"] = str(args.require_machine).strip()
+    if getattr(args, "report", False):
+        task["mode"] = "report"
     if args.require_tags:
         clean_tags = []
         for raw in args.require_tags:
@@ -269,6 +273,9 @@ def _print_task(task):
     """One line per task: id, status, and for each attempt runner, provider
     and self_review."""
     parts = [str(task.get("id", "?")), str(task.get("status", "?"))]
+    waiting = task.get("waiting_reason")
+    if isinstance(waiting, str) and waiting.strip():
+        parts.append("[%s]" % _safe_term(waiting.strip()))
     for attempt in task.get("attempts") or []:
         parts.append("[%s runner=%s provider=%s self_review=%s]" % (
             attempt.get("kind", "?"), attempt.get("runner", "?"),
@@ -804,6 +811,10 @@ def build_parser():
     s.add_argument("--writer", help="pin the task to this provider (writer)")
     s.add_argument("--require-arch", dest="require_arch",
                    help="only runners on this arch (amd64, arm64, x86_64, aarch64) may take it")
+    s.add_argument("--machine", "--require-machine", dest="require_machine", default=None,
+                   metavar="NAME", help="pin the task to this specific machine/runner name")
+    s.add_argument("--report", "--read-only", dest="report", action="store_true",
+                   help="read-only report task: finishes as done with no code changes")
     s.add_argument("--require-tag", action="append", dest="require_tags", default=None,
                    metavar="TAG", help="runner must carry this tag; repeatable")
     s.add_argument("--title", "--short-name", dest="short_name", default=None,

@@ -1,0 +1,14 @@
+# Daily timer for fleet-queue-backup.service (systemd user unit).
+#
+# Install into ~/.config/systemd/user/ and enable with:
+#   systemctl --user daemon-reload && systemctl --user enable --now fleet-queue-backup.timer
+
+[Unit]
+Description=Daily backup of the shared fleet queue
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

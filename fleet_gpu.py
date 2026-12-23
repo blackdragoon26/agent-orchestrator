@@ -399,7 +399,7 @@ class GpuRunner(runner.Runner):
         return _only_zombies(proc.pid) or runner.Runner._group_gone(proc, timeout)
 
     def _report_result(self, lease, attempt_id, worktree, base_sha, code,
-                       cancel_confirmed=False):
+                       cancel_confirmed=False, report=None):
         if code == LOST and not cancel_confirmed:
             if self.host:
                 _stop_there(self.host)  # it may only have been a short break
@@ -408,7 +408,7 @@ class GpuRunner(runner.Runner):
             self.sleep(self.idle)
             return 0 if ok else 1
         return super()._report_result(lease, attempt_id, worktree, base_sha, code,
-                                      cancel_confirmed)
+                                      cancel_confirmed, report=report)
 
     def handle(self, lease):
         # Only _run_adapter may be interrupted: it knows which command to stop.

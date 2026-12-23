@@ -565,8 +565,9 @@ def require_keys(body, allowed, required=()):
 def create_task(handler, body, runner, groups):
     error = require_keys(body, {"project", "base_sha", "task", "paths", "acceptance",
                                 "work_limit", "id", "priority",
-                                "writer", "require_arch", "require_tags", "ai",
-                                "short_name", "title"},
+                                "writer", "require_arch", "require_tags",
+                                "require_machine", "mode", "source_conversation",
+                                "ai", "short_name", "title"},
                          {"project", "base_sha", "task"})
     if error:
         handler._reply(400, {"error": error})
@@ -599,6 +600,9 @@ def create_task(handler, body, runner, groups):
         writer=body.get("writer"),
         require_arch=body.get("require_arch"),
         require_tags=body.get("require_tags"),
+        require_machine=body.get("require_machine"),
+        mode=body.get("mode", "code"),
+        source_conversation=body.get("source_conversation"),
         # Which provider/model/effort the worker and the critic run on: the
         # cockpit attaches it from its live AI settings at submit time, and the
         # store validates it (400 on anything malformed).
@@ -757,7 +761,7 @@ def release(handler, body, runner, groups):
 @route("POST", "/v1/attempts/{id}/result", r"/v1/attempts/([^/]+)/result", {"runner"})
 def result(handler, body, runner, groups):
     error = require_keys(body, {"exit_code", "patch_b64", "digest", "tree_id", "refused",
-                                 "cancel_confirmed", "dropped_files"},
+                                 "cancel_confirmed", "dropped_files", "report"},
                          {"exit_code", "patch_b64", "digest", "tree_id"})
     if error:
         handler._reply(400, {"error": error})
@@ -769,6 +773,10 @@ def result(handler, body, runner, groups):
     refused = body.get("refused")
     cancel_confirmed = body.get("cancel_confirmed", False)
     dropped_files = body.get("dropped_files", [])
+    report = body.get("report")
+    if report is not None and not isinstance(report, str):
+        handler._reply(400, {"error": "report must be a string"})
+        return
     if not isinstance(cancel_confirmed, bool):
         handler._reply(400, {"error": "cancel_confirmed must be a JSON boolean"})
         return
@@ -806,7 +814,8 @@ def result(handler, body, runner, groups):
                                                 patch=patch, tree_id=tree_id,
                                                 refused=refused,
                                                 cancel_confirmed=cancel_confirmed,
-                                                dropped_files=dropped_files)
+                                                dropped_files=dropped_files,
+                                                report=report)
     handler._reply(200, {"status": status})
 
 

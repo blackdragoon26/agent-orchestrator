@@ -1539,6 +1539,10 @@ class TaskChip(NoSelectStatic):
         tid = _truncate_word(_clean(str(s.get("id") or "?")), id_w, self.ascii_only)
         if status == "reviewing":
             actor = s.get("reviewer_runner") or "-"
+        elif status == "queued" and s.get("waiting_reason"):
+            actor = s.get("waiting_reason")
+        elif status == "queued" and s.get("require_machine"):
+            actor = s.get("require_machine")
         else:
             actor = s.get("worker_runner") or "-"
         actor = _truncate_word(_clean(str(actor)), route_w, self.ascii_only)
@@ -4400,6 +4404,11 @@ class ChatScreen(Screen):
         self._confirm_summary = ""
         self._confirm_inflight = False
         self._messages = []
+        # The chat's live ``tasks: ...`` line: updated in place on every poll
+        # so newly submitted jobs appear while the chat is still working and
+        # finished tasks never stay stuck on ``writing``.
+        self._tasks_row = None
+        self._tasks_line_text = ""
         # The live agents panel: the agents of the last answer, the signature
         # of what is painted (so an unchanged panel is never remounted), the
         # fade window and the clock that measures it (both injectable for
@@ -5624,6 +5633,8 @@ class ChatScreen(Screen):
         self._confirm_signature = None
         self._confirm_id = None
         self._confirm_summary = ""
+        self._tasks_row = None
+        self._tasks_line_text = ""
         try:
             log = self.query_one("#chat-log")
         except Exception:
@@ -5654,28 +5665,7 @@ class ChatScreen(Screen):
         self._render_usage()
         for message in messages:
             self._append_message(message)
-        tasks = data.get("tasks") or []
-        if tasks:
-            # The tasks created from this conversation, newest last, at most
-            # 5, each as "<id> <state word>" in fleet-status wording. A task
-            # id that no longer exists is skipped server-side; a malformed
-            # entry never breaks the screen.
-            labels = []
-            for task in tasks:
-                if isinstance(task, dict):
-                    task_id = str(task.get("id") or "")
-                    if not task_id:
-                        continue
-                    status = fleet_tui_model.state_word(
-                        str(task.get("status") or "?"), task_id,
-                        getattr(self.app, "_applied_ids", None),
-                    )
-                    labels.append("%s %s" % (task_id, status))
-                elif task:
-                    labels.append(str(task))
-            labels = labels[-5:]
-            if labels:
-                self._append_row("tasks: %s" % ", ".join(labels), "dim")
+        self._apply_tasks(data.get("tasks") or [])
         # The boss's pending plain-words card comes from the server too, so it
         # survives leaving this screen and coming back.
         await self._apply_confirm(data.get("confirm"))
@@ -5761,6 +5751,57 @@ class ChatScreen(Screen):
             _spawn(self, self._resolve_confirm("cancel"))
             return True
         return False
+
+    def _format_tasks_line(self, tasks):
+        """Format the conversation's recent tasks (at most 5) as one line."""
+        labels = []
+        for task in tasks or []:
+            if isinstance(task, dict):
+                task_id = str(task.get("id") or "")
+                if not task_id:
+                    continue
+                waiting = str(task.get("waiting_reason") or "").strip()
+                if waiting and str(task.get("status") or "") == "queued":
+                    labels.append("%s %s" % (task_id, waiting))
+                else:
+                    status = fleet_tui_model.state_word(
+                        str(task.get("status") or "?"), task_id,
+                        getattr(self.app, "_applied_ids", None),
+                    )
+                    labels.append("%s %s" % (task_id, status))
+            elif task:
+                labels.append(str(task))
+        labels = labels[-5:]
+        return ("tasks: %s" % ", ".join(labels)) if labels else ""
+
+    def _apply_tasks(self, tasks) -> None:
+        """Keep the chat's ``tasks: ...`` row accurate on every poll.
+
+        Updating in place ensures tasks queued mid-turn appear immediately and
+        completed tasks stop showing ``writing`` even while a turn is active.
+        """
+        if tasks is None:
+            return
+        line = self._format_tasks_line(tasks)
+        if line == self._tasks_line_text and (not line or self._tasks_row is not None):
+            return
+        self._tasks_line_text = line
+        if not line:
+            row = self._tasks_row
+            self._tasks_row = None
+            if row is not None:
+                try:
+                    row.remove()
+                except Exception:
+                    pass
+            return
+        if self._tasks_row is not None:
+            try:
+                self._tasks_row.update(Text(_clean(line), style="dim"))
+                return
+            except Exception:
+                self._tasks_row = None
+        self._tasks_row = self._append_row(line, "dim")
 
     async def _apply_confirm(self, confirm):
         """Paint (or clear) the pending card from the server's own answer."""
@@ -6582,9 +6623,11 @@ class ChatScreen(Screen):
         # A risky admin action parks the turn on the human's answer: the card
         # appears and clears here, while thinking... keeps counting.
         await self._apply_confirm(data.get("confirm"))
-        # The panel follows the server's own answer every poll, so a subagent
-        # that starts (or a worker that finishes) shows up within one tick.
+        # The panel and the tasks line both follow the server's answer every
+        # poll, so a build started mid-turn appears immediately and finished
+        # tasks stop showing "writing" without waiting for the turn to end.
         await self._apply_agents(data.get("agents"))
+        self._apply_tasks(data.get("tasks"))
         turn = data.get("turn")
         if isinstance(turn, dict) and turn.get("thinking", True):
             self._turn = dict(turn)
@@ -10577,6 +10620,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         lines.append(_kv("spec", summary.get("task") or ""))
         lines.append(_kv("paths", summary.get("paths") or ""))
         lines.append(_kv("acceptance", summary.get("acceptance") or ""))
+        if summary.get("mode") == "report":
+            lines.append(_kv("mode", "report"))
+        if summary.get("require_machine"):
+            lines.append(_kv("machine", summary.get("require_machine")))
+        if summary.get("waiting_reason"):
+            lines.append(_kv("waiting", summary.get("waiting_reason")))
         verdict = summary.get("verdict")
         lines.append(_kv("verdict", verdict or "-"))
         reason = summary.get("verdict_reason")

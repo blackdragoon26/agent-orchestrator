@@ -39,6 +39,8 @@ _TIMEOUT = 30.0
 #: How long a short task name may be: it labels one row of the fleet view, so
 #: it is capped rather than trusted to be short.
 SHORT_NAME_CHARS = 80
+REPORT_MAX_CHARS = 32000
+_MODES = frozenset({"code", "report"})
 
 
 _SCHEMA = """
@@ -62,6 +64,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     writer TEXT,
     require_arch TEXT,
     require_tags TEXT,
+    require_machine TEXT,
+    mode TEXT NOT NULL DEFAULT 'code',
+    report TEXT NOT NULL DEFAULT '',
+    source_conversation TEXT,
     ai TEXT,
     fallback_note TEXT,
     short_name TEXT,
@@ -142,6 +148,7 @@ _TASK_FIELDS = """
     id, project, base_sha, task, paths, acceptance, work_limit,
     status, revisions, priority, created, last_feedback, cancel_requested,
     cancel_confirmed, review_retries, writer, require_arch, require_tags,
+    require_machine, mode, report, source_conversation,
     ai, fallback_note, short_name
 """
 
@@ -191,6 +198,29 @@ def _validate_arch(value, field="arch"):
     if normalized is None:
         raise ValueError(f"{field} must be one of amd64, arm64")
     return normalized
+
+
+def _validate_mode(value):
+    if value is None:
+        return "code"
+    if not isinstance(value, str):
+        raise ValueError("mode must be one of code, report")
+    normalized = value.strip().lower()
+    if normalized not in _MODES:
+        raise ValueError("mode must be one of code, report")
+    return normalized
+
+
+def _validate_report(value):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("report must be a string")
+    text = _safe_text(value)
+    if len(text) > REPORT_MAX_CHARS:
+        prefix = "[...truncated...]\n"
+        text = prefix + text[-(REPORT_MAX_CHARS - len(prefix)):]
+    return text
 
 
 def _validate_short_name(value):
@@ -571,11 +601,16 @@ def _task_dict(row):
     task["cancel_requested"] = bool(task["cancel_requested"])
     task["cancel_confirmed"] = bool(task["cancel_confirmed"])
     task["require_tags"] = _parse_list(task.get("require_tags"))
+    task["require_machine"] = task.get("require_machine") or None
+    task["mode"] = task.get("mode") or "code"
+    task["report"] = task.get("report") or ""
+    task["source_conversation"] = task.get("source_conversation") or None
     task["ai"] = _parse_ai(task.get("ai"))
     task["fallback_note"] = task.get("fallback_note") or ""
     # One short human-readable name, or "" when the submitting session gave
     # none: every payload carries the field, so a client never has to guess.
     task["short_name"] = task.get("short_name") or ""
+    task["waiting_reason"] = ""
     task["attempts"] = []
     return task
 
@@ -726,7 +761,10 @@ def _runner_health_ok(health, health_ts, now):
 
 
 def _task_matches_runner(task_require_arch, task_require_tags,
-                         effective_arch, effective_tags, effective_opt_in_tags):
+                         effective_arch, effective_tags, effective_opt_in_tags,
+                         task_require_machine=None, runner_name=None):
+    if task_require_machine is not None and runner_name != task_require_machine:
+        return False
     if task_require_arch is not None and effective_arch != task_require_arch:
         return False
     task_tags = set(task_require_tags or ())
@@ -737,6 +775,42 @@ def _task_matches_runner(task_require_arch, task_require_tags,
         if not (set(effective_opt_in_tags) <= task_tags):
             return False
     return True
+
+
+def _waiting_reason(db, task, now):
+    """Plain-words explanation when a queued task is waiting on a pinned
+    machine (or architecture) that is currently offline/paused/unhealthy."""
+    if task.get("status") != "queued":
+        return ""
+    machine = task.get("require_machine")
+    if machine:
+        row = db.execute(
+            "SELECT last_seen, health, health_ts FROM runners WHERE runner = ?",
+            (machine,),
+        ).fetchone()
+        if row is None or row["last_seen"] is None or (now - row["last_seen"]) > _ONLINE_WINDOW:
+            return f"waiting for {machine} (offline)"
+        if db.execute("SELECT 1 FROM paused_runners WHERE runner = ?", (machine,)).fetchone():
+            return f"waiting for {machine} (paused)"
+        if not _runner_health_ok(_parse_dict(row["health"]), row["health_ts"], now):
+            return f"waiting for {machine} (unhealthy)"
+        return ""
+    arch = task.get("require_arch")
+    if arch:
+        paused = {r["runner"] for r in db.execute("SELECT runner FROM paused_runners")}
+        for row in db.execute(
+            "SELECT runner, last_seen, arch, health, health_ts FROM runners"
+        ):
+            if row["runner"] in paused:
+                continue
+            if row["last_seen"] is None or (now - row["last_seen"]) > _ONLINE_WINDOW:
+                continue
+            if row["arch"] != arch:
+                continue
+            if _runner_health_ok(_parse_dict(row["health"]), row["health_ts"], now):
+                return ""
+        return f"waiting for {arch} (offline)"
+    return ""
 
 
 def _is_known_project(db, project):
@@ -801,6 +875,10 @@ class QueueStore:
                     ("writer", "TEXT"),
                     ("require_arch", "TEXT"),
                     ("require_tags", "TEXT"),
+                    ("require_machine", "TEXT"),
+                    ("mode", "TEXT NOT NULL DEFAULT 'code'"),
+                    ("report", "TEXT NOT NULL DEFAULT ''"),
+                    ("source_conversation", "TEXT"),
                     ("review_retries", "INTEGER NOT NULL DEFAULT 0"),
                     # Which provider/model/effort the worker and the critic
                     # run on for this task, and the plain-words note a fallback
@@ -896,7 +974,8 @@ class QueueStore:
     def submit(self, project, base_sha, task, paths="", acceptance="", work_limit=1800,
                task_id=None, priority=0, require_known_project=None,
                writer=None, require_arch=None, require_tags=None, ai=None,
-               short_name=None):
+               short_name=None, require_machine=None, mode="code",
+               source_conversation=None):
         if not _matches(_PROJECT, project) or project in (".", ".."):
             raise ValueError("invalid project")
         if not _matches(_SHA, base_sha):
@@ -915,6 +994,10 @@ class QueueStore:
         require_arch = _validate_arch(require_arch, "require_arch")
         require_tags = _validate_name_list(require_tags, "require_tags")
         encoded_tags = None if require_tags is None else json.dumps(require_tags)
+        require_machine = _validate_optional_name(require_machine, "require_machine")
+        mode = _validate_mode(mode)
+        source_conversation = _validate_optional_name(
+            source_conversation, "source_conversation")
         ai = _validate_ai(ai)
         encoded_ai = None if ai is None else json.dumps(ai)
         # The short human-readable name the submitting session gave the task:
@@ -941,13 +1024,16 @@ class QueueStore:
                 """
                 INSERT INTO tasks (id, project, base_sha, task, paths, acceptance,
                                    work_limit, priority, created,
-                                   writer, require_arch, require_tags, ai,
-                                   short_name)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   writer, require_arch, require_tags,
+                                   require_machine, mode, source_conversation,
+                                   ai, short_name)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (task_id, project, base_sha, task, paths, acceptance,
                  work_limit, priority, self._clock(),
-                 writer, require_arch, encoded_tags, encoded_ai, short_name),
+                 writer, require_arch, encoded_tags,
+                 require_machine, mode, source_conversation,
+                 encoded_ai, short_name),
             )
         return task_id
 
@@ -1097,7 +1183,8 @@ class QueueStore:
                 """
                 SELECT id AS task_id, project, base_sha, task, paths, acceptance,
                        work_limit, revisions, last_feedback,
-                       writer, require_arch, require_tags, ai, redo
+                       writer, require_arch, require_tags, require_machine,
+                       mode, ai, redo
                 FROM tasks AS t
                 WHERE status = 'queued' AND cancel_requested = 0
                   AND NOT EXISTS (
@@ -1114,6 +1201,8 @@ class QueueStore:
                     if not _task_matches_runner(
                         row["require_arch"], _parse_list(row["require_tags"]),
                         effective_arch, effective_tags, effective_opt_in_tags,
+                        task_require_machine=row["require_machine"],
+                        runner_name=runner,
                     ):
                         continue
                     ai = _parse_ai(row["ai"])
@@ -1198,6 +1287,7 @@ class QueueStore:
                 "work_limit": task["work_limit"],
                 "revisions": task["revisions"],
                 "last_feedback": task["last_feedback"],
+                "mode": task["mode"] or "code",
                 "lease_expires": lease_expires,
             }
 
@@ -1432,7 +1522,7 @@ class QueueStore:
             return {"cancel": bool(attempt["cancel_requested"])}
 
     def complete_work(self, attempt_id, runner, exit_code, patch=b"", tree_id="", refused=None,
-                      *, cancel_confirmed=False, dropped_files=None):
+                      *, cancel_confirmed=False, dropped_files=None, report=None):
         if not isinstance(cancel_confirmed, bool):
             raise ValueError("cancel_confirmed must be a bool")
         if not isinstance(exit_code, int):
@@ -1443,6 +1533,7 @@ class QueueStore:
             raise ValueError("refused must be a string or None")
         if refused is not None:
             refused = _safe_text(refused)
+        report_text = _validate_report(report)
         if dropped_files is None:
             dropped_list = []
         elif isinstance(dropped_files, (list, tuple)) and all(
@@ -1456,6 +1547,7 @@ class QueueStore:
         if has_patch and not _matches(_SHA, tree_id):
             raise ValueError("invalid tree_id")
 
+        raw_exit_code = exit_code
         if not -(1 << 63) <= exit_code < (1 << 63):
             # SQLite INTEGER is signed 64-bit. Preserve larger Python ints as bytes.
             exit_code = exit_code.to_bytes((exit_code.bit_length() + 8) // 8, "big", signed=True)
@@ -1465,12 +1557,28 @@ class QueueStore:
             if attempt["kind"] != "worker":
                 raise StaleAttempt(attempt_id)
             task_id = attempt["task_id"]
+            task_row = db.execute("SELECT mode FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            mode = (task_row["mode"] if task_row is not None else "code") or "code"
             cancelled = bool(attempt["cancel_requested"])
             saved_tree = digest = feedback = None
+            saved_report = None
             if cancelled:
                 status = "cancelled"
             elif refused is not None:
                 status, feedback = "escalated", refused
+            elif mode == "report":
+                if raw_exit_code != 0:
+                    detail = report_text.strip()
+                    status = "rejected"
+                    feedback = (detail[:500] if detail
+                                else f"report worker exited {raw_exit_code}")
+                elif has_patch:
+                    status, feedback = "rejected", "report task modified repository files"
+                elif not report_text.strip():
+                    status, feedback = "rejected", "report worker produced no output"
+                else:
+                    status = "done"
+                    saved_report = report_text
             elif not has_patch:
                 status, feedback = "rejected", "worker produced no changes"
             else:
@@ -1501,6 +1609,15 @@ class QueueStore:
                     WHERE id = ?
                     """,
                     (status, 1 if cancel_confirmed else 0, feedback, task_id),
+                )
+            elif saved_report is not None:
+                db.execute(
+                    """
+                    UPDATE tasks SET status = ?, report = ?, last_feedback = '',
+                                     review_retries = 0
+                    WHERE id = ?
+                    """,
+                    (status, saved_report, task_id),
                 )
             else:
                 db.execute(
@@ -1705,7 +1822,9 @@ class QueueStore:
 
     def get_task(self, task_id):
         with self._transaction(write=False) as db:
+            now = self._clock()
             task = _task_dict(_find_task(db, task_id, _TASK_FIELDS))
+            task["waiting_reason"] = _waiting_reason(db, task, now)
             task["attempts"] = [
                 _attempt_dict(row) for row in db.execute(
                     # Insertion order breaks timestamp ties.
@@ -1717,10 +1836,13 @@ class QueueStore:
 
     def list_tasks(self):
         with self._transaction(write=False) as db:
+            now = self._clock()
             tasks = {
                 row["id"]: _task_dict(row)
                 for row in db.execute(f"SELECT {_TASK_FIELDS} FROM tasks ORDER BY created, id")
             }
+            for task in tasks.values():
+                task["waiting_reason"] = _waiting_reason(db, task, now)
             for row in db.execute("SELECT * FROM attempts ORDER BY task_id, started, rowid"):
                 tasks[row["task_id"]]["attempts"].append(_attempt_dict(row))
             return list(tasks.values())
@@ -1920,7 +2042,8 @@ class QueueStore:
             db.execute(
                 """
                 UPDATE tasks SET status = 'queued', interruptions = 0, cancel_requested = 0,
-                                 cancel_confirmed = 0, review_retries = 0, redo = 0
+                                 cancel_confirmed = 0, review_retries = 0, redo = 0,
+                                 report = ''
                 WHERE id = ?
                 """,
                 (task_id,),

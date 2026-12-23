@@ -1,0 +1,16 @@
+# Daily online backup of the shared fleet queue on worker-1 (systemd user unit).
+#
+# Install alongside fleet-queue-backup.timer in ~/.config/systemd/user/.
+# Backups stay in ~/.fleet-queue-backups (mode 0700), never in any git repo.
+
+[Unit]
+Description=Fleet queue daily online backup
+After=fleet-queue.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/fleet-run
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -u %h/fleet-run/queue_backup.py --db %h/.fleet-queue/queue.db --dest %h/.fleet-queue-backups --keep 7
+NoNewPrivileges=yes
+UMask=0077
