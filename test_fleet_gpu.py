@@ -107,8 +107,18 @@ class OnlyZombiesTest(unittest.TestCase):
     def test_a_task_with_only_zombies_left_is_not_kept(self):
         machine = fleet_gpu.GpuRunner.__new__(fleet_gpu.GpuRunner)
         with mock.patch.object(fleet_gpu, "_only_zombies", return_value=True), \
-                mock.patch.object(machine, "_group_gone", return_value=False):
+                mock.patch.object(runner.Runner, "_group_gone", return_value=False):
             self.assertTrue(machine._stopped(mock.Mock(pid=7)))
+
+    def test_losing_the_lease_does_not_count_as_stopped(self):
+        machine = fleet_gpu.GpuRunner.__new__(fleet_gpu.GpuRunner)
+        machine.idle = machine.heartbeat = 0
+        machine.sleep = mock.Mock()
+        machine.post = mock.Mock(side_effect=[(200, {}), (409, {})])
+        with mock.patch.object(machine, "_stopped", side_effect=[False] * 4 + [True]) as stopped, \
+                contextlib.redirect_stdout(io.StringIO()):
+            machine._wait_stopped(None)
+        self.assertEqual((stopped.call_count, machine.post.call_count), (5, 2))
 
 
 class DetectTest(unittest.TestCase):

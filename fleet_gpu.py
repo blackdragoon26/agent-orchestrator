@@ -378,11 +378,10 @@ class GpuRunner(runner.Runner):
     def _wait_stopped(self, proc):
         """Keep the task until its command is known to have stopped, however long
         that takes: once it is handed back, another machine may run it."""
-        said = False
+        said, ours = False, True
         while not self._stopped(proc):
-            status, _ = self.post("/v1/attempts/%s/heartbeat" % self._attempt, {})
-            if status == 409:
-                return  # the queue already took it away
+            if ours:  # a 409: the queue already took it away, but the command may still run
+                ours = self.post("/v1/attempts/%s/heartbeat" % self._attempt, {})[0] != 409
             if not said:
                 _say("cannot tell yet whether the command has stopped; keeping its task until it has")
                 said = True
@@ -393,8 +392,11 @@ class GpuRunner(runner.Runner):
             proc.wait(10)
         except subprocess.TimeoutExpired:
             return False
-        gone = _only_zombies(proc.pid) or self._group_gone(proc)
-        return gone and (not self.host or _stop_there(self.host))
+        return self._group_gone(proc) and (not self.host or _stop_there(self.host))
+
+    @staticmethod
+    def _group_gone(proc, timeout=10.0):
+        return _only_zombies(proc.pid) or runner.Runner._group_gone(proc, timeout)
 
     def _report_result(self, lease, attempt_id, worktree, base_sha, code,
                        cancel_confirmed=False):

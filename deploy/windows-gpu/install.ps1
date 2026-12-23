@@ -90,26 +90,31 @@ function Enter-Turn {
 Set-Content "$dir\on.ps1" -Encoding UTF8 (@'
 . "$PSScriptRoot\switch.ps1"
 $share = $null
-Enter-Turn
-try {
-    if (Test-Window) {
-        Enable-LocalUser fleet-gpu
-        Restart-Service sshd
-        $share = Start-Process cmd.exe "/d /s /c `"`"$PSScriptRoot\gpu-share.exe`" -name MACHINE -dir `"$PSScriptRoot\tailnet`" > `"$PSScriptRoot\log.txt`" 2>&1`"" -NoNewWindow -PassThru
-    }
-} finally { $turn.Dispose() }
-# "off" does nothing if a new window opened just now, so then keep watching that one.
+# Ends only after an "off" that really ran. "off" does nothing while a window is open:
+# then a new one opened just now, or gpu-share.exe ended by itself and starts again.
 do {
+    if (-not $share -or $share.HasExited) {
+        Enter-Turn
+        try {
+            if (Test-Window) {
+                Enable-LocalUser fleet-gpu
+                Restart-Service sshd
+                $share = Start-Process cmd.exe "/d /s /c `"`"$PSScriptRoot\gpu-share.exe`" -name MACHINE -dir `"$PSScriptRoot\tailnet`" > `"$PSScriptRoot\log.txt`" 2>&1`"" -NoNewWindow -PassThru
+            }
+        } finally { $turn.Dispose() }
+    }
     while ($share -and -not $share.HasExited -and (Test-Window)) { Start-Sleep 1 }
     & "$PSScriptRoot\off.ps1"
-} while ($share -and -not $share.HasExited)
+    $open = $LASTEXITCODE
+    if ($open) { Start-Sleep 2 }
+} while ($open)
 '@ -replace 'MACHINE', $Machine)
 
 # Stopping the service leaves open sessions and their commands running, so end those too.
 Set-Content "$dir\off.ps1" -Encoding UTF8 @'
 . "$PSScriptRoot\switch.ps1"
 Enter-Turn
-if (Test-Window) { $turn.Dispose(); exit }
+if (Test-Window) { $turn.Dispose(); exit 1 }
 Get-Process gpu-share -ErrorAction SilentlyContinue | Stop-Process -Force
 Disable-LocalUser fleet-gpu
 Stop-Service sshd -Force
@@ -119,6 +124,7 @@ Get-Process -IncludeUserName | Where-Object { $_.UserName -like '*\fleet-gpu' } 
 Start-Sleep 1   # its log is free to delete only once it is gone
 Remove-Item "$PSScriptRoot\log.txt" -ErrorAction SilentlyContinue
 $turn.Dispose()
+exit 0
 '@
 
 Set-Content "$dir\window.ps1" -Encoding UTF8 @'
