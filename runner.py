@@ -690,6 +690,25 @@ def textual_env():
     return env
 
 
+def acceptance_env(worktree, acceptance, requires_textual):
+    """Extra environment for one acceptance run, or None.
+
+    Any check on the fleet's own checkout runs on the dashboard venv's python,
+    because the suite imports the TUI tests. Textual stays optional there,
+    unless the task is about the TUI. A check that runs pytest and no unittest
+    keeps its own python: that venv has no pytest."""
+    needs = requires_textual or "FLEET_REQUIRE_TEXTUAL=1" in acceptance
+    if not needs and not os.path.isfile(os.path.join(worktree, "fleet_tui.py")):
+        return None
+    env = textual_env()
+    if not needs:
+        del env["FLEET_REQUIRE_TEXTUAL"]
+    if (re.search(r"(?:^|[\s;&|(/])pytest(?![\w.-])", acceptance)
+            and "-m unittest" not in acceptance):
+        env.pop("PATH", None)
+    return env or None
+
+
 def skipped_textual_tests(output):
     """True when combined acceptance output reports skipped tests: textual
     missing by name, a unittest 'OK (skipped=N)' summary, or a pytest
@@ -1809,7 +1828,8 @@ class Runner:
                     acceptance = str(lease.get("acceptance") or "").strip()
                     if acceptance:
                         acc_proc, acc_state, acc_code, acc_out = self._run_acceptance(
-                            attempt_id, worktree, acceptance, lease["work_limit"])
+                            attempt_id, worktree, acceptance, lease["work_limit"],
+                            extra_env=acceptance_env(worktree, acceptance, False))
                         if acc_state.stale:
                             return 0
                         if acc_state.cancel:
@@ -2122,9 +2142,7 @@ class Runner:
                 proc_a, astate, acode, aout = self._run_acceptance(
                     attempt_id, worktree, acceptance, lease["work_limit"],
                     acceptance_prefix=acceptance_prefix,
-                    extra_env=(textual_env() if requires_textual
-                               or "FLEET_REQUIRE_TEXTUAL=1" in lease["acceptance"]
-                               else None))
+                    extra_env=acceptance_env(worktree, acceptance, requires_textual))
                 if astate.stale:
                     # A 409 heartbeat: the attempt is no longer ours, report nothing.
                     return 0

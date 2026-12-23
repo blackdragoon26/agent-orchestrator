@@ -959,6 +959,64 @@ class FleetTuiAcceptanceGuardTest(WithQueue):
         self.assertEqual(self.review_once()["status"], "ready")
         self.assertEqual(self.envlog.read_text().strip(), "textual-venv")
 
+    def fleet_checkout(self):
+        """The task repo is a checkout of the fleet: it has fleet_tui.py."""
+        (self.repo / "fleet_tui.py").write_text("")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "tui")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+
+    def test_any_check_on_the_fleets_own_repo_gets_the_venv(self):
+        # a full-suite run imports the TUI tests whatever the task touches
+        self.fake_textual_venv()
+        self.fleet_checkout()
+        self.set_adapter("touch work.txt")
+        self.tui_candidate('python3 -m unittest > "%s"; '
+                           'echo "${FLEET_REQUIRE_TEXTUAL:-unset}" >> "%s"; '
+                           'echo "OK (skipped=2)"' % (self.envlog, self.envlog),
+                           paths="work.txt")
+        self.assertEqual(self.review_once()["status"], "ready")
+        self.assertEqual(self.envlog.read_text().split(), ["textual-venv", "unset"])
+
+    def test_a_pytest_check_keeps_the_python_that_has_pytest(self):
+        self.fake_textual_venv()
+        self.fleet_checkout()
+        self.set_adapter("touch work.txt")
+        self.tui_candidate('python3 -c "print(1)" > "%s"  # pytest' % self.envlog,
+                           paths="work.txt")
+        self.assertEqual(self.review_once()["status"], "ready")
+        self.assertEqual(self.envlog.read_text().strip(), "1")
+
+    def test_a_pytest_check_on_a_tui_task_keeps_it_too(self):
+        self.fake_textual_venv()
+        self.set_adapter("touch fleet_tui.py")
+        self.tui_candidate('python3 -c "print(1)" > "%s"; '
+                           'echo "$FLEET_REQUIRE_TEXTUAL" >> "%s"  # pytest'
+                           % (self.envlog, self.envlog))
+        self.assertEqual(self.review_once()["status"], "ready")
+        self.assertEqual(self.envlog.read_text().split(), ["1", "1"])
+
+    def test_the_word_pytest_alone_does_not_take_the_venv_away(self):
+        self.fake_textual_venv()
+        with mock.patch.dict(os.environ, {"HOME": self.env["HOME"]}):
+            for check, venv in (
+                    ("python3 -m unittest test_fleet_tui && pytest -q test_x.py", True),
+                    ("python3 -m unittest test_a.T.test_pytest_summary", True),
+                    ("python3 check.py --name test_pytest_summary", True),
+                    ("python3 -m pytest -q", False), ("cd x; pytest", False)):
+                env = runner.acceptance_env(str(self.tmp), check, True)
+                self.assertEqual("PATH" in env, venv, check)
+                self.assertEqual(env["FLEET_REQUIRE_TEXTUAL"], "1")
+
+    def test_the_check_of_a_report_task_gets_the_venv_too(self):
+        self.fake_textual_venv()
+        self.fleet_checkout()
+        self.set_adapter("echo all fine")
+        self.submit(mode="report", acceptance='python3 -m unittest > "%s"' % self.envlog)
+        self.assertEqual(self.run_once(self.url, providers="codex").returncode, 0)
+        self.assertEqual(self.store().get_task("x")["status"], "done")
+        self.assertEqual(self.envlog.read_text().strip(), "textual-venv")
+
     def test_an_unrelated_acceptance_keeps_its_own_python(self):
         self.fake_textual_venv()
         self.set_adapter("touch work.txt")

@@ -14,9 +14,7 @@ import asyncio
 import threading
 import unittest
 
-import fleet_tui
-import fleet_tui_model
-
+# test_fleet_tui goes first: without Textual it puts stand-ins in place.
 from test_fleet_tui import (
     HAVE_TEXTUAL,
     _FakeClient,
@@ -26,6 +24,8 @@ from test_fleet_tui import (
     _until,
     _widget_plain,
 )
+import fleet_tui
+import fleet_tui_model
 
 
 class _OrderedCockpit(_FakeCockpit):

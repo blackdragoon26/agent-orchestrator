@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# Goes first: without Textual it puts stand-ins in place.
+from test_fleet_tui import HAVE_TEXTUAL
 import cockpit_server
 import fleet_cockpit_store
 import fleet_tui
@@ -305,7 +307,7 @@ class TestMidTurnSpoolAndPreamble(unittest.TestCase):
 
 class TestTuiLiveTasksLineDuringTurn(unittest.TestCase):
     def test_poll_updates_tasks_line_and_agents_while_chat_is_working(self):
-        if getattr(fleet_tui, "App", None) is None:
+        if not HAVE_TEXTUAL:
             self.skipTest("textual not installed")
 
         async def run():
