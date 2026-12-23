@@ -284,6 +284,101 @@ class FreshSessionRolloverTest(EngineFixture):
         self.assertEqual(entry["session_tokens"], 100)
         self.assertEqual(entry["total_tokens"], 250)
 
+    def reset_prompt(self, rows):
+        """The prompt a fresh session gets after ``rows`` of (role, text)."""
+        conversation = self.conversation()
+        for role, text in rows:
+            self.store.append_message(conversation["id"], role, text)
+        self.store.add_usage(conversation["id"], 150)
+        engine, runner = self.engine([finished("ok", total=10)],
+                                     config=ChatConfig(rollover_tokens=140))
+        engine.run(conversation["id"], "go on")
+        return runner.calls[0]["prompt"], conversation
+
+    def test_a_reset_keeps_the_owners_last_messages_whole(self):
+        jobs = "do these jobs:\n" + "\n".join("%d. job %s" % (n, "x" * 300)
+                                              for n in range(1, 7))
+        prompt, conversation = self.reset_prompt(
+            [("user", "too old"), ("user", "second"), ("user", jobs),
+             ("assistant", "a" * 3000), ("user", "and use plain words")]
+            + [("user", "[auto] t-%d is ready, handle it" % n) for n in range(9)]
+            + [("assistant", "b" * 3000), ("user", "fourth"), ("user", "fifth")])
+        # every line of the long one, line breaks too, not just its start
+        self.assertIn(jobs, prompt)
+        for text in ("second", "and use plain words", "fourth", "fifth"):
+            self.assertIn("\n" + text, prompt)
+        self.assertNotIn("too old", prompt)
+        self.assertTrue(prompt.endswith("go on"))
+        # and it knows where the rest is
+        self.assertIn(self.store.transcript_path(conversation["id"]), prompt)
+
+    def test_a_reset_stays_bounded_and_drops_the_oldest_first(self):
+        limit = fleet_cockpit_chat.OWN_MESSAGES_BYTES
+        # Linux limits one command argument in bytes, and the last letters
+        # here take three each
+        for letters in ("pqr", "\u0915\u0916\u0917"):
+            big = limit // 2 // len(letters[0].encode("utf-8"))
+            prompt, _ = self.reset_prompt(
+                [("user", letter * big) for letter in letters] + [("user", "newest")])
+            self.assertIn("newest", prompt)
+            self.assertIn(letters[2] * big, prompt)
+            self.assertNotIn(letters[0] * 1000, prompt)
+            self.assertLess(len(prompt.encode("utf-8")), limit + 10000)
+
+    def test_a_newest_message_over_the_limit_is_cut_not_dropped(self):
+        limit = fleet_cockpit_chat.OWN_MESSAGES_BYTES
+        prompt, _ = self.reset_prompt([("user", "older"), ("user", "\u0915" * limit)])
+        self.assertIn("\u0915" * (limit // 3), prompt)
+        self.assertIn("[cut here", prompt)
+        self.assertLess(len(prompt.encode("utf-8")), limit + 10000)
+
+    def test_a_running_total_is_not_added_up_every_turn(self):
+        # agy reports what the whole session used so far, not this turn's share
+        def running(text, total, stop=None):
+            result = TurnResult(text, stop is not None, usage(total),
+                                stop_reason=stop, steps=1)
+            result.running_total = True
+            return result
+
+        conversation = self.conversation()
+        engine, runner = self.engine(
+            [running("one", 100), running("two", 130),
+             running("three", 150, stop="turn_limit"), running("more", 170),
+             running("fresh", 90), running("next", 95)],
+            config=ChatConfig(rollover_tokens=170))
+
+        def turn(text):
+            run = engine.run(conversation["id"], text)
+            entry = self.store.get_conversation(conversation["id"])
+            return entry["session_tokens"], entry["total_tokens"], run.rollovers
+
+        self.assertEqual(turn("a"), (100, 100, 0))
+        self.assertEqual(turn("b"), (130, 130, 0))
+        self.assertEqual(turn("c"), (170, 170, 0))
+        # now the session really is full: its successor counts from zero
+        self.assertEqual(turn("d"), (90, 260, 1))
+        self.assertEqual(turn("e"), (95, 265, 0))
+
+    def test_a_switch_to_a_running_total_starts_from_zero(self):
+        conversation = self.conversation(provider="vibe", model="old-model")
+        self.store.append_message(conversation["id"], "user", "earlier question")
+        self.store.append_message(conversation["id"], "assistant", "earlier answer")
+        self.store.add_usage(conversation["id"], 70)
+        result = finished("hello from agy", total=100)
+        result.running_total = True
+        switched = ScriptedRunner([result])
+        engine = ChatEngine(
+            store=self.store, vibe=ScriptedRunner([finished("never used")]),
+            turns_dir=str(self.turns),
+            preamble=lambda name, repo, is_boss=False: "PREAMBLE %s" % name,
+            config=ChatConfig(), board=self.board, clock=self.clock,
+            resolve=lambda name: {"provider": "claude", "model": "sonnet", "effort": ""},
+            runner_factory=lambda wanted: switched)
+        engine.run(conversation["id"], "carry on")
+        entry = self.store.get_conversation(conversation["id"])
+        self.assertEqual(entry["session_tokens"], 100)
+        self.assertEqual(entry["total_tokens"], 170)
+
     def test_a_provider_and_model_switch_answers_the_message(self):
         """The other fresh-session path: a new boss role, not a full session."""
         conversation = self.conversation(provider="vibe", model="old-model")

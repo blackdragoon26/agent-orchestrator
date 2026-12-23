@@ -581,7 +581,8 @@ the per-step time-limit note.
 
 Session rollover: when the current session has spent `--rollover-tokens`, or
 vibe answers a `context_too_long` error, the engine writes a bounded summary of
-the conversation into a **new** session (fresh uuid, `session_generation` +1,
+the conversation, the user's own last five messages in full and the path of the
+whole transcript into a **new** session (fresh uuid, `session_generation` +1,
 `session_tokens` reset, `total_tokens` kept), records a `role="system"` marker
 ("started a fresh session - the earlier conversation was summarized and carried
 over") and answers the pending message seamlessly.
