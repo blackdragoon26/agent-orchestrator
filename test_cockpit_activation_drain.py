@@ -665,7 +665,7 @@ class HelperWaitIdleTest(unittest.TestCase):
 class _AlertStub:
     """A loopback ntfy that records the one rollback alert it is sent."""
 
-    def __init__(self):
+    def __init__(self, redirect_to=None):
         self.alerts = []
         stub = self
 
@@ -679,11 +679,19 @@ class _AlertStub:
                 stub.alerts.append({"body": body,
                                     "authorization": self.headers.get("Authorization"),
                                     "path": self.path})
+                if redirect_to:
+                    self.send_response(302)
+                    self.send_header("Location", redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", "2")
                 self.end_headers()
                 self.wfile.write(b"{}")
+
+            do_GET = do_POST
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever,
@@ -1198,6 +1206,19 @@ class HelperRollbackTest(unittest.TestCase):
         self.assertTrue(stub.alerts, out.getvalue())
         self.assertEqual(stub.alerts[0]["authorization"],
                          "Basic " + base64.b64encode(b"me:p@w").decode())
+
+    def test_the_rollback_alert_never_follows_a_redirect(self):
+        other = _AlertStub()
+        self.addCleanup(other.close)
+        stub = _AlertStub(redirect_to=other.url)
+        self.addCleanup(stub.close)
+        with open(self.url_file, "w", encoding="utf-8") as handle:
+            handle.write(stub.url.replace("http://", "http://me:secret@") + "\n")
+        run, out = self.program(wait_active_fails=True)
+        run()
+        self.assertEqual(len(stub.alerts), 1, out.getvalue())
+        self.assertEqual(other.alerts, [])
+        self.assertIn("the phone did not answer", out.getvalue())
 
     def test_the_rollback_alerts_the_phone_from_its_own_0600_files(self):
         stub = _AlertStub()

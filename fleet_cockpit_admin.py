@@ -3849,7 +3849,13 @@ def alert(plan, message):
                        [:ROLLBACK_MESSAGE_CHARS]}).encode("utf-8")
     request = urllib.request.Request(endpoint, data=body, headers=headers,
                                      method="POST")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        # urllib would take the login along to wherever a redirect points
+        def redirect_request(self, *args):
+            return None
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     try:
         with opener.open(request, timeout=4.0) as answer:
             answer.read(4096)
