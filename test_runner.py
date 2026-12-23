@@ -607,6 +607,7 @@ class ReviewRunnerTest(WithReviewer):
         self.assertEqual(t["attempts"][-1]["verdict"], {"verdict": "pass", "reason": "applied"})
         spec = json.loads((self.tmp / "review_input.json").read_text())
         self.assertEqual((spec["task"], spec["base"]), ("make the edit", self.base))
+        self.assertEqual(spec["changed_files"], ["EDITED.txt"])
         self.assertEqual(spec["acceptance_result"]["code"], 0)
         self.assertIn("ACC-RAN", spec["acceptance_result"]["output_tail"])
         wt = self.rmark.read_text().split()[0]

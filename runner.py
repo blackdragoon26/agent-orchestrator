@@ -102,7 +102,8 @@ WORKER_PROMPT = (
     "Task: %(task)s\n"
     "Only edit files under: %(paths)s\n"
     "Acceptance: %(acceptance)s\n"
-    "The runner runs acceptance tests itself and gives you the result, do not try to run tests.\n"
+    "The runner runs the acceptance check after you. Run a test yourself only when the "
+    "task tells you to, and then only that one.\n"
     "Edit files in this working directory only. Do not commit or push.\n"
     "Work in few, wide turns: batch related file reads and greps together instead "
     "of one small lookup per turn, and start editing as soon as the relevant files "
@@ -2368,7 +2369,8 @@ class Runner:
 
             spec = {"task": task_text, "acceptance": lease["acceptance"],
                     "paths": lease["paths"], "base": base_sha,
-                    "outside_paths": outside}
+                    "outside_paths": outside,
+                    "changed_files": sorted(added + modified_or_deleted)}
             if acceptance_result is not None:
                 spec["acceptance_result"] = acceptance_result
             if pin_mismatch is not None:

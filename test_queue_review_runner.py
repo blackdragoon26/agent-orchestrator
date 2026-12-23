@@ -482,6 +482,19 @@ class ReviewAdapterScriptTest(unittest.TestCase):
                 self.assertIn("produced on arm64 for a task pinned to amd64", p)
                 self.assertNotIn("PASSED", p)
 
+    def test_every_prompt_tells_of_a_first_failure_and_names_the_changed_files(self):
+        spec = self.spec(acceptance="run-it", changed_files=["mod.py", "test_new.py"],
+                         acceptance_result={"code": 0, "output_tail": "OK",
+                                            "first_failure": "FAIL: test_race"})
+        for name in ("vibe_review.sh", "codex_review.sh", "antigravity_review.sh"):
+            with self.subTest(adapter=name):
+                self.log.unlink(missing_ok=True)
+                r, argv = self.run_adapter(name, spec)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                p = argv[-1] if name == "codex_review.sh" else self.prompt_of(argv)
+                self.assertIn("test_race", p)
+                self.assertIn("Changed files (2): mod.py test_new.py", p)
+
     def test_tags_pin_note_is_in_the_prompt(self):
         r, argv = self.run_adapter("vibe_review.sh", self.spec(
             tags_pin={"require_tags": ["venv"], "runner_tags": ["gpu"]}))

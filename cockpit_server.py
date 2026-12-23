@@ -605,6 +605,13 @@ def repo_context(repos):
     return lines
 
 
+#: What a chat is told about tests, in the same words for every project.
+BRIEF_TESTS = ("The --acceptance command runs after the worker anyway, so ask in the "
+               "BRIEF for one test file to be run at most, never the whole suite.")
+REPORT_TESTS = ("When you report a test run, paste the real last line of its output "
+                "(like \"FAILED (failures=7)\"), failures too, never your own count.")
+
+
 def build_preamble(project_name, repo, is_boss=False, repos=None):
     """Small context header for the first message of a conversation: project
     name, absolute repo path, branch and one literal, copy-pasteable
@@ -650,7 +657,8 @@ def build_preamble(project_name, repo, is_boss=False, repos=None):
                  "repository files before queueing: the fleet workers do the "
                  "reading and the coding.")
     lines.append("Put any \"check whether X is supported\" or \"find how Y works\" "
-                 "instruction inside the BRIEF; the worker investigates it.")
+                 "instruction inside the BRIEF; the worker investigates it. "
+                 + BRIEF_TESTS + " " + REPORT_TESTS)
     lines.append("Long jobs: as soon as fleet-submit prints the task id, "
                  "report that id to the user and stop immediately "
                  "-- never sit waiting, sleeping or polling for a job to "
@@ -729,7 +737,7 @@ def _boss_preamble(project_name, repo, repos=None):
         "brief) so the fleet view can name the task; do not run git, grep, "
         "cat, ls or curl, and do not read repository files before queueing.",
         "Put any \"check whether X is supported\" instruction inside the BRIEF; "
-        "the worker investigates it.",
+        "the worker investigates it. " + BRIEF_TESTS + " " + REPORT_TESTS,
         "Long jobs: as soon as fleet-submit prints the task id, report that id "
         "and stop immediately -- never sit waiting, sleeping or polling for a "
         "long job to finish; the chat will be woken automatically when it "
