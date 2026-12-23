@@ -5415,10 +5415,20 @@ class ChatScreen(Screen):
         except (TypeError, ValueError):
             delay = self.RECONNECT_INTERVAL
         try:
+            # Spawn ``_reconnect_once`` outside the timer's own task: a
+            # successful reconnect calls ``_stop_reconnect()`` (which cancels
+            # the timer's task), so running inside the timer would cancel the
+            # subsequent ``_render_data()`` repaint before new rows mount.
             self._reconnect_timer = self.set_interval(
-                max(0.01, delay), self._reconnect_once)
+                max(0.01, delay), self._on_reconnect_timer)
         except Exception:
             self._reconnect_timer = None
+
+    def _on_reconnect_timer(self) -> None:
+        """One reconnect tick: launch the async attempt outside the timer task."""
+        if not self.is_mounted or self._reconnecting or self._polling:
+            return
+        _spawn(self, self._reconnect_once())
 
     def _stop_reconnect(self) -> None:
         timer = self._reconnect_timer
@@ -5536,6 +5546,10 @@ class ChatScreen(Screen):
         (including anything that happened during the restart).
         """
         self._end_loading()
+        if self._transcript_loaded:
+            # A reconnect attempt already painted the transcript while this
+            # initial fetch was unwinding: keep the fresh state.
+            return
         self._mark_disconnected()
         self._scroll_end()
 
@@ -5674,6 +5688,8 @@ class ChatScreen(Screen):
                 # The conversation answered, but a subagent or a linked worker
                 # may still be working: keep the panel true.
                 self._start_polling()
+            else:
+                self._stop_polling()
         if not self._messages and not live and self._confirm_card is None:
             # A genuinely empty conversation is said out loud: the fetch
             # landed and there is nothing to show, which is a fact, not a
@@ -6467,7 +6483,17 @@ class ChatScreen(Screen):
             delay = float(getattr(self, "_poll_delay", self.POLL_INTERVAL) or 0.0)
         except (TypeError, ValueError):
             delay = self.POLL_INTERVAL
-        self._poll_timer = self.set_interval(max(0.01, delay), self._poll_once)
+        # Spawn ``_poll_once`` outside the timer's own task so stopping the
+        # poll timer (on turn end, 404, or reconnect repaint) cancels only the
+        # timer and never aborts an in-flight repaint.
+        self._poll_timer = self.set_interval(
+            max(0.01, delay), self._on_poll_timer)
+
+    def _on_poll_timer(self) -> None:
+        """One poll tick: launch the async poll outside the timer task."""
+        if not self.is_mounted or self._polling or self._reconnecting:
+            return
+        _spawn(self, self._poll_once())
 
     def _stop_polling(self) -> None:
         timer = self._poll_timer

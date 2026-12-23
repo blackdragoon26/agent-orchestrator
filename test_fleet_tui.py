@@ -11848,6 +11848,46 @@ class TestFleetTuiCockpitRestart(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_screen_reconnect_timer_paints_without_dashboard_help(self):
+        async def _run():
+            cockpit, conv = self._cockpit(
+                messages=[{"role": "assistant", "text": "before", "ts": self.NOW}])
+            app = self._app(cockpit, refresh=60.0)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                self.assertFalse(app._cockpit_disconnected)
+                self.assertIsNone(app._reconnect_timer)
+
+                # Cockpit goes offline only as the chat opens; the dashboard's
+                # 60s refresh will not fire, so only ChatScreen's own reconnect
+                # timer can recover the transcript.
+                cockpit.offline = True
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+                self.assertTrue(await _until(
+                    pilot, lambda: "disconnected" in screen._chat_status_text))
+                self.assertTrue(screen._disconnected)
+                self.assertIsNotNone(screen._reconnect_timer)
+                self.assertFalse(app._cockpit_disconnected)
+
+                cockpit.messages["c1"] = [
+                    {"role": "assistant", "text": "before", "ts": self.NOW},
+                    {"role": "assistant", "text": "while away", "ts": self.NOW},
+                ]
+                cockpit.offline = False
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("while away" in line for line in _chat_lines(app))))
+                self.assertFalse(screen._disconnected)
+                self.assertEqual(screen._chat_status_text, "")
+                self.assertIsNone(screen._reconnect_timer)
+                self.assertFalse(any("disconnected" in line
+                                     for line in _chat_lines(app)))
+
+        asyncio.run(_run())
+
     def test_a_turn_survives_a_restart_and_paints_what_it_missed(self):
         async def _run():
             cockpit, conv = self._cockpit()
