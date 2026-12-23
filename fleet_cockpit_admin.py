@@ -1013,6 +1013,8 @@ NOTIFY_TIMEOUT = 4.0
 NOTIFY_TITLE = "fleet confirm"
 #: A finished chat reply's own title: the phone says which kind of news it is.
 NOTIFY_CHAT_TITLE = "fleet chat"
+#: ... and the one for an activation that failed.
+NOTIFY_DEPLOY_TITLE = "fleet deploy failed"
 #: ntfy's "high" priority: nothing else on the phone is a decision.
 NOTIFY_PRIORITY = 4
 #: How much of the card's own summary one alert carries.
@@ -1671,6 +1673,14 @@ class AdminOps:
     def activation_waiters(self):
         """The conversation ids refused a turn while the drain was on."""
         return []
+
+
+def _as_admin_error(error):
+    """An unexpected error (a full disk, say) takes the same way out as a
+    failed step, so an activation never ends with the chats locked."""
+    if isinstance(error, AdminError):
+        return error
+    return AdminError(502, "activation stopped: %s: %s" % (type(error).__name__, error))
 
 
 class AdminExecutor:
@@ -2970,7 +2980,7 @@ class AdminExecutor:
                 if step.ops_action == "machines":
                     lines.append("  " + self._machines_check())
                     continue
-                if step.phase >= 3:
+                if step.swaps:
                     # From the first swap on, staying paused is the honest
                     # state: a resumed runner would run the tree being replaced.
                     swapping = True
@@ -2984,11 +2994,16 @@ class AdminExecutor:
                                      % (step.what, result.text()[-400:]))
                 if result.text():
                     lines.append("  " + result.text())
-        except AdminError as error:
+        except Exception as caught:
+            error = _as_admin_error(caught)
             if swapping:
                 # Half exchanged: the marker stays, so this commit is not
-                # activated a second time over the top of a broken swap.
-                raise
+                # activated a second time over the top of a broken swap. The
+                # chats run in this process, which nothing will restart now.
+                raise self._halfway(sha, error, wakeups_wait=True) from caught
+            # Nothing is going to restart the cockpit now, so the drain ends
+            # with the activation: chats may start turns again.
+            self.ops.set_activation_draining(False)
             if busy_preflight:
                 # Nothing was paused and nothing swapped: the commit is only
                 # waiting for that runner, so the marker says so and a retry of
@@ -2997,28 +3012,57 @@ class AdminExecutor:
                 self.record_activation(sha, "waiting")
             else:
                 self.forget_activation()
-            # Nothing is going to restart the cockpit now, so the drain ends
-            # with the activation: chats may start turns again.
-            self.ops.set_activation_draining(False)
-            if not paused:
-                raise
-            raise self._resume_after_failure(error, paused) from error
-        # Every tree is at this commit now: record it before the helper is even
-        # handed off, so a failed hand-off is still a completed activation.
-        self.record_activation(sha, "applied")
-        # Everyone who was busy here, plus everyone the drain refused while it
-        # was on: the restarted cockpit owes each of them a short note.
-        waiting = _dedupe_ids(waited + list(self.ops.activation_waiters() or []))
-        line = self._defer("activate", deferred_script(
-            self._deferred_payload(tail, waiting, sha, followup),
-            rollback=self._rollback_plan(sha, prev_sha)), "the cockpit restart")
+            state = "nothing was swapped"
+            if paused:
+                note, stuck = self._resume_after_failure(paused)
+                error = AdminError(error.status, "%s; %s" % (error.message, note))
+                if stuck:
+                    state += ", still paused: %s" % ", ".join(stuck)
+            if not busy_preflight:
+                self._alert_failure(sha, state, error)
+            raise error from caught
+        try:
+            # Every tree is at this commit now: record it before the helper is
+            # even handed off, so a failed hand-off is still a completed
+            # activation.
+            self.record_activation(sha, "applied")
+            # Everyone who was busy here, plus everyone the drain refused while
+            # it was on: the restarted cockpit owes each of them a short note.
+            waiting = _dedupe_ids(waited + list(self.ops.activation_waiters() or []))
+            line = self._defer("activate", deferred_script(
+                self._deferred_payload(tail, waiting, sha, followup),
+                rollback=self._rollback_plan(sha, prev_sha)), "the cockpit restart")
+        except Exception as caught:
+            raise self._halfway(sha, _as_admin_error(caught)) from caught
         lines.append("== 6..8: cockpit restart, machines check, resumes and the "
                      "final runner check handed to a detached helper")
         lines.append("  " + line)
         return "\n".join(lines)
 
-    def _resume_after_failure(self, error, paused):
-        """The error to raise after resuming what Phase 1 paused.
+    def _halfway(self, sha, error, wakeups_wait=False):
+        """The error for an activation that stopped after a tree was swapped:
+        the chats are let back in, the phone is told, the runners stay paused."""
+        self.ops.set_activation_draining(False)
+        self._alert_failure(sha, "runners stay paused", error)
+        state = "the runners stay paused, chats work again"
+        if wakeups_wait:
+            state += (", wake-ups after finished tasks wait for up to %d minutes"
+                      % (ACTIVATION_STALE_AFTER // 60))
+        return AdminError(error.status, "%s; %s" % (error.message, state))
+
+    def _alert_failure(self, sha, state, error):
+        """One best-effort phone alert, from the same files a rollback reads.
+        It is cut at NOTIFY_MESSAGE_CHARS, so ``state`` is short and comes first."""
+        if self.dry_run:
+            return
+        ConfirmPing(url_file=self.home_path(self.notify_url_file),
+                    token_file=self.home_path(self.notify_token_file),
+                    environ={}, title=NOTIFY_DEPLOY_TITLE)(
+                        {"summary": "Deploy of %s failed, %s. %s"
+                                    % (sha[:7], state, error.message)})
+
+    def _resume_after_failure(self, paused):
+        """Resume what Phase 1 paused: (what happened in words, still paused).
 
         Only used before any tree swap started: nothing was exchanged, so the
         runners paused for the activation can go back to work instead of
@@ -3036,7 +3080,7 @@ class AdminExecutor:
         note = "resumed %s after the failure" % (", ".join(resumed) or "nothing")
         if stuck:
             note += " (could not resume %s)" % ", ".join(stuck)
-        return AdminError(error.status, "%s; %s" % (error.message, note))
+        return note, stuck
 
     def _machines_check(self):
         """``/v1/machines`` answers 401 bare and 200 with a chat token."""
@@ -3142,11 +3186,12 @@ class Step:
 
     ``deferred`` marks the step as part of the tail that runs in the detached
     helper (the cockpit restart and what must follow it). ``ops_action`` names
-    a queue-facing operation instead of a command.
+    a queue-facing operation instead of a command. ``swaps`` marks a step that
+    moves a tree to the new commit.
     """
 
     def __init__(self, phase, what, host=None, argv=None, ops_action=None,
-                 runner=None, deferred=None):
+                 runner=None, deferred=None, swaps=False):
         self.phase = phase
         self.what = what
         self.host = host
@@ -3154,6 +3199,7 @@ class Step:
         self.ops_action = ops_action
         self.runner = runner
         self.deferred = dict(deferred or {})
+        self.swaps = bool(swaps)
 
 
 def activation_steps(sha, home=None, local_host="vivobook"):
@@ -3218,17 +3264,18 @@ def activation_steps(sha, home=None, local_host="vivobook"):
     steps.append(Step(2, "online sqlite backup of queue.db on worker1",
                       host=queue_host,
                       argv=["python3", "-c", _QUEUE_BACKUP_SCRIPT, tag]))
-    for host in ACTIVATION_HOSTS:
-        fetch = ["git", "-C", host_tree(host), "fetch", "-q", "origin"]
-        checkout = ["git", "-C", host_tree(host), "checkout", "-q", "--detach",
-                    sha]
-        if local(host):
-            steps.append(Step(3, "swap %s to %s" % (host, sha), argv=fetch))
-            steps.append(Step(3, "swap %s to %s" % (host, sha), argv=checkout))
-        else:
-            steps.append(Step(3, "swap %s to %s" % (host, sha), host=host,
-                              argv=["sh", "-c", " && ".join(
-                                  [" ".join(fetch), " ".join(checkout)])]))
+    # Every host fetches, and has the commit, before the first tree moves: a
+    # machine that is off or a commit nobody pushed stops the activation while
+    # there is still nothing to undo.
+    for what, swaps, command in (
+            ("fetch %s on" % tag, False, ["fetch", "-q", "origin"]),
+            ("find %s on" % tag, False, ["cat-file", "-e", sha + "^{commit}"]),
+            ("swap to %s on" % tag, True, ["checkout", "-q", "--detach", sha])):
+        for host in ACTIVATION_HOSTS:
+            argv = ["git", "-C", host_tree(host)] + command
+            steps.append(Step(3, "%s %s" % (what, host), host=step_host(host),
+                              argv=argv if local(host)
+                              else ["sh", "-c", " ".join(argv)], swaps=swaps))
     steps.append(Step(4, "restart fleet-queue first (worker1)",
                       host=queue_host,
                       argv=["systemctl", "--user", "restart",
@@ -3365,6 +3412,7 @@ back to the commit that ran before, each remote tree and its services follow,
 the marker stops claiming the failed commit is applied, the boss conversation
 is told and one phone alert is sent.
 '''
+import base64
 import json
 import os
 import subprocess
@@ -3784,10 +3832,17 @@ def alert(plan, message):
         return False
     topic = urllib.parse.unquote(segments[-1])
     prefix = "/".join(segments[:-1])
-    endpoint = "%s://%s/%s" % (parts.scheme, parts.netloc,
+    # A login in the url goes into a header: urllib would take it for a host.
+    login, at, host = parts.netloc.rpartition("@")
+    endpoint = "%s://%s/%s" % (parts.scheme, host,
                                (prefix + "/") if prefix else "")
     headers = {"Content-Type": "application/json"}
-    if token:
+    if at:
+        user, _, password = login.partition(":")
+        pair = "%s:%s" % (urllib.parse.unquote(user), urllib.parse.unquote(password))
+        headers["Authorization"] = ("Basic " + base64.b64encode(
+            pair.encode("utf-8")).decode("ascii"))
+    elif token:
         headers["Authorization"] = "Bearer " + token
     body = json.dumps({"topic": topic, "title": ROLLBACK_TITLE, "priority": 4,
                        "message": " ".join(str(message).split())

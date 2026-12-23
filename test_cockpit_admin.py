@@ -2862,7 +2862,7 @@ class TestActivation(unittest.TestCase):
 
     def test_a_failed_step_stops_the_activation_without_resuming(self):
         # The queue restart fails: no runner restart, no helper, no resume.
-        results = [admin.CommandResult(0, "ok")] * 8
+        results = [admin.CommandResult(0, "ok")] * 11
         results.append(admin.CommandResult(1, "Job for fleet-queue.service failed"))
         run = FakeRunner(results)
         ops = FakeOps()

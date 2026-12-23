@@ -9,6 +9,7 @@ the order and the outcome, never a real service or a real socket.
 """
 
 import ast
+import base64
 import contextlib
 import io
 import json
@@ -19,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -833,6 +835,131 @@ class ActivationFollowupTest(unittest.TestCase):
         self.assertEqual(self.idle(spawn)["followup"], "")
 
 
+class HalfwayFailureTest(unittest.TestCase):
+    """An activation that stops halfway never leaves the fleet silent: the
+    chats work again and the phone says so."""
+
+    def setUp(self):
+        self.home = temp_home()
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.phone = _AlertStub()
+        self.addCleanup(self.phone.close)
+        path = os.path.join(self.home, "notify.url")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(self.phone.url.replace("http://", "http://me:pw@") + "\n")
+        os.chmod(path, 0o600)
+        self.url_file = path
+
+    def activate(self, fails, spawn=None):
+        """Run one activation in which the first command ``fails`` names fails."""
+        lines = []
+
+        def run(argv, timeout=None):
+            line = " ".join(argv)
+            lines.append(line)
+            if fails(line):
+                return admin.CommandResult(255, "", "No route to host")
+            if "rev-parse" in line:
+                return admin.CommandResult(0, PREV + "\n")
+            return admin.CommandResult(0, "active")
+
+        ops = DrainOps()
+        worker = admin.AdminExecutor(ops=ops, run=run, spawn=spawn or FakeSpawn(),
+                                     home=self.home, repo_root="/repos",
+                                     notify_url_file=self.url_file,
+                                     local_host="oracle-worker-1")
+        worker.drain_poll = 0.01
+        worker.configure_drain(notices_path=os.path.join(self.home, "n.json"))
+        with self.assertRaises(admin.AdminError) as caught:
+            worker.run_risky("activate", {"sha": SHA})
+        return ops, caught.exception.message, lines
+
+    def resumed(self, ops):
+        return [call[1] for call in ops.calls if call[0] == "resume"]
+
+    def assert_alerted(self, *words):
+        self.assertTrue(self.phone.wait_for(1), "no alert was sent")
+        alert = self.phone.alerts[0]
+        for word in (SHA[:7],) + words:
+            self.assertIn(word, alert["body"]["message"])
+        self.assertTrue(alert["authorization"].startswith("Basic "))
+
+    def test_a_swap_that_fails_reopens_the_chats_and_alerts(self):
+        ops, message, _ = self.activate(
+            lambda line: "oracle-main" in line and "checkout" in line)
+        self.assertIs(ops.draining, False)
+        # half the trees are swapped: a resumed runner would run a mix
+        self.assertEqual(self.resumed(ops), [])
+        self.assertIn("paused", message)
+        self.assert_alerted("paused", "oracle-main", "No route to host")
+
+    def test_a_runner_restart_that_fails_reopens_the_chats_and_alerts(self):
+        ops, _, _ = self.activate(
+            lambda line: "vivobook" in line and "restart" in line)
+        self.assertIs(ops.draining, False)
+        self.assert_alerted("paused")
+
+    def test_a_machine_off_at_the_fetch_leaves_nothing_swapped(self):
+        # every host fetches before the first tree moves, so the fleet can
+        # simply go back to work
+        ops, message, lines = self.activate(
+            lambda line: "oracle-main" in line and "fetch" in line)
+        self.assertFalse([line for line in lines if "checkout" in line])
+        self.assertIs(ops.draining, False)
+        self.assertEqual(self.resumed(ops), ["vivobook", "worker1", "oracle-main"])
+        self.assertIn("resumed", message)
+        self.assert_alerted("nothing was swapped")
+
+    def test_a_commit_that_is_not_on_origin_leaves_nothing_swapped(self):
+        # the fetch works, but the commit did not come with it
+        ops, _, lines = self.activate(lambda line: "checkout" in line
+                                      or "cat-file" in line)
+        self.assertFalse([line for line in lines if "checkout" in line])
+        self.assertEqual(self.resumed(ops), ["vivobook", "worker1", "oracle-main"])
+        self.assert_alerted("nothing was swapped")
+
+    def test_a_helper_that_never_starts_reopens_the_chats_and_alerts(self):
+        ops, _, _ = self.activate(
+            lambda line: False,
+            spawn=lambda script, name: admin.CommandResult(1, "", "no helper"))
+        self.assertIs(ops.draining, False)
+        self.assert_alerted("paused")
+
+    def test_a_full_disk_reopens_the_chats_and_alerts(self):
+        def full(script, name):
+            raise OSError(28, "No space left on device")
+        ops, message, _ = self.activate(lambda line: False, spawn=full)
+        self.assertIs(ops.draining, False)
+        self.assertIn("No space left", message)
+        # the commit is recorded as applied, and that holds no wake-up back
+        self.assertNotIn("wake-ups", message)
+        self.assert_alerted("paused", "No space left")
+
+    def test_an_unexpected_error_in_a_step_takes_the_same_way_out(self):
+        def broken(line):
+            if "checkout" in line:
+                raise UnicodeDecodeError("utf-8", b"x", 0, 1, "bad byte")
+        ops, message, _ = self.activate(broken)
+        self.assertIs(ops.draining, False)
+        self.assertIn("wake-ups", message)
+        self.assert_alerted("paused", "UnicodeDecodeError")
+
+    def test_the_alert_names_a_runner_that_stays_paused(self):
+        def resume(ops, runner, real=DrainOps.resume):
+            real(ops, runner)
+            if runner == "worker1":
+                raise admin.AdminError(502, "queue is away")
+        with mock.patch.object(DrainOps, "resume", resume):
+            self.activate(lambda line: "oracle-main" in line and "fetch" in line)
+        self.assert_alerted("nothing was swapped", "still paused: worker1", "oracle-main")
+
+    def test_a_missing_url_file_is_a_failure_without_an_alert(self):
+        os.unlink(self.url_file)
+        ops, message, _ = self.activate(lambda line: "checkout" in line)
+        self.assertIs(ops.draining, False)
+        self.assertIn("No route to host", message)
+
+
 class HelperRollbackTest(unittest.TestCase):
     """A cockpit that never comes back healthy is rolled back and explained.
 
@@ -1060,6 +1187,17 @@ class HelperRollbackTest(unittest.TestCase):
         self.assertIn("done: every runner resumed", out.getvalue())
 
     # -- the phone ----------------------------------------------------------
+
+    def test_a_login_in_the_rollback_alert_url_goes_into_a_header(self):
+        stub = _AlertStub()
+        self.addCleanup(stub.close)
+        with open(self.url_file, "w", encoding="utf-8") as handle:
+            handle.write(stub.url.replace("http://", "http://me:p%40w@") + "\n")
+        run, out = self.program(wait_active_fails=True)
+        run()
+        self.assertTrue(stub.alerts, out.getvalue())
+        self.assertEqual(stub.alerts[0]["authorization"],
+                         "Basic " + base64.b64encode(b"me:p@w").decode())
 
     def test_the_rollback_alerts_the_phone_from_its_own_0600_files(self):
         stub = _AlertStub()
