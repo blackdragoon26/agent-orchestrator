@@ -9,14 +9,19 @@
 param([Parameter(Mandatory)][string]$Name, [string]$Machine = 'gpu-laptop')
 $ErrorActionPreference = 'Stop'
 $user = 'fleet-gpu'
-$open = try { [Threading.Mutex]::OpenExisting('Global\gpu-share').Dispose(); $true } catch { $false }
-if ($open) { throw "Close the window 'GPU for $Name' first" }
 $keys = @(Get-Content "$PSScriptRoot\keys.pub" | Where-Object { $_.Trim() })
 if (-not $keys -or ($keys -notmatch '^(ssh|ecdsa|sk)-\S+ [A-Za-z0-9+/=]+( |$)')) {
     throw 'keys.pub must hold public ssh keys only, one per line'
 }
 $dir = Join-Path $env:ProgramFiles 'gpu-share'   # only administrators can write here
 New-Item -ItemType Directory -Force $dir, "$dir\tailnet" | Out-Null
+# Locks (see switch.ps1). The user that runs tasks may not open them, or a task could
+# pretend that the window is open. "OpenOrCreate" fails while the window holds its lock.
+try { foreach ($f in 'window', 'switch') { [IO.File]::Open("$dir\$f.lock", 'OpenOrCreate', 'ReadWrite', 'None').Dispose() } }
+catch { throw "Close the window 'GPU for $Name' first" }
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls "$dir\switch.lock" /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F' | Out-Null
+icacls "$dir\window.lock" /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F' "*${me}:R" | Out-Null
 # The tailnet login is kept here, for administrators only.
 icacls "$dir\tailnet" /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
 Get-Process gpu-share -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -63,15 +68,22 @@ Subsystem sftp sftp-server.exe
 & "$env:SystemRoot\System32\OpenSSH\sshd.exe" -t
 if ($LASTEXITCODE) { throw 'sshd does not accept its new settings' }
 
-# The window holds the mutex gpu-share, so it is open for as long as that exists, even
-# if it is killed. Turning on and off take turns, and each looks at the window first:
+# The window keeps window.lock open. Windows ends that with the window, even if it is
+# killed. Turning on and off take turns, and each looks at the window first:
 # an "on" that comes late does nothing, and an old "off" leaves a new window alone.
 Set-Content "$dir\switch.ps1" -Encoding UTF8 @'
 function Test-Window {
-    try { [Threading.Mutex]::OpenExisting('Global\gpu-share').Dispose(); $true } catch { $false }
+    try { [IO.File]::Open("$PSScriptRoot\window.lock", 'Open', 'Read', 'Read').Dispose(); $false }
+    catch [IO.FileNotFoundException] { $false }
+    catch [IO.IOException] { $true }
+    catch { $false }
 }
-$turn = New-Object Threading.Mutex($false, 'Global\gpu-share-switch')
-function Enter-Turn { try { [void]$turn.WaitOne() } catch [Threading.AbandonedMutexException] { } }
+function Enter-Turn {
+    while ($true) {
+        try { $script:turn = [IO.File]::Open("$PSScriptRoot\switch.lock", 'OpenOrCreate', 'ReadWrite', 'None'); return }
+        catch { Start-Sleep -Milliseconds 200 }
+    }
+}
 '@
 
 # Runs for as long as sharing is on.
@@ -85,7 +97,7 @@ try {
         Restart-Service sshd
         $share = Start-Process cmd.exe "/d /s /c `"`"$PSScriptRoot\gpu-share.exe`" -name MACHINE -dir `"$PSScriptRoot\tailnet`" > `"$PSScriptRoot\log.txt`" 2>&1`"" -NoNewWindow -PassThru
     }
-} finally { $turn.ReleaseMutex() }
+} finally { $turn.Dispose() }
 # "off" does nothing if a new window opened just now, so then keep watching that one.
 do {
     while ($share -and -not $share.HasExited -and (Test-Window)) { Start-Sleep 1 }
@@ -97,7 +109,7 @@ do {
 Set-Content "$dir\off.ps1" -Encoding UTF8 @'
 . "$PSScriptRoot\switch.ps1"
 Enter-Turn
-if (Test-Window) { $turn.ReleaseMutex(); exit }
+if (Test-Window) { $turn.Dispose(); exit }
 Get-Process gpu-share -ErrorAction SilentlyContinue | Stop-Process -Force
 Disable-LocalUser fleet-gpu
 Stop-Service sshd -Force
@@ -106,14 +118,16 @@ Get-CimInstance Win32_Process -Filter "Name='sshd.exe' or Name='sshd-session.exe
 Get-Process -IncludeUserName | Where-Object { $_.UserName -like '*\fleet-gpu' } | Stop-Process -Force
 Start-Sleep 1   # its log is free to delete only once it is gone
 Remove-Item "$PSScriptRoot\log.txt" -ErrorAction SilentlyContinue
-$turn.ReleaseMutex()
+$turn.Dispose()
 '@
 
 Set-Content "$dir\window.ps1" -Encoding UTF8 @'
 param([string]$Name)
-$mutex = New-Object Threading.Mutex($false, 'Global\gpu-share')
-try { $mine = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mine = $true }
-if (-not $mine) { exit }
+$lock = $null   # tried for two seconds: "on" and "off" look at it for a moment
+for ($i = 0; -not $lock -and $i -lt 20; $i++) {
+    try { $lock = [IO.File]::Open("$PSScriptRoot\window.lock", 'Open', 'Read', 'None') } catch { Start-Sleep -Milliseconds 100 }
+}
+if (-not $lock) { exit }   # already open
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -Name Power -Namespace Share -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);'
 $log = "$env:ProgramFiles\gpu-share\log.txt"
@@ -154,7 +168,7 @@ $timer.Add_Tick({
 })
 $timer.Start()
 try { [Windows.Forms.Application]::Run($form) }
-finally { $mutex.ReleaseMutex(); $mutex.Dispose(); schtasks /run /tn gpu-share-off | Out-Null }   # no longer open, then off
+finally { $lock.Dispose(); schtasks /run /tn gpu-share-off | Out-Null }   # no longer open, then off
 '@
 
 # Tasks, so the icon needs no administrator prompt.

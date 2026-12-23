@@ -88,6 +88,29 @@ class StopWhileStartingTest(unittest.TestCase):
             fleet_gpu.wait_for("me@laptop", 0, lost)
 
 
+class OnlyZombiesTest(unittest.TestCase):
+    def test_only_a_group_in_which_nothing_can_run(self):
+        proc = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, proc)
+        self.assertFalse(fleet_gpu._only_zombies(7, proc))  # nothing known
+
+        def thread(pid, tid, state, group):
+            path = proc / str(pid) / "task" / str(tid)
+            path.mkdir(parents=True)
+            (path / "stat").write_text("%d (a) R b) %s 1 %d 7 0\n" % (tid, state, group))
+        thread(8, 8, "Z", 7)
+        thread(9, 9, "R", 9)
+        self.assertTrue(fleet_gpu._only_zombies(7, proc))
+        thread(8, 10, "S", 7)  # its main thread ended, another one runs on
+        self.assertFalse(fleet_gpu._only_zombies(7, proc))
+
+    def test_a_task_with_only_zombies_left_is_not_kept(self):
+        machine = fleet_gpu.GpuRunner.__new__(fleet_gpu.GpuRunner)
+        with mock.patch.object(fleet_gpu, "_only_zombies", return_value=True), \
+                mock.patch.object(machine, "_group_gone", return_value=False):
+            self.assertTrue(machine._stopped(mock.Mock(pid=7)))
+
+
 class DetectTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

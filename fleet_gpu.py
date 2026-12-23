@@ -311,6 +311,20 @@ def run_there(host, command):
 
 # -- the runner --------------------------------------------------------------
 
+def _only_zombies(group, proc="/proc"):
+    """True when Linux still lists the process group but nothing in it can run.
+    In a container whose first process never reaps, it stays listed for good."""
+    states = []
+    for stat in Path(proc).glob("[0-9]*/task/[0-9]*/stat"):  # each thread
+        try:
+            fields = stat.read_text(errors="replace").rpartition(")")[2].split()
+        except OSError:
+            continue  # it ended meanwhile
+        if int(fields[2]) == group:
+            states.append(fields[0])
+    return bool(states) and set(states) <= {"Z", "X"}
+
+
 class GpuRunner(runner.Runner):
     """runner.Runner plus three things: the card is checked before every lease,
     its one repo is always fetched, and unplugging hands the task back."""
@@ -379,7 +393,8 @@ class GpuRunner(runner.Runner):
             proc.wait(10)
         except subprocess.TimeoutExpired:
             return False
-        return self._group_gone(proc) and (not self.host or _stop_there(self.host))
+        gone = _only_zombies(proc.pid) or self._group_gone(proc)
+        return gone and (not self.host or _stop_there(self.host))
 
     def _report_result(self, lease, attempt_id, worktree, base_sha, code,
                        cancel_confirmed=False):
