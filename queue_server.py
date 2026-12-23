@@ -565,7 +565,8 @@ def require_keys(body, allowed, required=()):
 def create_task(handler, body, runner, groups):
     error = require_keys(body, {"project", "base_sha", "task", "paths", "acceptance",
                                 "work_limit", "id", "priority",
-                                "writer", "require_arch", "require_tags", "ai"},
+                                "writer", "require_arch", "require_tags", "ai",
+                                "short_name", "title"},
                          {"project", "base_sha", "task"})
     if error:
         handler._reply(400, {"error": error})
@@ -574,6 +575,12 @@ def create_task(handler, body, runner, groups):
     if task_id is not None and not isinstance(task_id, str):
         handler._reply(400, {"error": "id must be a string"})
         return
+    # ``--title`` and ``--short-name`` are two spellings of one field: whatever
+    # the caller sent travels to the store as ``short_name`` (which sanitizes
+    # it and caps it), and nothing is invented when neither was given.
+    short_name = body.get("short_name")
+    if short_name is None:
+        short_name = body.get("title")
     store = handler.server.store
     existed = False
     if task_id is not None:
@@ -596,6 +603,8 @@ def create_task(handler, body, runner, groups):
         # cockpit attaches it from its live AI settings at submit time, and the
         # store validates it (400 on anything malformed).
         ai=body.get("ai"),
+        # The short human-readable name the submitting session gave the task.
+        short_name=short_name,
     )
     handler._reply(200 if existed else 201, {"id": new_id})
 

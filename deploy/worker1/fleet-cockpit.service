@@ -22,6 +22,8 @@
 # TZ=Asia/Kolkata is the operator's own day: the boss's daily cap and every
 # timestamp the cockpit prints are read in it, and --boss-daily-cap 30 is that
 # cap (the server's own default is 10 auto-boss turns a day).
+# --fork-owner blackdragoon26 wires origin to the operator's fork and upstream
+# to the original repository when adding remote projects.
 # Every credential is named by *file* only. %h is the systemd specifier for the
 # installing user's own home, so this file carries no literal home path, no
 # address of its own and no secret.
@@ -41,7 +43,7 @@ Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=VIBE_HOME=%h/.vibe-cockpit
 Environment=TZ=Asia/Kolkata
-ExecStart=/usr/bin/python3 -u %h/fleet-run/cockpit_server.py --host <WORKER1_TAILSCALE_IP> --host 127.0.0.1 --port 8788 --cockpit-host oracle-worker-1 --turn-timeout 3600 --notify-url-file %h/.fleet-notify/ntfy.url --home %h/.fleet-cockpit --tokens %h/.fleet-cockpit/tokens.json --queue http://<WORKER1_TAILSCALE_IP>:8787 --queue-submit-token %h/.fleet-cockpit/queue-submit.token --queue-actions-token %h/.fleet-cockpit/queue-actions.token --vibe-home %h/.vibe-cockpit --vibe-cmd %h/.local/bin/vibe --model mistral-large-4-0 --projects-root %h/cockpit-projects --runner-projects %h/.fleet-runner/projects.json --allowed-remotes %h/.fleet-runner/allowed_remotes.json --privacy-scan %h/neon-boss/privacy_scan.sh --git-identity "blackdragoon26 <sankalp.jha9643@gmail.com>" --max-turns 8 --max-tokens 90000 --time-limit 240 --runaway-seconds 25200 --runaway-tokens 12000000 --boss-daily-cap 30
+ExecStart=/usr/bin/python3 -u %h/fleet-run/cockpit_server.py --host <WORKER1_TAILSCALE_IP> --host 127.0.0.1 --port 8788 --cockpit-host oracle-worker-1 --turn-timeout 3600 --notify-url-file %h/.fleet-notify/ntfy.url --home %h/.fleet-cockpit --tokens %h/.fleet-cockpit/tokens.json --queue http://<WORKER1_TAILSCALE_IP>:8787 --queue-submit-token %h/.fleet-cockpit/queue-submit.token --queue-actions-token %h/.fleet-cockpit/queue-actions.token --vibe-home %h/.vibe-cockpit --vibe-cmd %h/.local/bin/vibe --model mistral-large-4-0 --projects-root %h/cockpit-projects --runner-projects %h/.fleet-runner/projects.json --allowed-remotes %h/.fleet-runner/allowed_remotes.json --fork-owner blackdragoon26 --privacy-scan %h/neon-boss/privacy_scan.sh --git-identity "blackdragoon26 <sankalp.jha9643@gmail.com>" --max-turns 8 --max-tokens 90000 --time-limit 240 --runaway-seconds 25200 --runaway-tokens 12000000 --boss-daily-cap 30
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

@@ -165,20 +165,47 @@ class CockpitClient:
         return self._list(self._request("GET", "/v1/projects"), "projects",
                           "GET /v1/projects")
 
-    def create_project(self, name, url=None):
-        """POST /v1/projects {"name", "url": str|null} -> project dict.
+    def create_project(self, name, urls=None):
+        """POST /v1/projects {"name", "url"} -> project dict.
 
-        ``url`` None creates a local project (a folder with a README) and an
-        https url clones it and registers it on the queue. The server rejects
-        a bad name (400, including the reserved ``all``), an url outside the
-        allowed prefixes (400) and a conflicting name (409) as CockpitError.
+        ``urls`` is one https url, a list of them (a project holding several
+        repositories) or None (a local project: a folder with a README). The
+        server rejects a bad name (400, including the reserved ``all``), an url
+        outside the allowed prefixes (400) and a conflicting name (409) as
+        CockpitError.
         """
-        return self._project(self._request("POST", "/v1/projects", {"name": name, "url": url}),
+        return self._project(self._request("POST", "/v1/projects",
+                                           {"name": name, "url": urls}),
                              "POST /v1/projects")
 
     def add_project(self, name, url=None):
         """Alias of create_project, kept for existing callers."""
         return self.create_project(name, url)
+
+    def add_project_repo(self, project, url):
+        """POST /v1/projects/{project}/repos {"url"} -> {"project", "repo",
+        "registered"}.
+
+        Clones one more repository into an existing project, registers it on
+        the queue under its own name and binds it to the project. The project's
+        folder on the server is new; an url the project already holds is
+        answered with that repository and no second clone.
+        """
+        return self._request("POST", "/v1/projects/%s/repos"
+                             % urllib.parse.quote(str(project), safe=""),
+                             {"url": url})
+
+    def remove_project_repo(self, project, repo):
+        """POST /v1/projects/{project}/repos/{repo}/remove -> project dict.
+
+        Only the binding goes away: the repository's folder stays on disk, its
+        unpushed commits included.
+        """
+        return self._project(self._request(
+            "POST", "/v1/projects/%s/repos/%s/remove"
+            % (urllib.parse.quote(str(project), safe=""),
+               urllib.parse.quote(str(repo), safe="")), {}),
+            "POST /v1/projects/{name}/repos/{repo}/remove")
 
     def list_conversations(self, project=None):
         """GET /v1/conversations[?project=NAME] -> [conversation, ...]."""

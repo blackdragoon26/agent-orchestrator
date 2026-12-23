@@ -70,6 +70,59 @@ def validate_project_name(name):
     return name
 
 
+def project_repos(entry):
+    """The repositories one project holds, oldest first.
+
+    A projects.json record written before a project could hold more than one
+    repository carries a single top-level ``repo``/``url``. It reads as one
+    repository named after its project -- the name such a project has always
+    had on the queue -- so every caller can treat both shapes the same way.
+    """
+    if not isinstance(entry, dict):
+        return []
+    repos = entry.get("repos")
+    if isinstance(repos, list) and repos:
+        return [dict(repo) for repo in repos if isinstance(repo, dict)]
+    repo = entry.get("repo")
+    if not repo:
+        return []
+    return [{"name": entry.get("name"), "path": repo, "url": entry.get("url")}]
+
+
+def repo_folder(url):
+    """The folder a url names last: ``.../p4lang/p4c.git`` -> ``p4c``."""
+    text = str(url or "").strip().rstrip("/")
+    if text.endswith(".git"):
+        text = text[:-4]
+    return text.rsplit("/", 1)[-1]
+
+
+def repo_name_for(project_name, url, taken=(), own=None):
+    """The name one repository of a project is known by on the queue.
+
+    A project created from a single url *is* that repository and keeps the
+    project's own name: exactly the name a single-repo project has always been
+    registered under. Every repository beside it is ``<project>-<folder>``,
+    with a numeric suffix when that name is already taken. ``own`` says which
+    of the two applies and defaults to "the project holds no repository yet".
+    """
+    taken = {str(name) for name in taken}
+    if own is None:
+        own = not taken
+    if own:
+        return validate_project_name(project_name)
+    slug = re.sub(r"[^a-z0-9._-]+", "-", repo_folder(url).casefold()).strip("-.")
+    if not slug or not slug[0].isalnum():
+        slug = "repo"
+    candidate = ("%s-%s" % (project_name, slug))[:64].rstrip("-.")
+    index = 2
+    while candidate in taken:
+        suffix = "-%d" % index
+        candidate = (("%s-%s" % (project_name, slug))[:64 - len(suffix)]) + suffix
+        index += 1
+    return candidate
+
+
 def collapse_title(text):
     """First TITLE_MAX chars of the whitespace-collapsed text."""
     return " ".join(str(text).split())[:TITLE_MAX]
@@ -372,13 +425,19 @@ class CockpitStore:
 
     # -- projects -----------------------------------------------------------
 
-    def add_project(self, name, repo, url, kind):
+    def add_project(self, name, repo, url, kind, repos=None):
         """Insert a project; returns (project dict, created). Raises
         ProjectConflict when the name exists with a different url or repo,
-        ValueError on a bad name."""
+        ValueError on a bad name.
+
+        ``repos`` is the project's repository list (``[{"name", "path", "url",
+        "origin", "upstream"}, ...]``). Omitted, the record is the single-repo
+        shape every older record has, which :func:`project_repos` reads the
+        same way."""
         validate_project_name(name)
         if repo is not None:
             repo = os.path.realpath(os.path.expanduser(str(repo)))
+        wanted = [dict(entry) for entry in (repos or [])]
         with self._lock:
             doc = self._load(self.projects_path, "projects")
             for existing in doc["projects"]:
@@ -388,9 +447,80 @@ class CockpitStore:
                     raise ProjectConflict(name)
             entry = {"name": name, "repo": repo, "url": url, "kind": kind,
                      "created": self._clock()}
+            if wanted:
+                entry["repos"] = wanted
             doc["projects"].append(entry)
             self._save(self.projects_path, doc)
             return dict(entry), True
+
+    def add_project_repo(self, name, path, url=None, origin=None, upstream=None,
+                         repo_name=None):
+        """Bind one repository to an existing project; returns (project, repo).
+
+        The folder is *not* cloned, moved or created here: the caller clones
+        first. ``repo_name`` defaults to :func:`repo_name_for` over what the
+        project already holds. Raises UnknownProject and ValueError (a path the
+        project already lists, or a name already taken in it)."""
+        validate_project_name(name)
+        path = os.path.realpath(os.path.expanduser(str(path)))
+        with self._lock:
+            doc = self._load(self.projects_path, "projects")
+            entry = None
+            for candidate in doc["projects"]:
+                if candidate.get("name") == name:
+                    entry = candidate
+                    break
+            if entry is None:
+                raise UnknownProject(name)
+            repos = project_repos(entry)
+            if any(repo.get("path") == path for repo in repos):
+                raise ValueError("repository %s is already in the project" % path)
+            if repo_name is None:
+                repo_name = repo_name_for(name, url or path,
+                                          [repo.get("name") for repo in repos])
+            validate_project_name(repo_name)
+            if any(repo.get("name") == repo_name for repo in repos):
+                raise ValueError("repository name %r is taken in the project" % repo_name)
+            record = {"name": repo_name, "path": path, "url": url,
+                      "origin": origin, "upstream": upstream}
+            repos.append(record)
+            entry["repos"] = repos
+            # The first repository also answers the single-repo fields an older
+            # reader (and fleet-submit) still looks at.
+            entry["repo"] = repos[0].get("path")
+            entry["url"] = repos[0].get("url")
+            self._save(self.projects_path, doc)
+            return dict(entry), dict(record)
+
+    def remove_project_repo(self, name, repo_name):
+        """Unlink one repository from a project; returns the updated project.
+
+        Only the binding is forgotten: the repository's folder is never
+        deleted here, so its work tree and its unpushed commits stay on disk.
+        Raises UnknownProject and ValueError (the project has no such repo)."""
+        with self._lock:
+            doc = self._load(self.projects_path, "projects")
+            entry = None
+            for candidate in doc["projects"]:
+                if candidate.get("name") == name:
+                    entry = candidate
+                    break
+            if entry is None:
+                raise UnknownProject(name)
+            repos = project_repos(entry)
+            kept = [repo for repo in repos if repo.get("name") != repo_name]
+            if len(kept) == len(repos):
+                raise ValueError("unknown repository %r" % (repo_name,))
+            if kept:
+                entry["repos"] = kept
+                entry["repo"] = kept[0].get("path")
+                entry["url"] = kept[0].get("url")
+            else:
+                entry.pop("repos", None)
+                entry["repo"] = None
+                entry["url"] = None
+            self._save(self.projects_path, doc)
+            return dict(entry)
 
     def get_project(self, name):
         with self._lock:

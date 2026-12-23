@@ -9,6 +9,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.error
 from unittest import mock
 
 
@@ -72,6 +73,16 @@ if HAVE_TEXTUAL:
 else:
     events = sys.modules["textual.events"]
     Offset = sys.modules["textual.geometry"].Offset
+
+#: ``PIL.Image.Image`` when Pillow is installed, else ``None``: the logo tests
+#: patch ``_pil_available`` to say what the code may assume, so the real class
+#: has to be resolved here, once, without that patch.
+try:
+    from PIL import Image as _PIL_MODULE
+
+    PIL_IMAGE = _PIL_MODULE.Image
+except Exception:
+    PIL_IMAGE = None
 
 import fleet_ai_config
 import fleet_tui
@@ -2470,25 +2481,310 @@ class TestImagesFallback(unittest.TestCase):
             os.environ.pop("FLEET_TUI_IMAGES", None)
             self.assertFalse(fleet_tui._images_env_forced_off())
 
+    #: A terminal that draws no images, with every variable that could name one
+    #: cleared, so an inherited environment never decides what is asserted.
+    CLEAN_GRAPHICS_ENV = {"TERM": "xterm", "TERM_PROGRAM": "", "LC_TERMINAL": "",
+                          "KITTY_WINDOW_ID": "", "ITERM_SESSION_ID": "",
+                          "ITERM_PROFILE": ""}
+
+    def _detects(self, **extra):
+        env = dict(self.CLEAN_GRAPHICS_ENV)
+        env.update(extra)
+        with mock.patch.dict(os.environ, env):
+            return fleet_tui._terminal_reports_graphics()
+
+    def _protocol(self, **extra):
+        env = dict(self.CLEAN_GRAPHICS_ENV)
+        env.update(extra)
+        with mock.patch.dict(os.environ, env):
+            return fleet_tui._terminal_graphics_protocol()
+
     def test_terminal_graphics_detection(self):
+        self.assertTrue(self._detects(TERM="xterm-kitty"))
+        self.assertTrue(self._detects(KITTY_WINDOW_ID="1"))
+        self.assertFalse(self._detects(TERM_PROGRAM="vscode"))
+        self.assertFalse(self._detects(TERM="xterm-256color"))
+
+    def test_iterm2_is_detected_locally_and_over_ssh_and_tmux(self):
+        """The iTerm2 bug: only TF_PROGRAM was asked, and ssh/tmux drops it."""
+        self.assertTrue(self._detects(TERM_PROGRAM="iTerm.app"))
+        self.assertTrue(self._detects(TERM_PROGRAM="iTerm2"))
+        # over ssh or tmux TERM_PROGRAM is often gone; these survive
+        self.assertTrue(self._detects(LC_TERMINAL="iTerm2"))
+        self.assertTrue(self._detects(ITERM_SESSION_ID="w0t0p0:ABC-123"))
+        self.assertTrue(self._detects(ITERM_PROFILE="Default"))
+        self.assertEqual(self._protocol(LC_TERMINAL="iTerm2"), "iterm")
+        self.assertEqual(self._protocol(TERM="xterm-kitty"), "kitty")
+        self.assertEqual(self._protocol(), "")
+        # a plain terminal is still badges, however it is spelled
+        self.assertFalse(self._detects(TERM="screen-256color",
+                                       TERM_PROGRAM="tmux"))
+
+    def test_the_images_env_can_force_either_path(self):
+        with mock.patch.dict(os.environ, {"FLEET_TUI_IMAGES": "1"}):
+            self.assertTrue(fleet_tui._images_env_forced_on())
+            self.assertFalse(fleet_tui._images_env_forced_off())
+        with mock.patch.dict(os.environ, {"FLEET_TUI_IMAGES": "0"}):
+            self.assertFalse(fleet_tui._images_env_forced_on())
+            self.assertTrue(fleet_tui._images_env_forced_off())
+
+    def test_a_forced_on_env_skips_an_undetected_terminal(self):
+        """``FLEET_TUI_IMAGES=1`` is the fix for a terminal nothing detects."""
+        clean = dict(self.CLEAN_GRAPHICS_ENV)
+        clean.update({"FLEET_TUI_IMAGES": "1"})
+        with mock.patch.dict(os.environ, clean):
+            with mock.patch.object(fleet_tui, "textual_image", object()):
+                with mock.patch.object(fleet_tui, "_logo_widget_class",
+                                       lambda: object):
+                    with mock.patch.object(fleet_tui, "_pil_available",
+                                           lambda: True):
+                        self.assertTrue(fleet_tui._images_supported())
+        # ... and ``=0`` wins even on a graphics terminal
+        forced_off = {"TERM": "xterm-kitty", "FLEET_TUI_IMAGES": "0"}
+        with mock.patch.dict(os.environ, forced_off):
+            with mock.patch.object(fleet_tui, "textual_image", object()):
+                with mock.patch.object(fleet_tui, "_logo_widget_class",
+                                       lambda: object):
+                    with mock.patch.object(fleet_tui, "_pil_available",
+                                           lambda: True):
+                        self.assertFalse(fleet_tui._images_supported())
+
+    def test_the_logo_widget_uses_the_real_textual_image_api(self):
+        """``AutoImage`` first, then the per-protocol widgets of this terminal."""
+        class AutoImage:
+            pass
+
+        class SixelImage:
+            pass
+
+        module = types.SimpleNamespace(AutoImage=AutoImage)
+        with mock.patch.object(fleet_tui, "textual_image",
+                               types.SimpleNamespace(widget=module)):
+            self.assertIs(fleet_tui._logo_widget_base(), AutoImage)
+            module.SixelImage = SixelImage
+            del module.AutoImage
+            # an iTerm2 release without the auto widget falls back to sixel,
+            # which is the protocol iTerm2 actually draws
+            with mock.patch.dict(os.environ, {"TERM": "xterm",
+                                              "TERM_PROGRAM": "iTerm.app"}):
+                self.assertIs(fleet_tui._logo_widget_base(), SixelImage)
+            # a package with none of them is badges, never a bare glyph
+            with mock.patch.object(fleet_tui, "textual_image",
+                                   types.SimpleNamespace(widget=types.SimpleNamespace())):
+                self.assertIsNone(fleet_tui._logo_widget_base())
+                self.assertIsNone(fleet_tui._logo_widget_class())
+
+    def test_a_placed_logo_has_an_explicit_non_zero_size(self):
+        """A 0x0 widget renders nothing at all: the size is always set.
+
+        ``offset_x``/``offset_y`` is the stub/legacy shape of a style object;
+        the real Textual one (a single ``offset`` pair) is covered by the
+        running-app test below.
+        """
+
+        class Styles:
+            position = None
+            width = 0
+            height = 0
+            offset_x = None
+            offset_y = None
+
+        widget = types.SimpleNamespace(styles=Styles())
+        self.assertTrue(fleet_tui._place_logo(widget, 3, 7))
+        self.assertEqual((widget.styles.width, widget.styles.height),
+                         (fleet_tui.LOGO_WIDTH, fleet_tui.LOGO_HEIGHT))
+        self.assertGreater(widget.styles.width, 0)
+        self.assertGreater(widget.styles.height, 0)
+        self.assertEqual((widget.styles.offset_x, widget.styles.offset_y), (3, 7))
+        self.assertEqual(widget.styles.position, "absolute")
+        # a style object with neither shape says so instead of guessing: the
+        # caller keeps the text badge, so a bare glyph is never exposed
+        class NoOffsets:
+            position = None
+            width = 0
+            height = 0
+
+        self.assertFalse(fleet_tui._place_logo(
+            types.SimpleNamespace(styles=NoOffsets()), 0, 0))
+        self.assertFalse(fleet_tui._place_logo(types.SimpleNamespace(), 0, 0))
+
+    @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+    def test_a_placed_logo_lands_on_the_real_textual_styles(self):
+        """Real ``RenderStyles`` carries ``offset``/``position``/``overlay``.
+
+        Asking for ``offset_x``/``offset_y`` -- attributes no real Textual has
+        -- made ``_place_logo`` answer False on every terminal, which is why
+        the logos never replaced the text badges on iTerm2 or kitty.
+        """
+
+        class LogoApp(fleet_tui.App):
+            def compose(self):
+                yield fleet_tui.Static(fleet_tui.Text("logo"), id="logo")
+
+        async def _run():
+            app = LogoApp()
+            async with app.run_test(size=(40, 12)) as pilot:
+                widget = app.query_one("#logo", fleet_tui.Static)
+                # the real style object, with nothing monkey-patched onto it
+                self.assertFalse(hasattr(widget.styles, "offset_x"))
+                self.assertTrue(fleet_tui._place_logo(widget, 5, 3))
+                await pilot.pause(0.02)
+                self.assertEqual(
+                    (float(widget.styles.offset.x.value),
+                     float(widget.styles.offset.y.value)),
+                    (5.0, 3.0),
+                )
+                self.assertEqual(str(widget.styles.position), "absolute")
+                self.assertEqual(str(widget.styles.overlay), "screen")
+                self.assertEqual(
+                    (float(widget.styles.width.value),
+                     float(widget.styles.height.value)),
+                    (float(fleet_tui.LOGO_WIDTH), float(fleet_tui.LOGO_HEIGHT)),
+                )
+                # ... and the cells it claims are the cells it lands on
+                region = widget.region
+                self.assertEqual(
+                    (region.x, region.y, region.width, region.height),
+                    (5, 3, fleet_tui.LOGO_WIDTH, fleet_tui.LOGO_HEIGHT),
+                )
+
+        asyncio.run(_run())
+
+    def test_the_tty_check_needs_both_streams(self):
+        for stdin_tty, stdout_tty, expected in ((True, True, True),
+                                                (True, False, False),
+                                                (False, True, False)):
+            with mock.patch.object(
+                sys, "stdin",
+                types.SimpleNamespace(isatty=lambda tty=stdin_tty: tty),
+            ):
+                with mock.patch.object(
+                    sys, "stdout",
+                    types.SimpleNamespace(isatty=lambda tty=stdout_tty: tty),
+                ):
+                    self.assertIs(fleet_tui._stdio_is_a_tty(), expected)
+        # a stream without ``isatty`` is not a terminal either
+        with mock.patch.object(sys, "stdin", types.SimpleNamespace()):
+            self.assertFalse(fleet_tui._stdio_is_a_tty())
+
+    def _prime(self, env=None, ascii_only=False, tty=True):
+        """Run ``_prime_textual_image`` with a recorded widget-module import."""
+        base = dict(self.CLEAN_GRAPHICS_ENV)
+        base["FLEET_TUI_IMAGES"] = ""
+        base.update(env or {})
+        calls = []
+
+        def fake_import():
+            calls.append("widget")
+            return types.SimpleNamespace(AutoImage=object)
+
+        with mock.patch.dict(os.environ, base):
+            with mock.patch.object(fleet_tui, "textual_image", object()):
+                with mock.patch.object(fleet_tui, "_import_textual_image_widget",
+                                       fake_import):
+                    with mock.patch.object(fleet_tui, "_stdio_is_a_tty",
+                                           lambda: tty):
+                        primed = fleet_tui._prime_textual_image(
+                            ascii_only=ascii_only)
+        return primed, calls
+
+    def test_textual_image_is_primed_before_the_app_runs(self):
+        """``textual_image.widget`` must be imported before Textual owns the tty.
+
+        The import probes the terminal for a graphics protocol; done later --
+        from inside the running app, which is what the first logo sync does --
+        the probe never gets its answer and every logo renders as text.
+        """
+        for env in ({"TERM": "xterm-kitty"}, {"TERM_PROGRAM": "iTerm.app"},
+                    {"FLEET_TUI_IMAGES": "1"}):
+            self.assertEqual(self._prime(env), (True, ["widget"]), env)
+
+    def test_no_terminal_probe_where_none_can_work(self):
+        # a pipe, CI, a unit test: never write an escape query to stdout
+        self.assertEqual(self._prime({"TERM": "xterm-kitty"}, tty=False),
+                         (False, []))
+        # ``--ascii`` is a promise about the output: no images, no probe
+        self.assertEqual(self._prime({"TERM": "xterm-kitty"}, ascii_only=True),
+                         (False, []))
+        # FLEET_TUI_IMAGES=0 forces the badge path, probe included
+        self.assertEqual(
+            self._prime({"TERM": "xterm-kitty", "FLEET_TUI_IMAGES": "0"}),
+            (False, []))
+        # a terminal that reports no graphics protocol
+        self.assertEqual(self._prime({"TERM": "screen-256color"}), (False, []))
+        # no textual-image at all
         with mock.patch.dict(os.environ, {"TERM": "xterm-kitty"}):
-            os.environ.pop("KITTY_WINDOW_ID", None)
-            self.assertTrue(fleet_tui._terminal_reports_graphics())
-        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "TERM_PROGRAM": "iTerm.app"}):
-            os.environ.pop("KITTY_WINDOW_ID", None)
-            self.assertTrue(fleet_tui._terminal_reports_graphics())
-        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "TERM_PROGRAM": "vscode"}):
-            os.environ.pop("KITTY_WINDOW_ID", None)
-            self.assertFalse(fleet_tui._terminal_reports_graphics())
-        with mock.patch.dict(os.environ, {"TERM": "xterm"}):
-            os.environ["KITTY_WINDOW_ID"] = "1"
-            self.assertTrue(fleet_tui._terminal_reports_graphics())
+            with mock.patch.object(fleet_tui, "textual_image", None):
+                with mock.patch.object(fleet_tui, "_stdio_is_a_tty",
+                                       lambda: True):
+                    self.assertFalse(fleet_tui._prime_textual_image())
+        # an import that fails is still not fatal
+        with mock.patch.dict(os.environ, {"TERM": "xterm-kitty"}):
+            with mock.patch.object(fleet_tui, "textual_image", object()):
+                with mock.patch.object(fleet_tui, "_stdio_is_a_tty",
+                                       lambda: True):
+                    with mock.patch.object(
+                        fleet_tui, "_import_textual_image_widget",
+                        mock.Mock(side_effect=ImportError("no widget")),
+                    ):
+                        self.assertFalse(fleet_tui._prime_textual_image())
+
+    @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+    def test_run_tui_primes_textual_image_before_app_run(self):
+        """The prime happens on the real entry point, right before ``app.run``."""
+        order = []
+
+        def fake_prime(ascii_only=False):
+            order.append(("prime", bool(ascii_only)))
+            return True
+
+        def fake_run(self):
+            order.append(("run", bool(self.ascii_only)))
+
+        with mock.patch.object(fleet_tui, "_prime_textual_image", fake_prime):
+            with mock.patch.object(fleet_tui.FleetTuiApp, "run", fake_run):
+                self.assertEqual(
+                    fleet_tui.run_tui(_FakeClient(), projects_file=None,
+                                      ascii_only=False,
+                                      cache_dir=tempfile.mkdtemp(
+                                          prefix="prime-cache-")),
+                    0,
+                )
+        self.assertEqual(order, [("prime", False), ("run", False)])
 
     def test_logo_helpers_return_none_when_textual_image_missing(self):
         with mock.patch.object(fleet_tui, "textual_image", None):
             self.assertIsNone(fleet_tui._logo_widget_class())
             self.assertIsNone(fleet_tui._logo_renderable(object()))
             self.assertIsNone(fleet_tui._logo_renderable(None))
+
+    def test_a_logo_image_is_the_image_itself(self):
+        """``textual_image.widget`` takes the image, not a renderable wrapper.
+
+        Wrapping it in ``textual_image.renderable.Image`` is what made the real
+        widget constructor raise, and the badge fallback then hid it.
+        """
+        sentinel = object()
+        wrapper = mock.Mock(side_effect=AssertionError("wrapped in a renderable"))
+        with mock.patch.object(fleet_tui, "_logo_renderable", wrapper):
+            with mock.patch.object(fleet_tui, "_provider_pil_image",
+                                   lambda info, size=64: sentinel):
+                self.assertIs(fleet_tui._logo_image("vibe"), sentinel)
+                self.assertFalse(wrapper.called,
+                                 "the logo image must not be wrapped")
+            # a provider with no image stays no image (the badges stay on)
+            with mock.patch.object(fleet_tui, "_provider_pil_image",
+                                   lambda info, size=64: None):
+                self.assertIsNone(fleet_tui._logo_image("vibe"))
+        if PIL_IMAGE is not None:
+            image = fleet_tui._logo_image("vibe")
+            self.assertIsNotNone(image)
+            self.assertIsInstance(image, PIL_IMAGE)
+            # ... while the renderable wrapper is still a different object, for
+            # a caller that really wants one
+            renderable = fleet_tui._logo_renderable(image)
+            if renderable is not None:
+                self.assertIsNot(renderable, image)
 
     @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
     def test_images_mode_and_sync_logos_never_raise(self):
@@ -2889,6 +3185,11 @@ class _FakeCockpit:
         # The boss conversation's pending plain-words cards, by conversation.
         self.confirms = {}
         self._next_confirm = 0
+        # The autonomous boss watcher's own status (None means "no such call
+        # answered"), and a switch that makes the whole server unreachable, as
+        # a restart does: every call then raises a status-0 CockpitError.
+        self.boss_auto = None
+        self.offline = False
         # Which provider/model/effort each role runs on: the server's own
         # catalog plus the two scopes (global defaults, project overrides). A
         # save gate holds a PUT in flight, like a slow server.
@@ -2901,6 +3202,10 @@ class _FakeCockpit:
         self.calls.append((name, tuple(args), threading.get_ident()))
 
     def _maybe_raise(self, name):
+        if self.offline:
+            # A cockpit that is restarting: nothing answers at all (status 0),
+            # exactly what a refused/reset connection looks like.
+            raise fleet_tui.CockpitError(0, "connection refused (%s)" % name)
         error = self.errors.get(name)
         if not error:
             return
@@ -2909,6 +3214,12 @@ class _FakeCockpit:
                 raise error.pop(0)
             raise error[0]
         raise error
+
+    def boss_auto_status(self):
+        """The autonomous boss watcher's status (None when not configured)."""
+        self._record("boss_auto_status", ())
+        self._maybe_raise("boss_auto_status")
+        return dict(self.boss_auto) if isinstance(self.boss_auto, dict) else None
 
     def calls_of(self, name):
         return [call for call in self.calls if call[0] == name]
@@ -2939,21 +3250,49 @@ class _FakeCockpit:
         self._maybe_raise("add_project")
         return self._new_project(name, url)
 
-    def create_project(self, name, url=None):
-        """The TUI's create path: POST /v1/projects with the name and url."""
-        self._record("create_project", (name, url))
+    def create_project(self, name, urls=None):
+        """The TUI's create path: POST /v1/projects with the name and urls.
+
+        ``urls`` is None (a local project), one url or a list of them (one
+        project holding one repository per url).
+        """
+        self._record("create_project", (name, urls))
         self._maybe_raise("create_project")
         # A closed gate holds the POST in flight (a slow git-clone create).
         gate = self.create_gate
         if gate is not None:
             gate.wait(5.0)
-        return self._new_project(name, url)
+        return self._new_project(name, urls)
 
-    def _new_project(self, name, url):
-        project = {"name": str(name), "repo": str(name), "url": url, "kind": "git",
+    def _new_project(self, name, urls):
+        project = {"name": str(name), "repo": str(name), "url": urls, "kind": "git",
                    "ready": True, "conversations": 0}
         self.projects.append(dict(project))
         return dict(project)
+
+    def add_project_repo(self, project, url):
+        """Add one repository to a project: POST /v1/projects/{name}/repos."""
+        self._record("add_project_repo", (project, url))
+        self._maybe_raise("add_project_repo")
+        repo = {"name": "%s-extra" % project, "path": "/r/%s-extra" % project,
+                "url": url, "origin": url, "upstream": url}
+        for entry in self.projects:
+            if entry.get("name") == project:
+                entry["repos"] = list(entry.get("repos") or []) + [dict(repo)]
+                return {"project": dict(entry), "repo": dict(repo), "registered": True}
+        return {"project": {"name": str(project), "repos": [dict(repo)]},
+                "repo": dict(repo), "registered": True}
+
+    def remove_project_repo(self, project, repo):
+        """Unlink one repository: the folder stays on the server's disk."""
+        self._record("remove_project_repo", (project, repo))
+        self._maybe_raise("remove_project_repo")
+        for entry in self.projects:
+            if entry.get("name") == project:
+                entry["repos"] = [candidate for candidate in entry.get("repos") or []
+                                  if candidate.get("name") != repo]
+                return dict(entry)
+        return {"name": str(project), "repos": []}
 
     def list_conversations(self, project=None):
         self._record("list_conversations", (project,))
@@ -4185,8 +4524,10 @@ class TestFleetTuiCockpit(unittest.TestCase):
             cockpit.add_conversation(
                 _cockpit_conversation("c1", "alpha", "chat one", 30.0), messages=[]
             )
+            # A real answer from a live cockpit (500), not a disconnect: the
+            # message is reported and the typed text kept, exactly as before.
             cockpit.errors["send_message"] = fleet_tui.CockpitError(
-                0, "cannot reach cockpit"
+                500, "cannot reach cockpit"
             )
             app = self._app(cockpit)
             async with app.run_test(size=(140, 44)) as pilot:
@@ -5528,7 +5869,7 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                 self._agent("attempt:worker_9", role="worker", provider="claude",
                             model="sonnet", effort="medium", machine="worker1",
                             status="queued", activity="queued", steps=None,
-                            started_at=None),
+                            short_name="panel-wrap", started_at=None),
             ])
             app = self._app(cockpit)
             async with app.run_test(size=(80, 24)) as pilot:
@@ -5540,13 +5881,17 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                     and len(screen.query(fleet_tui.AgentLine)) == 2))
                 lines = list(screen.query(fleet_tui.AgentLine))
                 boss, worker = (_widget_plain(line) for line in lines)
-                # dot, role, provider/model/effort, machine, activity, step
-                self.assertTrue(boss.startswith("\u25cf boss agy/Neon/high @vivobook"), boss)
+                # symbol, real model, job, readable machine, short task name,
+                # activity, elapsed -- one compact line, in that order
+                self.assertTrue(
+                    boss.startswith("\u25cf Gemini Neon (High) boss @vivobook"), boss)
                 self.assertIn("bash: fleet-submit", boss)
-                self.assertIn("step 4", boss)
-                self.assertTrue(worker.startswith("\u25cb worker claude/sonnet/medium @worker1"), worker)
+                self.assertTrue(boss.endswith("5s"), boss)
+                self.assertTrue(worker.startswith("\u25cb sonnet worker @worker1"), worker)
+                self.assertIn("panel-wrap", worker)
                 self.assertIn("queued", worker)
-                self.assertNotIn("step", worker)
+                # a queued agent has no clock yet: no duration is invented
+                self.assertNotIn("0s", worker)
                 # every line fits the 80-column terminal, no wrapping
                 for line in lines:
                     self.assertLessEqual(len(_widget_plain(line)), 78)
@@ -5565,6 +5910,7 @@ class TestFleetTuiChatAgents(unittest.TestCase):
             cockpit.add_conversation(conv, messages=[])
             cockpit.add_agents("c3", [
                 self._agent("turn:c3", status="done", activity="done", steps=3,
+                            started_at=self.NOW - 65.0,
                             finished_at=self.NOW - 5.0),
             ])
             app = self._app(cockpit)
@@ -5578,7 +5924,12 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                 line = screen.query(fleet_tui.AgentLine).first()
                 self.assertIn("chat-agent-done", line.classes)
                 self.assertIn("dim", str(line.styles.text_style))
-                self.assertIn("\u2713 chat", _widget_plain(line))
+                # done: the check symbol, the real model, the job ...
+                self.assertIn("\u2713 deepseek-v4-1-flash-1017 chat",
+                              _widget_plain(line))
+                # ... and the clock stopped when the agent finished: 60 s
+                # worked, even though the row is still fading out
+                self.assertIn("@vivobook done 1m00s", _widget_plain(line))
                 # past the fade window the same answer draws nothing
                 screen._agent_clock = lambda: self.NOW + 60.0
                 await screen._apply_agents(cockpit.agents["c3"])
@@ -5918,7 +6269,11 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                     pilot, lambda: app.screen is screen
                     and len(screen.query(fleet_tui.AgentLine)) == 1))
                 text = _widget_plain(screen.query(fleet_tui.AgentLine).first())
-                self.assertTrue(text.startswith("* chat"), text)
+                # ascii symbol for a running agent, then the same fields
+                self.assertTrue(
+                    text.startswith("* deepseek-v4-1-flash-1017 chat @vivobook"),
+                    text)
+                self.assertIn("thinking", text)
                 self.assertTrue(text.isascii())
 
         asyncio.run(_run())
@@ -7406,6 +7761,10 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
 
     NOW = 2000.0
     BADGES = ("\u25c6", "\u2726", "\u2733")
+    #: Stands in for a rendered provider logo: a widget holding this exact
+    #: object got the image itself, while a ``textual_image.renderable.Image``
+    #: wrapper (what ``_logo_renderable`` builds) would be a different object.
+    LOGO_IMAGE = object()
 
     def _app(self, client=None, **kwargs):
         kwargs.setdefault("projects_file", "/tmp/projects.json")
@@ -7423,19 +7782,36 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
         return getattr(app.query_one("#graph").render(), "plain", "")
 
     def _logo_class(self, offsets=True):
-        """A fake textual-image widget class; ``offsets=False`` models a
-        Textual without per-widget offsets."""
+        """A fake textual-image widget class.
+
+        ``offsets=False`` is a stub widget whose style object carries neither
+        ``offset`` nor ``offset_x``/``offset_y``: the mount must then keep the
+        text badges (and never mounts the stub, so it needs only the two
+        attributes the logo path touches).  Nothing is monkey-patched onto a
+        real ``Static``: the style object is the installed Textual's own.
+        """
+        if not offsets:
+
+            class NoOffsetLogo:
+                def __init__(self, image=None, runner=None, provider=None,
+                             **kwargs):
+                    self.logo_image = image
+                    self.logo_runner = runner
+                    self.logo_provider = provider
+                    self.is_mounted = False
+                    self.styles = types.SimpleNamespace(
+                        position=None, width=0, height=0)
+
+            return NoOffsetLogo
 
         class Logo(fleet_tui.Static):
-            def __init__(self, renderable=None, runner=None, provider=None, **kwargs):
+            def __init__(self, image=None, runner=None, provider=None, **kwargs):
                 super().__init__(fleet_tui.Text("logo"))
                 self.logo_runner = runner
                 self.logo_provider = provider
-                if offsets:
-                    # RenderStyles accepts the attributes on this Textual, the
-                    # way a version with per-widget offsets would.
-                    self.styles.offset_x = 0
-                    self.styles.offset_y = 0
+                #: What textual-image was handed: the PIL image itself, or a
+                #: renderable wrapper (which the real widget rejects).
+                self.logo_image = image
 
         return Logo
 
@@ -7570,7 +7946,7 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
 
     def test_no_per_widget_offsets_keep_the_provider_tag(self):
         patches = self._patches(
-            self._logo_class(offsets=False), pil_image=object()
+            self._logo_class(offsets=False), pil_image=self.LOGO_IMAGE
         )
 
         async def check(app, pilot):
@@ -7603,7 +7979,7 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
         self._run_with(patches, check)
 
     def test_a_clean_mount_suppresses_the_provider_tag(self):
-        patches = self._patches(self._logo_class(), pil_image=object())
+        patches = self._patches(self._logo_class(), pil_image=self.LOGO_IMAGE)
 
         async def check(app, pilot):
             self.assertEqual(app._images_mode(), "logos")
@@ -7613,6 +7989,14 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
                 "a mounted logo must suppress the text tag it covers",
             )
             self.assertTrue(app._logo_widgets)
+            for widget in app._logo_widgets.values():
+                # the widget got the image itself, never a renderable wrapper
+                self.assertIs(widget.logo_image, self.LOGO_IMAGE)
+                # a zero-sized logo draws nothing at all
+                self.assertGreater(widget.region.width, 0)
+                self.assertGreater(widget.region.height, 0)
+                self.assertEqual(widget.region.width, fleet_tui.LOGO_WIDTH)
+                self.assertEqual(widget.region.height, fleet_tui.LOGO_HEIGHT)
             plain = self._plain(app)
             self.assertNotIn("vibe", plain)
             self.assertNotIn("gemini", plain)
@@ -7648,7 +8032,7 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
         single logo for its two rows and the uncovered row showed the bare
         badge glyph.  Every slot row must carry its own logo instead.
         """
-        patches = self._patches(self._logo_class(), pil_image=object())
+        patches = self._patches(self._logo_class(), pil_image=self.LOGO_IMAGE)
 
         async def check(app, pilot):
             self.assertEqual(app._images_mode(), "logos")
@@ -7661,18 +8045,20 @@ class TestProviderTagsOnTheImagePath(unittest.TestCase):
             self.assertEqual(set(app._logo_widgets), set(ports))
             self.assertEqual(len(app._logo_widgets), len(ports))
             # ... each on its own row (a shared offset would cover one row)
-            offsets = [
-                int(widget.styles.offset_y) for widget in app._logo_widgets.values()
-            ]
-            self.assertEqual(len(set(offsets)), len(ports), offsets)
+            rows = [widget.region.y for widget in app._logo_widgets.values()]
+            self.assertEqual(len(set(rows)), len(ports), rows)
             region = canvas.content_region
             box_y = canvas._boxes["worker1"]["rect"][1]
             for agent_id, y in ports.items():
                 widget = app._logo_widgets[agent_id]
                 self.assertTrue(widget.is_mounted)
-                self.assertEqual(
-                    int(widget.styles.offset_y), region.y + box_y + y
-                )
+                # the cells it claims (real Textual ``styles.offset``) are the
+                # cells it really lands on
+                self.assertEqual(widget.region.y, region.y + box_y + y)
+                self.assertEqual(widget.region.width, fleet_tui.LOGO_WIDTH)
+                self.assertGreater(widget.region.width, 0)
+                self.assertGreater(widget.region.height, 0)
+                self.assertIs(widget.logo_image, self.LOGO_IMAGE)
                 self.assertEqual(widget.logo_provider, "vibe")
             # every badge glyph painted in the graph is covered by a logo
             badge = fleet_tui_model.provider_info("vibe")["badge"]
@@ -8390,8 +8776,8 @@ class TestPart2bChatProjectsAndTabs(unittest.TestCase):
                                  timeout=5.0),
                     "POST /v1/projects was never called",
                 )
-                name, sent_url = cockpit.calls_of("create_project")[0][1]
-                self.assertEqual((name, sent_url), ("gamma", url))
+                name, sent_urls = cockpit.calls_of("create_project")[0][1]
+                self.assertEqual((name, sent_urls), ("gamma", [url]))
                 # the modal closes and the view is refreshed (a real fetch)
                 self.assertTrue(
                     await _until(
@@ -8441,6 +8827,184 @@ class TestPart2bChatProjectsAndTabs(unittest.TestCase):
                 )
                 self.assertEqual(cockpit.calls_of("create_project")[0][1],
                                  ("delta", None))
+
+        asyncio.run(_run())
+
+    def test_new_project_modal_creates_one_project_from_several_urls(self):
+        """One name and several urls (newlines, commas or spaces) create one
+        project holding one repository per url."""
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            urls = ["https://github.com/p4lang/p4c",
+                    "https://github.com/p4lang/behavioral-model",
+                    "https://github.com/p4lang/PI"]
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open_new_project(pilot, app)
+                screen.query_one("#newproj-name", fleet_tui.Input).value = "p4lang"
+                screen.query_one("#newproj-url", fleet_tui.Input).value = (
+                    "https://github.com/p4lang/p4c\n"
+                    "https://github.com/p4lang/behavioral-model, "
+                    "https://github.com/p4lang/PI")
+                await pilot.pause(0.05)
+                await pilot.click("#newproj-create")
+                self.assertTrue(
+                    await _until(pilot, lambda: cockpit.calls_of("create_project"),
+                                 timeout=5.0),
+                    "POST /v1/projects was never called",
+                )
+                self.assertEqual(cockpit.calls_of("create_project")[0][1],
+                                 ("p4lang", urls))
+
+        asyncio.run(_run())
+
+    def test_sidebar_keeps_a_multi_repo_project_on_one_line(self):
+        """The cockpit's grouping wins: two repositories of ``p4lang`` are one
+        sidebar line, never two, and that line keeps both projects' tasks."""
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0, projects=[{
+                "name": "p4lang", "repo": "/r/p4lang", "url": None, "kind": "git",
+                "ready": True, "conversations": 0,
+                "repos": [{"name": "p4lang-p4c", "path": "/r/p4lang-p4c"},
+                          {"name": "p4lang-behavioral-model",
+                           "path": "/r/p4lang-behavioral-model"}],
+            }])
+            client = _FakeClient()
+            client._tasks = [
+                {"id": "t-p4c", "project": "p4lang-p4c", "status": "running",
+                 "task": "port the p4c frontend", "paths": "a.py",
+                 "acceptance": "true", "revisions": 0, "last_feedback": "",
+                 "attempts": []},
+                {"id": "t-bm", "project": "p4lang-behavioral-model",
+                 "status": "reviewing", "task": "fix the model", "paths": "b.py",
+                 "acceptance": "true", "revisions": 0, "last_feedback": "",
+                 "attempts": []},
+            ]
+            client._runners = [
+                {"runner": "vivobook", "arch": "amd64", "online": True,
+                 "paused": False, "providers": ["vibe"], "roles": ["work"],
+                 "health": {"ok": True}, "projects": {"p4lang-p4c": ["work"]}},
+            ]
+            client._projects = [{"name": "p4lang-p4c", "path": "/r/p4lang-p4c"}]
+            app = self._app(cockpit, client=client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                # the cockpit's project list is fetched on its own thread: wait
+                # until the refresh has painted the one project row
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: "p4lang" in [row.project_name
+                                             for row in app.query(fleet_tui.ProjectRow)],
+                        timeout=5.0,
+                    ),
+                    [row.project_name for row in app.query(fleet_tui.ProjectRow)],
+                )
+                names = [row.project_name for row in app.query(fleet_tui.ProjectRow)]
+                self.assertEqual(names.count("p4lang"), 1, names)
+                self.assertNotIn("p4lang-p4c", names)
+                self.assertNotIn("p4lang-behavioral-model", names)
+                # both repositories' active tasks feed the one line's badge
+                self.assertTrue(
+                    await _until(pilot, lambda: app._badge_counts.get("p4lang") == 2,
+                                 timeout=5.0),
+                    app._badge_counts,
+                )
+                await app.set_project("p4lang")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: sorted(task["id"]
+                                       for task in (app.graph_state or {})["tasks"]) ==
+                                ["t-bm", "t-p4c"],
+                        timeout=5.0,
+                    ),
+                    (app.graph_state or {}).get("tasks"),
+                )
+
+        asyncio.run(_run())
+
+    def test_the_repos_screen_adds_a_repository(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0, projects=[{
+                "name": "p4lang", "repo": "/r/p4lang", "url": None, "kind": "git",
+                "ready": True, "conversations": 0,
+                "repos": [{"name": "p4lang-p4c", "path": "/r/p4lang-p4c"}],
+            }])
+            url = "https://github.com/blackdragoon26/p4lang-extra"
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app.set_project("p4lang")
+                await pilot.pause(0.05)
+                await pilot.press("R")
+                self.assertTrue(
+                    await _until(pilot, lambda: isinstance(app.screen,
+                                                           fleet_tui.RepoScreen))
+                )
+                screen = app.screen
+                self.assertIn("p4lang-p4c", self._plain(screen.query_one("#repos-list")))
+                field = screen.query_one("#repos-url", fleet_tui.Input)
+                field.focus()
+                field.value = url
+                await pilot.pause(0.05)
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: cockpit.calls_of("add_project_repo"),
+                                 timeout=5.0),
+                    "POST /v1/projects/{name}/repos was never called",
+                )
+                self.assertEqual(cockpit.calls_of("add_project_repo")[0][1],
+                                 ("p4lang", url))
+                self.assertTrue(
+                    await _until(pilot, lambda: "p4lang-extra" in
+                                 self._plain(screen.query_one("#repos-list")))
+                )
+                self.assertTrue(await _until(pilot, lambda: "added to p4lang" in
+                                             app._status_text),
+                                app._status_text)
+
+        asyncio.run(_run())
+
+    def test_the_repos_screen_removes_a_repository_and_says_the_folder_stays(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0, projects=[{
+                "name": "p4lang", "repo": "/r/p4lang", "url": None, "kind": "git",
+                "ready": True, "conversations": 0,
+                "repos": [{"name": "p4lang-p4c", "path": "/r/p4lang-p4c"},
+                          {"name": "p4lang-behavioral-model",
+                           "path": "/r/p4lang-behavioral-model"}],
+            }])
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app.set_project("p4lang")
+                await pilot.pause(0.05)
+                await pilot.press("R")
+                self.assertTrue(
+                    await _until(pilot, lambda: isinstance(app.screen,
+                                                           fleet_tui.RepoScreen))
+                )
+                screen = app.screen
+                field = screen.query_one("#repos-remove", fleet_tui.Input)
+                field.focus()
+                field.value = "p4lang-p4c"
+                await pilot.pause(0.05)
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: cockpit.calls_of("remove_project_repo"),
+                                 timeout=5.0),
+                    "the remove endpoint was never called",
+                )
+                self.assertEqual(cockpit.calls_of("remove_project_repo")[0][1],
+                                 ("p4lang", "p4lang-p4c"))
+                self.assertTrue(
+                    await _until(pilot, lambda: "still on disk" in app._status_text),
+                    app._status_text,
+                )
+                self.assertNotIn("p4lang-p4c", self._plain(screen.query_one("#repos-list")))
+                self.assertIn("p4lang-behavioral-model",
+                              self._plain(screen.query_one("#repos-list")))
 
         asyncio.run(_run())
 
@@ -10765,6 +11329,732 @@ class TestChatInputBox(unittest.TestCase):
         self.assertGreaterEqual(fleet_tui.ChatTextArea.MIN_LINES, 2)
         self.assertGreaterEqual(fleet_tui.ChatTextArea.MIN_HISTORY_LINES, 2)
         self.assertLessEqual(fleet_tui.ChatTextArea.MAX_SCREEN_SHARE, 0.5)
+
+
+class TestReadableMachineNames(unittest.TestCase):
+    """``openclaw-server`` is what the kernel answers, not a name to show."""
+
+    def test_the_metrics_line_names_the_machine_readably(self):
+        for runner, shown in (("openclaw-server", "worker1"),
+                              ("oracle-worker-1", "worker1"),
+                              ("oracle-main-fleet", "oracle-main"),
+                              ("mini-mac", "mini-mac")):
+            line = fleet_tui._machine_metrics_line(
+                {"runner": runner, "load1": 1.0, "cpu_count": 4})
+            self.assertIn(shown, line)
+            self.assertNotIn("openclaw-server", line)
+            self.assertNotIn("oracle-worker-1", line)
+
+    def test_the_actor_names_the_machine_readably(self):
+        self.assertEqual(fleet_tui._actor("openclaw-server", "vibe"),
+                         "worker1/vibe")
+        self.assertEqual(fleet_tui._actor("oracle-main-fleet", "claude",
+                                          "claude-sonnet-4-6"),
+                         "oracle-main/claude/claude-sonnet-4-6")
+
+    def test_the_task_info_line_leads_with_the_short_name(self):
+        summary = {"id": "t1", "short_name": "panel-wrap",
+                   "worker_runner": "openclaw-server", "worker_provider": "vibe",
+                   "worker_model": "mistral-large-4-0", "tokens": 14200}
+        line = fleet_tui._task_info_line(summary, "~/src/fleet", 140)
+        self.assertTrue(line.startswith("panel-wrap"), line)
+        self.assertIn("writer worker1/vibe/mistral-large-4-0", line)
+        self.assertIn("14.2k tok", line)
+        self.assertNotIn("openclaw-server", line)
+        # a task without a name spends no cells on one
+        bare = fleet_tui._task_info_line({"worker_runner": "worker1"}, "-", 140)
+        self.assertNotIn("panel-wrap", bare)
+        self.assertTrue(bare.strip())
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestUnifiedAgentRowInTheDashboard(unittest.TestCase):
+    """The dashboard's running-agent rows are the same one compact line."""
+
+    NOW = 2000.0
+
+    def _app(self):
+        cache_dir = tempfile.mkdtemp(prefix="agentrow-cache-")
+        self.addCleanup(shutil.rmtree, cache_dir, True)
+        return fleet_tui.FleetTuiApp(
+            client=_FakeClient(), projects_file="/tmp/projects.json",
+            refresh=600.0, clock=lambda: self.NOW, cache_dir=cache_dir)
+
+    def test_a_live_slot_is_one_line_with_every_field(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                line = app._slot_agent_line(
+                    {"role": "worker", "task_id": "t1", "status": "running",
+                     "model": "mistral-large-4-0", "short_name": "panel-wrap",
+                     "elapsed_s": 12.0},
+                    "openclaw-server")
+                self.assertEqual(
+                    line, "\u25cf mistral-large-4-0 worker @worker1 panel-wrap "
+                          "writing 12s")
+                self.assertNotIn("openclaw-server", line)
+                # a review slot says reviewing, with its own model and clock
+                review = app._slot_agent_line(
+                    {"role": "review", "task_id": "t1", "status": "running",
+                     "model": "claude-sonnet-4-6", "short_name": "panel-wrap",
+                     "elapsed_s": 245.0}, "vivobook")
+                self.assertIn("review", review)
+                self.assertIn("reviewing", review)
+                self.assertIn("claude-sonnet-4-6", review)
+                self.assertIn("4m05s", review)
+                # an idle slot invents neither a model nor a duration
+                idle = app._slot_agent_line(
+                    {"role": "idle", "task_id": None}, "vivobook")
+                self.assertEqual(idle, "\u25cb idle @vivobook")
+        asyncio.run(_run())
+
+    def test_the_agent_details_start_with_that_line(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                # a machine the fleet calls worker1, by its host name
+                app._all_machines = [{
+                    "runner": "openclaw-server", "arch": "arm64",
+                    "online": True, "paused": False, "health_ok": True,
+                    "slots": [{"agent_id": "openclaw-server:vibe",
+                               "provider": "vibe", "role": "worker",
+                               "task_id": "t1", "attempt_id": "a1",
+                               "status": "running", "elapsed_s": 12.0,
+                               "model": "mistral-large-4-0",
+                               "short_name": "panel-wrap"}],
+                }]
+                app._drawn_machines = list(app._all_machines)
+                lines = app._agent_lines("openclaw-server", "vibe")
+                self.assertIn("mistral-large-4-0", lines[0])
+                self.assertIn("@worker1", lines[0])
+                self.assertIn("panel-wrap", lines[0])
+                self.assertIn("writing", lines[0])
+                self.assertIn("12s", lines[0])
+                self.assertNotIn("\n", lines[0])
+                self.assertNotIn("openclaw-server", "\n".join(lines))
+                # the machine panel's running rows are the same one line
+                runner = "\n".join(app._runner_lines("openclaw-server"))
+                self.assertNotIn("openclaw-server", runner)
+                self.assertIn("panel-wrap", runner)
+                self.assertIn("mistral-large-4-0", runner)
+        asyncio.run(_run())
+
+    def test_the_graph_box_title_is_the_readable_name(self):
+        async def _run():
+            app = self._app()
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                canvas = app.query_one("#graph")
+                canvas.set_data(
+                    [{"runner": "openclaw-server", "online": True,
+                      "health_ok": True, "paused": False,
+                      "slots": [{"provider": "vibe", "role": "worker",
+                                 "task_id": "t1",
+                                 "agent_id": "openclaw-server:vibe"}]}],
+                    [])
+                await pilot.pause(0.05)
+                plain = getattr(canvas.render(), "plain", "")
+                self.assertIn("worker1", plain)
+                self.assertNotIn("openclaw-server", plain)
+                # the slot identity is still the runner's own: arrows, clicks
+                # and logos keep naming the box and the row the fleet knows
+                self.assertIn("openclaw-server", canvas._boxes)
+                self.assertIn("openclaw-server:vibe",
+                              canvas._boxes["openclaw-server"]["ports"])
+        asyncio.run(_run())
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestMapProviderLogos(unittest.TestCase):
+    """The map's provider boxes carry real textual-image badges (iTerm2)."""
+
+    NOW = 2000.0
+    #: Stands in for a rendered logo when Pillow is not installed: a widget
+    #: holding this exact object was handed the image itself, not a
+    #: ``textual_image.renderable.Image`` wrapper.
+    LOGO_IMAGE = object()
+
+    def _app(self):
+        cache_dir = tempfile.mkdtemp(prefix="maplogo-cache-")
+        self.addCleanup(shutil.rmtree, cache_dir, True)
+        return fleet_tui.FleetTuiApp(
+            client=_FakeClient(), projects_file="/tmp/projects.json",
+            refresh=600.0, clock=lambda: self.NOW, cache_dir=cache_dir)
+
+    @staticmethod
+    def _logo_class():
+        """A fake textual-image widget class (no protocol, no drawing).
+
+        Nothing is monkey-patched onto its style object: it is the installed
+        Textual's real ``RenderStyles``, which carries ``offset`` and has no
+        ``offset_x``/``offset_y`` at all.
+        """
+
+        class Logo(fleet_tui.Static):
+            def __init__(self, image=None, runner=None, provider=None,
+                         **kwargs):
+                super().__init__(fleet_tui.Text("logo"))
+                self.logo_runner = runner
+                self.logo_provider = provider
+                #: What textual-image was handed by the app.
+                self.logo_image = image
+
+        return Logo
+
+    @staticmethod
+    def _cells(scalar):
+        """A style length in cells (Textual keeps a width as a ``Scalar``)."""
+        return float(getattr(scalar, "value", scalar))
+
+    def _fake_logo_image(self, provider):
+        """One logo image per provider: the real PIL image, or a sentinel.
+
+        Real Pillow logos when Pillow is installed, so the mounted widget can
+        be checked for receiving a ``PIL.Image.Image`` itself; a sentinel
+        otherwise, which a wrapped image would not be either.
+        """
+        cache = getattr(self, "_logo_image_cache", None)
+        if cache is None:
+            cache = self._logo_image_cache = {}
+        if provider not in cache:
+            image = None
+            if fleet_tui._pil_available():
+                image = fleet_tui._provider_pil_image(
+                    fleet_tui_model.provider_info(provider))
+            cache[provider] = image if image is not None else self.LOGO_IMAGE
+        return cache[provider]
+
+    def _patches(self, env=None):
+        """textual-image + a graphics terminal, all faked."""
+        graphics = {"TERM": "xterm", "TERM_PROGRAM": "iTerm.app",
+                    "LC_TERMINAL": "iTerm2", "FLEET_TUI_IMAGES": ""}
+        graphics.update(env or {})
+        return [
+            mock.patch.object(fleet_tui, "textual_image", object()),
+            mock.patch.dict(os.environ, graphics),
+            mock.patch.object(fleet_tui, "_logo_widget_class", self._logo_class),
+            mock.patch.object(fleet_tui, "_pil_available", lambda: True),
+            mock.patch.object(fleet_tui, "_logo_image", self._fake_logo_image),
+        ]
+
+    def _run_with(self, patches, check, ascii_only=False):
+        async def _run():
+            started = []
+            try:
+                for patch in patches:
+                    patch.start()
+                    started.append(patch)
+                app = self._app()
+                async with app.run_test(size=(140, 44)) as pilot:
+                    await pilot.pause(0.1)
+                    app.push_screen(fleet_tui.MapScreen(
+                        state_provider=app._map_state,
+                        ascii_only=ascii_only,
+                        histories=app._map_history))
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        screen = app.screen
+                        if (isinstance(screen, fleet_tui.MapScreen)
+                                and screen._frame_obj is not None
+                                and not screen._logo_pending):
+                            break
+                        await pilot.pause(0.05)
+                    await check(app, pilot)
+            finally:
+                for patch in reversed(started):
+                    patch.stop()
+
+        asyncio.run(_run())
+
+    def test_the_map_mounts_a_logo_over_every_provider_box(self):
+        async def check(app, pilot):
+            screen = app.screen
+            self.assertIsInstance(screen, fleet_tui.MapScreen)
+            self.assertEqual(screen._images_mode(), "logos")
+            deadline = time.monotonic() + 2.0
+            while (time.monotonic() < deadline
+                   and len(screen._logo_widgets) < len(fleet_tui_map.PROVIDER_ORDER)):
+                await pilot.pause(0.05)
+            providers = [box for box in screen._frame_obj.boxes
+                         if box["kind"] == "provider"]
+            self.assertEqual(sorted(box["key"] for box in providers),
+                             sorted(fleet_tui_map.PROVIDER_ORDER))
+            self.assertEqual(sorted(screen._logo_widgets),
+                             sorted(fleet_tui_map.PROVIDER_ORDER))
+            region = screen.query_one("#map-body").content_region
+            for box in providers:
+                widget = screen._logo_widgets[box["key"]]
+                self.assertTrue(widget.is_mounted)
+                self.assertEqual(widget.logo_provider, box["key"])
+                # the widget got the image itself: handing the real
+                # textual-image widget a renderable is what raised and left
+                # the text badges in place (the iTerm2 report)
+                self.assertIs(widget.logo_image,
+                              self._logo_image_cache[box["key"]])
+                if PIL_IMAGE is not None:
+                    self.assertIsInstance(widget.logo_image, PIL_IMAGE)
+                # the badge cells the map itself named -- not a guess: the
+                # widget's real ``styles.offset`` pair is where it lands
+                expected = (region.x + box["badge_x"],
+                            region.y + box["badge_y"])
+                self.assertEqual(
+                    (float(widget.styles.offset.x.value),
+                     float(widget.styles.offset.y.value)),
+                    (float(expected[0]), float(expected[1])),
+                )
+                self.assertEqual(str(widget.styles.position), "absolute")
+                self.assertEqual((widget.region.x, widget.region.y), expected)
+                # a zero-sized widget renders nothing: the size is explicit
+                self.assertGreater(self._cells(widget.styles.width), 0)
+                self.assertGreater(self._cells(widget.styles.height), 0)
+                self.assertGreater(widget.region.width, 0)
+                self.assertGreater(widget.region.height, 0)
+            # the coloured text badge is still painted underneath
+            self.assertIn("mistral", screen.map_text())
+
+        self._run_with(self._patches(), check)
+
+    def test_the_images_env_still_forces_the_text_badges(self):
+        async def check(app, pilot):
+            screen = app.screen
+            self.assertEqual(screen._images_mode(), "badges")
+            await pilot.pause(0.1)
+            self.assertEqual(screen._logo_widgets, {})
+            # the picture keeps its own coloured badges
+            self.assertIn("mistral", screen.map_text())
+            self.assertIn("gemini", screen.map_text())
+
+        self._run_with(self._patches({"FLEET_TUI_IMAGES": "0"}), check)
+
+    def test_ascii_mode_keeps_the_text_badges(self):
+        """``--ascii`` is a promise about the output: no images at all."""
+
+        async def check(app, pilot):
+            screen = app.screen
+            self.assertEqual(screen._images_mode(), "badges")
+            await pilot.pause(0.1)
+            self.assertEqual(screen._logo_widgets, {})
+            self.assertIn("mistral", screen.map_text())
+            self.assertTrue(screen.map_text().isascii())
+
+        self._run_with(self._patches(), check, ascii_only=True)
+
+    def test_no_textual_image_keeps_the_text_badges(self):
+        patches = self._patches()
+        patches[0] = mock.patch.object(fleet_tui, "textual_image", None)
+
+        async def check(app, pilot):
+            screen = app.screen
+            self.assertEqual(screen._images_mode(), "badges")
+            await pilot.pause(0.1)
+            self.assertEqual(screen._logo_widgets, {})
+            self.assertIn("mistral", screen.map_text())
+
+        self._run_with(patches, check)
+
+
+class TestFleetTuiDisconnectErrors(unittest.TestCase):
+    """``_is_disconnect_error``: a restart is transient, an app error is not.
+
+    The TUI has to tell "the cockpit is being restarted" (retry: it will come
+    back) from "the cockpit answered and said no" (404 gone, 401 unauthorized:
+    retrying only repeats the same answer), because only the first one becomes
+    the ``disconnected`` state.
+    """
+
+    def _queue_error(self, status):
+        import queue_client
+
+        return queue_client.QueueError(status, "queue is not answering")
+
+    def test_a_cockpit_or_queue_that_cannot_be_reached_is_a_disconnect(self):
+        cases = [
+            fleet_tui.CockpitError(0, "connection refused"),
+            fleet_tui.CockpitError(502, "bad gateway"),
+            fleet_tui.CockpitError(503, "service unavailable"),
+            fleet_tui.CockpitError(504, "gateway timeout"),
+            self._queue_error(0),
+            self._queue_error(502),
+            self._queue_error(503),
+            self._queue_error(504),
+        ]
+        for exc in cases:
+            self.assertTrue(fleet_tui._is_disconnect_error(exc), exc)
+
+    def test_a_raw_socket_failure_is_a_disconnect(self):
+        cases = [
+            OSError("connection refused"),
+            ConnectionResetError("connection reset by peer"),
+            TimeoutError("timed out"),
+            urllib.error.URLError("name resolution failed"),
+        ]
+        for exc in cases:
+            self.assertTrue(fleet_tui._is_disconnect_error(exc), exc)
+
+    def test_application_errors_are_never_disconnects(self):
+        for status in (400, 401, 403, 404, 409, 500):
+            self.assertFalse(
+                fleet_tui._is_disconnect_error(
+                    fleet_tui.CockpitError(status, "a real answer")),
+                status,
+            )
+            self.assertFalse(
+                fleet_tui._is_disconnect_error(self._queue_error(status)), status)
+
+    def test_nothing_and_a_plain_failure_are_not_disconnects(self):
+        self.assertFalse(fleet_tui._is_disconnect_error(None))
+        self.assertFalse(fleet_tui._is_disconnect_error(RuntimeError("boom")))
+        self.assertFalse(fleet_tui._is_disconnect_error(
+            fleet_tui.CockpitError(None, "no status at all")))
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiCockpitRestart(unittest.TestCase):
+    """A cockpit restart: say ``disconnected``, then reload what was missed.
+
+    Every case here is a real Textual run: the dashboard notices the outage on
+    its refresh (and retries on its own), and an open chat -- loading, mid-turn
+    or simply idle -- shows ``disconnected``, keeps its transcript, and paints
+    the whole conversation again the moment the cockpit answers.
+    """
+
+    NOW = 2000.0
+
+    def _app(self, cockpit, refresh=60.0):
+        app = fleet_tui.FleetTuiApp(
+            client=_FakeClient(),
+            projects_file="/tmp/projects.json",
+            refresh=refresh,
+            clock=lambda: self.NOW,
+            cockpit_client=cockpit,
+        )
+        # Fast and deterministic: the armed retry fires within a pause.
+        app._reconnect_delay = 0.05
+        return app
+
+    def _cockpit(self, cid="c1", title="chat one", messages=None):
+        cockpit = _FakeCockpit(now=self.NOW)
+        conv = _cockpit_conversation(cid, "alpha", title, 30.0)
+        cockpit.add_conversation(conv, messages=messages or [])
+        return cockpit, conv
+
+    def _screen(self, conv, **kwargs):
+        kwargs.setdefault("vibe_home", "/tmp")
+        screen = fleet_tui.ChatScreen(conversation=conv, **kwargs)
+        screen._poll_delay = 0.02
+        screen._reconnect_delay = 0.02
+        return screen
+
+    def test_the_dashboard_says_disconnected_and_reconnects_by_itself(self):
+        async def _run():
+            cockpit, _conv = self._cockpit()
+            cockpit.boss_auto = {"quiet": False, "daily_count": 1, "daily_cap": 10}
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                await pilot.pause(0.1)
+                self.assertFalse(app._cockpit_disconnected)
+                self.assertEqual(app.boss_auto_badge_text(), "AUTO 1/10")
+                self.assertNotIn("disconnected", app._status_line())
+                rows_before = len(app.query(fleet_tui.ProjectRow))
+
+                # the cockpit goes away (an activation, a service restart)
+                cockpit.offline = True
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertTrue(app._cockpit_disconnected)
+                self.assertIn("disconnected", app._status_line())
+                self.assertIn("disconnected", app._summary_text())
+                # the last good data stays on screen instead of blanking
+                self.assertEqual(len(app.query(fleet_tui.ProjectRow)), rows_before)
+                self.assertEqual(app.boss_auto_badge_text(), "AUTO 1/10")
+
+                # it answers again, with news the outage hid
+                cockpit.projects = [
+                    {"name": "gamma", "repo": "gamma", "url": None, "kind": "git",
+                     "ready": True, "conversations": 0},
+                ]
+                cockpit.boss_auto = {"quiet": True, "daily_count": 4, "daily_cap": 10}
+                cockpit.offline = False
+                # no manual refresh: the armed retry is what reconnects
+                self.assertTrue(await _until(
+                    pilot, lambda: not app._cockpit_disconnected))
+                self.assertNotIn("disconnected", app._status_line())
+                self.assertNotIn("disconnected", app._summary_text())
+                self.assertEqual(app.boss_auto_badge_text(), "QUIET 4/10")
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any(p.get("name") == "gamma"
+                                for p in app._projects_raw)))
+
+        asyncio.run(_run())
+
+    def test_an_application_error_is_not_a_disconnect(self):
+        async def _run():
+            cockpit, _conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                # a live cockpit that answers "no" is not an outage
+                cockpit.errors["list_projects"] = fleet_tui.CockpitError(
+                    401, "unauthorized")
+                cockpit.errors["boss_auto_status"] = fleet_tui.CockpitError(
+                    401, "unauthorized")
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertFalse(app._cockpit_disconnected)
+                self.assertNotIn("disconnected", app._status_line())
+                self.assertIsNone(app._reconnect_timer)
+
+        asyncio.run(_run())
+
+    def test_an_initial_load_during_a_restart_waits_and_then_loads(self):
+        async def _run():
+            cockpit, conv = self._cockpit(
+                messages=[{"role": "assistant", "text": "before", "ts": self.NOW}])
+            cockpit.offline = True
+            app = self._app(cockpit)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+                self.assertTrue(await _until(
+                    pilot, lambda: "disconnected" in screen._chat_status_text))
+                # it did not give up: a retry timer is armed, nothing is lost
+                self.assertTrue(screen._disconnected)
+                self.assertIsNotNone(screen._reconnect_timer)
+                self.assertIn("disconnected",
+                              "\n".join(_chat_lines(app)))
+
+                # the cockpit comes back, with a reply that landed meanwhile
+                cockpit.messages["c1"] = [
+                    {"role": "assistant", "text": "before", "ts": self.NOW},
+                    {"role": "assistant", "text": "while away", "ts": self.NOW},
+                ]
+                cockpit.offline = False
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("while away" in line for line in _chat_lines(app))))
+                self.assertFalse(screen._disconnected)
+                self.assertEqual(screen._chat_status_text, "")
+                self.assertIsNone(screen._reconnect_timer)
+                self.assertFalse(any("disconnected" in line
+                                     for line in _chat_lines(app)))
+
+        asyncio.run(_run())
+
+    def test_screen_reconnect_timer_paints_without_dashboard_help(self):
+        async def _run():
+            cockpit, conv = self._cockpit(
+                messages=[{"role": "assistant", "text": "before", "ts": self.NOW}])
+            app = self._app(cockpit, refresh=60.0)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                self.assertFalse(app._cockpit_disconnected)
+                self.assertIsNone(app._reconnect_timer)
+
+                # Cockpit goes offline only as the chat opens; the dashboard's
+                # 60s refresh will not fire, so only ChatScreen's own reconnect
+                # timer can recover the transcript.
+                cockpit.offline = True
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+                self.assertTrue(await _until(
+                    pilot, lambda: "disconnected" in screen._chat_status_text))
+                self.assertTrue(screen._disconnected)
+                self.assertIsNotNone(screen._reconnect_timer)
+                self.assertFalse(app._cockpit_disconnected)
+
+                cockpit.messages["c1"] = [
+                    {"role": "assistant", "text": "before", "ts": self.NOW},
+                    {"role": "assistant", "text": "while away", "ts": self.NOW},
+                ]
+                cockpit.offline = False
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("while away" in line for line in _chat_lines(app))))
+                self.assertFalse(screen._disconnected)
+                self.assertEqual(screen._chat_status_text, "")
+                self.assertIsNone(screen._reconnect_timer)
+                self.assertFalse(any("disconnected" in line
+                                     for line in _chat_lines(app)))
+
+        asyncio.run(_run())
+
+    def test_a_turn_survives_a_restart_and_paints_what_it_missed(self):
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+                cockpit.turn_gate = threading.Event()
+                await screen._send("first ask")
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any(line.startswith("thinking...")
+                                for line in _chat_lines(app))))
+
+                # the cockpit restarts in the middle of the turn
+                cockpit.offline = True
+                self.assertTrue(await _until(
+                    pilot, lambda: "disconnected" in screen._chat_status_text))
+                # the turn, and the message that started it, stay on screen
+                self.assertTrue(any("first ask" in line for line in _chat_lines(app)))
+                self.assertTrue(any(line.startswith("thinking...")
+                                    for line in _chat_lines(app)))
+
+                # while it was away: a message, a pending card, the reply
+                cockpit.messages["c1"].append(
+                    {"role": "assistant", "text": "a note while away",
+                     "ts": self.NOW})
+                cockpit.add_confirm("c1", "restart runner vivobook")
+                cockpit.offline = False
+                cockpit.turn_gate.set()
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: not screen._disconnected
+                    and any("pong: first ask" in line
+                            for line in _chat_lines(app))))
+                self.assertNotIn("disconnected", screen._chat_status_text)
+                lines = _chat_lines(app)
+                self.assertTrue(any("a note while away" in line for line in lines),
+                                lines)
+                # the pending confirm card that arrived meanwhile is painted
+                def _has_card():
+                    try:
+                        screen.query_one("#confirm-card")
+                        return True
+                    except Exception:
+                        return False
+
+                self.assertTrue(await _until(pilot, _has_card))
+                self.assertEqual(screen._confirm_summary,
+                                 "restart runner vivobook")
+
+        asyncio.run(_run())
+
+    def test_an_idle_chat_follows_a_restart_and_loads_what_it_missed(self):
+        async def _run():
+            cockpit, conv = self._cockpit(
+                messages=[{"role": "assistant", "text": "hi", "ts": self.NOW}])
+            app = self._app(cockpit)
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("hi" in line for line in _chat_lines(app))))
+                self.assertIsNone(screen._poll_timer)
+
+                # the cockpit restarts while the chat just sits there
+                cockpit.offline = True
+                await app._rebuild()
+                self.assertTrue(await _until(
+                    pilot, lambda: "disconnected" in screen._chat_status_text))
+                self.assertTrue(screen._disconnected)
+
+                # a reply lands during the outage
+                cockpit.messages["c1"].append(
+                    {"role": "assistant", "text": "reply while away",
+                     "ts": self.NOW})
+                cockpit.offline = False
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("reply while away" in line
+                                for line in _chat_lines(app))))
+                self.assertFalse(screen._disconnected)
+                self.assertNotIn("disconnected", screen._chat_status_text)
+
+        asyncio.run(_run())
+
+    def test_a_message_sent_while_disconnected_runs_after_the_reconnect(self):
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+                cockpit.offline = True
+                await app._rebuild()
+                self.assertTrue(await _until(
+                    pilot, lambda: "disconnected" in screen._chat_status_text))
+
+                # the user types and sends anyway: nothing is dropped
+                await pilot.press(*list("sent while away"))
+                await pilot.press("enter")
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("sent while away" in line
+                                for line in _chat_lines(app))))
+                # the send could not land (one attempt, no reply), so the
+                # message waits in this chat's queue instead of vanishing
+                self.assertEqual(len(cockpit.calls_of("send_message")), 1)
+                self.assertEqual([item.get("text") for item in screen._queue],
+                                 ["sent while away"])
+                self.assertIn("disconnected", screen._chat_status_text)
+                self.assertFalse(any("pong: sent while away" in line
+                                     for line in _chat_lines(app)))
+
+                cockpit.offline = False
+                self.assertTrue(await _until(
+                    pilot, lambda: len(cockpit.calls_of("send_message")) == 2))
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("pong: sent while away" in line
+                                for line in _chat_lines(app))))
+                self.assertEqual(screen._queue, [])
+
+        asyncio.run(_run())
+
+    def test_a_404_is_not_a_disconnect_and_does_not_loop(self):
+        async def _run():
+            cockpit, conv = self._cockpit()
+            app = self._app(cockpit)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause(0.1)
+                cockpit.errors["get_conversation"] = fleet_tui.CockpitError(
+                    404, "no such conversation")
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: "could not load this chat" in screen._chat_status_text))
+                self.assertNotIn("disconnected", screen._chat_status_text)
+                self.assertFalse(screen._disconnected)
+                self.assertIsNone(screen._reconnect_timer)
+
+                # a 401 on a send is a real answer too: reported, text kept
+                cockpit.errors.pop("get_conversation", None)
+                cockpit.errors["send_message"] = fleet_tui.CockpitError(
+                    401, "unauthorized")
+                await pilot.press(*list("keep me"))
+                await pilot.press("enter")
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("error: unauthorized - keep typing to retry" in line
+                                for line in _chat_lines(app))))
+                self.assertNotIn("disconnected", screen._chat_status_text)
+                self.assertFalse(screen._disconnected)
+                self.assertIsNone(screen._reconnect_timer)
+                self.assertEqual(
+                    screen.query_one("#chat-input").text, "keep me")
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

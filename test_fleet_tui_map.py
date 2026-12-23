@@ -630,5 +630,99 @@ class TestMapFrame(unittest.TestCase):
         self.assertEqual(frame.height, len(frame.lines))
 
 
+class TestMapProviderBoxes(unittest.TestCase):
+    """The cells a screen needs to lay a real logo over a provider box."""
+
+    def test_every_provider_box_reports_its_badge_cells(self):
+        frame = fleet_tui_map.render_map(_state(), width=100, height=40)
+        providers = [box for box in frame.boxes if box["kind"] == "provider"]
+        self.assertEqual([box["key"] for box in providers],
+                         list(fleet_tui_map.PROVIDER_ORDER))
+        for box in providers:
+            # the rectangle is on the frame, inside the badge row, and the
+            # badge it covers is the two cells the mark and the name begin at
+            self.assertLess(box["y"], frame.height)
+            self.assertLessEqual(box["x"] + box["width"], frame.width)
+            self.assertEqual(box["badge_y"], box["y"] + 1)
+            self.assertGreaterEqual(box["badge_width"], 1)
+            self.assertGreaterEqual(box["badge_height"], 1)
+            self.assertLessEqual(
+                box["badge_x"] + box["badge_width"], box["x"] + box["width"]
+            )
+            line = frame.lines[box["badge_y"]]
+            self.assertIn(fleet_tui_map.PROVIDER_MARKS[box["key"]],
+                          line[box["badge_x"]:box["badge_x"] + 2])
+        # the machine boxes and the fixed ones are named too, so a caller can
+        # place something over any of them without re-deriving the geometry
+        kinds = {box["kind"] for box in frame.boxes}
+        self.assertEqual(kinds, {"you", "queue", "machine", "provider"})
+
+
+class TestReadableMachineNamesOnTheMap(unittest.TestCase):
+    """``openclaw-server`` never reaches the picture: the box says ``worker1``."""
+
+    def test_the_host_name_is_drawn_as_the_runner_name(self):
+        runners = [{"runner": "openclaw-server", "online": True, "paused": False,
+                    "load1": 0.5, "cpu_count": 4, "providers": ["vibe"]}]
+        state = fleet_tui_map.build_map_state([], runners, now=1000.0)
+        self.assertEqual(state["machines"][0]["name"], "openclaw-server")
+        self.assertEqual(state["machines"][0]["display"], "worker1")
+        frame = fleet_tui_map.render_map(state, width=100, height=40)
+        self.assertNotIn("openclaw-server", frame.plain)
+        self.assertIn("worker1", frame.plain)
+
+    def test_oracle_names_fold_onto_the_one_readable_name(self):
+        runners = [{"runner": "oracle-worker-1", "online": False,
+                    "paused": False, "providers": ["vibe"]},
+                   {"runner": "oracle-main-fleet", "online": True,
+                    "paused": False, "providers": ["claude"]}]
+        state = fleet_tui_map.build_map_state([], runners, now=1000.0)
+        self.assertEqual([machine["display"] for machine in state["machines"]],
+                         ["worker1", "oracle-main"])
+        # a custom runner name is preserved, never rewritten
+        state = fleet_tui_map.build_map_state(
+            [], [{"runner": "mini-mac", "online": True, "paused": False}],
+            now=1000.0)
+        self.assertEqual(state["machines"][0]["display"], "mini-mac")
+
+
+class TestMapRunningAgents(unittest.TestCase):
+    """The map reports the same one-line agent view the dashboard shows."""
+
+    def test_a_running_agent_is_one_compact_line(self):
+        task = _running_task("t1", "worker1", "vibe")
+        task["short_name"] = "panel-wrap"
+        task["ai"] = {"worker": {"provider": "vibe",
+                                 "model": "mistral-large-4-0"}}
+        for attempt in task["attempts"]:
+            attempt["started"] = 990.0
+        state = fleet_tui_map.build_map_state([task], _runners(), now=1000.0)
+        frame = fleet_tui_map.render_map(state, width=100, height=40)
+        self.assertEqual(len(frame.running), 1)
+        line = frame.running[0]
+        self.assertIn("mistral-large-4-0", line)
+        self.assertIn("worker", line)
+        self.assertIn("@worker1", line)
+        self.assertIn("panel-wrap", line)
+        self.assertIn("writing", line)
+        self.assertIn("10s", line)
+        self.assertNotIn("\n", line)
+
+    def test_a_review_agent_says_reviewing(self):
+        task = _running_task("t1", "vivobook", "claude", kind="review")
+        task["short_name"] = "critic pass"
+        for attempt in task["attempts"]:
+            attempt["started"] = 940.0
+        state = fleet_tui_map.build_map_state([task], _runners(), now=1000.0)
+        frame = fleet_tui_map.render_map(state, width=100, height=40)
+        self.assertIn("reviewing", frame.running[0])
+        self.assertIn("critic pass", frame.running[0])
+        self.assertIn("1m00s", frame.running[0])
+
+    def test_no_running_agent_means_no_lines(self):
+        frame = fleet_tui_map.render_map(_state(tasks=[]), width=80, height=24)
+        self.assertEqual(frame.running, ())
+
+
 if __name__ == "__main__":
     unittest.main()

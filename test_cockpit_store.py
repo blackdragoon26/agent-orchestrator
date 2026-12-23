@@ -19,6 +19,8 @@ from fleet_cockpit_store import (
     CockpitStore,
     collapse_title,
     load_runner_projects,
+    project_repos,
+    repo_name_for,
     validate_project_name,
 )
 
@@ -79,6 +81,103 @@ class StoreTest(unittest.TestCase):
             store.add_project("Bad Name", None, None, "local")
         with self.assertRaises(ValueError):
             store.add_project("../evil", None, None, "local")
+
+    def test_a_project_holds_several_repositories(self):
+        """One project, one repository per url: each keeps its own path and
+        its own origin/upstream pair, and the project keeps the first of them
+        in the single-repo fields an older reader still uses."""
+        store = self.store
+        p4c = self.tmp / "p4c"
+        p4c.mkdir()
+        project, created = store.add_project(
+            "p4lang", str(p4c), "https://github.com/p4lang/p4c", "remote",
+            repos=[{"name": "p4lang", "path": str(p4c),
+                    "url": "https://github.com/p4lang/p4c",
+                    "origin": "https://github.com/me/p4c",
+                    "upstream": "https://github.com/p4lang/p4c"}])
+        self.assertTrue(created)
+        self.assertEqual([repo["name"] for repo in project_repos(project)], ["p4lang"])
+        self.assertEqual(project["repos"][0]["origin"], "https://github.com/me/p4c")
+        self.assertEqual(project["repos"][0]["upstream"], "https://github.com/p4lang/p4c")
+
+        bm = self.tmp / "p4lang-behavioral-model"
+        bm.mkdir()
+        project, repo = store.add_project_repo(
+            "p4lang", str(bm), "https://github.com/p4lang/behavioral-model",
+            "https://github.com/me/behavioral-model",
+            "https://github.com/p4lang/behavioral-model")
+        # the second repository takes a name of its own, the first keeps the
+        # project's name (the name a single-repo project is registered under)
+        self.assertEqual(repo["name"], "p4lang-behavioral-model")
+        self.assertEqual([entry["name"] for entry in project_repos(project)],
+                         ["p4lang", "p4lang-behavioral-model"])
+        self.assertEqual(store.get_project("p4lang")["repos"][1]["path"],
+                         os.path.realpath(str(bm)))
+        with self.assertRaises(ValueError):
+            store.add_project_repo("p4lang", str(bm), "https://github.com/x/y")
+        with self.assertRaises(UnknownProject):
+            store.add_project_repo("nope", str(bm), "https://github.com/x/y")
+
+    def test_removing_a_repository_keeps_its_folder(self):
+        store = self.store
+        first = self.tmp / "one"
+        second = self.tmp / "p4lang-two"
+        first.mkdir()
+        second.mkdir()
+        store.add_project("p4lang", str(first), "https://github.com/me/one", "remote")
+        store.add_project_repo("p4lang", str(second), "https://github.com/me/two")
+        project = store.remove_project_repo("p4lang", "p4lang-two")
+        self.assertEqual([entry["name"] for entry in project_repos(project)], ["p4lang"])
+        self.assertTrue(second.is_dir(), "the removed repository folder was deleted")
+        self.assertEqual(project["repo"], os.path.realpath(str(first)))
+        with self.assertRaises(ValueError):
+            store.remove_project_repo("p4lang", "p4lang-two")
+        with self.assertRaises(UnknownProject):
+            store.remove_project_repo("nope", "p4lang")
+        # removing the last repository leaves the project with no repo at all
+        empty = store.remove_project_repo("p4lang", "p4lang")
+        self.assertEqual(project_repos(empty), [])
+        self.assertIsNone(empty["repo"])
+        self.assertTrue(first.is_dir())
+
+    def test_a_legacy_single_repo_record_still_reads(self):
+        """The old ``repo``/``url`` shape is one repository named after the
+        project: every reader sees the same thing, and a second repository can
+        still be added to it."""
+        path = self.tmp / "legacy"
+        path.mkdir()
+        (self.home / "projects.json").write_text(json.dumps({"projects": [
+            {"name": "legacy", "repo": str(path),
+             "url": "https://github.com/me/legacy", "kind": "remote", "created": 1.0},
+        ]}))
+        os.chmod(self.home / "projects.json", 0o600)
+        project = self.store.get_project("legacy")
+        self.assertNotIn("repos", project)
+        self.assertEqual(project_repos(project), [
+            {"name": "legacy", "path": os.path.realpath(str(path)),
+             "url": "https://github.com/me/legacy"}])
+        other = self.tmp / "legacy-other"
+        other.mkdir()
+        project, repo = self.store.add_project_repo(
+            "legacy", str(other), "https://github.com/me/other")
+        self.assertEqual(repo["name"], "legacy-other")
+        self.assertEqual(project["repo"], os.path.realpath(str(path)))
+        self.assertEqual([entry["name"] for entry in project_repos(project)],
+                         ["legacy", "legacy-other"])
+
+    def test_repo_names_stay_inside_the_project_name_space(self):
+        self.assertEqual(repo_name_for("p4lang", "https://github.com/p4lang/p4c", []),
+                         "p4lang")
+        self.assertEqual(
+            repo_name_for("p4lang", "https://github.com/p4lang/PI.git", ["p4lang"]),
+            "p4lang-pi")
+        self.assertEqual(
+            repo_name_for("p4lang", "https://github.com/p4lang/p4c",
+                          ["p4lang", "p4lang-p4c"]),
+            "p4lang-p4c-2")
+        # every name it hands out is a name the store (and the queue) accept
+        for url in ("https://github.com/p4lang/p4c", "https://x.test/a/b..c/"):
+            validate_project_name(repo_name_for("p", url, ["p"]))
 
     def test_seed_from_runner_file(self):
         runner_file = self.tmp / "runner.json"

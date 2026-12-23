@@ -160,7 +160,28 @@ class QueueClientTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             task_from_fleet({"id": "x", "task": "t"}, str(self.tmp), str(self.projects))
 
+    def test_task_from_fleet_copies_the_short_name_or_its_title(self):
+        task = task_from_fleet({"task": "t", "short_name": "panel-wrap"},
+                               str(self.repo), str(self.projects))
+        self.assertEqual(task["short_name"], "panel-wrap")
+        # ``title`` is the other spelling of the same field
+        task = task_from_fleet({"task": "t", "title": "panel-wrap"},
+                               str(self.repo), str(self.projects))
+        self.assertEqual(task["short_name"], "panel-wrap")
+        # nothing invented when neither names one
+        self.assertNotIn("short_name",
+                         task_from_fleet({"task": "t"}, str(self.repo),
+                                         str(self.projects)))
+
     # -- submit / status ----------------------------------------------------
+
+    def test_submit_takes_a_short_name_of_its_own(self):
+        task = self.fleet_task("t1")
+        self.assertEqual(self.client.submit(task, short_name=" panel  wrap "),
+                         "t1")
+        self.assertEqual(self.client.status("t1")["short_name"], "panel wrap")
+        # the dict is copied, never mutated in place
+        self.assertNotIn("short_name", task)
 
     def test_submit_then_status_shows_queued_with_base_sha(self):
         task = self.fleet_task("t1", paths="docs", acceptance="true", priority=3)

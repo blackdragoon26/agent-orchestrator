@@ -79,6 +79,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 from urllib.parse import urlparse
 
 from rich.text import Text
@@ -196,6 +197,7 @@ __all__ = [
     "CockpitError",
     "COCKPIT_NOT_CONFIGURED",
     "sanitize_id",
+    "_is_disconnect_error",
 ]
 
 # Per-status colors: green = ok, yellow = in progress, red = needs the
@@ -495,7 +497,8 @@ def _machine_metrics_line(machine, ascii_only=False):
     machine = machine or {}
     bars = fleet_tui_model.metrics_bars(machine, cells=4)
     name = _truncate(
-        _clean(str(machine.get("runner") or "?")), 12, ascii_only
+        fleet_tui_model.readable_machine(machine.get("runner")) or "?", 12,
+        ascii_only,
     )
     return "  ".join(
         [
@@ -516,15 +519,47 @@ def _images_env_forced_off():
     return os.environ.get("FLEET_TUI_IMAGES", "").strip() == "0"
 
 
+def _images_env_forced_on():
+    """``FLEET_TUI_IMAGES=1`` asks for images even where detection cannot tell.
+
+    A terminal the environment does not name -- tmux over ssh into a Mac, a
+    wrapper that drops ``TERM_PROGRAM`` -- is exactly the case the variable is
+    for: the human can say "this terminal draws images" when nothing else can.
+    """
+    return os.environ.get("FLEET_TUI_IMAGES", "").strip() == "1"
+
+
 def _terminal_reports_graphics():
-    """True when the terminal advertises kitty graphics or iTerm2 inline images."""
+    """True when the terminal advertises kitty graphics or iTerm2 inline images.
+
+    iTerm2 is asked by every name it answers with, because the most common way
+    to run the dashboard is not a local shell: inside tmux or over ssh the
+    ``TERM_PROGRAM`` variable iTerm2 sets locally is often gone, while
+    ``LC_TERMINAL``, ``ITERM_SESSION_ID`` and ``ITERM_PROFILE`` survive (they
+    are what the terminal itself exports into the session).  Kitty is the same
+    idea from the other side: ``TERM=xterm-kitty`` locally, ``KITTY_WINDOW_ID``
+    once a kitty window is really behind the session.
+    """
     term = os.environ.get("TERM", "").lower()
     program = os.environ.get("TERM_PROGRAM", "").lower()
+    lc_terminal = os.environ.get("LC_TERMINAL", "").lower()
     if "kitty" in term or os.environ.get("KITTY_WINDOW_ID"):
         return True
-    if program.startswith("iterm"):
+    if "iterm" in program or "iterm" in lc_terminal:
+        return True
+    if os.environ.get("ITERM_SESSION_ID") or os.environ.get("ITERM_PROFILE"):
         return True
     return False
+
+
+def _terminal_graphics_protocol():
+    """``"iterm"``, ``"kitty"`` or ``""``: what this terminal can draw."""
+    term = os.environ.get("TERM", "").lower()
+    if "kitty" in term or os.environ.get("KITTY_WINDOW_ID"):
+        return "kitty"
+    if _terminal_reports_graphics():
+        return "iterm"
+    return ""
 
 
 def _pil_available():
@@ -594,17 +629,52 @@ def _logo_renderable(pil_image):
         return None
 
 
+#: The widget classes ``textual-image`` may ship, best first.  ``AutoImage``
+#: renders through whatever protocol the terminal speaks (kitty's terminal
+#: graphics protocol, sixel in iTerm2) and is what the package's own docs use;
+#: ``Image`` is the older name of the auto widget, and the protocol-specific
+#: classes are the fallback for a release that ships only those.
+_LOGO_WIDGET_NAMES = ("AutoImage", "Image", "TGPImage", "SixelImage",
+                      "HalfcellImage", "UnicodeImage")
+#: iTerm2 draws sixel images (and has no terminal graphics protocol), so a
+#: release without the auto widget is asked for the sixel one before kitty's.
+_ITERM_WIDGET_NAMES = ("AutoImage", "Image", "SixelImage", "HalfcellImage",
+                       "UnicodeImage", "TGPImage")
+
+
+def _logo_widget_base():
+    """The ``textual-image`` widget class to subclass here, or ``None``.
+
+    Read off the real package (``textual_image.widget``): the auto class when
+    it exists, else the one that speaks this terminal's protocol.
+    """
+    if textual_image is None:
+        return None
+    module = getattr(textual_image, "widget", None)
+    if module is None:
+        try:
+            from textual_image import widget as module
+        except Exception:
+            return None
+    names = _ITERM_WIDGET_NAMES if _terminal_graphics_protocol() == "iterm" \
+        else _LOGO_WIDGET_NAMES
+    for name in names:
+        candidate = getattr(module, name, None)
+        if isinstance(candidate, type):
+            return candidate
+    return None
+
+
 def _logo_widget_class():
     """A textual-image ``Image`` widget subclass that forwards clicks, or None."""
     if textual_image is None:
         return None
-    try:
-        from textual_image.widget import Image as _Image
-    except Exception:
+    base = _logo_widget_base()
+    if base is None:
         return None
     try:
 
-        class ProviderLogo(_Image):
+        class ProviderLogo(base):
             def __init__(self, *args, runner=None, provider=None, **kwargs):
                 self.logo_runner = runner
                 self.logo_provider = provider
@@ -617,6 +687,155 @@ def _logo_widget_class():
                     await select(self.logo_runner, self.logo_provider)
 
         return ProviderLogo
+    except Exception:
+        return None
+
+
+def _make_logo_widget(logo_cls, image, **kwargs):
+    """A ``logo_cls`` widget for ``image`` (a PIL image), or raise.
+
+    The real widget classes take the ``PIL.Image.Image`` itself, so that is
+    always tried first; only a ``TypeError`` from that -- a release that wants a
+    rendered object instead -- falls back to the ``textual_image.renderable``
+    wrapper.  Any other failure reaches the caller, which keeps the badge.
+    """
+    try:
+        return logo_cls(image, **kwargs)
+    except TypeError:
+        renderable = _logo_renderable(image)
+        if renderable is None:
+            raise
+        return logo_cls(renderable, **kwargs)
+
+
+#: The cells one provider logo covers.  Never zero: ``textual-image`` draws
+#: nothing at all for a widget whose box is 0x0 cells, which is how a "working"
+#: logo path ends up showing text only (the iTerm2 report).
+LOGO_WIDTH = 2
+LOGO_HEIGHT = 1
+
+
+def _place_logo(widget, x, y, width=LOGO_WIDTH, height=LOGO_HEIGHT):
+    """Place ``widget`` over cells ``(x, y)`` with an explicit cell size.
+
+    Returns False when this Textual cannot offset a widget at all (the caller
+    then keeps the coloured text badge instead of a logo it cannot position).
+    The size is always set explicitly -- a logo left to layout collapses to
+    nothing -- and the offset is what puts it exactly over the badge cell it
+    replaces.
+
+    Real Textual (``RenderStyles``) carries ``offset`` (a pair) plus
+    ``position``/``overlay``; ``offset_x``/``offset_y`` never existed there, and
+    checking for them was why every logo silently stayed a text badge.  The
+    per-axis attributes are only the fallback for stub style objects.
+    """
+    styles = getattr(widget, "styles", None)
+    if styles is None:
+        return False
+    try:
+        if hasattr(styles, "offset"):
+            styles.position = "absolute"
+            if hasattr(styles, "overlay"):
+                # Overlay on the screen layer: a logo is painted over text the
+                # frame already drew, so no scrolling/clipping may push it away.
+                styles.overlay = "screen"
+            styles.width = max(1, int(width))
+            styles.height = max(1, int(height))
+            styles.offset = (int(x), int(y))
+            return True
+        if not (hasattr(styles, "offset_x") and hasattr(styles, "offset_y")):
+            return False
+        styles.position = "absolute"
+        styles.width = max(1, int(width))
+        styles.height = max(1, int(height))
+        styles.offset_x = int(x)
+        styles.offset_y = int(y)
+    except Exception:
+        return False
+    return True
+
+
+def _images_supported(ascii_only=False):
+    """True when real provider logos can be drawn here (badges otherwise).
+
+    A graphics terminal and an importable ``textual_image`` are not enough:
+    the path must be usable end to end (a logo *widget* class and Pillow for
+    the image), otherwise the coloured text tag stays -- a bare badge glyph
+    must never be exposed by a probe that only guesses.  ``--ascii`` is a
+    promise about the output, so it keeps the text badges too.
+    """
+    if ascii_only:
+        return False
+    if _images_env_forced_off():
+        return False
+    if textual_image is None:
+        return False
+    if not (_terminal_reports_graphics() or _images_env_forced_on()):
+        return False
+    if _logo_widget_class() is None:
+        return False
+    if not _pil_available():
+        return False
+    return True
+
+
+def _stdio_is_a_tty():
+    """True when both stdin and stdout are the human's terminal."""
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except Exception:
+        return False
+
+
+def _import_textual_image_widget():
+    """Import ``textual_image.widget``; the import itself is the terminal probe."""
+    from textual_image import widget
+
+    return widget
+
+
+def _prime_textual_image(ascii_only=False):
+    """Import ``textual_image.widget`` before Textual claims the terminal.
+
+    ``textual-image`` asks the terminal which graphics protocol it speaks while
+    its widget module is imported (a cursor-position query on stdin/stdout).
+    Imported from inside the running app -- which is what the first logo sync
+    would otherwise do -- the answer can no longer arrive, the package falls
+    back to a text protocol and every logo renders as text.  Priming it here
+    makes the probe run on a terminal that still answers.
+
+    Never raises, and never touches a terminal that is not the human's: a
+    non-tty stdin/stdout (a pipe, CI, a unit test), ``--ascii``,
+    ``FLEET_TUI_IMAGES=0`` and a terminal that reports no graphics protocol all
+    leave the module unimported.  Returns True when the module was primed.
+    """
+    if ascii_only or textual_image is None:
+        return False
+    if _images_env_forced_off():
+        return False
+    if not (_terminal_reports_graphics() or _images_env_forced_on()):
+        return False
+    if not _stdio_is_a_tty():
+        return False
+    try:
+        _import_textual_image_widget()
+    except Exception:
+        return False
+    return True
+
+
+def _logo_image(provider):
+    """The logo image of one provider, or ``None`` when it cannot render.
+
+    A ``textual_image.widget`` class takes the ``PIL.Image.Image`` itself; the
+    ``textual_image.renderable.Image`` wrapper (``_logo_renderable``) is what a
+    plain ``Static`` would display, and handing it to the image widget raises on
+    the real package -- which the badge fallback then swallowed, so no logo was
+    ever mounted on iTerm2 or kitty.
+    """
+    try:
+        info = fleet_tui_model.provider_info(provider)
+        return _provider_pil_image(info)
     except Exception:
         return None
 
@@ -860,7 +1079,7 @@ def _short_home(path):
 
 def _actor(runner, provider=None, model=None):
     """``vivobook/vibe`` (plus ``/model``) for one attempt's machine."""
-    runner = str(runner or "").strip()
+    runner = fleet_tui_model.readable_machine(runner)
     provider = str(provider or "").strip()
     model = str(model or "").strip()
     if not runner and not provider and not model:
@@ -876,13 +1095,15 @@ def _actor(runner, provider=None, model=None):
 
 
 def _task_info_line(summary, work_folder="-", width=0, ascii_only=False):
-    """The task's one compact info line: the four fields, clipped to ``width``.
+    """The task's one compact info line: its fields, clipped to ``width``.
 
-    ``writer vivobook/vibe · review oracle/claude · 14.2k tok · ~/…/fleet-run``
-    -- the writer and reviewer name the machine and provider (and the model
-    only when an attempt recorded one), the token count is the total across
-    the task's attempts and the folder is the project's checkout path.  Every
-    field stays on the line; one the queue never recorded reads ``-``.
+    ``panel-wrap · writer worker1/vibe/mistral-large-4-0 · review … · 14.2k tok
+    · ~/…/fleet-run`` -- the short task name the boss gave the task leads, the
+    writer and reviewer name the readable machine, the provider and the model
+    the attempt recorded, the token count is the total across the task's
+    attempts and the folder is the project's checkout path.  Every field stays
+    on the line; one the queue never recorded reads ``-`` (or, for the short
+    name, is absent: the queue has no name for that task).
     """
     summary = summary or {}
     try:
@@ -909,13 +1130,21 @@ def _task_info_line(summary, work_folder="-", width=0, ascii_only=False):
         ("", _fmt_tokens(summary.get("tokens"))),
         ("", work_folder),
     ]
+    short_name = fleet_tui_model.agent_short_name(summary)
+    if short_name:
+        # The short name the boss gave the task leads the line: it is the name
+        # the human queued the work under, and a task without one simply does
+        # not spend the cells.
+        parts.insert(0, ("", short_name))
     wide = _info_line(parts, 1 << 16, ascii_only)
     if len(wide) <= width:
         return wide
     # The panel is narrow: the labels would eat the values, so they go first
-    # and the fixed order (writer, reviewer, tokens, folder) speaks for itself.
+    # and the fixed order (short name, writer, reviewer, tokens, folder)
+    # speaks for itself.  The tokens and the folder shrink last.
     return _info_line(
-        [("", value) for _label, value in parts], width, ascii_only, keep=(2, 3)
+        [("", value) for _label, value in parts], width, ascii_only,
+        keep=(len(parts) - 2, len(parts) - 1),
     )
 
 
@@ -1034,7 +1263,7 @@ def _slot_keys(machines):
     return keys
 
 
-def _visible_tasks(tasks, project, state_filter, now):
+def _visible_tasks(tasks, project, state_filter, now, groups=None):
     """Tasks shown under one project tab and one state filter.
 
     ``running`` (the old name ``active`` still reads as it) = queued/running/
@@ -1043,7 +1272,9 @@ def _visible_tasks(tasks, project, state_filter, now):
     status, ``all`` = everything.
     ``project`` is a sidebar tab label: the reserved ``all`` tab shows every
     project, while a real project named ``all`` carries the disambiguated
-    label from ``fleet_tui_model.project_label``.
+    label from ``fleet_tui_model.project_label``. ``groups``
+    (``fleet_tui_model.project_groups``) folds a multi-repo project's
+    repositories into its one sidebar line, so that tab keeps their tasks.
     """
     name = fleet_tui_model.project_filter(project)
     state_filter = fleet_tui_model.normalize_state_filter(state_filter)
@@ -1051,7 +1282,8 @@ def _visible_tasks(tasks, project, state_filter, now):
     visible = []
     for task in tasks or []:
         task = task or {}
-        if name is not None and task.get("project") != name:
+        if (name is not None
+                and fleet_tui_model.group_project(task.get("project"), groups) != name):
             continue
         status = task.get("status")
         if exact is not None:
@@ -1623,7 +1855,11 @@ class GraphCanvas(NoSelectStatic):
         ``{"cells": [(ch, style)], "port": provider-or-None, "y": None}``.
         """
         machine = machine or {}
-        name = _clean(str(machine.get("runner") or "?"))
+        # ``runner`` is the machine's identity (arrows, clicks and logos name
+        # it); the title is what a human calls the box: ``worker1``, never the
+        # kernel's own ``openclaw-server``.
+        runner = _clean(str(machine.get("runner") or "?"))
+        name = fleet_tui_model.readable_machine(runner) or "?"
         # A paused machine's box says so with the state word in its title
         # (never a new glyph): "vivobook paused".
         title = name
@@ -1643,7 +1879,7 @@ class GraphCanvas(NoSelectStatic):
             # Arrows, clicks and logos all name it, so two rows of the same
             # provider are never confused for one another.
             agent_id = str(
-                slot.get("agent_id") or "%s:%s" % (name, provider)
+                slot.get("agent_id") or "%s:%s" % (runner, provider)
             )
             info = fleet_tui_model.provider_info(provider, ascii_only=self._ascii)
             # What the slot is doing right now: a worker slot is "writing",
@@ -1658,6 +1894,11 @@ class GraphCanvas(NoSelectStatic):
             else:
                 status = "idle"
                 word = ""
+            # How long it has been at it: the same duration the one-line agent
+            # view shows, so a glance at the box answers "since when" too.
+            elapsed = _fmt_duration(slot.get("elapsed_s"))
+            if word and elapsed != "-":
+                word = "%s %s" % (word, elapsed)
             dot = fleet_tui_model.state_dot(status, self._ascii)
             if status == "running":
                 color = "#4ade80"
@@ -1799,7 +2040,10 @@ class GraphCanvas(NoSelectStatic):
                 border = "#facc15"
             else:
                 border = "#64748b"
-            title = _clean(runner)
+            # The box says what a human calls the machine -- ``worker1``, never
+            # the kernel's own ``openclaw-server`` -- while ``runner`` stays the
+            # box's identity for clicks, arrows and logos.
+            title = fleet_tui_model.readable_machine(runner) or "?"
             if machine.get("paused"):
                 # the state word, not a new glyph: "vivobook paused"
                 title = "%s %s" % (title, fleet_tui_model.state_word("paused"))
@@ -2364,6 +2608,42 @@ def _cockpit_error_message(exc):
     if message is None:
         message = str(exc)
     return _clean(str(message))
+
+
+#: The HTTP-ish statuses that mean "the service is not answering right now"
+#: rather than "the request was wrong": 0 is no response at all (refused,
+#: reset, timed out, DNS/socket failure) and 502/503/504 are the answers a
+#: proxy in front of a restarting cockpit gives.  Every application error
+#: (400, 401, 403, 404, 409) is a real answer from a live cockpit and keeps
+#: its own handling.
+_TRANSIENT_STATUSES = frozenset({0, 502, 503, 504})
+
+
+def _is_disconnect_error(exc):
+    """True when ``exc`` means the cockpit/queue is away, not that we erred.
+
+    A restart (an activation, a service restart) shows up either as a
+    ``CockpitError``/``QueueError`` with status 0 (nothing answered) or a
+    proxy's 502/503/504, or as a raw socket failure that never became an
+    HTTP answer at all (``OSError``, ``TimeoutError``, ``urllib.error.URLError``
+    and their subclasses).  Those are transient: the caller keeps retrying.
+    An application error such as 404 (the conversation is gone) or 401 (the
+    token is wrong) is *not* one of them -- retrying would never help.
+    """
+    if exc is None:
+        return False
+    status = getattr(exc, "status", None)
+    if status is not None and not isinstance(status, bool):
+        try:
+            code = int(status)
+        except (TypeError, ValueError):
+            code = None
+        if code is not None:
+            return code in _TRANSIENT_STATUSES
+    try:
+        return isinstance(exc, (OSError, TimeoutError, urllib.error.URLError))
+    except Exception:  # pragma: no cover - defensive only
+        return False
 
 
 def _spawn(owner, coro):
@@ -3170,13 +3450,16 @@ class NewConversationScreen(Screen):
 
 
 class NewProjectScreen(Screen):
-    """The ``+`` modal: a project name plus an optional GitHub url.
+    """The ``+`` modal: a project name plus its GitHub urls (none, one, many).
 
     Enter (in either field) or the create button calls ``POST /v1/projects``
     through ``asyncio.to_thread``, so the event loop never blocks; Esc
-    cancels. A blank name and the reserved ``all`` are refused inline before
-    any network call, and a server error (400/403/409/offline) is shown in the
-    same line with everything typed still in place.
+    cancels. The url field takes one or more GitHub urls separated by
+    newlines, commas or spaces: several of them create one project holding
+    one repository per url (see ``fleet_tui_model.split_urls``). A blank name
+    and the reserved ``all`` are refused inline before any network call, and a
+    server error (400/403/409/offline) is shown in the same line with
+    everything typed still in place.
     """
 
     CSS = """
@@ -3199,7 +3482,8 @@ class NewProjectScreen(Screen):
         with Vertical(id="newproj-root"):
             yield NoSelectStatic(Text("new project"), id="newproj-title")
             yield Input(placeholder="project name (required)", id="newproj-name")
-            yield Input(placeholder="github url (optional)", id="newproj-url")
+            yield Input(placeholder="github urls (optional, one or more)",
+                        id="newproj-url")
             yield NoSelectStatic(Text("enter: create   esc: cancel"), id="newproj-hint")
             yield NoSelectStatic(Text(""), id="newproj-error")
             create = Button("create", id="newproj-create")
@@ -3282,7 +3566,7 @@ class NewProjectScreen(Screen):
         if self._busy:
             return
         name = self._value("#newproj-name").strip()
-        url = self._value("#newproj-url").strip()
+        urls = fleet_tui_model.split_urls(self._value("#newproj-url"))
         error = self.validate_name(name)
         if error:
             self._set_error(error)
@@ -3296,14 +3580,14 @@ class NewProjectScreen(Screen):
         self._set_error("")
         self._busy = True
         self._set_busy(True)
-        _spawn(self, self._create(client, name, url or None))
+        _spawn(self, self._create(client, name, urls or None))
 
-    async def _create(self, client, name, url) -> None:
+    async def _create(self, client, name, urls) -> None:
         # Capture the app before the await: Esc can pop this modal while the
         # POST is still in flight, and ``self.app`` raises once it is gone.
         app = self.app
         try:
-            project = await asyncio.to_thread(client.create_project, name, url)
+            project = await asyncio.to_thread(client.create_project, name, urls)
         except CockpitError as exc:
             message = _cockpit_error_message(exc)
             if self.is_mounted:
@@ -3344,6 +3628,179 @@ class NewProjectScreen(Screen):
         # then refresh the sidebar and select the new project.
         app.pop_screen()
         await app.new_project_created(project)
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+
+class RepoScreen(Screen):
+    """``R``: the repositories of the active project -- add one, remove one.
+
+    Adding takes a GitHub url and runs ``POST /v1/projects/{name}/repos`` off
+    the event loop; removing takes a repository name and runs the project's
+    remove endpoint. Removing only unlinks the repository from the project:
+    its folder -- every unpushed commit in it -- stays on the server's disk,
+    and the hint line says so. Esc closes the screen.
+    """
+
+    CSS = """
+    RepoScreen { layout: vertical; }
+    #repos-root { height: 1fr; padding: 1 2; }
+    #repos-title { height: 1; text-style: bold; }
+    #repos-list { height: auto; max-height: 10; }
+    #repos-url { width: 1fr; height: 3; }
+    #repos-remove { width: 1fr; height: 3; }
+    #repos-hint { height: 1; color: $text-muted; }
+    #repos-error { height: auto; max-height: 3; color: $error; }
+    """
+
+    BINDINGS = [Binding("escape", "back", "Close", show=False)]
+
+    def __init__(self, project, **kwargs):
+        super().__init__(**kwargs)
+        self.project = dict(project or {})
+        self._busy = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="repos-root"):
+            yield NoSelectStatic(
+                Text("repositories of %s" % (self.project.get("name") or "?")),
+                id="repos-title")
+            yield NoSelectStatic(Text(self.repos_text()), id="repos-list")
+            yield Input(placeholder="github url to add", id="repos-url")
+            yield Input(placeholder="repository name to remove", id="repos-remove")
+            yield NoSelectStatic(
+                Text("enter: add / remove   removing keeps the folder on disk   "
+                     "esc: close"),
+                id="repos-hint")
+            yield NoSelectStatic(Text(""), id="repos-error")
+
+    def repos_text(self) -> str:
+        """One line per repository: the name the queue knows it by, its path."""
+        repos = self.project.get("repos")
+        if not isinstance(repos, list) or not repos:
+            return "%s  %s  (the project's own repository)" % (
+                self.project.get("name") or "?",
+                self.project.get("repo") or self.project.get("path") or "-")
+        return "\n".join("%s  %s" % (repo.get("name") or "?", repo.get("path") or "-")
+                         for repo in repos if isinstance(repo, dict))
+
+    def _input_value(self, widget_id) -> str:
+        try:
+            return str(self.query_one(widget_id, Input).value or "").strip()
+        except Exception:
+            return ""
+
+    def _set_error(self, text) -> None:
+        try:
+            self.query_one("#repos-error", Static).update(Text(_clean(text)))
+        except Exception:
+            pass
+
+    def _set_list(self) -> None:
+        try:
+            self.query_one("#repos-list", Static).update(Text(self.repos_text()))
+        except Exception:
+            pass
+
+    def _show_project(self, project) -> None:
+        """Paint the project the server answered with, and confirm it."""
+        project = dict(project or {})
+        if project:
+            self.project = project
+            self._set_list()
+        self._set_error("")
+        self._busy = False
+
+    async def on_input_submitted(self, event) -> None:
+        input_id = getattr(getattr(event, "input", None), "id", None)
+        if input_id == "repos-url":
+            await self.action_add()
+        elif input_id == "repos-remove":
+            await self.action_remove()
+
+    async def action_add(self) -> None:
+        """Add the url typed in the add field to this project."""
+        if self._busy:
+            return
+        url = self._input_value("#repos-url")
+        if not url:
+            self._set_error("error: a github url is required")
+            return
+        client = self.app.cockpit()
+        if client is None:
+            self._set_error(COCKPIT_NOT_CONFIGURED)
+            return
+        self._busy = True
+        _spawn(self, self._add(client, url))
+
+    async def action_remove(self) -> None:
+        """Unlink the repository named in the remove field; keep its folder."""
+        if self._busy:
+            return
+        repo = self._input_value("#repos-remove")
+        if not repo:
+            self._set_error("error: a repository name is required")
+            return
+        client = self.app.cockpit()
+        if client is None:
+            self._set_error(COCKPIT_NOT_CONFIGURED)
+            return
+        self._busy = True
+        _spawn(self, self._remove(client, repo))
+
+    async def _add(self, client, url) -> None:
+        app = self.app
+        name = str(self.project.get("name") or "")
+        try:
+            result = await asyncio.to_thread(client.add_project_repo, name, url)
+        except CockpitError as exc:
+            self._fail(app, _cockpit_error_message(exc))
+            return
+        except Exception as exc:
+            self._fail(app, _clean(str(exc)))
+            return
+        done = dict((result or {}).get("project") or {})
+        repo = dict((result or {}).get("repo") or {})
+        if not self.is_mounted or app.screen is not self:
+            await self._refresh_app(app)
+            return
+        self._show_project(done)
+        app._set_status("repository %s added to %s"
+                        % (repo.get("name") or url, name))
+        await self._refresh_app(app)
+
+    async def _remove(self, client, repo) -> None:
+        app = self.app
+        name = str(self.project.get("name") or "")
+        try:
+            done = await asyncio.to_thread(client.remove_project_repo, name, repo)
+        except CockpitError as exc:
+            self._fail(app, _cockpit_error_message(exc))
+            return
+        except Exception as exc:
+            self._fail(app, _clean(str(exc)))
+            return
+        if not self.is_mounted or app.screen is not self:
+            await self._refresh_app(app)
+            return
+        self._show_project(done)
+        app._set_status("repository %s removed from %s (its folder is still on "
+                        "disk)" % (repo, name))
+        await self._refresh_app(app)
+
+    async def _refresh_app(self, app) -> None:
+        """Re-fetch the project list behind the screen (never pop it)."""
+        try:
+            await app._rebuild()
+        except Exception:
+            pass
+
+    def _fail(self, app, message) -> None:
+        self._busy = False
+        if self.is_mounted:
+            self._set_error("error: %s" % message)
+        app._set_status("cockpit: %s" % message)
 
     def action_back(self) -> None:
         self.app.pop_screen()
@@ -3853,6 +4310,11 @@ class ChatScreen(Screen):
     #: the contract of the cockpit API; tests set ``_poll_delay`` to 0.
     POLL_INTERVAL = 1.0
 
+    #: How often a disconnected screen retries the cockpit while it is away.
+    #: Short enough that a restart is followed within a second or two; tests
+    #: set ``_reconnect_delay`` to 0 for a deterministic run.
+    RECONNECT_INTERVAL = 1.0
+
     #: The class the live ``thinking...`` row carries. Every path that
     #: repaints it (a spinner tick, a poll, a step change) finds that one row
     #: through this class, so a long turn can never grow a second line.
@@ -3878,6 +4340,24 @@ class ChatScreen(Screen):
         self._poll_timer = None
         # One poll in flight at a time: a slow one is never stacked.
         self._polling = False
+        # A cockpit that restarted (an activation, a service restart) does not
+        # end this chat: the screen says ``disconnected``, keeps the
+        # transcript and the draft it already has, and one reconnect timer
+        # retries until the cockpit answers, then repaints the whole
+        # conversation so nothing that happened during the outage is lost.
+        self._disconnected = False
+        self._reconnect_delay = self.RECONNECT_INTERVAL
+        self._reconnect_timer = None
+        # One reconnect fetch in flight at a time, like ``_polling``.
+        self._reconnecting = False
+        # The transcript row that says the cockpit is away (one row only,
+        # never one per failed retry), and whether a transcript was ever
+        # painted (so a repaint never races the first one).
+        self._disconnected_row = None
+        self._transcript_loaded = False
+        # One transcript repaint at a time (see ``_render_data``): a reconnect,
+        # a finished turn and a stop may all ask for one at once.
+        self._render_lock = asyncio.Lock()
         self._thinking_row = None
         self._turn = None
         # The chat's own one-line status (copy confirmations, clipboard
@@ -4095,6 +4575,9 @@ class ChatScreen(Screen):
         self._store_draft()
         self._stop_polling()
         self._stop_spinner()
+        # The reconnect timer belongs to this screen too: a chat that is gone
+        # must not keep asking the cockpit for a conversation nobody shows.
+        self._stop_reconnect()
         # This screen's own waiting line goes with it: its timer must not tick
         # on a screen that is gone (nothing here touches another widget).
         self._stop_loading_timer()
@@ -4855,6 +5338,158 @@ class ChatScreen(Screen):
         self.app.push_screen(AgentLogScreen(self.conversation_id, agent))
 
     # ------------------------------------------------------------------
+    # A cockpit that went away, and the reconnect that follows it
+    # ------------------------------------------------------------------
+
+    def note_cockpit_disconnected(self) -> None:
+        """The dashboard saw the cockpit go away: say so here too.
+
+        Called by ``FleetTuiApp`` on the refresh cycle that found the cockpit
+        unreachable, so an *idle* chat (no turn to poll) still shows
+        ``disconnected`` and starts retrying instead of looking healthy until
+        the user happens to send something.
+        """
+        if not self.conversation_id:
+            return
+        self._mark_disconnected()
+
+    def note_cockpit_reconnected(self) -> None:
+        """The dashboard saw the cockpit answer again: reload right now.
+
+        The full transcript is re-fetched, not a step line: a reply, an
+        auto-boss turn, a pending confirm card or a live agent that happened
+        during the restart is painted as soon as the cockpit answers.
+        """
+        if not self.conversation_id or not self.is_mounted:
+            return
+        if self._polling or self._reconnecting:
+            # A call of ours is already in flight; it repaints on reconnect.
+            return
+        _spawn(self, self._reconnect_once())
+
+    def _mark_disconnected(self) -> None:
+        """Say ``disconnected`` and keep retrying; never touch what is shown.
+
+        The transcript, the pending card and whatever the user typed stay
+        exactly as they are -- a restart of the cockpit is no reason to lose a
+        draft or a reply -- and one timer retries until the cockpit answers.
+        """
+        already = self._disconnected and "disconnected" in self._chat_status_text
+        self._disconnected = True
+        if not already:
+            self._set_chat_status("disconnected - reconnecting...", error=True)
+            self._show_disconnected_row()
+        self._start_reconnect()
+
+    def _clear_disconnected(self) -> None:
+        """The cockpit answers again: drop the ``disconnected`` state."""
+        was = self._disconnected
+        self._disconnected = False
+        self._stop_reconnect()
+        if was and "disconnected" in self._chat_status_text:
+            self._set_chat_status("")
+
+    def _show_disconnected_row(self) -> None:
+        """One yellow transcript row saying the cockpit is away.
+
+        Only while there is no transcript to keep (a chat whose first load
+        never landed): once messages are on screen the status line speaks for
+        the outage and the log is left alone. One row only, never one per
+        failed retry.
+        """
+        if self._disconnected_row is not None or self._transcript_loaded:
+            return
+        if self._messages:
+            return
+        self._disconnected_row = self._append_row(
+            "disconnected - reconnecting...", "yellow",
+            classes="chat-msg chat-offline")
+
+    def _start_reconnect(self) -> None:
+        """Start the one reconnect timer (idempotent: never two of them)."""
+        if self._reconnect_timer is not None:
+            return
+        try:
+            delay = float(getattr(self, "_reconnect_delay",
+                                  self.RECONNECT_INTERVAL) or 0.0)
+        except (TypeError, ValueError):
+            delay = self.RECONNECT_INTERVAL
+        try:
+            # Spawn ``_reconnect_once`` outside the timer's own task: a
+            # successful reconnect calls ``_stop_reconnect()`` (which cancels
+            # the timer's task), so running inside the timer would cancel the
+            # subsequent ``_render_data()`` repaint before new rows mount.
+            self._reconnect_timer = self.set_interval(
+                max(0.01, delay), self._on_reconnect_timer)
+        except Exception:
+            self._reconnect_timer = None
+
+    def _on_reconnect_timer(self) -> None:
+        """One reconnect tick: launch the async attempt outside the timer task."""
+        if not self.is_mounted or self._reconnecting or self._polling:
+            return
+        _spawn(self, self._reconnect_once())
+
+    def _stop_reconnect(self) -> None:
+        timer = self._reconnect_timer
+        self._reconnect_timer = None
+        if timer is None:
+            return
+        try:
+            timer.stop()
+        except Exception:
+            pass
+
+    async def _reconnect_once(self) -> None:
+        """One reconnect attempt: repaint the whole chat when it lands.
+
+        Single-flight with the turn poll (each refuses to start while the
+        other has a call in flight, and both run the call off the UI thread),
+        so a restart can never stack two requests. A transient failure keeps
+        the ``disconnected`` line and the timer; a real answer from a live
+        cockpit (404 gone, 401 unauthorized) ends the retrying, because the
+        same call would only fail the same way again.
+        """
+        if self._reconnecting or self._polling:
+            return
+        try:
+            client = self.app.cockpit()
+        except Exception:
+            client = None
+        if client is None or not self.conversation_id:
+            self._stop_reconnect()
+            return
+        self._reconnecting = True
+        try:
+            try:
+                data = await asyncio.to_thread(
+                    client.get_conversation, self.conversation_id
+                )
+            except Exception as exc:
+                if _is_disconnect_error(exc):
+                    self._mark_disconnected()
+                    return
+                self._stop_reconnect()
+                self._clear_disconnected()
+                self._set_chat_status(
+                    "could not load this chat: %s" % _cockpit_error_message(exc),
+                    error=True,
+                )
+                return
+            if not self.is_mounted:
+                return
+            self._clear_disconnected()
+            # Everything that happened while the cockpit was away is painted:
+            # the whole answer, not a step line.
+            await self._render_data(data or {})
+            if not self._sending:
+                self._resume_queue()
+        finally:
+            # The flag is held through the repaint, so a second attempt can
+            # never start while the rows of this one are still being mounted.
+            self._reconnecting = False
+
+    # ------------------------------------------------------------------
     # Transcript
     # ------------------------------------------------------------------
 
@@ -4882,9 +5517,17 @@ class ChatScreen(Screen):
                 client.get_conversation, self.conversation_id
             )
         except CockpitError as exc:
+            if _is_disconnect_error(exc):
+                # The cockpit restarted while this chat opened: say
+                # ``disconnected``, keep the screen, and retry by itself.
+                self._fail_disconnected_load()
+                return
             self._fail_load(_cockpit_error_message(exc))
             return
         except Exception as exc:
+            if _is_disconnect_error(exc):
+                self._fail_disconnected_load()
+                return
             self._fail_load(_clean(str(exc)))
             return
         self._end_loading()
@@ -4893,6 +5536,22 @@ class ChatScreen(Screen):
         # screen was closed) runs now that the transcript is in place: queued
         # is never lost, and it is never sent to another conversation.
         self._resume_queue()
+
+    def _fail_disconnected_load(self) -> None:
+        """The history could not be read because the cockpit is away.
+
+        Not a permanent failure: the waiting line comes down, the status line
+        says ``disconnected`` and the reconnect timer keeps asking until the
+        cockpit answers, then ``_render_data`` paints the whole transcript
+        (including anything that happened during the restart).
+        """
+        self._end_loading()
+        if self._transcript_loaded:
+            # A reconnect attempt already painted the transcript while this
+            # initial fetch was unwinding: keep the fresh state.
+            return
+        self._mark_disconnected()
+        self._scroll_end()
 
     def _fail_load(self, message) -> None:
         """Say the history could not be read: stop waiting, then say why.
@@ -4911,6 +5570,18 @@ class ChatScreen(Screen):
         self._scroll_end()
 
     async def _render_data(self, data) -> None:
+        """Paint one whole conversation answer, one repaint at a time.
+
+        A reconnect, a turn's end and a stop can all want the transcript at
+        the same moment. Painting is not idempotent when two runs interleave
+        (each clears the log before mounting its rows), so the runs are
+        serialized here: the last one to finish is a complete transcript,
+        never half of two.
+        """
+        async with self._render_lock:
+            await self._paint_data(data)
+
+    async def _paint_data(self, data) -> None:
         """Clear the log and paint one whole conversation answer, then attach
         to its live turn (if the server is still working on it)."""
         # The live line is part of what is being repainted: forget it (and its
@@ -4918,6 +5589,12 @@ class ChatScreen(Screen):
         # turn attached at the bottom of this method paints it again.
         self._thinking_row = None
         self._stop_spinner()
+        # This answer came from a cockpit that is answering: whatever the
+        # screens said about it being away is over, and the offline row (if
+        # one was painted before the first load landed) goes with the log.
+        self._clear_disconnected()
+        self._disconnected_row = None
+        self._transcript_loaded = True
         # The waiting line lives in the same log, so the repaint below takes its
         # widget with the rest: the screen forgets it here, before any row of
         # the new transcript is mounted.
@@ -5011,6 +5688,8 @@ class ChatScreen(Screen):
                 # The conversation answered, but a subagent or a linked worker
                 # may still be working: keep the panel true.
                 self._start_polling()
+            else:
+                self._stop_polling()
         if not self._messages and not live and self._confirm_card is None:
             # A genuinely empty conversation is said out loud: the fetch
             # landed and there is nothing to show, which is a fact, not a
@@ -5628,6 +6307,12 @@ class ChatScreen(Screen):
             except (TypeError, ValueError):
                 status = 0
             message = _cockpit_error_message(exc)
+            if _is_disconnect_error(exc):
+                # The cockpit restarted while this message was on its way: the
+                # message is never dropped -- it goes to the front of this
+                # chat's queue and runs as soon as the cockpit answers.
+                self._abandon_send_for_disconnect(text, user_row=user_row)
+                return
             if status == 409:
                 turn = None
                 payload = getattr(exc, "payload", None)
@@ -5667,6 +6352,9 @@ class ChatScreen(Screen):
             self._scroll_end()
             return
         except Exception as exc:
+            if _is_disconnect_error(exc):
+                self._abandon_send_for_disconnect(text, user_row=user_row)
+                return
             self._finish_send()
             self._retire_thinking(
                 "error: %s - keep typing to retry" % _clean(str(exc)), "red",
@@ -5795,7 +6483,17 @@ class ChatScreen(Screen):
             delay = float(getattr(self, "_poll_delay", self.POLL_INTERVAL) or 0.0)
         except (TypeError, ValueError):
             delay = self.POLL_INTERVAL
-        self._poll_timer = self.set_interval(max(0.01, delay), self._poll_once)
+        # Spawn ``_poll_once`` outside the timer's own task so stopping the
+        # poll timer (on turn end, 404, or reconnect repaint) cancels only the
+        # timer and never aborts an in-flight repaint.
+        self._poll_timer = self.set_interval(
+            max(0.01, delay), self._on_poll_timer)
+
+    def _on_poll_timer(self) -> None:
+        """One poll tick: launch the async poll outside the timer task."""
+        if not self.is_mounted or self._polling or self._reconnecting:
+            return
+        _spawn(self, self._poll_once())
 
     def _stop_polling(self) -> None:
         timer = self._poll_timer
@@ -5815,7 +6513,7 @@ class ChatScreen(Screen):
         slower than the interval must not stack (that would spawn duplicate
         repaints), and a poll that lands after the screen is gone must not
         touch its widgets."""
-        if self._polling:
+        if self._polling or self._reconnecting:
             return
         client = self.app.cockpit()
         if client is None or not self.conversation_id:
@@ -5836,15 +6534,36 @@ class ChatScreen(Screen):
                 self._stop_polling()
                 self._finish_send()
                 self._retire_thinking("error: this conversation is gone", "red")
+                return
+            if _is_disconnect_error(exc):
+                # The cockpit restarted mid-turn: never give up on the turn.
+                # Say ``disconnected``, keep the transcript and the turn on
+                # screen, and keep polling -- the answer that lands once the
+                # cockpit is back is painted whole (below).
+                self._mark_disconnected()
+                self._start_polling()
             # Any other failure keeps the line as it is and retries.
             return
-        except Exception:
+        except Exception as exc:
+            if _is_disconnect_error(exc):
+                self._mark_disconnected()
+                self._start_polling()
             return
         finally:
             self._polling = False
         if not self.is_mounted:
             return
         data = data or {}
+        if self._disconnected:
+            # The cockpit answered again: nothing that happened during the
+            # restart may be missed, so the whole transcript is repainted --
+            # messages, finished turns, auto-boss replies, a pending confirm
+            # card and the live agents -- not just the step line.
+            self._clear_disconnected()
+            await self._render_data(data)
+            if not self._sending:
+                self._resume_queue()
+            return
         # A risky admin action parks the turn on the human's answer: the card
         # appears and clears here, while thinking... keeps counting.
         await self._apply_confirm(data.get("confirm"))
@@ -6053,6 +6772,26 @@ class ChatScreen(Screen):
             self.query_one("#chat-input", ChatTextArea).text = text
         except Exception:
             pass
+
+    def _abandon_send_for_disconnect(self, text, user_row=None) -> None:
+        """Keep a message the disconnect interrupted; it runs after reconnect.
+
+        The optimistic rows go (the queue paints its own), the message goes to
+        the front of this conversation's queue, and the screen says
+        ``disconnected``. Nothing the user typed is dropped, and the reconnect
+        releases the queue the moment the cockpit answers again.
+        """
+        if user_row is not None:
+            try:
+                user_row.remove()
+            except Exception:
+                pass
+        self._end_loading()
+        self._clear_thinking()
+        self._finish_send()
+        self._enqueue(text, front=True)
+        self._mark_disconnected()
+        self._scroll_end()
 
     def _schedule_retry(self, text, thinking, user_row=None) -> None:
         def fire():
@@ -6529,6 +7268,14 @@ class MapScreen(Screen):
         self._splash_timer = None
         self._dismissed = False
         self._frame_obj = None
+        # Real provider logos (``textual-image``) over the provider boxes, keyed
+        # by the provider.  Empty is the normal state: the coloured text badge
+        # the frame already drew is the fallback.
+        self._logo_widgets = {}
+        self._logo_images = {}
+        self._logo_signature = None
+        self._logo_pending = False
+        self._logo_run = 0
 
     def compose(self) -> ComposeResult:
         yield NoSelectStatic(Text(""), id="map-body")
@@ -6601,6 +7348,10 @@ class MapScreen(Screen):
             self.query_one("#map-body", Static).update(_map_text(frame))
         except Exception:
             pass
+        # The provider badges are images when this terminal can draw them and
+        # ``textual-image`` is usable; otherwise the frame's own coloured text
+        # badge is already painted and stays.
+        self._schedule_logos()
 
     def on_resize(self, event) -> None:
         """Repaint for the new viewport: the picture is drawn to exact cells."""
@@ -6616,6 +7367,128 @@ class MapScreen(Screen):
             return
         self._frame += 1
         self._paint()
+
+    # ------------------------------------------------------------------
+    # Optional provider logos (textual-image); text badges otherwise
+    # ------------------------------------------------------------------
+
+    def _images_mode(self):
+        """``"logos"`` when real logos should render here, else ``"badges"``."""
+        return "logos" if _images_supported(self.ascii_only) else "badges"
+
+    def _schedule_logos(self) -> None:
+        """Mount the frame's provider logos without blocking the paint.
+
+        The map repaints on a timer, so this only ever hands the work to the
+        app's own loop: a pass already on its way swallows the tick, and the
+        pass itself does nothing when the boxes did not move (a mounted logo
+        stays mounted, exactly where it is).
+        """
+        if self._logo_pending:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._logo_pending = True
+        self._logo_run += 1
+        try:
+            loop.create_task(self._sync_logos(self._logo_run))
+        except Exception:
+            self._logo_pending = False
+
+    async def _sync_logos(self, run=None) -> None:
+        """Put a real ``textual-image`` badge over every provider box.
+
+        Best effort throughout: no ``textual-image``, no Pillow, a terminal
+        that draws no images, ``FLEET_TUI_IMAGES=0`` or an image that will not
+        render all leave the coloured text badge the frame already painted.
+        The cells come from the frame itself (``MapFrame.boxes``), so a logo
+        always lands exactly on the box it belongs to.
+        """
+        self._logo_pending = False
+        try:
+            if not _images_supported(self.ascii_only):
+                await self._remove_logos()
+                return
+            body = self.query_one("#map-body")
+            region = body.content_region
+            boxes = [
+                box for box in (getattr(self._frame_obj, "boxes", ()) or ())
+                if box.get("kind") == "provider" and box.get("key")
+            ]
+            if not boxes:
+                await self._remove_logos()
+                return
+            wanted = {}
+            for box in boxes:
+                key = str(box.get("key") or "")
+                wanted[key] = (
+                    int(region.x + int(box.get("badge_x", box.get("x", 0) + 1))),
+                    int(region.y + int(box.get("badge_y", box.get("y", 0) + 1))),
+                    max(1, int(box.get("badge_width", LOGO_WIDTH))),
+                    max(1, int(box.get("badge_height", LOGO_HEIGHT))),
+                )
+            if (self._logo_signature == tuple(sorted(wanted.items()))
+                    and set(self._logo_widgets) == set(wanted)):
+                return
+            logo_cls = _logo_widget_class()
+            if logo_cls is None:
+                await self._remove_logos()
+                return
+            for key in wanted:
+                if not self._logo_images.get(key):
+                    self._logo_images[key] = await asyncio.to_thread(
+                        _logo_image, key
+                    )
+            if any(not self._logo_images.get(key) for key in wanted):
+                # A provider with no usable logo: mounting the others would
+                # replace three good badges with two, so all stay text.
+                await self._remove_logos()
+                return
+            keep = set()
+            for key, (x, y, width, height) in wanted.items():
+                try:
+                    widget = self._logo_widgets.get(key)
+                    if widget is None or not widget.is_mounted:
+                        widget = _make_logo_widget(
+                            logo_cls, self._logo_images[key], provider=key
+                        )
+                        if not _place_logo(widget, x, y, width, height):
+                            await self._remove_logos()
+                            return
+                        result = self.mount(widget)
+                        if result is not None:
+                            await result
+                        self._logo_widgets[key] = widget
+                    elif not _place_logo(widget, x, y, width, height):
+                        await self._remove_logos()
+                        return
+                    keep.add(key)
+                except Exception:
+                    await self._remove_logos()
+                    return
+            for key in [k for k in self._logo_widgets if k not in keep]:
+                try:
+                    await _remove_widget(self._logo_widgets.pop(key))
+                except Exception:
+                    self._logo_widgets.pop(key, None)
+            self._logo_signature = tuple(sorted(wanted.items()))
+        except Exception:
+            try:
+                await self._remove_logos()
+            except Exception:
+                self._logo_widgets = {}
+
+    async def _remove_logos(self) -> None:
+        """Drop every mounted logo (the text badges are untouched beneath)."""
+        for key, widget in list(getattr(self, "_logo_widgets", {}).items()):
+            try:
+                await _remove_widget(widget)
+            except Exception:
+                pass
+        self._logo_widgets = {}
+        self._logo_signature = None
 
     # ------------------------------------------------------------------
     # Dismissal (any key/click on the splash, ``g``/Esc/``q`` on the map)
@@ -6685,6 +7558,10 @@ class MapScreen(Screen):
     def on_unmount(self) -> None:
         self._dismissed = True
         self._stop_timers()
+        # The screen's children go with it; the bookkeeping must not outlive
+        # them, or a reopened map would reuse a widget that is already gone.
+        self._logo_widgets = {}
+        self._logo_signature = None
 
 
 # The roles the settings screen edits, in display order, and the three columns
@@ -7273,6 +8150,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         Binding("m", "toggle_metrics", "Metrics", show=False),
         Binding("g", "open_map", "Map", show=False),
         Binding("s", "open_settings", "Settings", show=False),
+        # ``R`` (shift+r) edits the active project's repository list: ``r``
+        # already requeues the selected task.
+        Binding("R", "edit_project_repos", "Repositories", show=False),
         Binding("a", "apply_ready", "Apply", show=False),
         # The autonomous boss watcher's quiet switch: ``Q`` (shift+q) so ``q``
         # keeps quitting; the compact badge next to the top summary line shows
@@ -7345,6 +8225,17 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # Single-flight background fetch: the asyncio task currently fetching
         # + deriving off the UI thread (None when idle).
         self._fetch_task = None
+        # Whether the cockpit (or the queue) could not be reached on the last
+        # refresh -- an activation or a service restart, not an application
+        # error.  While it is true the dashboard keeps the last good data on
+        # screen, says ``disconnected``, and retries on its own timer until the
+        # cockpit answers again (then it clears and every open chat reloads).
+        self._cockpit_disconnected = False
+        # How often a one-shot retry is armed while disconnected, so a restart
+        # is followed within a second or two even when ``refresh_interval`` is
+        # long.  Tests set it small for a deterministic run.
+        self._reconnect_delay = 0.5
+        self._reconnect_timer = None
         # One repaint at a time.  Painting a view awaits a mount, so two
         # repaints that start together (a tab click and a background fetch
         # landing at the same moment) get interleaved: the older one then
@@ -7373,6 +8264,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._tasks_raw = []
         self._runners_raw = []
         self._projects_raw = []
+        # The cockpit's own project records from the last refresh that could
+        # read them: kept so a restart never shrinks the sidebar.
+        self._cockpit_projects_raw = []
         # One rolling cpu history per machine for the map's sparkline, owned
         # here (not by a screen) so it survives opening and closing the map.
         # Sampled only when new runner data is applied, never per animation
@@ -7847,6 +8741,29 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             return
         self.push_screen(NewProjectScreen())
 
+    def action_edit_project_repos(self) -> None:
+        """``R``: add or remove a repository of the active project.
+
+        The project's own record (name, repository list) comes from the last
+        refresh, so the screen opens without another fetch; it pushes only from
+        the main screen and only for a real project.
+        """
+        if not self._is_main_screen():
+            return
+        name = fleet_tui_model.project_name(self._active_project)
+        if not name or name == fleet_tui_model.ALL_PROJECT:
+            self._set_status("select a project to edit its repositories")
+            return
+        project = None
+        for entry in self._projects_raw or []:
+            if isinstance(entry, dict) and entry.get("name") == name:
+                project = entry
+                break
+        if project is None:
+            self._set_status("project %s is not on the cockpit" % name)
+            return
+        self.push_screen(RepoScreen(project))
+
     async def new_project_created(self, project) -> None:
         """Refresh the project list and select a project just created.
 
@@ -8023,13 +8940,112 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._loading_index = 0
         self._render_status()
 
+    # ------------------------------------------------------------------
+    # A cockpit (or queue) that went away: ``disconnected`` and the reconnect
+    # ------------------------------------------------------------------
+
+    def _set_cockpit_disconnected(self, disconnected) -> None:
+        """Record the cockpit's reachability and follow the transition.
+
+        True -> the last good data stays on screen, ``disconnected`` is
+        painted on the status line and the summary, a retry is armed at
+        ``_reconnect_delay`` pace, and every open chat is told so an idle one
+        shows it too. False after a True -> the state clears, the cycle that
+        just answered has already refreshed projects / boss-auto / tasks /
+        runners, and the open chats are told to reload their transcripts so
+        nothing that happened during the restart is lost.
+        """
+        disconnected = bool(disconnected)
+        if disconnected == self._cockpit_disconnected:
+            if disconnected:
+                # Still away: keep the next retry armed (the transition armed
+                # the first one; this keeps the loop going until it answers).
+                self._arm_reconnect()
+            return
+        self._cockpit_disconnected = disconnected
+        if disconnected:
+            self._arm_reconnect()
+        else:
+            self._disarm_reconnect()
+            self._set_status("cockpit reconnected")
+        for screen in self._chat_screens():
+            handler = getattr(
+                screen,
+                "note_cockpit_disconnected" if disconnected
+                else "note_cockpit_reconnected",
+                None,
+            )
+            if not callable(handler):
+                continue
+            try:
+                handler()
+            except Exception:
+                logger.debug("chat reconnect notify failed", exc_info=True)
+        self._render_summary()
+        self._render_status()
+        self._render_footer()
+
+    def _chat_screens(self):
+        """Every ``ChatScreen`` currently on the stack (never raises)."""
+        try:
+            stack = list(getattr(self, "screen_stack", None) or [])
+        except Exception:
+            return []
+        return [screen for screen in stack if isinstance(screen, ChatScreen)]
+
+    def _arm_reconnect(self) -> None:
+        """Arm one retry of the whole refresh while the cockpit is away.
+
+        The regular refresh timer keeps running too; this only makes the
+        reconnect prompt when ``refresh_interval`` is long. One timer, never a
+        second one stacked on top of it.
+        """
+        if self._reconnect_timer is not None:
+            return
+        try:
+            delay = float(getattr(self, "_reconnect_delay", 0.5) or 0.0)
+        except (TypeError, ValueError):
+            delay = 0.5
+        try:
+            self._reconnect_timer = self.set_timer(
+                max(0.01, delay), self._reconnect_tick)
+        except Exception:
+            self._reconnect_timer = None
+
+    def _disarm_reconnect(self) -> None:
+        timer = self._reconnect_timer
+        self._reconnect_timer = None
+        if timer is None:
+            return
+        try:
+            timer.stop()
+        except Exception:
+            pass
+
+    def _reconnect_tick(self) -> None:
+        """One armed retry: run a refresh now (single-flight, never stacked)."""
+        self._reconnect_timer = None
+        if not self._cockpit_disconnected:
+            return
+        self._on_refresh_timer()
+
     def _status_line(self) -> str:
         """What ``#status`` says right now: the news, or what we wait for."""
         if self._loading_label is not None:
-            return fleet_tui_model.loading_line(
+            line = fleet_tui_model.loading_line(
                 self._loading_label, index=self._loading_index,
                 ascii_only=self.ascii_only)
-        return self._status_text
+        else:
+            line = self._status_text
+        if self._cockpit_disconnected:
+            # The outage is the news while it lasts: whatever else the line
+            # says, it also says ``disconnected`` (the dashboard keeps its
+            # last good data instead of blanking). The note goes first, so a
+            # long error beside it can never push it off a narrow line.
+            sep = "|" if self.ascii_only else "·"
+            note = "disconnected - reconnecting..."
+            line = ("%s %s %s" % (note, sep, line)) if line else note
+        return line
 
     def _render_status(self) -> None:
         """Paint the stored status text into ``#status`` (one dim line)."""
@@ -8151,6 +9167,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         state_filter = self._state_filter
         tasks, runners, projects = [], [], []
         errors = []
+        # The first transient failure of this cycle (a restarted cockpit or a
+        # queue that is momentarily gone): the UI thread turns it into the
+        # ``disconnected`` state instead of just a refresh error.
+        probe = {}
         client = self.client
         if client is not None:
             calls = (
@@ -8165,6 +9185,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                     value = fn()
                 except Exception as exc:
                     errors.append("%s failed: %s" % (label, exc))
+                    if "disconnect" not in probe and _is_disconnect_error(exc):
+                        probe["disconnect"] = exc
                     continue
                 if target == "tasks":
                     tasks = list(value or [])
@@ -8177,10 +9199,26 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             # good snapshot) untouched; the UI marks the age stale.  The auto
             # boss badge is read here too: it is the cockpit's own status, so
             # a broken queue client never blanks it.
+            boss_auto = self._fetch_boss_auto(probe)
             return {"errors": errors, "cache_ok": True,
-                    "boss_auto": self._fetch_boss_auto()}
+                    "boss_auto": boss_auto,
+                    "disconnected": "disconnect" in probe}
         if not projects:
             projects = self._read_projects_file()
+        # The cockpit's own project records carry the repository list that
+        # keeps a multi-repo project on one sidebar line; they are folded into
+        # the queue's registry, never fetched in place of it.
+        cockpit_projects = self._fetch_cockpit_projects(probe)
+        if not cockpit_projects and "disconnect" in probe:
+            # A cockpit that is restarting has no records to answer with: the
+            # last good ones stay merged, so the sidebar (and everything else
+            # on screen) does not shrink while the outage lasts.
+            cockpit_projects = list(self._cockpit_projects_raw)
+        projects = fleet_tui_model.merge_projects(projects, cockpit_projects)
+        if cockpit_projects:
+            self._cockpit_projects_raw = [
+                dict(entry) for entry in cockpit_projects if isinstance(entry, dict)
+            ]
         # The applied ledger is read once per refresh, here in the worker
         # thread (same thread rules as the detail lines), never on the UI
         # thread; a missing/corrupt ledger reads as empty.
@@ -8207,16 +9245,41 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "errors": [],
             "cache_ok": cache_ok,
             "applied_ids": applied_ids,
-            "boss_auto": self._fetch_boss_auto(),
+            "boss_auto": self._fetch_boss_auto(probe),
+            "disconnected": "disconnect" in probe,
         }
 
-    def _fetch_boss_auto(self):
+    def _fetch_cockpit_projects(self, probe=None):
+        """The cockpit's project records, best effort (never raises).
+
+        Runs in the worker thread like every other network call. No cockpit, a
+        client without the call (an older server, a test double) or a failed
+        call simply leaves the queue's registry alone: the dashboard's own
+        refresh is never failed by it. A *transient* failure (the cockpit
+        restarting: status 0 or a 502/503/504) is recorded in ``probe`` so the
+        UI thread can say ``disconnected`` instead of ignoring it.
+        """
+        client = self.cockpit()
+        lister = getattr(client, "list_projects", None)
+        if not callable(lister):
+            return []
+        try:
+            projects = lister()
+        except Exception as exc:
+            if isinstance(probe, dict) and "disconnect" not in probe:
+                if _is_disconnect_error(exc):
+                    probe["disconnect"] = exc
+            return []
+        return [dict(entry) for entry in projects or [] if isinstance(entry, dict)]
+
+    def _fetch_boss_auto(self, probe=None):
         """The autonomous boss watcher's status, best effort (never raises).
 
         Runs in the worker thread like every other network call. A client
         without the call (an older server, a test double) or one that fails
         simply means the badge stays dark: the dashboard's own refresh is never
-        failed by it.
+        failed by it. A transient failure is recorded in ``probe`` (see
+        ``_fetch_cockpit_projects``).
         """
         client = self.cockpit()
         status = getattr(client, "boss_auto_status", None)
@@ -8224,7 +9287,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             return None
         try:
             doc = status()
-        except Exception:
+        except Exception as exc:
+            if isinstance(probe, dict) and "disconnect" not in probe:
+                if _is_disconnect_error(exc):
+                    probe["disconnect"] = exc
             return None
         return doc if isinstance(doc, dict) else None
 
@@ -8235,8 +9301,22 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # status line says from here.
         self._end_loading()
         boss_auto = payload.get("boss_auto")
-        if boss_auto is not None or "boss_auto" in payload:
+        disconnected = bool(payload.get("disconnected"))
+        if (boss_auto is not None or "boss_auto" in payload) and not (
+            boss_auto is None and disconnected
+        ):
+            # A None while the cockpit is away is not an answer: the last good
+            # badge stays up with the rest of the last good data instead of
+            # blanking while the restart lasts.
             self._boss_auto = boss_auto if isinstance(boss_auto, dict) else None
+        # A transient failure (the cockpit or the queue is away: a restart)
+        # is not the same news as a broken call. It sets the dashboard's
+        # ``disconnected`` state -- the last good data stays on screen, the
+        # status line and the summary say so, a retry is armed, and every open
+        # chat is told (so an idle one shows it too). A cycle that answers
+        # again clears the state, refreshes what it just fetched, and tells
+        # the open chats to reload the transcript they missed.
+        self._set_cockpit_disconnected(disconnected)
         errors = payload.get("errors") or []
         if errors:
             # Keep the last good data and the old timestamp; only the age
@@ -8310,11 +9390,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # over all tasks, not just the visible slice. Keyed by the sidebar
         # label, so a real project named ``all`` keeps its own badge next to
         # the every-project total.
+        groups = fleet_tui_model.project_groups(projects)
         badges = {}
         for summary in all_summaries.values():
             if summary.get("status") in ACTIVE_FILTER_STATES:
                 project = fleet_tui_model.project_label(
-                    str(summary.get("project") or "?")
+                    fleet_tui_model.group_project(
+                        str(summary.get("project") or "?"), groups)
                 )
                 badges[project] = badges.get(project, 0) + 1
         badges[fleet_tui_model.ALL_PROJECT] = sum(badges.values())
@@ -8328,7 +9410,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     def _derive_visible(self, tasks, runners, projects, names, project, state_filter, now,
                         applied_ids=None):
         """The currently visible slice (project + state filter) and its numbers."""
-        visible = _visible_tasks(tasks, project, state_filter, now)
+        visible = _visible_tasks(tasks, project, state_filter, now,
+                                 fleet_tui_model.project_groups(projects))
         state = fleet_tui_model.build_graph_state(
             visible, runners, projects, project="all", state_filter="all", now=now,
             applied_ids=applied_ids,
@@ -8802,6 +9885,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         text = "%s shared %s %d online %s %d writing %s %d reviewing" % (
             self._queue_label(), sep, online, sep, writing, sep, reviewing,
         )
+        if self._cockpit_disconnected:
+            # The outage is said in the top line too: the counts beside it are
+            # the last good ones, and the human has to know that. It comes
+            # before the escalation count, so a narrow line drops the latter
+            # first and never hides the outage.
+            text += "%s disconnected" % sep
         if escalated:
             text += "%s %d escalated" % (sep, escalated)
         return _clean(text)
@@ -9189,7 +10278,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 roles.add(str(role))
         projects = sorted((raw.get("projects") or {}).keys())
         lines = [
-            _kv("runner", runner),
+            # The readable name, never the kernel's own host name.
+            _kv("runner", fleet_tui_model.readable_machine(runner) or "-"),
             _kv("arch", machine.get("arch") or "?"),
             self._machine_state_line(machine),
             # the precise numbers behind the glance bars
@@ -9206,23 +10296,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         for slot in machine.get("slots") or []:
             slot = slot or {}
             if slot.get("task_id"):
-                provider_text = slot.get("provider") or "?"
-                label = slot.get("attempt_label")
-                if label:
-                    # A pooled runner has several live attempts of the same
-                    # provider: the attempt suffix tells the lines apart.
-                    provider_text = "%s %s" % (provider_text, label)
-                lines.append(
-                    _kv(
-                        "slot",
-                        "%s %s (%s)"
-                        % (
-                            provider_text,
-                            slot.get("role") or "idle",
-                            _fmt_duration(slot.get("elapsed_s")),
-                        ),
-                    )
-                )
+                # One compact line per running agent, then the task it came
+                # from: the same seven fields the chat's agents panel shows.
+                lines.append(_kv("running", self._slot_agent_line(slot, runner)))
                 lines.append(_kv("task", slot.get("task_id")))
                 if slot.get("task_id") not in active:
                     active.append(slot.get("task_id"))
@@ -9230,6 +10306,44 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             lines.append("")
             lines.extend(self._task_lines(task_id))
         return lines
+
+    def _slot_agent_line(self, slot, runner, provider=None):
+        """One running agent as its one compact line (the unified view).
+
+        ``● mistral-large-4-0 worker @worker1 panel-wrap writing 12s``: the
+        status symbol, the real model name, the job, the readable machine, the
+        short task name the boss set and what the agent is doing and for how
+        long.  An idle slot says only what it knows -- never an invented model
+        or a made-up duration.
+        """
+        slot = slot or {}
+        provider = str(provider or slot.get("provider") or "")
+        role = _clean(str(slot.get("role") or ""))
+        live = bool(slot.get("task_id"))
+        status = str(slot.get("status") or "")
+        if status not in fleet_tui_model.AGENT_STATUS_DOTS:
+            # ``launching``, ``idle`` and any other word a live row can carry
+            # read as the one symbol the panel knows: running while it works,
+            # the hollow queued dot when there is nothing to work on.
+            status = "running" if live else "queued"
+        agent = {
+            "status": status,
+            "model": slot.get("model") or "",
+            "role": role,
+            "machine": runner,
+            "short_name": slot.get("short_name") or "",
+            "activity": ("reviewing" if role == "review"
+                         else ("writing" if role == "worker" else "")),
+            "elapsed": slot.get("elapsed_s"),
+        }
+        line = fleet_tui_model.agent_line(agent, self.ascii_only, now=self._now())
+        label = _clean(str(slot.get("attempt_label") or ""))
+        if label:
+            # A pooled runner has several live attempts of one provider: the
+            # attempt suffix is what tells two rows apart.
+            line = "%s %s:%s" % (line, provider, label) if provider else (
+                "%s %s" % (line, label))
+        return line
 
     def _agent_lines(self, runner, provider, agent_id=None):
         machine = None
@@ -9259,10 +10373,14 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         machine = machine or {}
         slot = slot or {}
         label = slot.get("attempt_label")
-        agent_text = "%s:%s" % (runner, provider)
+        agent_text = "%s:%s" % (fleet_tui_model.readable_machine(runner) or "?",
+                                provider)
         if label:
             agent_text = "%s:%s" % (agent_text, label)
+        # The one line that says who is working, on what, and for how long --
+        # the same order the chat's agents panel uses.
         lines = [
+            self._slot_agent_line(slot, runner, provider=provider),
             _kv("agent", agent_text),
             _kv("model", "%s (%s)" % (info["label"], info["brand"])),
             _kv("arch", machine.get("arch") or "?"),
@@ -9388,12 +10506,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             and str(summary.get("id")) in applied_ids
         )
         state_word = fleet_tui_model.state_word(status, summary.get("id"), applied_ids)
+        # The machine a task ran on reads as its readable name here too.
         writer_desc = "%s (%s)" % (
-            summary.get("worker_runner") or "-",
+            fleet_tui_model.readable_machine(summary.get("worker_runner")) or "-",
             summary.get("worker_provider") or "-",
         )
         reviewer_desc = "%s (%s)" % (
-            summary.get("reviewer_runner") or "-",
+            fleet_tui_model.readable_machine(summary.get("reviewer_runner")) or "-",
             summary.get("reviewer_provider") or "-",
         )
         age = _fmt_ago(summary.get("age_s"))
@@ -9425,6 +10544,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             _kv("revs", summary.get("revisions") or 0),
             _kv("age", age),
         ]
+        short_name = fleet_tui_model.agent_short_name(summary)
+        if short_name:
+            # The short human-readable name the boss queued the task under:
+            # the same name the running-agent line and the info strip carry.
+            lines.insert(1, _kv("name", short_name))
         running = _live_attempt_s(summary)
         if running is not None:
             # Only while an attempt is live: its running duration.
@@ -9482,6 +10606,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     # ------------------------------------------------------------------
 
     def action_quit(self) -> None:
+        # Nothing retries a cockpit nobody is watching any more.
+        self._disarm_reconnect()
         self.exit(0)
 
     async def action_cycle_project(self) -> None:
@@ -9920,13 +11046,19 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         if self._images_mode() == "logos":
             images = "logos via textual-image (kitty/iTerm2) replace the tags"
         else:
-            images = "coloured text tags (no graphics protocol or FLEET_TUI_IMAGES=0)"
+            # Say what is missing, so an iTerm2 over tmux/ssh (where only
+            # FLEET_TUI_IMAGES=1 can tell us the terminal draws images) is a
+            # fixable line rather than a mystery.
+            images = ("coloured text tags (no graphics terminal detected or "
+                      "textual-image/Pillow missing; FLEET_TUI_IMAGES=1 forces "
+                      "images, FLEET_TUI_IMAGES=0 forces tags)")
         lines = [
             "keys",
             "  ?/esc  close this help",
             "  v      conversations (cockpit chat with a project agent)",
             "  s      settings: which provider/model/effort each role runs on",
-            "  +      new project (name + optional GitHub url)",
+            "  +      new project (name + one or more GitHub urls)",
+            "  R      repositories of the active project (add one / remove one)",
             "  click  a task-pane tab (running/recent/all) filters at once",
             "  c      cancel selected task (press twice)",
             "  r      requeue selected task (press twice)",
@@ -9971,18 +11103,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         enough: the path must be usable end to end (a logo *widget* class and
         Pillow for the image), otherwise the coloured text tag stays -- a
         bare badge glyph must never be exposed by a probe that only guesses.
+        ``--ascii`` keeps the text badges on every screen.
         """
-        if _images_env_forced_off():
-            return "badges"
-        if textual_image is None:
-            return "badges"
-        if not _terminal_reports_graphics():
-            return "badges"
-        if _logo_widget_class() is None:
-            return "badges"
-        if not _pil_available():
-            return "badges"
-        return "logos"
+        return "logos" if _images_supported(
+            ascii_only=bool(getattr(self, "ascii_only", False))) else "badges"
 
     def _build_logo_images(self, wanted):
         """Render the provider logo images for the wanted slots.
@@ -9990,17 +11114,16 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         ``wanted`` maps a slot key (the row's unique ``agent_id``) to
         ``(runner, provider, x, y)``.  Runs in a worker thread (PIL work is
         file/image I/O-ish and must not block the UI thread); returns
-        ``{slot_key: renderable}`` -- one image per slot, so two pooled rows
-        of one provider each get their own.
+        ``{slot_key: PIL image}`` -- one image per slot, so two pooled rows
+        of one provider each get their own.  The image itself is what the
+        ``textual-image`` widget takes, so it is never wrapped here.
         """
         images = {}
         for key, value in wanted.items():
-            provider = value[1]
             try:
-                info = fleet_tui_model.provider_info(provider)
-                renderable = _logo_renderable(_provider_pil_image(info))
-                if renderable is not None:
-                    images[str(key)] = renderable
+                image = _logo_image(value[1])
+                if image is not None:
+                    images[str(key)] = image
             except Exception:
                 continue
         return images
@@ -10080,21 +11203,17 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             for key, value in wanted.items():
                 runner, provider, x, y = value
                 try:
-                    renderable = images.get(key)
+                    image = images.get(key)
                     widget = self._logo_widgets.get(key)
                     if widget is None or not widget.is_mounted:
-                        widget = logo_cls(renderable, runner=runner, provider=provider)
-                        styles = widget.styles
-                        if not hasattr(styles, "offset_x") or not hasattr(styles, "offset_y"):
-                            # No per-widget offset support: keep the badges.
+                        widget = _make_logo_widget(
+                            logo_cls, image, runner=runner, provider=provider
+                        )
+                        if not _place_logo(widget, x, y):
+                            # No per-widget offsets: keep the badges.
                             await self._remove_logos()
                             canvas.set_provider_tags(True)
                             return
-                        styles.position = "absolute"
-                        styles.width = 2
-                        styles.height = 1
-                        styles.offset_x = x
-                        styles.offset_y = y
                         result = root.mount(widget)
                         if result is not None:
                             await result
@@ -10104,12 +11223,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                             await _remove_widget(widget)
                             return
                         self._logo_widgets[key] = widget
-                    else:
-                        try:
-                            widget.styles.offset_x = x
-                            widget.styles.offset_y = y
-                        except Exception:
-                            pass
+                    elif not _place_logo(widget, x, y):
+                        # It cannot be moved to its new slot: tags back on.
+                        await self._remove_logos()
+                        canvas.set_provider_tags(True)
+                        return
                     keep.add(key)
                 except Exception:
                     # A mount that failed mid-way: no half-logo, no bare glyph.
@@ -10336,5 +11454,8 @@ def run_tui(
         splash=_splash_default() if splash is None else bool(splash),
         splash_seconds=splash_seconds,
     )
+    # ``textual-image`` must probe the terminal for its graphics protocol
+    # before Textual owns stdin/stdout, or every logo silently renders as text.
+    _prime_textual_image(ascii_only=app.ascii_only)
     app.run()
     return 0

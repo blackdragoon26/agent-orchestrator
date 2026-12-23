@@ -342,27 +342,107 @@ def read_applied_ids(path=None):
     return {str(task_id) for task_id in applied.keys()}
 
 
+def split_urls(text):
+    """The repository urls one pasted block names, in order, deduped.
+
+    The new-project field takes one or more GitHub urls separated by newlines,
+    commas or spaces (a roster copied out of a browser), and this is the one
+    place that splits them. Empty text names no url at all: a local project.
+    """
+    urls = []
+    for chunk in re.split(r"[,\s]+", str(text or "")):
+        if chunk and chunk not in urls:
+            urls.append(chunk)
+    return urls
+
+
+def merge_projects(queue_projects, cockpit_projects=None):
+    """The queue's project registry with the cockpit's own records folded in.
+
+    The queue names a project (or, in a multi-repo project, one of its
+    repositories); the cockpit's record adds the ``repos`` list, which is what
+    keeps such a project on one sidebar line. A project only the queue knows is
+    kept exactly as it is, and the queue's order is preserved.
+    """
+    merged = {}
+    order = []
+    for entry in list(queue_projects or []) + list(cockpit_projects or []):
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "")
+        if not name:
+            continue
+        if name not in merged:
+            merged[name] = dict(entry)
+            order.append(name)
+        else:
+            merged[name].update(entry)
+    return [merged[name] for name in order]
+
+
+def project_groups(registered_projects=None):
+    """``{repo name: project name}`` from the cockpit's project list.
+
+    A project that holds more than one repository registers each of them on the
+    queue under its own name, so a task and a runner name the repository. The
+    project's ``repos`` list is that grouping, and it is what keeps the sidebar
+    at one line per project: every repository of ``p4lang`` folds into the
+    ``p4lang`` row. A project without one is its own repository, so a
+    single-repo project maps to itself and nothing changes.
+    """
+    groups = {}
+    for project in registered_projects or []:
+        if not isinstance(project, dict):
+            continue
+        name = str(project.get("name") or "")
+        if not name:
+            continue
+        groups[name] = name
+        repos = project.get("repos")
+        for repo in repos if isinstance(repos, list) else ():
+            repo_name = repo.get("name") if isinstance(repo, dict) else repo
+            if repo_name:
+                groups[str(repo_name)] = name
+    return groups
+
+
+def group_project(name, groups=None):
+    """The project a task's or runner's project name belongs to.
+
+    A repository of a multi-repo project answers with that project's name;
+    anything else, and every project when no grouping was supplied, answers
+    itself.
+    """
+    name = str(name or "")
+    return (groups or {}).get(name, name)
+
+
 def extract_projects(tasks, runners, registered_projects=None):
     """``["all"]`` plus every unique project, case-insensitively sorted.
 
     ``all`` is reserved for the "every project" tab, so a real project with
     that name is labelled ``all (project)`` (see ``project_label``): the two
-    tabs stay different and each one filters to the right rows.
+    tabs stay different and each one filters to the right rows. A repository of
+    a multi-repo project is folded into its project (``project_groups``), so
+    the sidebar keeps exactly one line per project.
     """
+    groups = project_groups(registered_projects)
     names = set()
     for task in tasks or []:
         name = (task or {}).get("project")
         if name:
-            names.add(str(name))
+            names.add(group_project(name, groups))
     for runner in runners or []:
         projects = (runner or {}).get("projects") or {}
         for name in projects:
             if name:
-                names.add(str(name))
+                names.add(group_project(name, groups))
     for project in registered_projects or []:
         name = project.get("name") if isinstance(project, dict) else project
         if name:
-            names.add(str(name))
+            # the queue lists a multi-repo project once per repository: the
+            # grouping folds those names back into the project's one row
+            names.add(group_project(name, groups))
     return [ALL_PROJECT] + [
         project_label(name) for name in sorted(names, key=str.lower)
     ]
@@ -398,7 +478,7 @@ def project_filter(label):
     return label or None
 
 
-def filter_tasks(tasks, project="all", state_filter="all"):
+def filter_tasks(tasks, project="all", state_filter="all", groups=None):
     """Tasks visible on one project tab under one state filter.
 
     ``running`` (and its old name ``active``) means the active states from
@@ -406,7 +486,9 @@ def filter_tasks(tasks, project="all", state_filter="all"):
     the fleet stopped working on (escalated, rejected, failed, applied,
     cancelled) -- ``all`` means everything, ``status:<name>`` matches one
     exact status (the way to ask for a bare ``running`` row), and any other
-    name filters by exact status too.
+    name filters by exact status too. ``groups`` (``project_groups``) folds a
+    multi-repo project's repositories into their project, so that one row keeps
+    every task of every repository it holds.
     """
     name = project_filter(project)
     state_filter = normalize_state_filter(state_filter) if state_filter else "all"
@@ -414,7 +496,7 @@ def filter_tasks(tasks, project="all", state_filter="all"):
     visible = []
     for task in tasks or []:
         task = task or {}
-        if name is not None and task.get("project") != name:
+        if name is not None and group_project(task.get("project"), groups) != name:
             continue
         status = task.get("status")
         if exact is not None:
@@ -444,11 +526,12 @@ def build_graph_state(tasks, runners, projects=None, project="all",
     tasks = list(tasks or [])
     runners = list(runners or [])
     project_names = extract_projects(tasks, runners, projects)
+    groups = project_groups(projects)
 
     wanted = project_filter(project)
     project_tasks = [
         task for task in tasks
-        if wanted is None or (task or {}).get("project") == wanted
+        if wanted is None or group_project((task or {}).get("project"), groups) == wanted
     ]
     counts = {status: 0 for status in COUNTED_STATUSES}
     for task in project_tasks:
@@ -457,7 +540,8 @@ def build_graph_state(tasks, runners, projects=None, project="all",
             continue
         counts[status] = counts.get(status, 0) + 1
 
-    visible = filter_tasks(tasks, project=project, state_filter=state_filter)
+    visible = filter_tasks(tasks, project=project, state_filter=state_filter,
+                           groups=groups)
     summaries = [_task_summary(task, now, applied_ids) for task in visible]
     for index, summary in enumerate(summaries):
         # 1-based number in the visible list; arrows carry it as their badge so
@@ -680,6 +764,9 @@ def _task_summary(task, now, applied_ids=None):
         "repo": _task_folder_field(task, attempts, "repo"),
         "status": task.get("status"),
         "task": task.get("task") or "",
+        # The short human-readable name the boss set when it queued the task:
+        # the one field the task rows and the agent lines name it by.
+        "short_name": agent_short_name(task),
         "paths": task.get("paths") or "",
         "acceptance": task.get("acceptance") or "",
         "revisions": task.get("revisions") or 0,
@@ -736,6 +823,13 @@ def _active_attempts(project_tasks, now):
         if key in seen:
             continue
         seen.add(key)
+        # The model the attempt ran (else the one the task's role config named):
+        # the one-line view says which model is really working, never the
+        # provider word standing in for it.
+        ai_role = "critic" if kind == "review" else "worker"
+        ai = task.get("ai") if isinstance(task.get("ai"), dict) else {}
+        model = (_clean_field(attempt, ("model", "model_name"))
+                 or _clean_field(ai.get(ai_role), ("model", "model_name")))
         active.append({
             "runner": runner,
             "provider": provider,
@@ -745,6 +839,8 @@ def _active_attempts(project_tasks, now):
             "status": attempt.get("status") or status,
             "elapsed_s": _duration_s(attempt, now),
             "started": _number(attempt.get("started")) or 0.0,
+            "model": model,
+            "short_name": agent_short_name(task),
         })
     active.sort(key=lambda entry: entry["started"])
     return active
@@ -862,6 +958,11 @@ def _machines(runners, project_tasks, now):
                 for key in ("role", "task_id", "attempt_id", "status", "elapsed_s"):
                     slot[key] = entry[key]
                 slot["agent_id"] = agent_id
+                # The one-line agent view reads these off the slot: the real
+                # model, the short task name and the live duration.
+                slot["model"] = entry.get("model") or ""
+                slot["short_name"] = entry.get("short_name") or ""
+                slot["elapsed"] = entry.get("elapsed_s")
                 if label is not None:
                     # Only a pooled row needs a disambiguating suffix; a
                     # single live attempt is labelled exactly as before.
@@ -1889,6 +1990,55 @@ AGENT_FINISHED = ("done", "failed")
 _SHORT_PROVIDERS = {"antigravity": "agy", "agy": "agy", "vibe": "vibe",
                     "claude": "claude", "mistral": "mistral"}
 
+#: Machine names as a human reads them.  A host name is not a runner name:
+#: ``socket.gethostname()`` answers ``openclaw-server`` on worker1 and
+#: ``oracle-worker-1`` is the same box seen from the main machine, so both map
+#: onto the one name the queue leases work to.  A runner name the fleet was
+#: told about (a custom one) is passed through untouched: nothing here invents
+#: a name for a machine.
+MACHINE_NAMES = {
+    "openclaw-server": "worker1",
+    "oracle-worker-1": "worker1",
+    "oracle-main-fleet": "oracle-main",
+    "vivobook": "vivobook",
+}
+
+#: The jobs an agent line names: the role the server reports, folded onto the
+#: one short word the panel shows (``reviewer``/``reviewing`` -> ``review``).
+JOB_NAMES = {
+    "boss": "boss",
+    "chat": "chat",
+    "worker": "worker",
+    "writer": "worker",
+    "critic": "critic",
+    "review": "review",
+    "reviewer": "review",
+    "reviewing": "review",
+    "subagent": "subagent",
+}
+
+
+def readable_machine(name):
+    """The readable name of a machine: ``openclaw-server`` -> ``worker1``.
+
+    Never ``openclaw-server``, never a bare host name: that string is what the
+    kernel answers on worker1, not what the fleet calls the box.
+    """
+    text = " ".join(str(name or "").split())
+    if not text:
+        return ""
+    return MACHINE_NAMES.get(text.casefold(), text)
+
+
+def _clean_field(entry, keys):
+    """The first non-empty single-line text of ``entry`` among ``keys``, or ""."""
+    entry = entry if isinstance(entry, dict) else {}
+    for key in keys:
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())
+    return ""
+
 
 def short_provider(provider):
     """The compact provider name the panel shows: ``antigravity`` -> ``agy``."""
@@ -1953,29 +2103,88 @@ def agent_step_count(agent):
     return value
 
 
-def agent_line(agent, ascii_only=False):
-    """One compact panel line for one agent.
+def agent_model_name(agent):
+    """The real model an agent runs on, never a stand-in: ``mistral-large-4-0``.
 
-    ``● chat agy/Neon/high @vivobook bash: fleet-submit step 4``: the status
-    dot, the role, provider/model/effort, the machine, what it is doing and how
-    many steps in. Every part that is unknown is simply absent.
+    The provider word (``vibe``, ``agy``, ``claude``) is a different field: this
+    one is the active model the server, the attempt or the role config named,
+    so the panel says which model is really answering. An agent nobody named a
+    model for omits the field instead of borrowing the provider's name.
     """
-    agent = agent or {}
+    return _clean_field(agent, ("model", "model_name", "model_id"))
+
+
+def agent_job(agent):
+    """The job an agent is doing: ``boss``/``chat``/``worker``/``critic``/...
+
+    ``reviewer``/``reviewing`` fold onto ``review`` and ``writer`` onto
+    ``worker``, so one line reads the same whichever screen built the entry.
+    An unknown role still reads as its own short word.
+    """
+    agent = agent if isinstance(agent, dict) else {}
+    role = _clean_field(agent, ("role", "job"))
+    if not role:
+        return ""
+    key = role.casefold()
+    return JOB_NAMES.get(key, key[:12])
+
+
+def agent_short_name(agent):
+    """The short human-readable task name the boss gave the task, or ""."""
+    return _clean_field(agent, ("short_name", "title"))
+
+
+def agent_elapsed(agent, now=None):
+    """Seconds since one agent started, or None when it never said when.
+
+    The server's own ``elapsed`` wins; ``started_at`` is measured against
+    ``now`` so the panel keeps counting between polls, and an agent whose start
+    nobody recorded has no duration rather than a made-up zero.  A finished
+    agent's clock stops at ``finished_at``: how long it worked is a fact, not
+    something that keeps growing while its row fades out.
+    """
+    agent = agent if isinstance(agent, dict) else {}
+    value = _number(agent.get("elapsed"))
+    if value is not None and value >= 0:
+        return float(value)
+    started = _number(agent.get("started_at"))
+    if started is None:
+        return None
+    reference = _number(now)
+    if reference is None:
+        reference = time.time()
+    finished = _number(agent.get("finished_at"))
+    if finished is not None:
+        reference = min(reference, finished)
+    return max(0.0, reference - started)
+
+
+def agent_line(agent, ascii_only=False, now=None):
+    """One compact line for one running agent, in one order, never wrapped.
+
+    ``● mistral-large-4-0 boss @worker1 panel-wrap bash: pytest 12s``: the
+    status symbol, the real model name, the job, the machine, the short task
+    name the boss set when it queued the work, what the agent is doing right
+    now and how long it has been at it. Every part nobody knows is simply
+    absent -- never a placeholder, never a second line.
+    """
+    agent = agent if isinstance(agent, dict) else {}
     status = str(agent.get("status") or "running")
     dots = AGENT_STATUS_DOTS_ASCII if ascii_only else AGENT_STATUS_DOTS
-    parts = [dots.get(status, "?"), str(agent.get("role") or "agent")]
-    triple = agent_triple(agent)
-    if triple:
-        parts.append(triple)
-    machine = str(agent.get("machine") or "").strip()
+    parts = [dots.get(status, "?")]
+    for part in (agent_model_name(agent), agent_job(agent)):
+        if part:
+            parts.append(part)
+    machine = readable_machine(agent.get("machine"))
     if machine:
         parts.append("@" + machine)
-    activity = str(agent.get("activity") or "").strip()
-    if activity:
-        parts.append(activity)
-    steps = agent_step_count(agent)
-    if steps is not None:
-        parts.append("step %d" % steps)
+    for part in (agent_short_name(agent),
+                 _clean_field(agent, ("activity",))):
+        if part:
+            parts.append(part)
+    elapsed = format_elapsed(agent_elapsed(agent, now))
+    if elapsed:
+        parts.append(elapsed)
     return " ".join(parts)
 
 
@@ -2033,7 +2242,7 @@ def agents_panel(agents, now=None, fade_seconds=AGENT_FADE_SECONDS,
     for agent in shown[:keep]:
         rows.append({
             "id": str(agent.get("id") or ""),
-            "text": agent_line(agent, ascii_only),
+            "text": agent_line(agent, ascii_only, now),
             "dim": agent_finished(agent),
             "agent": agent,
         })
@@ -2055,7 +2264,7 @@ def agent_log_header(agent, ascii_only=False):
     agent = agent or {}
     separator = " | " if ascii_only else " \u00b7 "
     parts = [str(agent.get("role") or "agent")]
-    machine = str(agent.get("machine") or "").strip()
+    machine = readable_machine(agent.get("machine"))
     # ``provider/model/effort @machine`` is one identity, not two fields.
     identity = " ".join(part for part in
                         (agent_triple(agent), "@" + machine if machine else "")

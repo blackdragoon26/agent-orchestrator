@@ -357,6 +357,57 @@ class TestFleetTuiModel(unittest.TestCase):
         ready_only = model.build_graph_state(tasks, runners, project="all", state_filter="ready", now=2000.0)
         self.assertEqual([t["id"] for t in ready_only["tasks"]], ["t-ready"])
 
+    def test_a_multi_repo_project_is_one_sidebar_tab(self):
+        """Every repository of one project folds into that project's one line."""
+        projects = [{
+            "name": "p4lang", "repo": "/r/p4lang", "url": None,
+            "kind": "remote", "ready": True, "conversations": 0,
+            "repos": [{"name": "p4lang", "path": "/r/p4lang"},
+                      {"name": "p4lang-p4c", "path": "/r/p4lang-p4c"}],
+        }]
+        tasks = [
+            {"id": "t-a", "project": "p4lang", "status": "running"},
+            {"id": "t-b", "project": "p4lang-p4c", "status": "reviewing"},
+        ]
+        runners = [{"runner": "vivobook", "projects": {"p4lang-p4c": ["work"]}}]
+        self.assertEqual(model.project_groups(projects),
+                         {"p4lang": "p4lang", "p4lang-p4c": "p4lang"})
+        names = model.extract_projects(tasks, runners, projects)
+        self.assertEqual(names, ["all", "p4lang"])
+        state = model.build_graph_state(tasks, runners, projects, project="p4lang",
+                                        now=2000.0)
+        self.assertEqual([t["id"] for t in state["tasks"]], ["t-a", "t-b"])
+        self.assertEqual(state["counts"]["running"], 1)
+        self.assertEqual(state["counts"]["reviewing"], 1)
+        # a single-repo project still maps to itself, with no repos list at all
+        single = [{"name": "fleet-src", "repo": "/r/fleet"}]
+        self.assertEqual(model.project_groups(single), {"fleet-src": "fleet-src"})
+        self.assertEqual(model.group_project("fleet-src",
+                                             model.project_groups(single)),
+                         "fleet-src")
+        self.assertEqual(model.group_project("p4lang-p4c", None), "p4lang-p4c")
+
+    def test_cockpit_records_merge_into_the_queue_registry(self):
+        queue = [{"name": "p4lang-p4c", "path": "/r/p4c"}, {"name": "solo", "path": "/r/solo"}]
+        cockpit = [{"name": "p4lang", "repos": [{"name": "p4lang-p4c", "path": "/r/p4c"}]},
+                   {"name": "solo", "repos": None}]
+        merged = model.merge_projects(queue, cockpit)
+        self.assertEqual([entry["name"] for entry in merged], ["p4lang-p4c", "solo", "p4lang"])
+        self.assertEqual(merged[2]["repos"][0]["name"], "p4lang-p4c")
+        # a queue entry and a cockpit record of the same name stay one entry
+        self.assertEqual([entry["name"] for entry in merged].count("solo"), 1)
+
+    def test_split_urls_accepts_newlines_commas_and_spaces(self):
+        text = ("https://github.com/p4lang/p4c\n"
+                "https://github.com/p4lang/behavioral-model, "
+                "https://github.com/p4lang/PI  https://github.com/p4lang/p4c")
+        self.assertEqual(model.split_urls(text),
+                         ["https://github.com/p4lang/p4c",
+                          "https://github.com/p4lang/behavioral-model",
+                          "https://github.com/p4lang/PI"])
+        self.assertEqual(model.split_urls(""), [])
+        self.assertEqual(model.split_urls("  \n "), [])
+
     def test_step_durations_verdict_and_animated_arrows(self):
         tasks, runners = _sample_data(now=2000.0)
         state = model.build_graph_state(tasks, runners, project="all", now=2000.0)
@@ -1444,19 +1495,61 @@ class TestAgentsPanel(unittest.TestCase):
         return agent
 
     def test_one_line_carries_every_field(self):
+        """Symbol, real model, job, machine, short name, activity, elapsed."""
         line = model.agent_line(self._agent(
-            role="boss", provider="antigravity", model="Gemini Neon (High)",
-            activity="bash: fleet-submit", steps=4))
+            role="boss", provider="antigravity", model="gemini-3-pro",
+            short_name="panel-wrap", activity="bash: fleet-submit"),
+            now=self.NOW)
         self.assertEqual(
-            line, "\u25cf boss agy/Neon/high @vivobook bash: fleet-submit step 4")
+            line, "\u25cf gemini-3-pro boss @vivobook panel-wrap "
+                  "bash: fleet-submit 5s")
+        # ... and every field of that line is really there, in that order
+        parts = line.split(" ")
+        self.assertEqual(parts[0], "\u25cf")
+        self.assertEqual(parts[1], "gemini-3-pro")
+        self.assertEqual(parts[2], "boss")
+        self.assertEqual(parts[3], "@vivobook")
+        self.assertLess(line.index("panel-wrap"), line.index("bash: fleet-submit"))
+        self.assertTrue(line.endswith(" 5s"), line)
+        self.assertEqual(line.count("\n"), 0)
+
+    def test_the_model_is_the_real_one_not_the_provider_word(self):
+        for provider, name in (("vibe", "mistral-large-4-0"),
+                               ("claude", "claude-sonnet-4-6"),
+                               ("antigravity", "gemini-3-pro")):
+            line = model.agent_line({"role": "worker", "provider": provider,
+                                     "model": name}, now=self.NOW)
+            self.assertIn(name, line)
+            self.assertNotIn(provider + " ", line)
+        # a title is accepted as the other spelling of the short name
+        self.assertEqual(
+            model.agent_line({"role": "chat", "title": "tidy the rows"},
+                             now=self.NOW),
+            "\u25cf chat tidy the rows")
+
+    def test_the_elapsed_comes_from_the_start_or_the_server(self):
+        for now in (None, self.NOW):
+            self.assertIsNone(model.agent_elapsed({}, now=now))
+        self.assertEqual(model.agent_elapsed({"started_at": self.NOW - 12.0},
+                                             now=self.NOW), 12.0)
+        # the server's own figure wins, and a clock skew never goes negative
+        self.assertEqual(model.agent_elapsed({"elapsed": 4.0,
+                                              "started_at": self.NOW},
+                                             now=self.NOW), 4.0)
+        self.assertEqual(model.agent_elapsed({"started_at": self.NOW + 60.0},
+                                             now=self.NOW), 0.0)
+        self.assertEqual(model.agent_line({"role": "chat",
+                                           "started_at": self.NOW - 245.0},
+                                          now=self.NOW), "\u25cf chat 4m05s")
 
     def test_unknown_parts_are_absent_not_empty_slashes(self):
         self.assertEqual(model.agent_line({"id": "x", "role": "worker",
                                            "status": "queued"}), "\u25cb worker")
         self.assertEqual(model.agent_line({"role": "chat", "provider": "agy",
                                            "model": "Neon", "effort": "",
-                                           "machine": "", "activity": ""}),
-                         "\u25cf chat agy/Neon")
+                                           "machine": "", "activity": ""},
+                                          now=self.NOW),
+                         "\u25cf Neon chat")
         self.assertEqual(model.agent_triple({"provider": "agy", "model": "Neon"}),
                          "agy/Neon")
 
@@ -1592,7 +1685,12 @@ class TestAgentsPanel(unittest.TestCase):
                 self.assertNotIn("\n", row["text"])
         wide = model.agents_panel(agents, now=self.NOW, width=140)[0]["text"]
         self.assertNotIn("\u2026", wide)
-        self.assertIn("step 123", wide)
+        # the full one-line view survives a wide panel: real model, job,
+        # readable machine, activity and how long
+        self.assertIn("Gemini Neon (High)", wide)
+        self.assertIn("boss", wide)
+        self.assertIn("@oracle-main", wide)
+        self.assertIn("bash: fleet-submit", wide)
         clipped = model.agents_panel(agents, now=self.NOW, width=30,
                                      ascii_only=True)[0]["text"]
         self.assertTrue(clipped.endswith("..."), clipped)
@@ -1607,6 +1705,64 @@ class TestAgentsPanel(unittest.TestCase):
         self.assertEqual(model.agent_log_header(
             {"role": "chat", "status": "done"}, ascii_only=True), "chat | done")
         self.assertEqual(model.agent_log_header({}), "agent")
+
+
+class TestReadableMachineNames(unittest.TestCase):
+    """No screen says ``openclaw-server``: the host name is not a runner name."""
+
+    def test_the_host_names_map_onto_the_runner_names(self):
+        self.assertEqual(model.readable_machine("openclaw-server"), "worker1")
+        self.assertEqual(model.readable_machine("oracle-worker-1"), "worker1")
+        self.assertEqual(model.readable_machine("oracle-main-fleet"), "oracle-main")
+        self.assertEqual(model.readable_machine("vivobook"), "vivobook")
+        # a custom runner name the fleet was told about is never rewritten
+        self.assertEqual(model.readable_machine("mini-mac"), "mini-mac")
+        self.assertEqual(model.readable_machine(None), "")
+        self.assertEqual(model.readable_machine("  openclaw-server  "), "worker1")
+
+    def test_neither_the_agent_line_nor_the_log_header_leaks_it(self):
+        agent = {"role": "worker", "status": "running",
+                 "machine": "openclaw-server"}
+        self.assertNotIn("openclaw-server", model.agent_line(agent))
+        self.assertIn("@worker1", model.agent_line(agent))
+        self.assertNotIn("openclaw-server", model.agent_log_header(agent))
+
+    def test_the_machine_row_of_a_slot_is_readable_too(self):
+        runners = [{"runner": "oracle-worker-1", "online": True, "paused": False,
+                    "providers": ["vibe"]}]
+        tasks = [{"id": "t1", "status": "running", "short_name": "panel-wrap",
+                  "ai": {"worker": {"provider": "vibe",
+                                    "model": "mistral-large-4-0"}},
+                  "attempts": [{"id": "a1", "kind": "worker",
+                                "runner": "oracle-worker-1", "provider": "vibe",
+                                "status": "running", "started": 990.0}]}]
+        state = model.build_graph_state(tasks, runners, now=1000.0)
+        machine = state["machines"][0]
+        slot = machine["slots"][0]
+        # the identity stay the runner's own (arrows, clicks, logos)
+        self.assertEqual(machine["runner"], "oracle-worker-1")
+        self.assertEqual(slot["agent_id"], "oracle-worker-1:vibe")
+        # ... while every displayed name is the readable one
+        self.assertEqual(slot["model"], "mistral-large-4-0")
+        self.assertEqual(slot["short_name"], "panel-wrap")
+        self.assertEqual(model.agent_line({
+            "status": slot["status"], "model": slot["model"],
+            "role": slot["role"], "machine": machine["runner"],
+            "short_name": slot["short_name"], "activity": "writing",
+            "elapsed": slot["elapsed_s"],
+        }, now=1000.0),
+            "\u25cf mistral-large-4-0 worker @worker1 panel-wrap writing 10s")
+
+    def test_a_task_summary_carries_its_short_name(self):
+        tasks = [{"id": "t1", "status": "queued", "short_name": "panel-wrap",
+                  "attempts": [], "created": 990.0}]
+        summary = model.build_graph_state(tasks, [], now=1000.0)["tasks"][0]
+        self.assertEqual(summary["short_name"], "panel-wrap")
+        # a task queued without one says so instead of inventing a name
+        bare = model.build_graph_state(
+            [{"id": "t2", "status": "queued", "attempts": [], "created": 990.0}],
+            [], now=1000.0)["tasks"][0]
+        self.assertEqual(bare["short_name"], "")
 
 
 if __name__ == "__main__":

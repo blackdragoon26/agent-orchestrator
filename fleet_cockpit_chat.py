@@ -40,7 +40,8 @@ from uuid import uuid4
 from fleet_ai_config import (admin_boss_role, fallback_note,
                             is_read_only_planner, rollover_token_budget,
                             runaway_tokens_for)
-from fleet_cockpit_store import atomic_write_bytes, counter, user_turn_count
+from fleet_cockpit_store import (atomic_write_bytes, counter, project_repos,
+                                user_turn_count)
 from fleet_cockpit_vibe import (CHUNK_STOP_REASONS, ConfirmWaits,
                                 ProviderUnavailableError, cached_usage,
                                 looks_provider_unavailable, new_tokens)
@@ -300,18 +301,46 @@ def phase_of(entry):
     return "model"
 
 
-def local_machine():
+#: Machine names as a human reads them: the kernel's own host name is not the
+#: name the fleet calls the box. ``socket.gethostname()`` answers
+#: ``openclaw-server`` on worker1 (and ``oracle-worker-1`` is the same machine
+#: seen from the main one), so both fold onto the one name the queue leases
+#: work to. A custom runner name is never invented or rewritten: it is not in
+#: this map, so it passes through unchanged.
+MACHINE_NAMES = {
+    "openclaw-server": "worker1",
+    "oracle-worker-1": "worker1",
+    "oracle-main-fleet": "oracle-main",
+    "vivobook": "vivobook",
+}
+
+
+def readable_machine(name):
+    """The readable name of a machine: ``openclaw-server`` -> ``worker1``."""
+    text = " ".join(str(name or "").split())
+    if not text:
+        return ""
+    return MACHINE_NAMES.get(text.casefold(), text)
+
+
+def local_machine(preferred=None):
     """The name this process runs under, as the agents panel shows it.
 
-    The runner's own name when the server was started as one (the same name
-    the queue leases work to), else the host name. Never a token, never a url.
+    The cockpit's own host when it was started with one (``--cockpit-host``),
+    else the runner's own name when the server was started as one (the same
+    name the queue leases work to), else the host name -- normalized to the
+    readable name, so ``openclaw-server`` never reaches the panel. Never a
+    token, never a url.
     """
+    preferred = readable_machine(preferred)
+    if preferred:
+        return preferred
     for key in ("FLEET_RUNNER", "FLEET_RUNNER_NAME", "HOSTNAME"):
         value = os.environ.get(key)
         if value and value.strip():
-            return value.strip()
+            return readable_machine(value)
     try:
-        return socket.gethostname() or "local"
+        return readable_machine(socket.gethostname()) or "local"
     except OSError:
         return "local"
 
@@ -442,13 +471,18 @@ def agent_view(entry):
         "provider": str(entry.get("provider") or ""),
         "model": str(entry.get("model") or ""),
         "effort": str(entry.get("effort") or ""),
-        "machine": str(entry.get("machine") or ""),
+        "machine": readable_machine(entry.get("machine")),
         "status": str(entry.get("status") or "running"),
         "activity": str(entry.get("activity") or ""),
         "steps": _agent_steps(entry.get("steps")),
         "started_at": _agent_time(entry.get("started_at")),
         "finished_at": _agent_time(entry.get("finished_at")),
         "task_id": entry.get("task_id") or None,
+        # The short human-readable name the boss gave the task this agent is
+        # working on: a chat/boss turn has none, a worker or critic carries the
+        # one the queue recorded.
+        "short_name": " ".join(str(entry.get("short_name")
+                                     or entry.get("title") or "").split()),
     }
     return view
 
@@ -569,7 +603,7 @@ class TurnBoard:
 
     def __init__(self, path=None, clock=time.time,
                  stale_after=DEFAULT_STALE_TURN_SECONDS,
-                 recent_seconds=RECENT_AGENT_SECONDS):
+                 recent_seconds=RECENT_AGENT_SECONDS, machine=None):
         self._lock = threading.Lock()
         self._turns = {}
         self._recent = {}
@@ -578,6 +612,10 @@ class TurnBoard:
         self._recent_seconds = float(recent_seconds)
         self._pid = os.getpid()
         self.path = None if path is None else str(path)
+        # The machine every turn of this board runs on, as the panel shows it:
+        # the cockpit's own ``--cockpit-host`` when it was started with one,
+        # normalized so the kernel's host name never leaks into the panel.
+        self.machine = local_machine(machine)
         if self.path:
             self._load()
 
@@ -690,7 +728,9 @@ class TurnBoard:
                 "provider": str(provider or ""),
                 "model": str(model or ""),
                 "effort": str(effort or ""),
-                "machine": str(machine or ""),
+                # The board's own machine when the caller names none: the
+                # cockpit's host, normalized, never the kernel's host name.
+                "machine": readable_machine(machine) or self.machine,
                 "status": "running",
                 "activity": "thinking",
                 "finished_at": None,
@@ -1035,6 +1075,17 @@ class TurnRun:
         self.rollovers = int(rollovers)
 
 
+def multi_repos(project):
+    """The repository list of a multi-repo project, or None.
+
+    None for a single-repo project (and for a record written before a project
+    could hold several), so the header of such a project is built exactly as it
+    always was: one repository and its branch.
+    """
+    repos = project_repos(project)
+    return repos if len(repos) > 1 else None
+
+
 class ChatEngine:
     """Runs one user message end to end on top of a VibeRunner.
 
@@ -1091,7 +1142,7 @@ class ChatEngine:
 
     # -- which provider answers this message -------------------------------
 
-    def _header(self, project_name, repo, is_boss=False, role=None):
+    def _header(self, project_name, repo, is_boss=False, role=None, repos=None):
         """The context header a conversation starts (or rolls) its session with.
 
         A project conversation whose boss role is a read-only planner gets the
@@ -1099,10 +1150,19 @@ class ChatEngine:
         and it is never told to submit queued work it cannot submit. The pinned
         admin boss never reaches that branch -- ``admin_boss_role`` keeps it on
         a provider that can act.
+
+        ``repos`` is the project's repository list and is passed on only when
+        the project holds more than one (see :func:`multi_repos`), so a
+        single-repo project keeps the exact header -- and the exact
+        ``preamble(project, repo, is_boss=...)`` call -- it has always had.
         """
         if (not is_boss and self.plan_preamble is not None and role
                 and is_read_only_planner(role.get("provider"))):
+            if repos:
+                return self.plan_preamble(project_name, repo, repos=repos)
             return self.plan_preamble(project_name, repo)
+        if repos:
+            return self.preamble(project_name, repo, is_boss=is_boss, repos=repos)
         return self.preamble(project_name, repo, is_boss=is_boss)
 
     def role_for(self, project_name):
@@ -1186,7 +1246,8 @@ class ChatEngine:
             # a boss with no admin powers at all.
             role = admin_boss_role(role)
         runner = self.runner_for(role)
-        header = (self._header(project["name"], repo, is_boss, role)
+        header = (self._header(project["name"], repo, is_boss, role,
+                               multi_repos(project))
                   if first else "")
         prompt = (header + "\n\n" + text) if header else text
         output_dir = os.path.join(self.turns_dir, conversation_id, str(user_turns + 1))
@@ -1202,14 +1263,15 @@ class ChatEngine:
         self.store.append_message(conversation_id, "user", text)
         # The live agents panel reads this identity: who is working on this
         # conversation, on what, and where. The runner answers for a server
-        # whose settings name no role.
+        # whose settings name no role. The machine is the board's own (the
+        # cockpit's ``--cockpit-host``, normalized), so every turn of this
+        # server says the same readable name.
         self.board.start(
             conversation_id,
             role="boss" if is_boss else "chat",
             provider=_identity_field(role, runner, "provider"),
             model=_identity_field(role, runner, "model"),
             effort=_identity_field(role, runner, "effort"),
-            machine=local_machine(),
         )
         failed = True
         reply = ""

@@ -487,6 +487,21 @@ class TestHardRules(unittest.TestCase):
         self.assertEqual(admin.check_action("push", {"repo": "agent-orchestrator"}),
                          ("risky", {"repo": "agent-orchestrator"}))
 
+    def test_a_multi_repo_project_never_widens_the_push_rules(self):
+        """Every repository of a project is still not pushable: the rules allow
+        agent-orchestrator and nothing else, whatever a project holds."""
+        for name in ("p4lang", "p4lang-p4c", "p4lang-behavioral-model", "bpfilter"):
+            with self.assertRaises(admin.AdminDenied):
+                admin.check_action("push", {"repo": name})
+            with self.assertRaises(admin.AdminDenied):
+                self.remote("git -C ~/%s push origin main" % name)
+        self.assertEqual(admin.check_action("push", {"repo": "agent-orchestrator"}),
+                         ("risky", {"repo": "agent-orchestrator"}))
+        # the force flags stay refused for a project repository too
+        for command in ("git -C ~/p4lang-p4c push --force origin main",
+                        "git -C ~/p4lang-p4c push -f origin main"):
+            self.refused_remote(command)
+
     def test_force_push_and_history_rewrites_are_refused(self):
         for command in ("git push --force origin main",
                         "git push -f origin main",
