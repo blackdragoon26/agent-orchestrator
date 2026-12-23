@@ -1007,6 +1007,12 @@ class FleetTuiAcceptanceGuardTest(WithQueue):
                 env = runner.acceptance_env(str(self.tmp), check, True)
                 self.assertEqual("PATH" in env, venv, check)
                 self.assertEqual(env["FLEET_REQUIRE_TEXTUAL"], "1")
+            # not a TUI task: the pytest half decides
+            (self.tmp / "fleet_tui.py").write_text("")
+            self.assertIsNone(runner.acceptance_env(
+                str(self.tmp), "python3 -m unittest test_a && python3 -m pytest -q", False))
+            self.assertIn("PATH", runner.acceptance_env(
+                str(self.tmp), "python3 -m unittest test_a", False))
 
     def test_the_check_of_a_report_task_gets_the_venv_too(self):
         self.fake_textual_venv()

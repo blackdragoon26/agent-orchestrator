@@ -695,8 +695,9 @@ def acceptance_env(worktree, acceptance, requires_textual):
 
     Any check on the fleet's own checkout runs on the dashboard venv's python,
     because the suite imports the TUI tests. Textual stays optional there,
-    unless the task is about the TUI. A check that runs pytest and no unittest
-    keeps its own python: that venv has no pytest."""
+    unless the task is about the TUI. A check that runs pytest keeps its own
+    python, because that venv has no pytest, unless it also runs unittest for a
+    TUI task."""
     needs = requires_textual or "FLEET_REQUIRE_TEXTUAL=1" in acceptance
     if not needs and not os.path.isfile(os.path.join(worktree, "fleet_tui.py")):
         return None
@@ -704,7 +705,7 @@ def acceptance_env(worktree, acceptance, requires_textual):
     if not needs:
         del env["FLEET_REQUIRE_TEXTUAL"]
     if (re.search(r"(?:^|[\s;&|(/])pytest(?![\w.-])", acceptance)
-            and "-m unittest" not in acceptance):
+            and not (needs and "-m unittest" in acceptance)):
         env.pop("PATH", None)
     return env or None
 
