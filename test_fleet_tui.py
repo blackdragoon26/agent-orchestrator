@@ -3190,6 +3190,8 @@ class _FakeCockpit:
         # a restart does: every call then raises a status-0 CockpitError.
         self.boss_auto = None
         self.offline = False
+        self.project_warning = None
+        self.repo_warning = None
         # Which provider/model/effort each role runs on: the server's own
         # catalog plus the two scopes (global defaults, project overrides). A
         # save gate holds a PUT in flight, like a slow server.
@@ -3268,7 +3270,10 @@ class _FakeCockpit:
         project = {"name": str(name), "repo": str(name), "url": urls, "kind": "git",
                    "ready": True, "conversations": 0}
         self.projects.append(dict(project))
-        return dict(project)
+        result = dict(project)
+        if self.project_warning:
+            result["warning"] = self.project_warning
+        return result
 
     def add_project_repo(self, project, url):
         """Add one repository to a project: POST /v1/projects/{name}/repos."""
@@ -3279,9 +3284,15 @@ class _FakeCockpit:
         for entry in self.projects:
             if entry.get("name") == project:
                 entry["repos"] = list(entry.get("repos") or []) + [dict(repo)]
-                return {"project": dict(entry), "repo": dict(repo), "registered": True}
-        return {"project": {"name": str(project), "repos": [dict(repo)]},
-                "repo": dict(repo), "registered": True}
+                result = {"project": dict(entry), "repo": dict(repo), "registered": True}
+                if self.repo_warning:
+                    result["warning"] = self.repo_warning
+                return result
+        result = {"project": {"name": str(project), "repos": [dict(repo)]},
+                  "repo": dict(repo), "registered": True}
+        if self.repo_warning:
+            result["warning"] = self.repo_warning
+        return result
 
     def remove_project_repo(self, project, repo):
         """Unlink one repository: the folder stays on the server's disk."""
@@ -8963,6 +8974,69 @@ class TestPart2bChatProjectsAndTabs(unittest.TestCase):
                 self.assertTrue(await _until(pilot, lambda: "added to p4lang" in
                                              app._status_text),
                                 app._status_text)
+
+        asyncio.run(_run())
+
+    def test_no_fork_warning_shows_on_new_project_and_added_repo(self):
+        async def _run():
+            warning = (
+                "no fork yet (https://github.com/u/r); cloned original - "
+                "pushing won't work until you fork it"
+            )
+            cockpit = _FakeCockpit(now=2000.0, projects=[{
+                "name": "p4lang", "repo": "/r/p4lang", "url": None, "kind": "git",
+                "ready": True, "conversations": 0,
+                "repos": [{"name": "p4lang-p4c", "path": "/r/p4lang-p4c"}],
+            }])
+            cockpit.project_warning = warning
+            cockpit.repo_warning = warning
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                # New project with no fork shows the one-line warning in status.
+                await pilot.press("+")
+                self.assertTrue(
+                    await _until(pilot, lambda: isinstance(app.screen,
+                                                           fleet_tui.NewProjectScreen))
+                )
+                app.screen.query_one("#newproj-name", fleet_tui.Input).value = "unforked"
+                app.screen.query_one("#newproj-url", fleet_tui.Input).value = (
+                    "https://github.com/org/unforked"
+                )
+                await app.screen.action_submit()
+                self.assertTrue(
+                    await _until(pilot, lambda: "no fork yet" in app._status_text),
+                    app._status_text,
+                )
+                self.assertIn("pushing won't work", app._status_text)
+
+                # Adding a repo to an existing project shows the note on RepoScreen
+                # and on the dashboard status line.
+                await app.set_project("p4lang")
+                await pilot.pause(0.05)
+                await pilot.press("R")
+                self.assertTrue(
+                    await _until(pilot, lambda: isinstance(app.screen,
+                                                           fleet_tui.RepoScreen))
+                )
+                screen = app.screen
+                field = screen.query_one("#repos-url", fleet_tui.Input)
+                field.focus()
+                field.value = "https://github.com/org/extra"
+                await pilot.pause(0.05)
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: "no fork yet" in self._plain(
+                            screen.query_one("#repos-error")),
+                    )
+                )
+                self.assertIn(
+                    "pushing won't work",
+                    self._plain(screen.query_one("#repos-error")),
+                )
+                self.assertIn("no fork yet", app._status_text)
 
         asyncio.run(_run())
 

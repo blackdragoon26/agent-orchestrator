@@ -3828,18 +3828,31 @@ def check_project_urls(state, urls):
     return prefixes
 
 
+def _no_fork_warning(missing_forks):
+    """One-line notice when repos had no fork and fell back to the original."""
+    missing = [str(url) for url in (missing_forks or ()) if url]
+    if not missing:
+        return None
+    if len(missing) == 1:
+        return ("no fork yet (%s); cloned original - pushing won't work "
+                "until you fork it" % missing[0])
+    return ("no fork yet (%s); cloned originals - pushing won't work "
+            "until you fork them" % ", ".join(missing))
+
+
 def clone_project_repo(state, project_name, url, repos, own=None):
     """Clone one allowed url under projects_root and point its remotes.
 
     ``own`` picks the repository's name (see ``repo_name_for``): a project
     created from one url *is* that repository, while a project created from
     several names each of them ``<project>-<folder>``. When ``fork_owner`` is
-    configured and ``url`` belongs to another owner, the operator's fork must
-    already exist: it is cloned directly as ``origin`` (so all fork branches
-    are fetched and HEAD exists on origin for workers) and ``url`` is attached
-    as ``upstream``. Returns the repository record; nothing is registered and
-    nothing is stored yet, so a caller that fails afterwards removes the clone
-    it got.
+    configured and ``url`` belongs to another owner, the operator's fork is
+    cloned directly as ``origin`` (with ``url`` attached as ``upstream``) if
+    it exists; otherwise ``url`` itself is cloned so the operator can read,
+    build and work locally right away, and the missing fork URL is returned so
+    the caller can report a one-line notice. Returns ``(repo_record,
+    missing_fork_url)``; nothing is registered and nothing is stored yet, so a
+    caller that fails afterwards removes the clone it got.
     """
     repo_name = repo_name_for(project_name, url, [repo["name"] for repo in repos],
                               own=own)
@@ -3847,14 +3860,8 @@ def clone_project_repo(state, project_name, url, repos, own=None):
     if os.path.lexists(dest):
         raise HttpError(409, "project directory already exists")
     fork = fork_url(url, state.fork_owner)
-    if fork:
-        if not git_remote_exists(fork):
-            if git_remote_exists(url):
-                raise HttpError(
-                    400,
-                    "no fork found at %s; fork %s on GitHub first" % (fork, url),
-                )
-            raise HttpError(500, "git clone failed: repository not found: %s" % url)
+    missing_fork = None
+    if fork and git_remote_exists(fork):
         try:
             path = git_clone(fork, dest)
             add_upstream_remote(path, url)
@@ -3863,6 +3870,8 @@ def clone_project_repo(state, project_name, url, repos, own=None):
             raise HttpError(500, str(error))
         origin, upstream = fork, url
     else:
+        if fork:
+            missing_fork = fork
         try:
             path = git_clone(url, dest)
         except GitError as error:
@@ -3870,7 +3879,7 @@ def clone_project_repo(state, project_name, url, repos, own=None):
             raise HttpError(500, str(error))
         origin, upstream = str(url or ""), None
     return {"name": repo_name, "path": path, "url": url,
-            "origin": origin, "upstream": upstream}
+            "origin": origin, "upstream": upstream}, missing_fork
 
 
 def register_project_repo(state, repo):
@@ -3903,7 +3912,7 @@ def register_project_repo(state, repo):
 def add_remote_project(state, name, urls):
     """Clone the allowed https urls into projects_root, register every
     repository on the queue, and store the project. Returns (project, created,
-    registered).
+    registered, warning).
 
     One url gives the project its own repository (``projects_root/<name>``,
     registered under the project's name, exactly as before); several give one
@@ -3918,13 +3927,18 @@ def add_remote_project(state, name, urls):
             existing = None
         if existing is not None:
             if [repo.get("url") for repo in project_repos(existing)] == list(urls):
-                return existing, False, None
+                return existing, False, None, None
             raise HttpError(409, "project conflict")
         repos = []
+        missing_forks = []
         own = len(urls) == 1
         try:
             for url in urls:
-                repos.append(clone_project_repo(state, name, url, repos, own=own))
+                repo, missing_fork = clone_project_repo(
+                    state, name, url, repos, own=own)
+                repos.append(repo)
+                if missing_fork:
+                    missing_forks.append(missing_fork)
             registered = True
             for repo in repos:
                 registered = register_project_repo(state, repo) and registered
@@ -3939,7 +3953,7 @@ def add_remote_project(state, name, urls):
             for repo in repos:
                 remove_tree(repo["path"])
             raise
-        return project, created, registered
+        return project, created, registered, _no_fork_warning(missing_forks)
 
 
 def add_local_project(state, name):
@@ -3985,9 +3999,9 @@ def add_project_repository(state, name, url):
     """Clone one allowed https url beside a project's existing repositories,
     register it on the queue under its own name, and bind it to the project.
 
-    Returns ``(project, repo record, registered)``. Nothing is ever copied
-    over an existing folder: a name or folder the project already uses is a
-    409, and every failure after a clone removes only that clone.
+    Returns ``(project, repo record, registered, warning)``. Nothing is ever
+    copied over an existing folder: a name or folder the project already uses
+    is a 409, and every failure after a clone removes only that clone.
     """
     check_project_urls(state, [url])
     with state.projects_lock:
@@ -3998,8 +4012,8 @@ def add_project_repository(state, name, url):
         repos = project_repos(existing)
         for repo in repos:
             if repo.get("url") == url:
-                return existing, repo, False
-        repo = clone_project_repo(state, name, url, repos)
+                return existing, repo, False, None
+        repo, missing_fork = clone_project_repo(state, name, url, repos)
         try:
             registered = register_project_repo(state, repo)
             project, record = state.store.add_project_repo(
@@ -4008,7 +4022,8 @@ def add_project_repository(state, name, url):
         except BaseException:
             remove_tree(repo["path"])
             raise
-        return project, record, registered
+        warning = _no_fork_warning([missing_fork] if missing_fork else ())
+        return project, record, registered, warning
 
 
 def remove_project_repository(state, name, repo_name):
@@ -4351,13 +4366,18 @@ def create_project(handler, body, role, groups):
     state = handler.server.state
     if not urls:
         project, created = add_local_project(state, name)
-        registered = False
+        registered, warning = False, None
     else:
-        project, created, registered = add_remote_project(state, name, urls)
+        project, created, registered, warning = add_remote_project(state, name, urls)
     view = project_view(state, project)
     if created:
         view["registered"] = registered
-        handler._reply(201, {"project": view})
+        if warning:
+            view["warning"] = warning
+        reply = {"project": view}
+        if warning:
+            reply["warning"] = warning
+        handler._reply(201, reply)
     else:
         handler._reply(200, {"project": view})
 
@@ -4382,9 +4402,12 @@ def add_project_repo(handler, body, role, groups):
     if len(urls) != 1:
         raise HttpError(400, "url must name exactly one repository")
     state = handler.server.state
-    project, repo, registered = add_project_repository(state, name, urls[0])
-    handler._reply(201, {"project": project_view(state, project), "repo": repo,
-                         "registered": registered})
+    project, repo, registered, warning = add_project_repository(state, name, urls[0])
+    reply = {"project": project_view(state, project), "repo": repo,
+             "registered": registered}
+    if warning:
+        reply["warning"] = warning
+    handler._reply(201, reply)
 
 
 @route("POST", "/v1/projects/{name}/repos/{repo}/remove",
