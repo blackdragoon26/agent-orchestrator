@@ -9,6 +9,7 @@ Usage::
 """
 
 import argparse
+import base64
 import ipaddress
 import json
 import math
@@ -236,6 +237,18 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+def _split_login(url):
+    """(url without user:password@, Authorization value or ""). urllib takes a
+    login left in the url for part of the host name and never connects."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.username is None:
+        return url, ""
+    pair = "%s:%s" % (urllib.parse.unquote(parts.username),
+                      urllib.parse.unquote(parts.password or ""))
+    bare = parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl()
+    return bare, "Basic " + base64.b64encode(pair.encode("utf-8")).decode("ascii")
+
+
 def send_notification(url, task_id, project, status, timeout=HTTP_TIMEOUT):
     """POST one notification to URL. Returns (ok, status_or_error_class)."""
     body, headers = build_notification(task_id, project, status)
@@ -244,6 +257,9 @@ def send_notification(url, task_id, project, status, timeout=HTTP_TIMEOUT):
         _NoRedirectHandler(),
     )
     try:
+        url, login = _split_login(url)
+        if login:
+            headers["Authorization"] = login
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         with opener.open(req, timeout=timeout) as resp:
             code = getattr(resp, "status", None)

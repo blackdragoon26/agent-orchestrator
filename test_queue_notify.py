@@ -1,5 +1,6 @@
 """Tests for queue_notify.py covering all numbered behaviors."""
 
+import base64
 import hashlib
 import http.client
 import http.server
@@ -488,6 +489,26 @@ class QueueNotifyTest(unittest.TestCase):
         )
         self.assertFalse(ok_to)
         self.assertIn(detail_to, ("TimeoutError", "timeout"))
+
+    def test_8b_login_in_the_url_goes_into_a_header(self):
+        """A url with user:password@ reaches the server: the login is sent as
+        Basic auth and never as part of the host name or the request line."""
+        srv = self._start_server(
+            lambda r: (200, {}, b"ok") if r["headers"].get("authorization") else (401, {}, b""))
+        url = srv.url.replace("http://", "http://phone:p%40ss%3Aword@")
+        self.assertEqual(
+            queue_notify.send_notification(url, "t1", "proj", "escalated"), (True, "200"))
+        (request,) = srv.requests
+        kind, _, value = request["headers"]["authorization"].partition(" ")
+        self.assertEqual(kind, "Basic")
+        self.assertEqual(base64.b64decode(value).decode("utf-8"), "phone:p@ss:word")
+        self.assertEqual(request["path"], "/fleet-test-topic-secret")
+        self.assertEqual(request["headers"]["host"], "127.0.0.1:%d" % srv.port)
+
+        # Without a login nothing is added.
+        self.assertEqual(
+            queue_notify.send_notification(srv.url, "t1", "proj", "escalated"), (False, "401"))
+        self.assertNotIn("authorization", srv.requests[-1]["headers"])
 
     def test_9_send_failure_retry_give_up_and_tries_reset(self):
         status_box = {"code": 500}
