@@ -621,7 +621,7 @@ class Cockpit:
     token files, projects root and runner-projects file."""
 
     def __init__(self, tmp, queue_url=None, turn_timeout=30.0, remotes=(), seed=True,
-                 request_deadline=None, extra_args=(), ai_settings=True):
+                 request_deadline=None, extra_args=(), ai_settings=True, forks=()):
         self.tmp = Path(tmp)
         self.tmp.mkdir(parents=True, exist_ok=True)
         self.stub_home = self.tmp / "stubhome"
@@ -673,8 +673,16 @@ class Cockpit:
         remotes_dir.mkdir(exist_ok=True)
         for name in remotes:
             make_bare(remotes_dir / name, name)
-        (self.fake_home / ".gitconfig").write_text(
-            '[url "%s/"]\n\tinsteadOf = %s\n' % (remotes_dir, ALLOWED_PREFIX))
+        gitconfig = '[url "%s/"]\n\tinsteadOf = %s\n' % (remotes_dir, ALLOWED_PREFIX)
+        if forks:
+            self.forks_dir = self.tmp / "forks"
+            self.forks_dir.mkdir(exist_ok=True)
+            for name in forks:
+                make_bare(self.forks_dir / name, "fork-" + name)
+            gitconfig += '[url "%s/"]\n\tinsteadOf = %s\n' % (self.forks_dir, FORK_PREFIX)
+        else:
+            self.forks_dir = None
+        (self.fake_home / ".gitconfig").write_text(gitconfig)
         self.vibe_home = self.tmp / "vibe-home"
         self.vibe_home.mkdir(exist_ok=True)
         self.out = self.tmp / "server.out"
@@ -1859,7 +1867,8 @@ class MultiRepoProjectTest(unittest.TestCase):
         tmp = Path(cls._tmp.name)
         cls.fake_queue = FakeQueue(tmp / "qhome")
         cls.srv = Cockpit(tmp / "multi", queue_url=cls.fake_queue.url,
-                          remotes=("p4c", "behavioral-model", "extra"),
+                          remotes=("p4c", "behavioral-model", "extra", "unforked"),
+                          forks=("p4c", "behavioral-model", "extra"),
                           extra_args=("--fork-owner", FORK_OWNER))
         cls.srv.wait_listening()
 
@@ -1899,12 +1908,12 @@ class MultiRepoProjectTest(unittest.TestCase):
             self.assertEqual(remotes["origin"], FORK_PREFIX + folder)
             self.assertEqual(remotes["upstream"], ALLOWED_PREFIX + folder)
             self.assertTrue(os.path.isdir(os.path.join(path, ".git")))
-        # every repository is registered on the queue under its own name, so a
-        # worker can pick exactly one
+        # every repository is registered on the queue under its own name with
+        # its fork (origin) URL so workers can fetch fork-only PR branches
         registered = [json.loads(call["body"]) for call in self.fake_queue.calls()]
         self.assertEqual([(body["name"], body["url"]) for body in registered],
-                         [("multiproj-p4c", urls[0]),
-                          ("multiproj-behavioral-model", urls[1])])
+                         [("multiproj-p4c", FORK_PREFIX + "p4c"),
+                          ("multiproj-behavioral-model", FORK_PREFIX + "behavioral-model")])
         # the same name and the same urls again: 200, no second clone
         status, again = s.call("POST", "/v1/projects", token=s.chat,
                                body={"name": "multiproj", "url": urls})
@@ -1987,6 +1996,88 @@ class MultiRepoProjectTest(unittest.TestCase):
         self.assertEqual(project_repo(str(projects_path), "resolveproj-extra"),
                          os.path.realpath(str(self.srv.projects_root / "resolveproj-extra")))
         self.assertIsNone(project_repo(str(projects_path), "nope"))
+
+    def test_missing_fork_is_refused_clearly_before_cloning(self):
+        """Adding an upstream repo with no fork fails immediately with a clear
+        400 naming the missing fork URL, leaving no clone behind."""
+        s = self.srv
+        before = len(self.fake_queue.calls())
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "noforkproj",
+                                   "url": ALLOWED_PREFIX + "unforked"})
+        self.assertEqual(status, 400, doc)
+        error = str(doc.get("error") or "")
+        self.assertIn("no fork found", error.lower())
+        self.assertIn(FORK_PREFIX + "unforked", error)
+        self.assertFalse((s.projects_root / "noforkproj").exists())
+        self.assertEqual(len(self.fake_queue.calls()), before)
+
+    def test_fork_only_branch_works_for_worker_tasks_and_unpushed_is_refused(self):
+        """A branch that exists only on the operator's fork is fetched into the
+        cockpit clone, accepted by fleet-submit --base, and reachable on the
+        fork URL registered for workers; an unpushed local commit is refused."""
+        s = self.srv
+        # Push a PR branch that exists ONLY on the fork bare repo for p4c.
+        fork_bare = s.forks_dir / "p4c"
+        work = Path(self._tmp.name) / "pr-work"
+        subprocess.run(["git", "clone", "--quiet", str(fork_bare), str(work)],
+                       check=True, capture_output=True, env=git_env())
+        git(work, "checkout", "-q", "-b", "open-pr")
+        (work / "pr.txt").write_text("pr change\n")
+        git(work, "add", "pr.txt")
+        git(work, "commit", "-qm", "open pr commit")
+        pr_sha = git(work, "rev-parse", "HEAD").decode().strip()
+        git(work, "push", "-q", "origin", "open-pr")
+
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "prproj",
+                                   "url": ALLOWED_PREFIX + "p4c"})
+        self.assertEqual(status, 201, doc)
+        repo_path = Path(doc["project"]["repo"])
+        # Cockpit cloned from the fork, so origin/open-pr is already present.
+        got_sha = git(repo_path, "rev-parse", "origin/open-pr").decode().strip()
+        self.assertEqual(got_sha, pr_sha)
+        # Queue registered the fork URL, so a worker clone gets open-pr too.
+        last_reg = json.loads(self.fake_queue.calls()[-1]["body"])
+        self.assertEqual(last_reg, {"name": "prproj", "url": FORK_PREFIX + "p4c"})
+
+        # Run the real embedded fleet-submit script with --base origin/open-pr.
+        script = Path(self._tmp.name) / "fleet-submit"
+        script.write_text(cockpit_server.FLEET_SUBMIT_SCRIPT)
+        script.chmod(0o755)
+        brief = Path(self._tmp.name) / "brief.txt"
+        brief.write_text("work on open pr\n")
+        env = clean_env(s.fake_home, s.stub_home)
+        env.update({
+            "FLEET_QUEUE_URL": self.fake_queue.url,
+            "FLEET_QUEUE_SUBMIT_TOKEN_FILE": str(s.queue_token_file),
+            "FLEET_COCKPIT_PROJECTS": str(s.home / "projects.json"),
+        })
+        proc = subprocess.run(
+            [sys.executable, str(script), "--repo", "prproj",
+             "--task-file", str(brief), "--paths", "README.md",
+             "--acceptance", "true", "--base", "origin/open-pr"],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        task_body = json.loads(self.fake_queue.calls()[-1]["body"])
+        self.assertEqual(task_body["base_sha"], pr_sha)
+
+        # An unpushed local commit is NOT on origin -> fleet-submit refuses
+        # clearly before queueing.
+        git(repo_path, "checkout", "-q", "-b", "local-only")
+        (repo_path / "README.md").write_text("local only\n")
+        git(repo_path, "add", "README.md")
+        git(repo_path, "commit", "-qm", "unpushed commit")
+        proc_bad = subprocess.run(
+            [sys.executable, str(script), "--repo", "prproj",
+             "--task-file", str(brief), "--paths", "README.md",
+             "--acceptance", "true"],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        self.assertEqual(proc_bad.returncode, 2)
+        self.assertIn("not on origin", proc_bad.stderr)
+        self.assertIn("push the branch to your fork first", proc_bad.stderr)
 
 
 class LegacyProjectRecordTest(unittest.TestCase):
@@ -5684,7 +5775,7 @@ class TestWorker1UnitTemplates(unittest.TestCase):
         for flag in ("--cockpit-host oracle-worker-1", "--turn-timeout 3600",
                      "--notify-url-file %h/.fleet-notify/ntfy.url",
                      "--host <WORKER1_TAILSCALE_IP>", "--port 8788",
-                     "--boss-daily-cap 30"):
+                     "--boss-daily-cap 30", "--fork-owner blackdragoon26"):
             self.assertIn(flag, start, unit)
         # the boss's day is the operator's own day, not the host's UTC one
         self.assertIn("TZ=Asia/Kolkata",

@@ -511,8 +511,29 @@ def fork_url(url, fork_owner):
     segments = [segment for segment in parts.path.split("/") if segment]
     if len(segments) != 2:
         return None
+    if segments[0].casefold() == owner.casefold():
+        return None
     candidate = "%s://%s/%s/%s" % (parts.scheme, parts.netloc, owner, segments[1])
     return None if candidate == url else candidate
+
+
+def git_remote_exists(url, timeout=GIT_TIMEOUT):
+    """True when ``git ls-remote`` reaches ``url`` cleanly without prompting."""
+    if not is_valid_remote_url(url):
+        return False
+    try:
+        proc = run_git(["git", "ls-remote", "--quiet", "--", url], timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def add_upstream_remote(repo, upstream_url):
+    """Attach ``upstream`` pointing at the original repository URL."""
+    proc = run_git(["git", "-C", repo, "remote", "add", "upstream", upstream_url])
+    if proc.returncode != 0:
+        detail = tail(_decode(proc.stderr)) or ("git remote add exited %d" % proc.returncode)
+        raise GitError("cannot set the upstream remote: %s" % detail)
 
 
 def set_repo_remotes(repo, url, fork_owner):
@@ -1637,6 +1658,7 @@ FLEET_SUBMIT_SCRIPT = r'''#!/usr/bin/env python3
 
 Usage: fleet-submit --repo NAME --task-file - --paths P --acceptance C
                     [--arch amd64|arm64] [--title "short task name"]
+                    [--base REF]
 
 Reads the task brief from --task-file ("-" means stdin), POSTs it to the
 queue's submit path with the submit token the cockpit server holds (the
@@ -1827,12 +1849,20 @@ def main():
                         default="",
                         help="a short human-readable name for the task "
                              "(one line, at most 80 characters)")
+    parser.add_argument("--base", default="HEAD",
+                        help="git ref or commit to base the task on "
+                             "(default: HEAD; must be reachable on origin "
+                             "for remote repos)")
     args = parser.parse_args()
 
     # Before anything else can reach the queue: an unknown architecture is a
     # refusal, never a task the queue would have to guess about.
     arch = checked_arch(args.arch)
     short_name = checked_title(args.short_name)
+    base_ref = str(args.base or "HEAD").strip()
+    if (not base_ref or base_ref.startswith("-")
+            or any(ch.isspace() or ord(ch) < 0x20 for ch in base_ref)):
+        fail("invalid --base ref")
 
     queue_url = os.environ.get("FLEET_QUEUE_URL", "").strip().rstrip("/")
     token_file = os.environ.get("FLEET_QUEUE_SUBMIT_TOKEN_FILE", "").strip()
@@ -1870,14 +1900,67 @@ def main():
 
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_TERMINAL_PROMPT"] = "0"
-    try:
-        proc = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
-                              capture_output=True, text=True, env=env, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        fail("cannot resolve the repo's HEAD")
-    base_sha = proc.stdout.strip() if proc.returncode == 0 else ""
-    if not SHA.fullmatch(base_sha):
-        fail("cannot resolve the repo's HEAD")
+
+    def run_git_cmd(argv, timeout=15):
+        return subprocess.run(["git", "-C", repo] + argv,
+                              capture_output=True, text=True, env=env,
+                              timeout=timeout)
+
+    def remote_origin_url():
+        try:
+            proc = run_git_cmd(["config", "--get", "remote.origin.url"])
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    origin_url = remote_origin_url()
+    fetched_origin = False
+
+    def fetch_origin_once():
+        nonlocal fetched_origin
+        if fetched_origin or not origin_url.startswith("https://"):
+            return
+        fetched_origin = True
+        try:
+            run_git_cmd(["fetch", "--quiet", "origin"], timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def resolve_base(ref):
+        try:
+            proc = run_git_cmd(["rev-parse", "--verify", ref + "^{commit}"])
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        sha = proc.stdout.strip() if proc.returncode == 0 else ""
+        return sha if SHA.fullmatch(sha) else ""
+
+    base_sha = resolve_base(base_ref)
+    if not base_sha and origin_url.startswith("https://"):
+        fetch_origin_once()
+        base_sha = resolve_base(base_ref)
+    if not base_sha:
+        if base_ref == "HEAD":
+            fail("cannot resolve the repo's HEAD")
+        fail("cannot resolve --base %r in %s" % (base_ref, args.repo))
+
+    # For remote repos, workers clone/fetch origin (the operator's fork):
+    # refuse early when base_sha is not on origin so a worker never fails later
+    # with "base commit missing".
+    if origin_url.startswith("https://"):
+        def on_origin(sha):
+            try:
+                proc = run_git_cmd(["branch", "-r", "--contains", sha,
+                                    "--list", "origin/*"])
+            except (OSError, subprocess.SubprocessError):
+                return False
+            return proc.returncode == 0 and bool(proc.stdout.strip())
+
+        if not on_origin(base_sha):
+            fetch_origin_once()
+            if not on_origin(base_sha):
+                fail("commit %s is not on origin (%s); push the branch to "
+                     "your fork first so workers can fetch it"
+                     % (base_sha[:10], origin_url))
 
     token = read_token(token_file)
     payload = {
@@ -3750,33 +3833,61 @@ def clone_project_repo(state, project_name, url, repos, own=None):
 
     ``own`` picks the repository's name (see ``repo_name_for``): a project
     created from one url *is* that repository, while a project created from
-    several names each of them ``<project>-<folder>``. Returns the repository
-    record; nothing is registered and nothing is stored yet, so a caller that
-    fails afterwards removes the clone it got.
+    several names each of them ``<project>-<folder>``. When ``fork_owner`` is
+    configured and ``url`` belongs to another owner, the operator's fork must
+    already exist: it is cloned directly as ``origin`` (so all fork branches
+    are fetched and HEAD exists on origin for workers) and ``url`` is attached
+    as ``upstream``. Returns the repository record; nothing is registered and
+    nothing is stored yet, so a caller that fails afterwards removes the clone
+    it got.
     """
     repo_name = repo_name_for(project_name, url, [repo["name"] for repo in repos],
                               own=own)
     dest = os.path.join(state.projects_root, repo_name)
     if os.path.lexists(dest):
         raise HttpError(409, "project directory already exists")
-    try:
-        path = git_clone(url, dest)
-        origin, upstream = set_repo_remotes(path, url, state.fork_owner)
-    except GitError as error:
-        remove_tree(dest)
-        raise HttpError(500, str(error))
+    fork = fork_url(url, state.fork_owner)
+    if fork:
+        if not git_remote_exists(fork):
+            if git_remote_exists(url):
+                raise HttpError(
+                    400,
+                    "no fork found at %s; fork %s on GitHub first" % (fork, url),
+                )
+            raise HttpError(500, "git clone failed: repository not found: %s" % url)
+        try:
+            path = git_clone(fork, dest)
+            add_upstream_remote(path, url)
+        except GitError as error:
+            remove_tree(dest)
+            raise HttpError(500, str(error))
+        origin, upstream = fork, url
+    else:
+        try:
+            path = git_clone(url, dest)
+        except GitError as error:
+            remove_tree(dest)
+            raise HttpError(500, str(error))
+        origin, upstream = str(url or ""), None
     return {"name": repo_name, "path": path, "url": url,
             "origin": origin, "upstream": upstream}
 
 
 def register_project_repo(state, repo):
     """Register one repo on the shared queue under its own name; True when the
-    queue accepted it. A queue that is unreachable leaves the repo unregistered
-    (a warning on the log), exactly as a single project always did."""
+    queue accepted it.
+
+    Registers ``origin`` (the operator's fork when ``--fork-owner`` is active,
+    otherwise the original URL) so workers can fetch and build from branches
+    that exist on the operator's fork (such as open PR branches). A queue that
+    is unreachable leaves the repo unregistered (a warning on the log), exactly
+    as a single project always did.
+    """
     if state.queue is None:
         return False
+    worker_url = repo.get("origin") or repo["url"]
     try:
-        state.queue.register(repo["name"], repo["url"])
+        state.queue.register(repo["name"], worker_url)
     except QueueRejected as error:
         if error.status == 409:
             raise HttpError(409, "project conflict")

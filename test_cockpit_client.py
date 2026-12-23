@@ -915,6 +915,7 @@ class MultiRepoClientTest(unittest.TestCase):
         cls.fake_queue = FakeQueue(tmp / "qhome")
         cls.srv = Cockpit(tmp / "srv", queue_url=cls.fake_queue.url,
                           remotes=("p4c", "behavioral-model", "extra"),
+                          forks=("p4c", "behavioral-model", "extra"),
                           extra_args=("--fork-owner", "myfork"))
         cls.srv.wait_listening()
 
