@@ -1034,7 +1034,7 @@ def _slot_keys(machines):
     return keys
 
 
-def _visible_tasks(tasks, project, state_filter, now):
+def _visible_tasks(tasks, project, state_filter, now, groups=None):
     """Tasks shown under one project tab and one state filter.
 
     ``running`` (the old name ``active`` still reads as it) = queued/running/
@@ -1043,7 +1043,9 @@ def _visible_tasks(tasks, project, state_filter, now):
     status, ``all`` = everything.
     ``project`` is a sidebar tab label: the reserved ``all`` tab shows every
     project, while a real project named ``all`` carries the disambiguated
-    label from ``fleet_tui_model.project_label``.
+    label from ``fleet_tui_model.project_label``. ``groups``
+    (``fleet_tui_model.project_groups``) folds a multi-repo project's
+    repositories into its one sidebar line, so that tab keeps their tasks.
     """
     name = fleet_tui_model.project_filter(project)
     state_filter = fleet_tui_model.normalize_state_filter(state_filter)
@@ -1051,7 +1053,8 @@ def _visible_tasks(tasks, project, state_filter, now):
     visible = []
     for task in tasks or []:
         task = task or {}
-        if name is not None and task.get("project") != name:
+        if (name is not None
+                and fleet_tui_model.group_project(task.get("project"), groups) != name):
             continue
         status = task.get("status")
         if exact is not None:
@@ -3170,13 +3173,16 @@ class NewConversationScreen(Screen):
 
 
 class NewProjectScreen(Screen):
-    """The ``+`` modal: a project name plus an optional GitHub url.
+    """The ``+`` modal: a project name plus its GitHub urls (none, one, many).
 
     Enter (in either field) or the create button calls ``POST /v1/projects``
     through ``asyncio.to_thread``, so the event loop never blocks; Esc
-    cancels. A blank name and the reserved ``all`` are refused inline before
-    any network call, and a server error (400/403/409/offline) is shown in the
-    same line with everything typed still in place.
+    cancels. The url field takes one or more GitHub urls separated by
+    newlines, commas or spaces: several of them create one project holding
+    one repository per url (see ``fleet_tui_model.split_urls``). A blank name
+    and the reserved ``all`` are refused inline before any network call, and a
+    server error (400/403/409/offline) is shown in the same line with
+    everything typed still in place.
     """
 
     CSS = """
@@ -3199,7 +3205,8 @@ class NewProjectScreen(Screen):
         with Vertical(id="newproj-root"):
             yield NoSelectStatic(Text("new project"), id="newproj-title")
             yield Input(placeholder="project name (required)", id="newproj-name")
-            yield Input(placeholder="github url (optional)", id="newproj-url")
+            yield Input(placeholder="github urls (optional, one or more)",
+                        id="newproj-url")
             yield NoSelectStatic(Text("enter: create   esc: cancel"), id="newproj-hint")
             yield NoSelectStatic(Text(""), id="newproj-error")
             create = Button("create", id="newproj-create")
@@ -3282,7 +3289,7 @@ class NewProjectScreen(Screen):
         if self._busy:
             return
         name = self._value("#newproj-name").strip()
-        url = self._value("#newproj-url").strip()
+        urls = fleet_tui_model.split_urls(self._value("#newproj-url"))
         error = self.validate_name(name)
         if error:
             self._set_error(error)
@@ -3296,14 +3303,14 @@ class NewProjectScreen(Screen):
         self._set_error("")
         self._busy = True
         self._set_busy(True)
-        _spawn(self, self._create(client, name, url or None))
+        _spawn(self, self._create(client, name, urls or None))
 
-    async def _create(self, client, name, url) -> None:
+    async def _create(self, client, name, urls) -> None:
         # Capture the app before the await: Esc can pop this modal while the
         # POST is still in flight, and ``self.app`` raises once it is gone.
         app = self.app
         try:
-            project = await asyncio.to_thread(client.create_project, name, url)
+            project = await asyncio.to_thread(client.create_project, name, urls)
         except CockpitError as exc:
             message = _cockpit_error_message(exc)
             if self.is_mounted:
@@ -3344,6 +3351,179 @@ class NewProjectScreen(Screen):
         # then refresh the sidebar and select the new project.
         app.pop_screen()
         await app.new_project_created(project)
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+
+class RepoScreen(Screen):
+    """``R``: the repositories of the active project -- add one, remove one.
+
+    Adding takes a GitHub url and runs ``POST /v1/projects/{name}/repos`` off
+    the event loop; removing takes a repository name and runs the project's
+    remove endpoint. Removing only unlinks the repository from the project:
+    its folder -- every unpushed commit in it -- stays on the server's disk,
+    and the hint line says so. Esc closes the screen.
+    """
+
+    CSS = """
+    RepoScreen { layout: vertical; }
+    #repos-root { height: 1fr; padding: 1 2; }
+    #repos-title { height: 1; text-style: bold; }
+    #repos-list { height: auto; max-height: 10; }
+    #repos-url { width: 1fr; height: 3; }
+    #repos-remove { width: 1fr; height: 3; }
+    #repos-hint { height: 1; color: $text-muted; }
+    #repos-error { height: auto; max-height: 3; color: $error; }
+    """
+
+    BINDINGS = [Binding("escape", "back", "Close", show=False)]
+
+    def __init__(self, project, **kwargs):
+        super().__init__(**kwargs)
+        self.project = dict(project or {})
+        self._busy = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="repos-root"):
+            yield NoSelectStatic(
+                Text("repositories of %s" % (self.project.get("name") or "?")),
+                id="repos-title")
+            yield NoSelectStatic(Text(self.repos_text()), id="repos-list")
+            yield Input(placeholder="github url to add", id="repos-url")
+            yield Input(placeholder="repository name to remove", id="repos-remove")
+            yield NoSelectStatic(
+                Text("enter: add / remove   removing keeps the folder on disk   "
+                     "esc: close"),
+                id="repos-hint")
+            yield NoSelectStatic(Text(""), id="repos-error")
+
+    def repos_text(self) -> str:
+        """One line per repository: the name the queue knows it by, its path."""
+        repos = self.project.get("repos")
+        if not isinstance(repos, list) or not repos:
+            return "%s  %s  (the project's own repository)" % (
+                self.project.get("name") or "?",
+                self.project.get("repo") or self.project.get("path") or "-")
+        return "\n".join("%s  %s" % (repo.get("name") or "?", repo.get("path") or "-")
+                         for repo in repos if isinstance(repo, dict))
+
+    def _input_value(self, widget_id) -> str:
+        try:
+            return str(self.query_one(widget_id, Input).value or "").strip()
+        except Exception:
+            return ""
+
+    def _set_error(self, text) -> None:
+        try:
+            self.query_one("#repos-error", Static).update(Text(_clean(text)))
+        except Exception:
+            pass
+
+    def _set_list(self) -> None:
+        try:
+            self.query_one("#repos-list", Static).update(Text(self.repos_text()))
+        except Exception:
+            pass
+
+    def _show_project(self, project) -> None:
+        """Paint the project the server answered with, and confirm it."""
+        project = dict(project or {})
+        if project:
+            self.project = project
+            self._set_list()
+        self._set_error("")
+        self._busy = False
+
+    async def on_input_submitted(self, event) -> None:
+        input_id = getattr(getattr(event, "input", None), "id", None)
+        if input_id == "repos-url":
+            await self.action_add()
+        elif input_id == "repos-remove":
+            await self.action_remove()
+
+    async def action_add(self) -> None:
+        """Add the url typed in the add field to this project."""
+        if self._busy:
+            return
+        url = self._input_value("#repos-url")
+        if not url:
+            self._set_error("error: a github url is required")
+            return
+        client = self.app.cockpit()
+        if client is None:
+            self._set_error(COCKPIT_NOT_CONFIGURED)
+            return
+        self._busy = True
+        _spawn(self, self._add(client, url))
+
+    async def action_remove(self) -> None:
+        """Unlink the repository named in the remove field; keep its folder."""
+        if self._busy:
+            return
+        repo = self._input_value("#repos-remove")
+        if not repo:
+            self._set_error("error: a repository name is required")
+            return
+        client = self.app.cockpit()
+        if client is None:
+            self._set_error(COCKPIT_NOT_CONFIGURED)
+            return
+        self._busy = True
+        _spawn(self, self._remove(client, repo))
+
+    async def _add(self, client, url) -> None:
+        app = self.app
+        name = str(self.project.get("name") or "")
+        try:
+            result = await asyncio.to_thread(client.add_project_repo, name, url)
+        except CockpitError as exc:
+            self._fail(app, _cockpit_error_message(exc))
+            return
+        except Exception as exc:
+            self._fail(app, _clean(str(exc)))
+            return
+        done = dict((result or {}).get("project") or {})
+        repo = dict((result or {}).get("repo") or {})
+        if not self.is_mounted or app.screen is not self:
+            await self._refresh_app(app)
+            return
+        self._show_project(done)
+        app._set_status("repository %s added to %s"
+                        % (repo.get("name") or url, name))
+        await self._refresh_app(app)
+
+    async def _remove(self, client, repo) -> None:
+        app = self.app
+        name = str(self.project.get("name") or "")
+        try:
+            done = await asyncio.to_thread(client.remove_project_repo, name, repo)
+        except CockpitError as exc:
+            self._fail(app, _cockpit_error_message(exc))
+            return
+        except Exception as exc:
+            self._fail(app, _clean(str(exc)))
+            return
+        if not self.is_mounted or app.screen is not self:
+            await self._refresh_app(app)
+            return
+        self._show_project(done)
+        app._set_status("repository %s removed from %s (its folder is still on "
+                        "disk)" % (repo, name))
+        await self._refresh_app(app)
+
+    async def _refresh_app(self, app) -> None:
+        """Re-fetch the project list behind the screen (never pop it)."""
+        try:
+            await app._rebuild()
+        except Exception:
+            pass
+
+    def _fail(self, app, message) -> None:
+        self._busy = False
+        if self.is_mounted:
+            self._set_error("error: %s" % message)
+        app._set_status("cockpit: %s" % message)
 
     def action_back(self) -> None:
         self.app.pop_screen()
@@ -7273,6 +7453,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         Binding("m", "toggle_metrics", "Metrics", show=False),
         Binding("g", "open_map", "Map", show=False),
         Binding("s", "open_settings", "Settings", show=False),
+        # ``R`` (shift+r) edits the active project's repository list: ``r``
+        # already requeues the selected task.
+        Binding("R", "edit_project_repos", "Repositories", show=False),
         Binding("a", "apply_ready", "Apply", show=False),
         # The autonomous boss watcher's quiet switch: ``Q`` (shift+q) so ``q``
         # keeps quitting; the compact badge next to the top summary line shows
@@ -7847,6 +8030,29 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             return
         self.push_screen(NewProjectScreen())
 
+    def action_edit_project_repos(self) -> None:
+        """``R``: add or remove a repository of the active project.
+
+        The project's own record (name, repository list) comes from the last
+        refresh, so the screen opens without another fetch; it pushes only from
+        the main screen and only for a real project.
+        """
+        if not self._is_main_screen():
+            return
+        name = fleet_tui_model.project_name(self._active_project)
+        if not name or name == fleet_tui_model.ALL_PROJECT:
+            self._set_status("select a project to edit its repositories")
+            return
+        project = None
+        for entry in self._projects_raw or []:
+            if isinstance(entry, dict) and entry.get("name") == name:
+                project = entry
+                break
+        if project is None:
+            self._set_status("project %s is not on the cockpit" % name)
+            return
+        self.push_screen(RepoScreen(project))
+
     async def new_project_created(self, project) -> None:
         """Refresh the project list and select a project just created.
 
@@ -8181,6 +8387,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                     "boss_auto": self._fetch_boss_auto()}
         if not projects:
             projects = self._read_projects_file()
+        # The cockpit's own project records carry the repository list that
+        # keeps a multi-repo project on one sidebar line; they are folded into
+        # the queue's registry, never fetched in place of it.
+        projects = fleet_tui_model.merge_projects(projects,
+                                                  self._fetch_cockpit_projects())
         # The applied ledger is read once per refresh, here in the worker
         # thread (same thread rules as the detail lines), never on the UI
         # thread; a missing/corrupt ledger reads as empty.
@@ -8209,6 +8420,24 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "applied_ids": applied_ids,
             "boss_auto": self._fetch_boss_auto(),
         }
+
+    def _fetch_cockpit_projects(self):
+        """The cockpit's project records, best effort (never raises).
+
+        Runs in the worker thread like every other network call. No cockpit, a
+        client without the call (an older server, a test double) or a failed
+        call simply leaves the queue's registry alone: the dashboard's own
+        refresh is never failed by it.
+        """
+        client = self.cockpit()
+        lister = getattr(client, "list_projects", None)
+        if not callable(lister):
+            return []
+        try:
+            projects = lister()
+        except Exception:
+            return []
+        return [dict(entry) for entry in projects or [] if isinstance(entry, dict)]
 
     def _fetch_boss_auto(self):
         """The autonomous boss watcher's status, best effort (never raises).
@@ -8310,11 +8539,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # over all tasks, not just the visible slice. Keyed by the sidebar
         # label, so a real project named ``all`` keeps its own badge next to
         # the every-project total.
+        groups = fleet_tui_model.project_groups(projects)
         badges = {}
         for summary in all_summaries.values():
             if summary.get("status") in ACTIVE_FILTER_STATES:
                 project = fleet_tui_model.project_label(
-                    str(summary.get("project") or "?")
+                    fleet_tui_model.group_project(
+                        str(summary.get("project") or "?"), groups)
                 )
                 badges[project] = badges.get(project, 0) + 1
         badges[fleet_tui_model.ALL_PROJECT] = sum(badges.values())
@@ -8328,7 +8559,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     def _derive_visible(self, tasks, runners, projects, names, project, state_filter, now,
                         applied_ids=None):
         """The currently visible slice (project + state filter) and its numbers."""
-        visible = _visible_tasks(tasks, project, state_filter, now)
+        visible = _visible_tasks(tasks, project, state_filter, now,
+                                 fleet_tui_model.project_groups(projects))
         state = fleet_tui_model.build_graph_state(
             visible, runners, projects, project="all", state_filter="all", now=now,
             applied_ids=applied_ids,
@@ -9926,7 +10158,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "  ?/esc  close this help",
             "  v      conversations (cockpit chat with a project agent)",
             "  s      settings: which provider/model/effort each role runs on",
-            "  +      new project (name + optional GitHub url)",
+            "  +      new project (name + one or more GitHub urls)",
+            "  R      repositories of the active project (add one / remove one)",
             "  click  a task-pane tab (running/recent/all) filters at once",
             "  c      cancel selected task (press twice)",
             "  r      requeue selected task (press twice)",

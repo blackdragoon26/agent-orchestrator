@@ -2939,21 +2939,49 @@ class _FakeCockpit:
         self._maybe_raise("add_project")
         return self._new_project(name, url)
 
-    def create_project(self, name, url=None):
-        """The TUI's create path: POST /v1/projects with the name and url."""
-        self._record("create_project", (name, url))
+    def create_project(self, name, urls=None):
+        """The TUI's create path: POST /v1/projects with the name and urls.
+
+        ``urls`` is None (a local project), one url or a list of them (one
+        project holding one repository per url).
+        """
+        self._record("create_project", (name, urls))
         self._maybe_raise("create_project")
         # A closed gate holds the POST in flight (a slow git-clone create).
         gate = self.create_gate
         if gate is not None:
             gate.wait(5.0)
-        return self._new_project(name, url)
+        return self._new_project(name, urls)
 
-    def _new_project(self, name, url):
-        project = {"name": str(name), "repo": str(name), "url": url, "kind": "git",
+    def _new_project(self, name, urls):
+        project = {"name": str(name), "repo": str(name), "url": urls, "kind": "git",
                    "ready": True, "conversations": 0}
         self.projects.append(dict(project))
         return dict(project)
+
+    def add_project_repo(self, project, url):
+        """Add one repository to a project: POST /v1/projects/{name}/repos."""
+        self._record("add_project_repo", (project, url))
+        self._maybe_raise("add_project_repo")
+        repo = {"name": "%s-extra" % project, "path": "/r/%s-extra" % project,
+                "url": url, "origin": url, "upstream": url}
+        for entry in self.projects:
+            if entry.get("name") == project:
+                entry["repos"] = list(entry.get("repos") or []) + [dict(repo)]
+                return {"project": dict(entry), "repo": dict(repo), "registered": True}
+        return {"project": {"name": str(project), "repos": [dict(repo)]},
+                "repo": dict(repo), "registered": True}
+
+    def remove_project_repo(self, project, repo):
+        """Unlink one repository: the folder stays on the server's disk."""
+        self._record("remove_project_repo", (project, repo))
+        self._maybe_raise("remove_project_repo")
+        for entry in self.projects:
+            if entry.get("name") == project:
+                entry["repos"] = [candidate for candidate in entry.get("repos") or []
+                                  if candidate.get("name") != repo]
+                return dict(entry)
+        return {"name": str(project), "repos": []}
 
     def list_conversations(self, project=None):
         self._record("list_conversations", (project,))
@@ -8390,8 +8418,8 @@ class TestPart2bChatProjectsAndTabs(unittest.TestCase):
                                  timeout=5.0),
                     "POST /v1/projects was never called",
                 )
-                name, sent_url = cockpit.calls_of("create_project")[0][1]
-                self.assertEqual((name, sent_url), ("gamma", url))
+                name, sent_urls = cockpit.calls_of("create_project")[0][1]
+                self.assertEqual((name, sent_urls), ("gamma", [url]))
                 # the modal closes and the view is refreshed (a real fetch)
                 self.assertTrue(
                     await _until(
@@ -8441,6 +8469,184 @@ class TestPart2bChatProjectsAndTabs(unittest.TestCase):
                 )
                 self.assertEqual(cockpit.calls_of("create_project")[0][1],
                                  ("delta", None))
+
+        asyncio.run(_run())
+
+    def test_new_project_modal_creates_one_project_from_several_urls(self):
+        """One name and several urls (newlines, commas or spaces) create one
+        project holding one repository per url."""
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0)
+            app = self._app(cockpit)
+            urls = ["https://github.com/p4lang/p4c",
+                    "https://github.com/p4lang/behavioral-model",
+                    "https://github.com/p4lang/PI"]
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open_new_project(pilot, app)
+                screen.query_one("#newproj-name", fleet_tui.Input).value = "p4lang"
+                screen.query_one("#newproj-url", fleet_tui.Input).value = (
+                    "https://github.com/p4lang/p4c\n"
+                    "https://github.com/p4lang/behavioral-model, "
+                    "https://github.com/p4lang/PI")
+                await pilot.pause(0.05)
+                await pilot.click("#newproj-create")
+                self.assertTrue(
+                    await _until(pilot, lambda: cockpit.calls_of("create_project"),
+                                 timeout=5.0),
+                    "POST /v1/projects was never called",
+                )
+                self.assertEqual(cockpit.calls_of("create_project")[0][1],
+                                 ("p4lang", urls))
+
+        asyncio.run(_run())
+
+    def test_sidebar_keeps_a_multi_repo_project_on_one_line(self):
+        """The cockpit's grouping wins: two repositories of ``p4lang`` are one
+        sidebar line, never two, and that line keeps both projects' tasks."""
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0, projects=[{
+                "name": "p4lang", "repo": "/r/p4lang", "url": None, "kind": "git",
+                "ready": True, "conversations": 0,
+                "repos": [{"name": "p4lang-p4c", "path": "/r/p4lang-p4c"},
+                          {"name": "p4lang-behavioral-model",
+                           "path": "/r/p4lang-behavioral-model"}],
+            }])
+            client = _FakeClient()
+            client._tasks = [
+                {"id": "t-p4c", "project": "p4lang-p4c", "status": "running",
+                 "task": "port the p4c frontend", "paths": "a.py",
+                 "acceptance": "true", "revisions": 0, "last_feedback": "",
+                 "attempts": []},
+                {"id": "t-bm", "project": "p4lang-behavioral-model",
+                 "status": "reviewing", "task": "fix the model", "paths": "b.py",
+                 "acceptance": "true", "revisions": 0, "last_feedback": "",
+                 "attempts": []},
+            ]
+            client._runners = [
+                {"runner": "vivobook", "arch": "amd64", "online": True,
+                 "paused": False, "providers": ["vibe"], "roles": ["work"],
+                 "health": {"ok": True}, "projects": {"p4lang-p4c": ["work"]}},
+            ]
+            client._projects = [{"name": "p4lang-p4c", "path": "/r/p4lang-p4c"}]
+            app = self._app(cockpit, client=client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                # the cockpit's project list is fetched on its own thread: wait
+                # until the refresh has painted the one project row
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: "p4lang" in [row.project_name
+                                             for row in app.query(fleet_tui.ProjectRow)],
+                        timeout=5.0,
+                    ),
+                    [row.project_name for row in app.query(fleet_tui.ProjectRow)],
+                )
+                names = [row.project_name for row in app.query(fleet_tui.ProjectRow)]
+                self.assertEqual(names.count("p4lang"), 1, names)
+                self.assertNotIn("p4lang-p4c", names)
+                self.assertNotIn("p4lang-behavioral-model", names)
+                # both repositories' active tasks feed the one line's badge
+                self.assertTrue(
+                    await _until(pilot, lambda: app._badge_counts.get("p4lang") == 2,
+                                 timeout=5.0),
+                    app._badge_counts,
+                )
+                await app.set_project("p4lang")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: sorted(task["id"]
+                                       for task in (app.graph_state or {})["tasks"]) ==
+                                ["t-bm", "t-p4c"],
+                        timeout=5.0,
+                    ),
+                    (app.graph_state or {}).get("tasks"),
+                )
+
+        asyncio.run(_run())
+
+    def test_the_repos_screen_adds_a_repository(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0, projects=[{
+                "name": "p4lang", "repo": "/r/p4lang", "url": None, "kind": "git",
+                "ready": True, "conversations": 0,
+                "repos": [{"name": "p4lang-p4c", "path": "/r/p4lang-p4c"}],
+            }])
+            url = "https://github.com/blackdragoon26/p4lang-extra"
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app.set_project("p4lang")
+                await pilot.pause(0.05)
+                await pilot.press("R")
+                self.assertTrue(
+                    await _until(pilot, lambda: isinstance(app.screen,
+                                                           fleet_tui.RepoScreen))
+                )
+                screen = app.screen
+                self.assertIn("p4lang-p4c", self._plain(screen.query_one("#repos-list")))
+                field = screen.query_one("#repos-url", fleet_tui.Input)
+                field.focus()
+                field.value = url
+                await pilot.pause(0.05)
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: cockpit.calls_of("add_project_repo"),
+                                 timeout=5.0),
+                    "POST /v1/projects/{name}/repos was never called",
+                )
+                self.assertEqual(cockpit.calls_of("add_project_repo")[0][1],
+                                 ("p4lang", url))
+                self.assertTrue(
+                    await _until(pilot, lambda: "p4lang-extra" in
+                                 self._plain(screen.query_one("#repos-list")))
+                )
+                self.assertTrue(await _until(pilot, lambda: "added to p4lang" in
+                                             app._status_text),
+                                app._status_text)
+
+        asyncio.run(_run())
+
+    def test_the_repos_screen_removes_a_repository_and_says_the_folder_stays(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=2000.0, projects=[{
+                "name": "p4lang", "repo": "/r/p4lang", "url": None, "kind": "git",
+                "ready": True, "conversations": 0,
+                "repos": [{"name": "p4lang-p4c", "path": "/r/p4lang-p4c"},
+                          {"name": "p4lang-behavioral-model",
+                           "path": "/r/p4lang-behavioral-model"}],
+            }])
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app.set_project("p4lang")
+                await pilot.pause(0.05)
+                await pilot.press("R")
+                self.assertTrue(
+                    await _until(pilot, lambda: isinstance(app.screen,
+                                                           fleet_tui.RepoScreen))
+                )
+                screen = app.screen
+                field = screen.query_one("#repos-remove", fleet_tui.Input)
+                field.focus()
+                field.value = "p4lang-p4c"
+                await pilot.pause(0.05)
+                await pilot.press("enter")
+                self.assertTrue(
+                    await _until(pilot, lambda: cockpit.calls_of("remove_project_repo"),
+                                 timeout=5.0),
+                    "the remove endpoint was never called",
+                )
+                self.assertEqual(cockpit.calls_of("remove_project_repo")[0][1],
+                                 ("p4lang", "p4lang-p4c"))
+                self.assertTrue(
+                    await _until(pilot, lambda: "still on disk" in app._status_text),
+                    app._status_text,
+                )
+                self.assertNotIn("p4lang-p4c", self._plain(screen.query_one("#repos-list")))
+                self.assertIn("p4lang-behavioral-model",
+                              self._plain(screen.query_one("#repos-list")))
 
         asyncio.run(_run())
 

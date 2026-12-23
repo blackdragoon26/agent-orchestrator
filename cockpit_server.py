@@ -73,6 +73,8 @@ from fleet_cockpit_store import (
     atomic_write_bytes,
     boss_auto_default,
     load_runner_projects,
+    project_repos,
+    repo_name_for,
     validate_project_name,
 )
 from fleet_cockpit_agy import AgyRunner, AgySessions
@@ -182,6 +184,32 @@ class HttpError(Exception):
         self.status = status
         self.message = " ".join(str(message).split())
         self.payload = dict(payload or {})
+
+
+def parse_project_urls(raw):
+    """The repository urls one create/add request names, in order, deduped.
+
+    ``raw`` is one url, a list of them, or a string holding several separated
+    by newlines, commas or spaces (what a pasted block or the TUI's one url
+    field carries). None or blank means no url at all: a local project.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        chunks = [chunk for chunk in re.split(r"[,\s]+", raw) if chunk]
+    elif isinstance(raw, list):
+        chunks = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise HttpError(400, "url must be a string, a list of strings or null")
+            chunks.extend([chunk for chunk in re.split(r"[,\s]+", item) if chunk])
+    else:
+        raise HttpError(400, "url must be a string, a list of strings or null")
+    urls = []
+    for url in chunks:
+        if url not in urls:
+            urls.append(url)
+    return urls
 
 
 def fail(reason):
@@ -469,6 +497,47 @@ def parse_git_identity(identity):
     return found.group(1), found.group(2)
 
 
+def fork_url(url, fork_owner):
+    """The operator's own fork of one https repository, or None.
+
+    Only a plain ``https://host/owner/name`` url is rewritten: a deeper path, a
+    url that is already the fork's, or no configured fork owner keeps the clone
+    on the url it came from. Nothing is fetched or pushed here.
+    """
+    owner = str(fork_owner or "").strip()
+    if not owner or not is_valid_remote_url(url):
+        return None
+    parts = urllib.parse.urlsplit(url)
+    segments = [segment for segment in parts.path.split("/") if segment]
+    if len(segments) != 2:
+        return None
+    candidate = "%s://%s/%s/%s" % (parts.scheme, parts.netloc, owner, segments[1])
+    return None if candidate == url else candidate
+
+
+def set_repo_remotes(repo, url, fork_owner):
+    """``origin`` = the operator's fork, ``upstream`` = the original repository.
+
+    A fresh clone has origin on the url it came from. With a fork owner
+    configured that url moves to ``upstream`` and the fork becomes ``origin``,
+    the pair a worker and the push rules expect; with none the clone keeps the
+    single origin it has always had. Returns ``(origin, upstream)`` for the
+    project record. Never fetches, pushes or forces anything.
+    """
+    fork = fork_url(url, fork_owner)
+    if not fork:
+        return str(url or ""), None
+    proc = run_git(["git", "-C", repo, "remote", "rename", "origin", "upstream"])
+    if proc.returncode != 0:
+        detail = tail(_decode(proc.stderr)) or ("git remote rename exited %d" % proc.returncode)
+        raise GitError("cannot set the upstream remote: %s" % detail)
+    proc = run_git(["git", "-C", repo, "remote", "add", "origin", fork])
+    if proc.returncode != 0:
+        detail = tail(_decode(proc.stderr)) or ("git remote add exited %d" % proc.returncode)
+        raise GitError("cannot set the origin remote: %s" % detail)
+    return fork, url
+
+
 def project_ready(repo):
     """True when repo exists, is a git work tree and has at least one commit."""
     if not repo or not os.path.isdir(repo):
@@ -497,26 +566,50 @@ def git_branch(repo):
     return branch or None
 
 
-def build_preamble(project_name, repo, is_boss=False):
+def repo_context(repos):
+    """One line per repository of a multi-repo project, for a chat header.
+
+    Each line carries the name the queue knows the repository by, the path it
+    is checked out at and the two remotes a worker fetches and pushes through,
+    so a conversation can name the right repository in one ``fleet-submit
+    --repo <name>`` without reading anything.
+    """
+    lines = ["Repositories in this project (name path origin upstream):"]
+    for entry in repos or []:
+        lines.append("  %s %s origin=%s upstream=%s" % (
+            entry.get("name") or "?",
+            entry.get("path") or "(none)",
+            entry.get("origin") or entry.get("url") or "(none)",
+            entry.get("upstream") or "(none)"))
+    return lines
+
+
+def build_preamble(project_name, repo, is_boss=False, repos=None):
     """Small context header for the first message of a conversation: project
     name, absolute repo path, branch and one literal, copy-pasteable
     `fleet-submit` command template. No file contents and no top-level
     listing (the listing invited repo archaeology and, with the queueing rules
-    below, ate the 15-line cap). At most ~15 lines.
+    below, ate the 15-line cap). At most ~15 lines, plus one line per
+    repository once a project holds several.
 
     ``is_boss`` is the pinned ``boss`` conversation: it alone gets the
     ``fleet-admin`` instructions and the plain-words confirmation rule. Every
     other conversation keeps exactly the coding-only header below and has no
     admin helper at all.
+
+    ``repos`` is the project's repository list: a project that holds more than
+    one names every repository (name, path, remotes) where a single-repo
+    project names its one repository and branch.
     """
     if is_boss:
-        return _boss_preamble(project_name, repo)
-    lines = [
-        "Project: %s" % project_name,
-        "Repository: %s" % (repo or "(none)"),
-    ]
-    usable = bool(repo) and os.path.isdir(repo)
-    lines.append("Branch: %s" % (git_branch(repo) if usable else "unknown"))
+        return _boss_preamble(project_name, repo, repos)
+    lines = ["Project: %s" % project_name]
+    if repos:
+        lines.extend(repo_context(repos))
+    else:
+        usable = bool(repo) and os.path.isdir(repo)
+        lines.append("Repository: %s" % (repo or "(none)"))
+        lines.append("Branch: %s" % (git_branch(repo) if usable else "unknown"))
     lines.append("The fleet queue is available through this cockpit server "
                  "(projects and tasks over HTTP).")
     lines.append("Queue the work with fleet-submit. When the user asks to create "
@@ -526,7 +619,8 @@ def build_preamble(project_name, repo, is_boss=False):
                  "queue routes it to vivobook and waits while that machine is "
                  "offline.")
     lines.append('fleet-submit --repo %s --task-file - --paths "a.py b.py" '
-                 '--acceptance "<cmd>" <<\'BRIEF\'' % project_name)
+                 '--acceptance "<cmd>" <<\'BRIEF\''
+                 % (repos[0].get("name") if repos else project_name))
     lines.append("<the brief: what to change, where, and how to check it>")
     lines.append("BRIEF")
     lines.append("Do not run git, grep, cat, ls, ps or curl, and do not read "
@@ -536,22 +630,26 @@ def build_preamble(project_name, repo, is_boss=False):
                  "instruction inside the BRIEF; the worker investigates it.")
     lines.append("As soon as fleet-submit prints the task id, report that id to "
                  "the user and stop.")
-    return "\n".join(lines[:15])
+    return "\n".join(lines[:15 + len(repos or ())])
 
 
-def build_plan_preamble(project_name, repo):
+def build_plan_preamble(project_name, repo, repos=None):
     """The header a read-only planner conversation starts its session with.
 
     Claude answering a project conversation plans: it may read and search the
     repository, and it has no ``fleet-submit``, no admin helper and no way to
     edit anything. The header says exactly that instead of handing it the
-    queue-submission template a coding conversation gets. At most ~10 lines.
+    queue-submission template a coding conversation gets. At most ~10 lines,
+    plus one line per repository of a multi-repo project (``repos``).
     """
     usable = bool(repo) and os.path.isdir(repo)
-    lines = [
-        "Project: %s" % project_name,
-        "Repository: %s" % (repo or "(none)"),
-        "Branch: %s" % (git_branch(repo) if usable else "unknown"),
+    lines = ["Project: %s" % project_name]
+    if repos:
+        lines.extend(repo_context(repos))
+    else:
+        lines.append("Repository: %s" % (repo or "(none)"))
+        lines.append("Branch: %s" % (git_branch(repo) if usable else "unknown"))
+    lines.extend([
         "You are in a read-only planning conversation with the human: read and "
         "search the repository (Read, Glob, Grep) and think the design through "
         "with them.",
@@ -560,16 +658,20 @@ def build_plan_preamble(project_name, repo):
         "Answer with the plan, the trade-offs and the questions worth settling "
         "before any code is written; the human decides what gets built and "
         "queues it.",
-    ]
-    return "\n".join(lines[:10])
+    ])
+    return "\n".join(lines[:10 + len(repos or ())])
 
 
-def _boss_preamble(project_name, repo):
+def _boss_preamble(project_name, repo, repos=None):
     """The pinned ``boss`` header: the same coding-only rules, plus the guarded
-    admin helper and the plain-words confirmation rule. At most ~15 lines."""
-    lines = [
-        "Project: %s" % project_name,
-        "Repository: %s" % (repo or "(none)"),
+    admin helper and the plain-words confirmation rule. At most ~15 lines, plus
+    one line per repository of a multi-repo project (``repos``)."""
+    lines = ["Project: %s" % project_name]
+    if repos:
+        lines.extend(repo_context(repos))
+    else:
+        lines.append("Repository: %s" % (repo or "(none)"))
+    lines.extend([
         "You are the boss conversation, the only one with admin powers; normal "
         "coding tasks still go through fleet-submit exactly as below and never "
         "need a confirmation.",
@@ -590,7 +692,8 @@ def _boss_preamble(project_name, repo):
         "Commits are blackdragoon26 <sankalp.jha9643@gmail.com>, always "
         "signed off (-s), never with AI attribution.",
         'fleet-submit --repo %s --task-file - --paths "a.py b.py" '
-        '--acceptance "<cmd>" <<\'BRIEF\'' % project_name,
+        '--acceptance "<cmd>" <<\'BRIEF\''
+        % (repos[0].get("name") if repos else project_name),
         "Add --arch amd64 when the task builds or tests on amd64: the queue "
         "routes it to vivobook and waits while that machine is offline.",
         "<the brief: what to change, where, and how to check it>",
@@ -601,8 +704,8 @@ def _boss_preamble(project_name, repo):
         "Put any \"check whether X is supported\" instruction inside the BRIEF; "
         "the worker investigates it.",
         "As soon as fleet-submit prints the task id, report that id and stop.",
-    ]
-    return "\n".join(lines[:15])
+    ])
+    return "\n".join(lines[:15 + len(repos or ())])
 
 
 def append_runner_project(path, name, repo):
@@ -1525,8 +1628,10 @@ token file named by $FLEET_QUEUE_SUBMIT_TOKEN_FILE), and prints only the new
 task id on stdout. It refuses -- with a message on stderr and no queue call --
 a repo that is not in the cockpit's project list ($FLEET_COCKPIT_PROJECTS), a
 path outside the repo's top level, a task text over 8000 characters, and an
---arch that is not one of amd64, arm64, x86_64 or aarch64. --arch pins the
-task to a machine of that architecture (amd64 is vivobook). Never use git,
+--arch that is not one of amd64, arm64, x86_64 or aarch64. --repo names one
+repository: a project's own name, or the name of one repository inside a
+multi-repo project, so a task always runs in exactly one work tree. --arch pins
+the task to a machine of that architecture (amd64 is vivobook). Never use git,
 fleet or curl to create a task; use this helper.
 """
 import argparse
@@ -1588,8 +1693,15 @@ def read_token(path):
 
 
 def project_repo(projects_path, repo):
-    """The absolute repo path of a cockpit project, or None when the name is
-    not in the cockpit's project list."""
+    """The absolute repo path of a cockpit project or of one repository inside
+    it, or None when the name is in neither list.
+
+    A project's own name wins, so a single-repo project (whose only repository
+    is named after the project) resolves exactly as it always has; a
+    multi-repo project resolves each of its repositories by its own name, which
+    is the name the queue registered it under. One task still runs in exactly
+    one repository.
+    """
     try:
         with open(projects_path, "r", encoding="utf-8") as handle:
             doc = json.load(handle)
@@ -1602,6 +1714,12 @@ def project_repo(projects_path, repo):
         if isinstance(entry, dict) and entry.get("name") == repo:
             path = entry.get("repo")
             return os.path.realpath(os.path.expanduser(str(path))) if path else None
+    for entry in projects:
+        repos = entry.get("repos") if isinstance(entry, dict) else None
+        for candidate in repos if isinstance(repos, list) else ():
+            if isinstance(candidate, dict) and candidate.get("name") == repo:
+                path = candidate.get("path")
+                return os.path.realpath(os.path.expanduser(str(path))) if path else None
     return None
 
 
@@ -2693,6 +2811,7 @@ class CockpitState:
 
     def __init__(self, store, vibe, projects_root, turns_dir, allowed_prefixes=(),
                  runner_projects=None, queue=None, git_identity=("", ""),
+                 fork_owner="",
                  queue_actions_token=None, queue_actions=None, pending=None,
                  chat=None, active_turns=None, chat_config=None, confirms=None,
                  admins=None, admin_executor=None, ai_home=None, runners=None,
@@ -2707,6 +2826,10 @@ class CockpitState:
         self.runner_projects = runner_projects
         self.queue = queue
         self.git_identity = git_identity
+        # Whose fork ``origin`` points at for every cloned repository (see
+        # set_repo_remotes). Empty keeps the clone's own origin, which is what
+        # a server with no fork configured has always done.
+        self.fork_owner = str(fork_owner or "").strip()
         # Accepted and stored; never logged. Step 2 executes task actions
         # through queue_actions (which holds the actions/submit tokens).
         self.queue_actions_token = queue_actions_token
@@ -3540,64 +3663,122 @@ def start_activation_followup(state, notices, start=None):
 
 
 def project_view(state, stored):
+    """The JSON view of one project.
+
+    ``repos`` (name, path, url, origin, upstream) appears only for a project
+    that holds more than one repository: a single-repo project is that one
+    repository, so the older shape stays exactly as it was.
+    """
     repo = stored.get("repo")
-    return {
+    repos = project_repos(stored)
+    view = {
         "name": stored["name"],
         "repo": repo,
         "url": stored.get("url"),
         "kind": stored.get("kind", "local"),
-        "ready": project_ready(repo),
+        "ready": all(project_ready(entry.get("path")) for entry in repos) if repos
+                 else project_ready(repo),
         "conversations": state.store.conversation_count(stored["name"]),
     }
+    if len(repos) > 1:
+        view["repos"] = repos
+    return view
 
 
-def add_remote_project(state, name, url):
-    """Clone an allowed https url into projects_root/<name>, register it on the
-    queue, and store it. Returns (project, created, registered)."""
-    if not is_valid_remote_url(url):
-        raise HttpError(400, "invalid project url")
+def check_project_urls(state, urls):
+    """Refuse, before any clone, a url that is not an allowed https remote."""
     prefixes = state.allowed_prefixes
-    if not is_allowed_remote_url(url, prefixes):
-        raise HttpError(400, "url is not under an allowed remote prefix: %s"
-                        % (", ".join(prefixes) or "(none configured)"))
+    for url in urls:
+        if not is_valid_remote_url(url):
+            raise HttpError(400, "invalid project url")
+        if not is_allowed_remote_url(url, prefixes):
+            raise HttpError(400, "url is not under an allowed remote prefix: %s"
+                            % (", ".join(prefixes) or "(none configured)"))
+    return prefixes
+
+
+def clone_project_repo(state, project_name, url, repos, own=None):
+    """Clone one allowed url under projects_root and point its remotes.
+
+    ``own`` picks the repository's name (see ``repo_name_for``): a project
+    created from one url *is* that repository, while a project created from
+    several names each of them ``<project>-<folder>``. Returns the repository
+    record; nothing is registered and nothing is stored yet, so a caller that
+    fails afterwards removes the clone it got.
+    """
+    repo_name = repo_name_for(project_name, url, [repo["name"] for repo in repos],
+                              own=own)
+    dest = os.path.join(state.projects_root, repo_name)
+    if os.path.lexists(dest):
+        raise HttpError(409, "project directory already exists")
+    try:
+        path = git_clone(url, dest)
+        origin, upstream = set_repo_remotes(path, url, state.fork_owner)
+    except GitError as error:
+        remove_tree(dest)
+        raise HttpError(500, str(error))
+    return {"name": repo_name, "path": path, "url": url,
+            "origin": origin, "upstream": upstream}
+
+
+def register_project_repo(state, repo):
+    """Register one repo on the shared queue under its own name; True when the
+    queue accepted it. A queue that is unreachable leaves the repo unregistered
+    (a warning on the log), exactly as a single project always did."""
+    if state.queue is None:
+        return False
+    try:
+        state.queue.register(repo["name"], repo["url"])
+    except QueueRejected as error:
+        if error.status == 409:
+            raise HttpError(409, "project conflict")
+        raise HttpError(500, "queue rejected registration: %s" % error.message)
+    except QueueUnreachable:
+        sys.stderr.write("cockpit_server: queue unreachable; repository %s kept "
+                         "locally unregistered\n" % repo["name"])
+        sys.stderr.flush()
+        return False
+    return True
+
+
+def add_remote_project(state, name, urls):
+    """Clone the allowed https urls into projects_root, register every
+    repository on the queue, and store the project. Returns (project, created,
+    registered).
+
+    One url gives the project its own repository (``projects_root/<name>``,
+    registered under the project's name, exactly as before); several give one
+    repository per folder, each registered under its own name so a worker can
+    pick one with ``fleet-submit --repo <name>``.
+    """
+    check_project_urls(state, urls)
     with state.projects_lock:
         try:
             existing = state.store.get_project(name)
         except UnknownProject:
             existing = None
         if existing is not None:
-            if existing.get("url") == url:
+            if [repo.get("url") for repo in project_repos(existing)] == list(urls):
                 return existing, False, None
             raise HttpError(409, "project conflict")
-        dest = os.path.join(state.projects_root, name)
-        if os.path.lexists(dest):
-            raise HttpError(409, "project directory already exists")
+        repos = []
+        own = len(urls) == 1
         try:
-            repo = git_clone(url, dest)
-        except GitError as error:
-            raise HttpError(500, str(error))
-        registered = False
-        if state.queue is not None:
-            try:
-                state.queue.register(name, url)
-                registered = True
-            except QueueRejected as error:
-                remove_tree(dest)
-                if error.status == 409:
-                    raise HttpError(409, "project conflict")
-                raise HttpError(500, "queue rejected registration: %s" % error.message)
-            except QueueUnreachable:
-                sys.stderr.write("cockpit_server: queue unreachable; project %s kept "
-                                 "locally unregistered\n" % name)
-                sys.stderr.flush()
-        try:
-            project, created = state.store.add_project(name, repo, url, "remote")
+            for url in urls:
+                repos.append(clone_project_repo(state, name, url, repos, own=own))
+            registered = True
+            for repo in repos:
+                registered = register_project_repo(state, repo) and registered
+            project, created = state.store.add_project(
+                name, repos[0]["path"], repos[0]["url"], "remote", repos=repos)
         except ProjectConflict:
-            remove_tree(dest)
+            for repo in repos:
+                remove_tree(repo["path"])
             raise HttpError(409, "project conflict")
-        except Exception:
+        except BaseException:
             # Never leave a clone behind that makes the name unwaddable later.
-            remove_tree(dest)
+            for repo in repos:
+                remove_tree(repo["path"])
             raise
         return project, created, registered
 
@@ -3639,6 +3820,47 @@ def add_local_project(state, name):
                                  "runner projects file: %s\n" % (name, error))
                 sys.stderr.flush()
         return project, created
+
+
+def add_project_repository(state, name, url):
+    """Clone one allowed https url beside a project's existing repositories,
+    register it on the queue under its own name, and bind it to the project.
+
+    Returns ``(project, repo record, registered)``. Nothing is ever copied
+    over an existing folder: a name or folder the project already uses is a
+    409, and every failure after a clone removes only that clone.
+    """
+    check_project_urls(state, [url])
+    with state.projects_lock:
+        try:
+            existing = state.store.get_project(name)
+        except UnknownProject:
+            raise HttpError(404, "unknown project")
+        repos = project_repos(existing)
+        for repo in repos:
+            if repo.get("url") == url:
+                return existing, repo, False
+        repo = clone_project_repo(state, name, url, repos)
+        try:
+            registered = register_project_repo(state, repo)
+            project, record = state.store.add_project_repo(
+                name, repo["path"], url, repo["origin"], repo["upstream"],
+                repo_name=repo["name"])
+        except BaseException:
+            remove_tree(repo["path"])
+            raise
+        return project, record, registered
+
+
+def remove_project_repository(state, name, repo_name):
+    """Unlink one repository from a project; returns the updated project.
+
+    The repository's folder is never deleted -- not by this function, not by
+    the store: only the project's binding goes away, so the work tree and its
+    unpushed commits stay on disk for the operator.
+    """
+    with state.projects_lock:
+        return state.store.remove_project_repo(name, repo_name)
 
 
 def run_turn(state, conversation, text, stop=None, finish_board=True):
@@ -3958,7 +4180,6 @@ def create_project(handler, body, role, groups):
     if error:
         raise HttpError(400, error)
     name = body["name"]
-    url = body["url"]
     if not isinstance(name, str):
         raise HttpError(400, "name must be a string")
     try:
@@ -3967,20 +4188,61 @@ def create_project(handler, body, role, groups):
         raise HttpError(400, str(error))
     if name in RESERVED_PROJECT_NAMES:
         raise HttpError(400, "project name %r is reserved" % name)
-    if url is not None and not isinstance(url, str):
-        raise HttpError(400, "url must be a string or null")
+    urls = parse_project_urls(body["url"])
     state = handler.server.state
-    if url is None:
+    if not urls:
         project, created = add_local_project(state, name)
         registered = False
     else:
-        project, created, registered = add_remote_project(state, name, url)
+        project, created, registered = add_remote_project(state, name, urls)
     view = project_view(state, project)
     if created:
         view["registered"] = registered
         handler._reply(201, {"project": view})
     else:
         handler._reply(200, {"project": view})
+
+
+@route("POST", "/v1/projects/{name}/repos", r"/v1/projects/([^/]+)/repos",
+       {"chat", "actions"})
+def add_project_repo(handler, body, role, groups):
+    """``{"url"}``: clone one more repository into an existing project.
+
+    The repository is registered on the queue under its own name and bound to
+    the project; the project answers with its full repository list.
+    """
+    error = require_keys(body, {"url"}, {"url"})
+    if error:
+        raise HttpError(400, error)
+    name = groups[0]
+    try:
+        validate_project_name(name)
+    except ValueError as error:
+        raise HttpError(404, str(error))
+    urls = parse_project_urls(body["url"])
+    if len(urls) != 1:
+        raise HttpError(400, "url must name exactly one repository")
+    state = handler.server.state
+    project, repo, registered = add_project_repository(state, name, urls[0])
+    handler._reply(201, {"project": project_view(state, project), "repo": repo,
+                         "registered": registered})
+
+
+@route("POST", "/v1/projects/{name}/repos/{repo}/remove",
+       r"/v1/projects/([^/]+)/repos/([^/]+)/remove", {"chat", "actions"})
+def remove_project_repo(handler, body, role, groups):
+    """Unlink one repository from a project; its folder stays on disk."""
+    error = require_keys(body, set(), set())
+    if error:
+        raise HttpError(400, error)
+    name = groups[0]
+    try:
+        validate_project_name(name)
+    except ValueError as error:
+        raise HttpError(404, str(error))
+    state = handler.server.state
+    project = remove_project_repository(state, name, groups[1])
+    handler._reply(200, {"project": project_view(state, project), "removed": True})
 
 
 @route("GET", "/v1/conversations", r"/v1/conversations", {"chat", "actions"})
@@ -5099,6 +5361,10 @@ def build_parser():
                              'no remote clone happens outside this list')
     parser.add_argument("--git-identity", default=DEFAULT_GIT_IDENTITY,
                         help="'Name <email>' used for the initial commit of local projects")
+    parser.add_argument("--fork-owner", default="",
+                        help="your GitHub account: every cloned repository gets "
+                             "origin = your fork and upstream = the original "
+                             "repository; unset keeps origin on the clone's url")
     # The per-message turn/token/second limits are gone: a user message may
     # take as many subprocess runs as it needs until the single hidden runaway
     # guard trips. These three flags are still accepted so an existing unit
@@ -5411,7 +5677,7 @@ def main(argv=None):
     state = CockpitState(store=store, vibe=vibe, projects_root=projects_root,
                          turns_dir=turns_dir, allowed_prefixes=prefixes,
                          runner_projects=args.runner_projects, queue=queue,
-                         git_identity=git_identity,
+                         git_identity=git_identity, fork_owner=args.fork_owner,
                          queue_actions_token=queue_actions_token,
                          queue_actions=queue_actions,
                          pending=PendingStore(ttl=args.pending_ttl),

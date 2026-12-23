@@ -357,6 +357,57 @@ class TestFleetTuiModel(unittest.TestCase):
         ready_only = model.build_graph_state(tasks, runners, project="all", state_filter="ready", now=2000.0)
         self.assertEqual([t["id"] for t in ready_only["tasks"]], ["t-ready"])
 
+    def test_a_multi_repo_project_is_one_sidebar_tab(self):
+        """Every repository of one project folds into that project's one line."""
+        projects = [{
+            "name": "p4lang", "repo": "/r/p4lang", "url": None,
+            "kind": "remote", "ready": True, "conversations": 0,
+            "repos": [{"name": "p4lang", "path": "/r/p4lang"},
+                      {"name": "p4lang-p4c", "path": "/r/p4lang-p4c"}],
+        }]
+        tasks = [
+            {"id": "t-a", "project": "p4lang", "status": "running"},
+            {"id": "t-b", "project": "p4lang-p4c", "status": "reviewing"},
+        ]
+        runners = [{"runner": "vivobook", "projects": {"p4lang-p4c": ["work"]}}]
+        self.assertEqual(model.project_groups(projects),
+                         {"p4lang": "p4lang", "p4lang-p4c": "p4lang"})
+        names = model.extract_projects(tasks, runners, projects)
+        self.assertEqual(names, ["all", "p4lang"])
+        state = model.build_graph_state(tasks, runners, projects, project="p4lang",
+                                        now=2000.0)
+        self.assertEqual([t["id"] for t in state["tasks"]], ["t-a", "t-b"])
+        self.assertEqual(state["counts"]["running"], 1)
+        self.assertEqual(state["counts"]["reviewing"], 1)
+        # a single-repo project still maps to itself, with no repos list at all
+        single = [{"name": "fleet-src", "repo": "/r/fleet"}]
+        self.assertEqual(model.project_groups(single), {"fleet-src": "fleet-src"})
+        self.assertEqual(model.group_project("fleet-src",
+                                             model.project_groups(single)),
+                         "fleet-src")
+        self.assertEqual(model.group_project("p4lang-p4c", None), "p4lang-p4c")
+
+    def test_cockpit_records_merge_into_the_queue_registry(self):
+        queue = [{"name": "p4lang-p4c", "path": "/r/p4c"}, {"name": "solo", "path": "/r/solo"}]
+        cockpit = [{"name": "p4lang", "repos": [{"name": "p4lang-p4c", "path": "/r/p4c"}]},
+                   {"name": "solo", "repos": None}]
+        merged = model.merge_projects(queue, cockpit)
+        self.assertEqual([entry["name"] for entry in merged], ["p4lang-p4c", "solo", "p4lang"])
+        self.assertEqual(merged[2]["repos"][0]["name"], "p4lang-p4c")
+        # a queue entry and a cockpit record of the same name stay one entry
+        self.assertEqual([entry["name"] for entry in merged].count("solo"), 1)
+
+    def test_split_urls_accepts_newlines_commas_and_spaces(self):
+        text = ("https://github.com/p4lang/p4c\n"
+                "https://github.com/p4lang/behavioral-model, "
+                "https://github.com/p4lang/PI  https://github.com/p4lang/p4c")
+        self.assertEqual(model.split_urls(text),
+                         ["https://github.com/p4lang/p4c",
+                          "https://github.com/p4lang/behavioral-model",
+                          "https://github.com/p4lang/PI"])
+        self.assertEqual(model.split_urls(""), [])
+        self.assertEqual(model.split_urls("  \n "), [])
+
     def test_step_durations_verdict_and_animated_arrows(self):
         tasks, runners = _sample_data(now=2000.0)
         state = model.build_graph_state(tasks, runners, project="all", now=2000.0)

@@ -342,27 +342,107 @@ def read_applied_ids(path=None):
     return {str(task_id) for task_id in applied.keys()}
 
 
+def split_urls(text):
+    """The repository urls one pasted block names, in order, deduped.
+
+    The new-project field takes one or more GitHub urls separated by newlines,
+    commas or spaces (a roster copied out of a browser), and this is the one
+    place that splits them. Empty text names no url at all: a local project.
+    """
+    urls = []
+    for chunk in re.split(r"[,\s]+", str(text or "")):
+        if chunk and chunk not in urls:
+            urls.append(chunk)
+    return urls
+
+
+def merge_projects(queue_projects, cockpit_projects=None):
+    """The queue's project registry with the cockpit's own records folded in.
+
+    The queue names a project (or, in a multi-repo project, one of its
+    repositories); the cockpit's record adds the ``repos`` list, which is what
+    keeps such a project on one sidebar line. A project only the queue knows is
+    kept exactly as it is, and the queue's order is preserved.
+    """
+    merged = {}
+    order = []
+    for entry in list(queue_projects or []) + list(cockpit_projects or []):
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "")
+        if not name:
+            continue
+        if name not in merged:
+            merged[name] = dict(entry)
+            order.append(name)
+        else:
+            merged[name].update(entry)
+    return [merged[name] for name in order]
+
+
+def project_groups(registered_projects=None):
+    """``{repo name: project name}`` from the cockpit's project list.
+
+    A project that holds more than one repository registers each of them on the
+    queue under its own name, so a task and a runner name the repository. The
+    project's ``repos`` list is that grouping, and it is what keeps the sidebar
+    at one line per project: every repository of ``p4lang`` folds into the
+    ``p4lang`` row. A project without one is its own repository, so a
+    single-repo project maps to itself and nothing changes.
+    """
+    groups = {}
+    for project in registered_projects or []:
+        if not isinstance(project, dict):
+            continue
+        name = str(project.get("name") or "")
+        if not name:
+            continue
+        groups[name] = name
+        repos = project.get("repos")
+        for repo in repos if isinstance(repos, list) else ():
+            repo_name = repo.get("name") if isinstance(repo, dict) else repo
+            if repo_name:
+                groups[str(repo_name)] = name
+    return groups
+
+
+def group_project(name, groups=None):
+    """The project a task's or runner's project name belongs to.
+
+    A repository of a multi-repo project answers with that project's name;
+    anything else, and every project when no grouping was supplied, answers
+    itself.
+    """
+    name = str(name or "")
+    return (groups or {}).get(name, name)
+
+
 def extract_projects(tasks, runners, registered_projects=None):
     """``["all"]`` plus every unique project, case-insensitively sorted.
 
     ``all`` is reserved for the "every project" tab, so a real project with
     that name is labelled ``all (project)`` (see ``project_label``): the two
-    tabs stay different and each one filters to the right rows.
+    tabs stay different and each one filters to the right rows. A repository of
+    a multi-repo project is folded into its project (``project_groups``), so
+    the sidebar keeps exactly one line per project.
     """
+    groups = project_groups(registered_projects)
     names = set()
     for task in tasks or []:
         name = (task or {}).get("project")
         if name:
-            names.add(str(name))
+            names.add(group_project(name, groups))
     for runner in runners or []:
         projects = (runner or {}).get("projects") or {}
         for name in projects:
             if name:
-                names.add(str(name))
+                names.add(group_project(name, groups))
     for project in registered_projects or []:
         name = project.get("name") if isinstance(project, dict) else project
         if name:
-            names.add(str(name))
+            # the queue lists a multi-repo project once per repository: the
+            # grouping folds those names back into the project's one row
+            names.add(group_project(name, groups))
     return [ALL_PROJECT] + [
         project_label(name) for name in sorted(names, key=str.lower)
     ]
@@ -398,7 +478,7 @@ def project_filter(label):
     return label or None
 
 
-def filter_tasks(tasks, project="all", state_filter="all"):
+def filter_tasks(tasks, project="all", state_filter="all", groups=None):
     """Tasks visible on one project tab under one state filter.
 
     ``running`` (and its old name ``active``) means the active states from
@@ -406,7 +486,9 @@ def filter_tasks(tasks, project="all", state_filter="all"):
     the fleet stopped working on (escalated, rejected, failed, applied,
     cancelled) -- ``all`` means everything, ``status:<name>`` matches one
     exact status (the way to ask for a bare ``running`` row), and any other
-    name filters by exact status too.
+    name filters by exact status too. ``groups`` (``project_groups``) folds a
+    multi-repo project's repositories into their project, so that one row keeps
+    every task of every repository it holds.
     """
     name = project_filter(project)
     state_filter = normalize_state_filter(state_filter) if state_filter else "all"
@@ -414,7 +496,7 @@ def filter_tasks(tasks, project="all", state_filter="all"):
     visible = []
     for task in tasks or []:
         task = task or {}
-        if name is not None and task.get("project") != name:
+        if name is not None and group_project(task.get("project"), groups) != name:
             continue
         status = task.get("status")
         if exact is not None:
@@ -444,11 +526,12 @@ def build_graph_state(tasks, runners, projects=None, project="all",
     tasks = list(tasks or [])
     runners = list(runners or [])
     project_names = extract_projects(tasks, runners, projects)
+    groups = project_groups(projects)
 
     wanted = project_filter(project)
     project_tasks = [
         task for task in tasks
-        if wanted is None or (task or {}).get("project") == wanted
+        if wanted is None or group_project((task or {}).get("project"), groups) == wanted
     ]
     counts = {status: 0 for status in COUNTED_STATUSES}
     for task in project_tasks:
@@ -457,7 +540,8 @@ def build_graph_state(tasks, runners, projects=None, project="all",
             continue
         counts[status] = counts.get(status, 0) + 1
 
-    visible = filter_tasks(tasks, project=project, state_filter=state_filter)
+    visible = filter_tasks(tasks, project=project, state_filter=state_filter,
+                           groups=groups)
     summaries = [_task_summary(task, now, applied_ids) for task in visible]
     for index, summary in enumerate(summaries):
         # 1-based number in the visible list; arrows carry it as their badge so

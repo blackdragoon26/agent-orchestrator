@@ -40,7 +40,8 @@ from uuid import uuid4
 from fleet_ai_config import (admin_boss_role, fallback_note,
                             is_read_only_planner, rollover_token_budget,
                             runaway_tokens_for)
-from fleet_cockpit_store import atomic_write_bytes, counter, user_turn_count
+from fleet_cockpit_store import (atomic_write_bytes, counter, project_repos,
+                                user_turn_count)
 from fleet_cockpit_vibe import (CHUNK_STOP_REASONS, ConfirmWaits,
                                 ProviderUnavailableError, cached_usage,
                                 looks_provider_unavailable, new_tokens)
@@ -1035,6 +1036,17 @@ class TurnRun:
         self.rollovers = int(rollovers)
 
 
+def multi_repos(project):
+    """The repository list of a multi-repo project, or None.
+
+    None for a single-repo project (and for a record written before a project
+    could hold several), so the header of such a project is built exactly as it
+    always was: one repository and its branch.
+    """
+    repos = project_repos(project)
+    return repos if len(repos) > 1 else None
+
+
 class ChatEngine:
     """Runs one user message end to end on top of a VibeRunner.
 
@@ -1091,7 +1103,7 @@ class ChatEngine:
 
     # -- which provider answers this message -------------------------------
 
-    def _header(self, project_name, repo, is_boss=False, role=None):
+    def _header(self, project_name, repo, is_boss=False, role=None, repos=None):
         """The context header a conversation starts (or rolls) its session with.
 
         A project conversation whose boss role is a read-only planner gets the
@@ -1099,10 +1111,19 @@ class ChatEngine:
         and it is never told to submit queued work it cannot submit. The pinned
         admin boss never reaches that branch -- ``admin_boss_role`` keeps it on
         a provider that can act.
+
+        ``repos`` is the project's repository list and is passed on only when
+        the project holds more than one (see :func:`multi_repos`), so a
+        single-repo project keeps the exact header -- and the exact
+        ``preamble(project, repo, is_boss=...)`` call -- it has always had.
         """
         if (not is_boss and self.plan_preamble is not None and role
                 and is_read_only_planner(role.get("provider"))):
+            if repos:
+                return self.plan_preamble(project_name, repo, repos=repos)
             return self.plan_preamble(project_name, repo)
+        if repos:
+            return self.preamble(project_name, repo, is_boss=is_boss, repos=repos)
         return self.preamble(project_name, repo, is_boss=is_boss)
 
     def role_for(self, project_name):
@@ -1186,7 +1207,8 @@ class ChatEngine:
             # a boss with no admin powers at all.
             role = admin_boss_role(role)
         runner = self.runner_for(role)
-        header = (self._header(project["name"], repo, is_boss, role)
+        header = (self._header(project["name"], repo, is_boss, role,
+                               multi_repos(project))
                   if first else "")
         prompt = (header + "\n\n" + text) if header else text
         output_dir = os.path.join(self.turns_dir, conversation_id, str(user_turns + 1))

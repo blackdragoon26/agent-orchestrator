@@ -230,6 +230,10 @@ sys.exit(0)
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ALLOWED_PREFIX = "https://github.com/blackdragoon26/"
+# The cockpit's own fork owner (--fork-owner) and the origin prefix a cloned
+# repository must carry once its remotes are configured.
+FORK_OWNER = "myfork"
+FORK_PREFIX = "https://github.com/myfork/"
 
 
 def h(token):
@@ -1834,6 +1838,205 @@ class LocalProjectRollbackTest(unittest.TestCase):
         self.assertEqual(runner_file.read_text(), '[1, 2, 3]')
 
 
+class MultiRepoProjectTest(unittest.TestCase):
+    """One project, several repositories (``p4lang`` and friends).
+
+    Its own server with a fork owner configured: every cloned repository must
+    end up with ``origin`` on the operator's fork, ``upstream`` on the original
+    and its own name on the queue, and a repository removed from the project
+    must keep its folder on disk.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.fake_queue = FakeQueue(tmp / "qhome")
+        cls.srv = Cockpit(tmp / "multi", queue_url=cls.fake_queue.url,
+                          remotes=("p4c", "behavioral-model", "extra"),
+                          extra_args=("--fork-owner", FORK_OWNER))
+        cls.srv.wait_listening()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.fake_queue.stop()
+        cls._tmp.cleanup()
+
+    def remotes(self, path):
+        out = subprocess.run(["git", "-C", str(path), "remote", "-v"],
+                             capture_output=True, env=git_env()).stdout.decode()
+        found = {}
+        for line in out.splitlines():
+            name, url = line.split()[:2]
+            found.setdefault(name, url)
+        return found
+
+    def test_a_multi_repo_project_sets_origin_and_upstream(self):
+        s = self.srv
+        urls = [ALLOWED_PREFIX + "p4c", ALLOWED_PREFIX + "behavioral-model"]
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "multiproj", "url": urls})
+        self.assertEqual(status, 201, doc)
+        project = doc["project"]
+        self.assertTrue(project["registered"])
+        self.assertTrue(project["ready"])
+        self.assertEqual([repo["name"] for repo in project["repos"]],
+                         ["multiproj-p4c", "multiproj-behavioral-model"])
+        for repo, folder in zip(project["repos"], ("p4c", "behavioral-model")):
+            path = os.path.realpath(str(s.projects_root / ("multiproj-" + folder)))
+            self.assertEqual(repo["path"], path)
+            self.assertEqual(repo["url"], ALLOWED_PREFIX + folder)
+            self.assertEqual(repo["origin"], FORK_PREFIX + folder)
+            self.assertEqual(repo["upstream"], ALLOWED_PREFIX + folder)
+            remotes = self.remotes(path)
+            self.assertEqual(remotes["origin"], FORK_PREFIX + folder)
+            self.assertEqual(remotes["upstream"], ALLOWED_PREFIX + folder)
+            self.assertTrue(os.path.isdir(os.path.join(path, ".git")))
+        # every repository is registered on the queue under its own name, so a
+        # worker can pick exactly one
+        registered = [json.loads(call["body"]) for call in self.fake_queue.calls()]
+        self.assertEqual([(body["name"], body["url"]) for body in registered],
+                         [("multiproj-p4c", urls[0]),
+                          ("multiproj-behavioral-model", urls[1])])
+        # the same name and the same urls again: 200, no second clone
+        status, again = s.call("POST", "/v1/projects", token=s.chat,
+                               body={"name": "multiproj", "url": urls})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.fake_queue.calls()), 2)
+        # the same name with another repository: 409
+        status, _ = s.call("POST", "/v1/projects", token=s.chat,
+                           body={"name": "multiproj", "url": [ALLOWED_PREFIX + "extra"]})
+        self.assertEqual(status, 409)
+
+    def test_urls_may_arrive_as_one_separated_string(self):
+        s = self.srv
+        packed = ALLOWED_PREFIX + "p4c, " + ALLOWED_PREFIX + "extra"
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "packedproj", "url": packed})
+        self.assertEqual(status, 201, doc)
+        self.assertEqual([repo["name"] for repo in doc["project"]["repos"]],
+                         ["packedproj-p4c", "packedproj-extra"])
+
+    def test_a_repository_is_added_and_removed_but_never_deleted(self):
+        s = self.srv
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "growing", "url": ALLOWED_PREFIX + "extra"})
+        self.assertEqual(status, 201, doc)
+        # one url keeps the single-repo shape: the repository is the project
+        self.assertNotIn("repos", doc["project"])
+        self.assertEqual(doc["project"]["repo"],
+                         os.path.realpath(str(s.projects_root / "growing")))
+        status, doc = s.call("POST", "/v1/projects/growing/repos", token=s.chat,
+                             body={"url": ALLOWED_PREFIX + "p4c"})
+        self.assertEqual(status, 201, doc)
+        self.assertEqual([repo["name"] for repo in doc["project"]["repos"]],
+                         ["growing", "growing-p4c"])
+        self.assertEqual(doc["repo"]["name"], "growing-p4c")
+        added = s.projects_root / "growing-p4c"
+        self.assertTrue((added / ".git").is_dir())
+        # the same url again answers with the repository it already holds,
+        # without cloning it twice
+        status, doc = s.call("POST", "/v1/projects/growing/repos", token=s.chat,
+                             body={"url": ALLOWED_PREFIX + "p4c"})
+        self.assertEqual(status, 201, doc)
+        self.assertFalse(doc["registered"])
+        self.assertEqual([repo["name"] for repo in doc["project"]["repos"]],
+                         ["growing", "growing-p4c"])
+        # removing it unlinks the repository and keeps the folder
+        status, doc = s.call("POST", "/v1/projects/growing/repos/growing-p4c/remove",
+                             token=s.chat, body={})
+        self.assertEqual(status, 200, doc)
+        self.assertNotIn("repos", doc["project"])
+        self.assertEqual(doc["project"]["repo"],
+                         os.path.realpath(str(s.projects_root / "growing")))
+        self.assertTrue(added.is_dir(), "the removed repository folder was deleted")
+        self.assertTrue((added / ".git").is_dir())
+        # unknown repository, unknown project
+        self.assertEqual(s.call("POST", "/v1/projects/growing/repos/nope/remove",
+                                token=s.chat, body={})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/projects/nope/repos", token=s.chat,
+                                body={"url": ALLOWED_PREFIX + "extra"})[0], 404)
+        # a clone that fails is a 500 that leaves no folder behind
+        self.assertEqual(s.call("POST", "/v1/projects/growing/repos", token=s.chat,
+                                body={"url": ALLOWED_PREFIX + "missing"})[0], 500)
+        self.assertFalse(os.path.exists(str(s.projects_root / "growing-missing")))
+
+    def test_fleet_submit_resolves_one_repository_by_its_name(self):
+        """``fleet-submit --repo <name>`` resolves a repository of a multi-repo
+        project to its own work tree, and a single-repo project to its own."""
+        projects_path = self.srv.home / "projects.json"
+        # the embedded helper reads the same projects.json fleet-submit reads
+        namespace = {"__name__": "fleet_submit_under_test"}
+        exec(compile(cockpit_server.FLEET_SUBMIT_SCRIPT, "fleet-submit", "exec"),
+             namespace)
+        project_repo = namespace["project_repo"]
+        status, doc = self.srv.call("POST", "/v1/projects", token=self.srv.chat,
+                                    body={"name": "resolveproj",
+                                          "url": [ALLOWED_PREFIX + "p4c",
+                                                  ALLOWED_PREFIX + "extra"]})
+        self.assertEqual(status, 201, doc)
+        self.assertEqual(project_repo(str(projects_path), "resolveproj-p4c"),
+                         os.path.realpath(str(self.srv.projects_root / "resolveproj-p4c")))
+        self.assertEqual(project_repo(str(projects_path), "resolveproj-extra"),
+                         os.path.realpath(str(self.srv.projects_root / "resolveproj-extra")))
+        self.assertIsNone(project_repo(str(projects_path), "nope"))
+
+
+class LegacyProjectRecordTest(unittest.TestCase):
+    """A projects.json written before a project could hold several repositories
+    keeps loading and working, record shape included."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.repo = tmp / "oldrepo"
+        cls.repo.mkdir()
+        git(cls.repo, "init", "-q", "-b", "main")
+        (cls.repo / "README.md").write_text("old\n")
+        git(cls.repo, "add", "-A")
+        git(cls.repo, "commit", "-qm", "init")
+        cls.srv = Cockpit(tmp / "old", seed=False)
+        cls.srv.wait_listening()
+        path = cls.srv.home / "projects.json"
+        path.write_text(json.dumps({"projects": [
+            {"name": "oldstyle", "repo": str(cls.repo),
+             "url": "https://example.test/old", "kind": "remote", "created": 1.0},
+        ]}))
+        os.chmod(path, 0o600)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls._tmp.cleanup()
+
+    def test_the_old_record_lists_and_chats_as_one_repository(self):
+        s = self.srv
+        status, doc = s.call("GET", "/v1/projects", token=s.chat)
+        self.assertEqual(status, 200)
+        projects = {entry["name"]: entry for entry in doc["projects"]}
+        self.assertIn("oldstyle", projects)
+        project = projects["oldstyle"]
+        self.assertEqual(set(project),
+                         {"name", "repo", "url", "kind", "ready", "conversations"})
+        self.assertEqual(project["repo"], os.path.realpath(str(self.repo)))
+        self.assertEqual(project["url"], "https://example.test/old")
+        self.assertEqual(project["kind"], "remote")
+        self.assertTrue(project["ready"])
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "oldstyle", "message": "hello"})
+        self.assertEqual(status, 201, doc)
+        argv = s.stub_calls()[-1]["argv"]
+        prompt = argv[argv.index("-p") + 1]
+        preamble = prompt[:-len("\n\nhello")]
+        self.assertIn("Project: oldstyle", preamble)
+        self.assertIn("Repository: %s" % os.path.realpath(str(self.repo)), preamble)
+        self.assertIn("Branch: main", preamble)
+        self.assertNotIn("Repositories in this project", preamble)
+        self.assertLessEqual(len(preamble.splitlines()), 15)
+
+
 class StartupTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1971,6 +2174,11 @@ class StartupTest(unittest.TestCase):
             ("GET", "/v1/health"),
             ("GET", "/v1/projects"),
             ("POST", "/v1/projects"),
+            # The repositories of an existing project: one more cloned in and
+            # bound to it, and one unlinked again (its folder always stays on
+            # disk). Both behind the chat/actions token.
+            ("POST", "/v1/projects/{name}/repos"),
+            ("POST", "/v1/projects/{name}/repos/{repo}/remove"),
             ("GET", "/v1/conversations"),
             ("POST", "/v1/conversations"),
             ("POST", "/v1/conversations/{id}/messages"),

@@ -149,6 +149,64 @@ class EngineFixture(unittest.TestCase):
         return [message["role"] for message in self.messages(conversation)]
 
 
+class MultiRepoHeaderTest(EngineFixture):
+    """A project's first-message header knows every repository it holds."""
+
+    def engine_with_build_preamble(self, results):
+        """An engine using cockpit_server's real header builder."""
+        vibe = FakeVibe(results)
+        engine = ChatEngine(
+            store=self.store, vibe=vibe, turns_dir=str(self.turns),
+            preamble=cockpit_server.build_preamble,
+            config=ChatConfig(), board=self.board, clock=self.clock)
+        return engine, vibe
+
+    def test_the_header_names_every_repository_path_and_remotes(self):
+        p4c = self.tmp / "p4c"
+        p4c.mkdir()
+        bm = self.tmp / "behavioral-model"
+        bm.mkdir()
+        self.store.add_project(
+            "p4lang", str(p4c), "https://github.com/p4lang/p4c", "remote",
+            repos=[{"name": "p4lang-p4c", "path": str(p4c),
+                    "url": "https://github.com/p4lang/p4c",
+                    "origin": "https://github.com/me/p4c",
+                    "upstream": "https://github.com/p4lang/p4c"}])
+        self.store.add_project_repo(
+            "p4lang", str(bm), "https://github.com/p4lang/behavioral-model",
+            "https://github.com/me/behavioral-model",
+            "https://github.com/p4lang/behavioral-model")
+        conversation = self.store.create_conversation("p4lang", "session-multi")
+        engine, vibe = self.engine_with_build_preamble([finished("ok")])
+        engine.run(conversation["id"], "queue it")
+
+        prompt = vibe.calls[0]["prompt"]
+        self.assertIn("Project: p4lang", prompt)
+        self.assertIn("Repositories in this project", prompt)
+        self.assertIn("p4lang-p4c %s origin=https://github.com/me/p4c "
+                      "upstream=https://github.com/p4lang/p4c"
+                      % os.path.realpath(str(p4c)), prompt)
+        self.assertIn("p4lang-behavioral-model %s origin=https://github.com/me/"
+                      "behavioral-model upstream=https://github.com/p4lang/"
+                      "behavioral-model" % os.path.realpath(str(bm)), prompt)
+        # the queue template names one repository of the project, so the task
+        # still runs in exactly one work tree
+        self.assertIn('fleet-submit --repo p4lang-p4c --task-file -', prompt)
+        # the turn itself runs in the project's own (first) repository
+        self.assertEqual(vibe.calls[0]["workdir"], os.path.realpath(str(p4c)))
+
+    def test_a_single_repo_project_keeps_the_one_repository_header(self):
+        conversation = self.conversation()
+        engine, vibe = self.engine_with_build_preamble([finished("ok")])
+        engine.run(conversation["id"], "queue it")
+        prompt = vibe.calls[0]["prompt"]
+        self.assertIn("Project: proj", prompt)
+        self.assertIn("Repository: %s" % os.path.realpath(str(self.repo)), prompt)
+        self.assertIn("Branch: ", prompt)
+        self.assertNotIn("Repositories in this project", prompt)
+        self.assertLessEqual(len(prompt.split("\n\nqueue it")[0].splitlines()), 15)
+
+
 class AutoContinueTest(EngineFixture):
     def test_chunk_limit_stops_are_continued_silently(self):
         """A turn_limit stop under the guard resumes the same session: no

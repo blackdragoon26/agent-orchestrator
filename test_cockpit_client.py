@@ -19,7 +19,7 @@ ROOT = Path(os.getcwd())
 sys.path.insert(0, str(ROOT))
 
 from fleet_cockpit_client import CockpitClient, CockpitError
-from test_cockpit_server import Cockpit, FakeQueue, h
+from test_cockpit_server import ALLOWED_PREFIX, Cockpit, FakeQueue, h
 
 
 class CockpitClientTest(unittest.TestCase):
@@ -903,6 +903,69 @@ class CockpitClientBossAutoTest(unittest.TestCase):
         self.assertFalse(actions.set_boss_auto_quiet(False)["quiet"])
         with self.assertRaises(ValueError):
             actions.set_boss_auto_quiet("yes")
+
+
+class MultiRepoClientTest(unittest.TestCase):
+    """The client's multi-repository calls against a real cockpit_server."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.fake_queue = FakeQueue(tmp / "qhome")
+        cls.srv = Cockpit(tmp / "srv", queue_url=cls.fake_queue.url,
+                          remotes=("p4c", "behavioral-model", "extra"),
+                          extra_args=("--fork-owner", "myfork"))
+        cls.srv.wait_listening()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.fake_queue.stop()
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        self.token_file = self.srv.tmp / "client.token"
+        self.token_file.write_text(self.srv.chat + "\n")
+        os.chmod(self.token_file, 0o600)
+        self.client = CockpitClient(self.srv.base, str(self.token_file))
+
+    def test_create_a_multi_repo_project_then_add_and_remove_a_repo(self):
+        urls = [ALLOWED_PREFIX + "p4c", ALLOWED_PREFIX + "behavioral-model"]
+        project = self.client.create_project("clientmulti", urls)
+        self.assertEqual([repo["name"] for repo in project["repos"]],
+                         ["clientmulti-p4c", "clientmulti-behavioral-model"])
+        # origin is the operator's fork, upstream the original repository
+        self.assertEqual(project["repos"][0]["origin"],
+                         "https://github.com/myfork/p4c")
+        self.assertEqual(project["repos"][0]["upstream"], ALLOWED_PREFIX + "p4c")
+        listed = {entry["name"]: entry for entry in self.client.list_projects()}
+        self.assertEqual(len(listed["clientmulti"]["repos"]), 2)
+
+        added = self.client.add_project_repo("clientmulti", ALLOWED_PREFIX + "extra")
+        self.assertEqual(added["repo"]["name"], "clientmulti-extra")
+        self.assertTrue(added["registered"])
+        self.assertEqual(len(added["project"]["repos"]), 3)
+        folder = Path(added["repo"]["path"])
+        self.assertTrue((folder / ".git").is_dir())
+
+        removed = self.client.remove_project_repo("clientmulti", "clientmulti-extra")
+        self.assertEqual([repo["name"] for repo in removed["repos"]],
+                         ["clientmulti-p4c", "clientmulti-behavioral-model"])
+        self.assertTrue(folder.is_dir(), "the removed repository folder was deleted")
+
+        with self.assertRaises(CockpitError) as caught:
+            self.client.remove_project_repo("clientmulti", "clientmulti-extra")
+        self.assertEqual(caught.exception.status, 400)
+        with self.assertRaises(CockpitError) as caught:
+            self.client.add_project_repo("nope", ALLOWED_PREFIX + "extra")
+        self.assertEqual(caught.exception.status, 404)
+
+    def test_a_single_url_project_keeps_the_single_repo_shape(self):
+        project = self.client.create_project("clientsingle", [ALLOWED_PREFIX + "p4c"])
+        self.assertNotIn("repos", project)
+        self.assertEqual(project["repo"],
+                         str(Path(self.srv.projects_root) / "clientsingle"))
 
 
 if __name__ == "__main__":
