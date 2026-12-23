@@ -1,7 +1,9 @@
 """The suite itself must be runnable: one name per test file, and every file
 imports on a python without the optional TUI packages."""
 import collections
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -51,6 +53,24 @@ class SuiteLayoutTest(unittest.TestCase):
                                        cwd=ROOT, env=env, capture_output=True,
                                        text=True, timeout=120)
                     self.assertEqual(r.returncode, 0, r.stderr[-600:])
+
+
+class AgentBriefTest(unittest.TestCase):
+    """What every Claude session in this repo is told has to be true."""
+
+    def test_claude_md_is_short_and_names_only_real_files(self):
+        text = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(text.splitlines()), 20)
+        names = re.findall(r"`((?:[\w-]+/)*[\w-]+\.(?:py|md)|bin/fleet|workers/)`", text)
+        self.assertTrue(names)
+        for name in names:
+            self.assertTrue((ROOT / name).exists(), name)
+
+    def test_the_old_system_is_not_preapproved(self):
+        settings = json.loads(
+            (ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual([rule for rule in settings["permissions"]["allow"]
+                          if "fleet.py" in rule], [])
 
 
 if __name__ == "__main__":
