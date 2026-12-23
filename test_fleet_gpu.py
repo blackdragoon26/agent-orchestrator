@@ -64,6 +64,62 @@ class StopWhileStartingTest(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):  # and no further task is taken
                 machine._capacity_short()
 
+    def test_a_stop_that_python_loses_still_ends_the_runner(self):
+        hold = types.SimpleNamespace(on=False, pending=False)
+        with mock.patch.object(fleet_gpu, "_hold", hold), \
+                mock.patch.object(fleet_gpu.signal, "signal"):
+            with contextlib.suppress(KeyboardInterrupt):  # as a __del__ method would
+                fleet_gpu._interrupt(signal.SIGTERM, None)
+            with self.assertRaises(KeyboardInterrupt):
+                fleet_gpu.GpuRunner.__new__(fleet_gpu.GpuRunner)._capacity_short()
+
+    def test_a_stop_that_python_loses_ends_the_wait_for_the_machine(self):
+        hold = types.SimpleNamespace(on=False, pending=False)
+
+        def lost(_):
+            self.assertFalse(hold.pending, "still waiting after a stop")
+            with contextlib.suppress(KeyboardInterrupt):
+                fleet_gpu._interrupt(signal.SIGTERM, None)
+        with mock.patch.object(fleet_gpu, "_hold", hold), \
+                mock.patch.object(fleet_gpu.signal, "signal"), \
+                mock.patch.object(fleet_gpu, "detect", side_effect=fleet_gpu.GpuError("off")), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(KeyboardInterrupt):
+            fleet_gpu.wait_for("me@laptop", 0, lost)
+
+
+class OnlyZombiesTest(unittest.TestCase):
+    def test_only_a_group_in_which_nothing_can_run(self):
+        proc = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, proc)
+        self.assertFalse(fleet_gpu._only_zombies(7, proc))  # nothing known
+
+        def thread(pid, tid, state, group):
+            path = proc / str(pid) / "task" / str(tid)
+            path.mkdir(parents=True)
+            (path / "stat").write_text("%d (a) R b) %s 1 %d 7 0\n" % (tid, state, group))
+        thread(8, 8, "Z", 7)
+        thread(9, 9, "R", 9)
+        self.assertTrue(fleet_gpu._only_zombies(7, proc))
+        thread(8, 10, "S", 7)  # its main thread ended, another one runs on
+        self.assertFalse(fleet_gpu._only_zombies(7, proc))
+
+    def test_a_task_with_only_zombies_left_is_not_kept(self):
+        machine = fleet_gpu.GpuRunner.__new__(fleet_gpu.GpuRunner)
+        with mock.patch.object(fleet_gpu, "_only_zombies", return_value=True), \
+                mock.patch.object(runner.Runner, "_group_gone", return_value=False):
+            self.assertTrue(machine._stopped(mock.Mock(pid=7)))
+
+    def test_losing_the_lease_does_not_count_as_stopped(self):
+        machine = fleet_gpu.GpuRunner.__new__(fleet_gpu.GpuRunner)
+        machine.idle = machine.heartbeat = 0
+        machine.sleep = mock.Mock()
+        machine.post = mock.Mock(side_effect=[(200, {}), (409, {})])
+        with mock.patch.object(machine, "_stopped", side_effect=[False] * 4 + [True]) as stopped, \
+                contextlib.redirect_stdout(io.StringIO()):
+            machine._wait_stopped(None)
+        self.assertEqual((stopped.call_count, machine.post.call_count), (5, 2))
+
 
 class DetectTest(unittest.TestCase):
     def setUp(self):
@@ -190,7 +246,7 @@ class PlugTest(Machine):
         self.assertEqual(self.status("amd-only"), "queued")
         seen = self.seen()
         self.assertEqual((seen["tags"], seen["opt_in_tags"], seen["roles"], seen["providers"]),
-                         (["gpu", "nvidia"], ["gpu"], ["work"], ["gpu"]))
+                         (["gpu", "nvidia", "linux"], ["gpu"], ["work"], ["gpu"]))
         self.assertEqual(seen["projects"], {"sandbox": ["work"]})
         self.assertEqual(seen["health"]["gpu"], "Test Card (8188 MiB)")
 
@@ -235,6 +291,7 @@ class PlugTest(Machine):
         self.assertIn("task long is back in the queue", out.read_text())
         self.assertFalse(self.seen()["health"]["ok"])
         self.assertEqual(self.unplug().stdout, "not plugged in\n")
+        self.assertEqual(list((self.user / ".fleet-gpu" / "tmp").iterdir()), [])
 
     def test_a_card_that_stops_working_takes_no_more_tasks(self):
         self.plug()
@@ -305,6 +362,7 @@ case "$cmd" in
         cmd="${cmd#*& }"; ${cmd%% ||*} || exit 45 ;;
     powershell*) script="$(echo "${cmd##* }" | base64 -d | tr -d '\000')"
         if [[ "$script" != *run.cmd* ]]; then
+            [ -e stuck ] && exit 1
             touch cleaned; rm -rf .fleet-gpu-run; mkdir .fleet-gpu-run; exit
         fi
         line="$(tr -d '\r' < .fleet-gpu-run/task.txt)"
@@ -363,6 +421,44 @@ class SshTest(Machine):
         self.assertEqual(out.read_text().count("refused this ssh key"), 1)
         refused.unlink()
         self.until(lambda: "plugged in" in out.read_text())
+
+    def test_unplug_while_waiting_for_the_machine(self):
+        (self.laptop / "off").touch()
+        out = self.tmp / "wait.out"
+        with out.open("w") as handle:
+            proc = subprocess.Popen(
+                self.command("plug", "--queue", self.url, "--project", "sandbox", "--repo", URL,
+                             "--token-file", str(self.token_file), "--ssh", "me@laptop"),
+                env=self.gpu_env, stdout=handle, stderr=handle, stdin=subprocess.DEVNULL)
+        self.addCleanup(self.reap, proc)
+        self.until(lambda: "trying again" in out.read_text())
+        self.assertEqual(self.unplug().stdout, "unplugged\n")
+        self.assertEqual(proc.wait(10), 0)
+
+    def test_the_task_is_kept_until_the_command_there_has_stopped(self):
+        for problem in ("off", "stuck"):  # no answer, or the command would not stop
+            with self.subTest(problem=problem):
+                proc, out = self.plug("--ssh", "me@laptop")
+                pidfile = self.tmp / "command.pid"
+                pidfile.unlink(missing_ok=True)
+                self.submit(problem, require_tags=["gpu", "windows"],
+                            task='gpu-run: echo $$ > "%s"; exec sleep 60' % pidfile)
+                self.until(pidfile.exists)
+                (self.laptop / problem).touch()
+                proc.send_signal(signal.SIGTERM)
+                self.until(lambda: "keeping its task" in out.read_text())
+
+                def expires():
+                    return self.store().get_task(problem)["attempts"][0]["lease_expires"]
+                before = expires()
+                self.until(lambda: expires() > before)  # the lease is kept alive
+                self.assertIsNone(proc.poll())
+                self.assertEqual(self.status(problem), "running")
+                (self.laptop / problem).unlink()
+                self.assertEqual(proc.wait(30), 0)
+                task = self.store().get_task(problem)
+                self.assertEqual([a["status"] for a in task["attempts"]], ["released"])
+                self.store().cancel(problem)
 
     def test_unplug_stops_the_command_there(self):
         self.plug("--ssh", "me@laptop")

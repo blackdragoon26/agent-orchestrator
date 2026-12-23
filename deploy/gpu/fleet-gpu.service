@@ -5,7 +5,8 @@
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now fleet-gpu.service
 #
-# KillMode=mixed lets the runner hand a running task back before it stops.
+# KillMode=mixed lets the runner hand a running task back before it stops. It waits
+# until the task's command has stopped, so do not give it a time limit.
 
 [Unit]
 Description=Fleet GPU runner (uses a laptop's GPU over ssh)
@@ -20,7 +21,7 @@ ExecStart=%h/<fleet-checkout>/bin/fleet gpu plug --ssh fleet-gpu@<laptop> --queu
 Restart=on-failure
 RestartSec=30
 KillMode=mixed
-TimeoutStopSec=120
+TimeoutStopSec=infinity
 NoNewPrivileges=yes
 UMask=0077
 

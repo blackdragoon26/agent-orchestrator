@@ -15,6 +15,13 @@ if (-not $keys -or ($keys -notmatch '^(ssh|ecdsa|sk)-\S+ [A-Za-z0-9+/=]+( |$)'))
 }
 $dir = Join-Path $env:ProgramFiles 'gpu-share'   # only administrators can write here
 New-Item -ItemType Directory -Force $dir, "$dir\tailnet" | Out-Null
+# Locks (see switch.ps1). The user that runs tasks may not open them, or a task could
+# pretend that the window is open. "OpenOrCreate" fails while the window holds its lock.
+try { foreach ($f in 'window', 'switch') { [IO.File]::Open("$dir\$f.lock", 'OpenOrCreate', 'ReadWrite', 'None').Dispose() } }
+catch { throw "Close the window 'GPU for $Name' first" }
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls "$dir\switch.lock" /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F' | Out-Null
+icacls "$dir\window.lock" /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F' "*${me}:R" | Out-Null
 # The tailnet login is kept here, for administrators only.
 icacls "$dir\tailnet" /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
 Get-Process gpu-share -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -61,15 +68,53 @@ Subsystem sftp sftp-server.exe
 & "$env:SystemRoot\System32\OpenSSH\sshd.exe" -t
 if ($LASTEXITCODE) { throw 'sshd does not accept its new settings' }
 
+# The window keeps window.lock open. Windows ends that with the window, even if it is
+# killed. Turning on and off take turns, and each looks at the window first:
+# an "on" that comes late does nothing, and an old "off" leaves a new window alone.
+Set-Content "$dir\switch.ps1" -Encoding UTF8 @'
+function Test-Window {
+    try { [IO.File]::Open("$PSScriptRoot\window.lock", 'Open', 'Read', 'Read').Dispose(); $false }
+    catch [IO.FileNotFoundException] { $false }
+    catch [IO.IOException] { $true }
+    catch { $false }
+}
+function Enter-Turn {
+    while ($true) {
+        try { $script:turn = [IO.File]::Open("$PSScriptRoot\switch.lock", 'OpenOrCreate', 'ReadWrite', 'None'); return }
+        catch { Start-Sleep -Milliseconds 200 }
+    }
+}
+'@
+
 # Runs for as long as sharing is on.
 Set-Content "$dir\on.ps1" -Encoding UTF8 (@'
-Enable-LocalUser fleet-gpu
-Restart-Service sshd
-cmd /c "`"$env:ProgramFiles\gpu-share\gpu-share.exe`" -name MACHINE -dir `"$env:ProgramFiles\gpu-share\tailnet`" > `"$env:ProgramFiles\gpu-share\log.txt`" 2>&1"
+. "$PSScriptRoot\switch.ps1"
+$share = $null
+# Ends only after an "off" that really ran. "off" does nothing while a window is open:
+# then a new one opened just now, or gpu-share.exe ended by itself and starts again.
+do {
+    if (-not $share -or $share.HasExited) {
+        Enter-Turn
+        try {
+            if (Test-Window) {
+                Enable-LocalUser fleet-gpu
+                Restart-Service sshd
+                $share = Start-Process cmd.exe "/d /s /c `"`"$PSScriptRoot\gpu-share.exe`" -name MACHINE -dir `"$PSScriptRoot\tailnet`" > `"$PSScriptRoot\log.txt`" 2>&1`"" -NoNewWindow -PassThru
+            }
+        } finally { $turn.Dispose() }
+    }
+    while ($share -and -not $share.HasExited -and (Test-Window)) { Start-Sleep 1 }
+    & "$PSScriptRoot\off.ps1"
+    $open = $LASTEXITCODE
+    if ($open) { Start-Sleep 2 }
+} while ($open)
 '@ -replace 'MACHINE', $Machine)
 
 # Stopping the service leaves open sessions and their commands running, so end those too.
 Set-Content "$dir\off.ps1" -Encoding UTF8 @'
+. "$PSScriptRoot\switch.ps1"
+Enter-Turn
+if (Test-Window) { $turn.Dispose(); exit 1 }
 Get-Process gpu-share -ErrorAction SilentlyContinue | Stop-Process -Force
 Disable-LocalUser fleet-gpu
 Stop-Service sshd -Force
@@ -77,18 +122,22 @@ Get-CimInstance Win32_Process -Filter "Name='sshd.exe' or Name='sshd-session.exe
     ForEach-Object { taskkill /f /t /pid $_.ProcessId }
 Get-Process -IncludeUserName | Where-Object { $_.UserName -like '*\fleet-gpu' } | Stop-Process -Force
 Start-Sleep 1   # its log is free to delete only once it is gone
-Remove-Item "$env:ProgramFiles\gpu-share\log.txt" -ErrorAction SilentlyContinue
+Remove-Item "$PSScriptRoot\log.txt" -ErrorAction SilentlyContinue
+$turn.Dispose()
+exit 0
 '@
 
 Set-Content "$dir\window.ps1" -Encoding UTF8 @'
 param([string]$Name)
-$mutex = New-Object Threading.Mutex($false, 'Local\gpu-share')
-try { $mine = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mine = $true }
-if (-not $mine) { exit }
+$lock = $null   # tried for two seconds: "on" and "off" look at it for a moment
+for ($i = 0; -not $lock -and $i -lt 20; $i++) {
+    try { $lock = [IO.File]::Open("$PSScriptRoot\window.lock", 'Open', 'Read', 'None') } catch { Start-Sleep -Milliseconds 100 }
+}
+if (-not $lock) { exit }   # already open
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -Name Power -Namespace Share -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);'
 $log = "$env:ProgramFiles\gpu-share\log.txt"
-$clicked = Get-Date
+$ticks = 0
 schtasks /run /tn gpu-share-on | Out-Null
 [Share.Power]::SetThreadExecutionState([uint32]2147483649) | Out-Null   # stay awake
 $form = New-Object Windows.Forms.Form -Property @{
@@ -104,27 +153,33 @@ $info.Add_LinkClicked({ if ($script:link) { Start-Process $script:link } })
 $form.Controls.AddRange(@($title, $info))
 $timer = New-Object Windows.Forms.Timer -Property @{ Interval = 1000 }
 $timer.Add_Tick({
-    if (-not (Test-Path $log) -or (Get-Item $log).LastWriteTime -lt $clicked) { return }
-    $text = (Get-Content $log -ErrorAction SilentlyContinue) -join "`n"
+    # An old log means nothing without the program that writes it.
+    $text = ''
+    if (Get-Process gpu-share -ErrorAction SilentlyContinue) {
+        $text = (Get-Content $log -ErrorAction SilentlyContinue) -join "`n"
+    }
     if ($text -match '(?m) online$') {
         $title.Text = 'GPU is ON - keep this open'; $title.ForeColor = 'Green'; $info.LinkArea = '0,0'
         $info.Text = "$Name can use this laptop only while this window is open. You can minimize it. Closing it turns the GPU off."
-        $timer.Stop()
     } elseif ($text -match 'https://login\.tailscale\.com/\S+') {
         $script:link = $Matches[0]
         $title.Text = 'Login needed'; $title.ForeColor = 'DarkOrange'
         $info.Text = "Click here to log in, or send this to ${Name}: $script:link"
         $info.LinkArea = New-Object Windows.Forms.LinkArea 0, $info.Text.Length
+    } else {
+        $title.Text = 'Starting...'; $title.ForeColor = 'Gray'; $info.LinkArea = '0,0'; $info.Text = ''
+        # Asks again, in case the last window was still turning off. Does nothing while "on" runs.
+        if (++$script:ticks % 10 -eq 0) { schtasks /run /tn gpu-share-on | Out-Null }
     }
 })
 $timer.Start()
 try { [Windows.Forms.Application]::Run($form) }
-finally { schtasks /run /tn gpu-share-off | Out-Null }
+finally { $lock.Dispose(); schtasks /run /tn gpu-share-off | Out-Null }   # no longer open, then off
 '@
 
 # Tasks, so the icon needs no administrator prompt.
 $who = New-ScheduledTaskPrincipal -UserId (whoami) -LogonType Interactive -RunLevel Highest
-$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
 foreach ($t in 'on', 'off') {
     $run = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$dir\$t.ps1`""
     Register-ScheduledTask -TaskName "gpu-share-$t" -Action $run -Principal $who -Settings $set -Force | Out-Null
