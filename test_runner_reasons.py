@@ -322,7 +322,8 @@ class RunnerReasonsTest(unittest.TestCase):
 
         aid_fail = "review_" + "1" * 12
         lease_fail = self._review_lease(
-            aid_fail, acceptance='cat "%s"; exit 2' % fail_file
+            aid_fail, acceptance='grep -q candidate README.md || exit 0; '
+                                 'cat "%s"; exit 2' % fail_file
         )
         self.assertEqual(r.handle(lease_fail), 0)
 

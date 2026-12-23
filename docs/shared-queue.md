@@ -69,7 +69,17 @@ acceptance and before the review adapter (`runner.stray_files`, `runner.outside_
 
 A worker or review adapter that exits 127 (command not found) is a placement failure on that
 runner: no patch, no verdict, and the task stays available to other runners. An acceptance
-command that exits 127 is an ordinary acceptance failure (a reject).
+command that exits 127 is treated like any other failed check, below.
+
+A failed check is run again on the clean candidate. If it passes, the reviewer gets the
+patch together with the first failure. If it fails again it is run once on the base, without
+the patch. When the same tests, command or python module fail there for the same reason, the
+task is escalated with "fails the same way without this patch": no redo is used and the patch
+is kept, so `rereview` works once the machine is fixed. A task keeps its base commit, so when
+the base itself is broken, fix it and submit again on the new commit. Everything else is a
+reject as before: a timeout, a check that names nothing, a failure the task itself names, a
+test that does not exist, and a check that took over 15 minutes, which is not repeated. A real failure therefore costs up to two more runs of the check. The full output of
+every run is in the attempt folder as `acceptance-N.log`.
 
 ## Limits, wrong model and capacity
 

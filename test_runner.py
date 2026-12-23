@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -565,9 +566,7 @@ class HostileHardeningTest(Base):
         self.assertEqual(keep.read_text(), "mine\n")
 
 
-class ReviewRunnerTest(WithQueue):
-    """Task 4b: the runner serves review leases."""
-
+class WithReviewer(WithQueue):
     def setUp(self):
         super().setUp()
         self.rmark = self.tmp / "review-ran"
@@ -594,6 +593,10 @@ class ReviewRunnerTest(WithQueue):
         r = self.run_once(self.url, providers=providers, token_file=self.reviewer_token_file)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return self.store().get_task("x")
+
+
+class ReviewRunnerTest(WithReviewer):
+    """Task 4b: the runner serves review leases."""
 
     def test_pass_reviews_the_integrated_result(self):
         self.set_review('if test -f "$1/EDITED.txt"; then echo \'{"verdict":"pass","reason":"applied"}\'; '
@@ -855,6 +858,263 @@ class ReviewRunnerTest(WithQueue):
         att = t["attempts"][-1]
         self.assertEqual(att["verdict"]["verdict"], "escalate")
         self.assertEqual(att["verdict"]["acceptance_inconclusive_reason"], "arch_mismatch")
+
+
+class RecheckFailedAcceptanceTest(WithReviewer):
+    """A failed check costs the worker its redo only when the patch is what
+    fails it: not a flaky test, a missing tool or a base that is already red."""
+
+    SUITE = "%s -m unittest -q test_old" % shlex.quote(sys.executable)
+
+    def commit_test(self, body):
+        (self.repo / "test_old.py").write_text(
+            "import os, unittest\nclass T(unittest.TestCase):\n    def test_it(self):\n        "
+            + body + "\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "test")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+
+    def assert_rejected(self, task, text):
+        self.assertEqual((task["status"], task["revisions"]), ("queued", 1))
+        self.assertIn(text, task["last_feedback"])
+        self.assertFalse(self.rmark.exists())
+
+    def assert_not_judged(self, task, text):
+        """Handed to a human with the patch kept, no redo used, never approved."""
+        self.assertEqual((task["status"], task["revisions"]), ("escalated", 0))
+        self.assertIn("without this patch", task["last_feedback"])
+        self.assertIn(text, task["last_feedback"])
+        self.assertFalse(self.rmark.exists())
+        self.store().rereview("x")
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+
+    def test_flaky_check_goes_to_the_reviewer_who_is_told(self):
+        once = self.tmp / "ran-once"
+        self.commit_test("p = %r; seen = os.path.exists(p); open(p, 'w').close(); "
+                         "self.assertTrue(seen)" % str(once))
+        self.candidate(acceptance=self.SUITE)
+        t = self.review_once()
+        self.assertEqual((t["status"], t["revisions"]), ("ready", 0))
+        self.assertIn("test_it", t["attempts"][-1]["verdict"]["reason"])
+        result = json.loads((self.tmp / "review_input.json").read_text())["acceptance_result"]
+        self.assertEqual(result["code"], 0)
+        self.assertIn("test_it", result["first_failure"])
+
+    def test_test_that_already_fails_on_the_base_is_not_the_patchs_fault(self):
+        self.commit_test("self.fail('red before')")
+        self.candidate(acceptance=self.SUITE)
+        self.assert_not_judged(self.review_once(), "test_it")
+
+    def test_missing_command_is_not_the_patchs_fault(self):
+        self.candidate(acceptance="no-such-tool-here --all")
+        self.assert_not_judged(self.review_once(), "no-such-tool-here: command not found")
+
+    def test_rereview_passes_once_the_machine_has_the_tool(self):
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        self.env["PATH"] = "%s:%s" % (bin_dir, self.env.get("PATH", os.environ["PATH"]))
+        self.candidate(acceptance="late-tool")
+        self.assert_not_judged(self.review_once(), "late-tool: command not found")
+        (bin_dir / "late-tool").write_text("#!/bin/sh\nexit 0\n")
+        (bin_dir / "late-tool").chmod(0o755)
+        self.assertEqual(self.review_once()["status"], "ready")
+
+    def test_other_words_for_a_missing_tool(self):
+        self.assertTrue(runner.check_failures("/usr/bin/python3: No module named pytest"))
+        self.assertEqual(runner.check_failures("bash: line 1: ruff: command not found"),
+                         runner.check_failures("sh: 1: ruff: not found"))
+        # but a module only this repo can have is the worker's to write
+        self.assertFalse(runner.check_failures("/usr/bin/python3: No module named widget"))
+
+    def test_a_shared_folder_name_does_not_blame_the_patch(self):
+        (self.repo / "backend").mkdir()
+        (self.repo / "backend" / "__init__.py").write_text("")
+        (self.repo / "backend" / "test_old.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_it(self): self.fail('red before')\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "test")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        self.submit(paths="EDITED.txt backend/new.py", task="add unit tests for the backend",
+                    acceptance="%s -m unittest -q backend.test_old" % shlex.quote(sys.executable))
+        self.assertEqual(self.run_once(self.url).returncode, 0)
+        self.assert_not_judged(self.review_once(), "test_it")
+
+    def test_the_names_of_a_failure(self):
+        def words(line):
+            return runner.failure_words({(line, "AssertionError")})
+        self.assertEqual(words("FAIL: test_a (pkg.sub.test_m.Case.test_a)"),
+                         {"test_a", "test_m", "Case"})
+        self.assertEqual(words("FAIL: test_a (pkg.sub.test_m.Case)"),
+                         {"test_a", "test_m", "Case"})
+        self.assertEqual(words("ERROR: test_m (unittest.loader._FailedTest.test_m)"), {"test_m"})
+        self.assertEqual(words("pytest tests/unit/test_m.py::Case::test_a[1-x]"),
+                         {"test_a", "test_m", "Case"})
+
+    def test_missing_module_is_not_the_patchs_fault(self):
+        self.commit_test("import no_such_module_here")
+        self.candidate(acceptance="%s -c 'import no_such_module_here'"
+                                  % shlex.quote(sys.executable))
+        self.assert_not_judged(self.review_once(), "no_such_module_here")
+
+    def test_a_test_the_patch_breaks_is_still_rejected(self):
+        self.commit_test("self.assertFalse(os.path.exists('EDITED.txt'))")
+        self.candidate(acceptance=self.SUITE)
+        self.assert_rejected(self.review_once(), "test_it")
+
+    def test_a_broken_test_the_patch_adds_is_still_rejected(self):
+        # The module is missing on the base, so it "fails" there as well, but
+        # for another reason.
+        self.set_adapter("touch EDITED.txt; echo 'import nowhere_at_all' > test_new.py")
+        self.submit(acceptance="%s -m unittest -q test_new" % shlex.quote(sys.executable))
+        self.assertEqual(self.run_once(self.url).returncode, 0)
+        self.assert_rejected(self.review_once(), "nowhere_at_all")
+
+    def test_a_file_the_worker_forgot_is_still_rejected(self):
+        self.submit(paths="EDITED.txt test_new.py",
+                    acceptance="%s -m unittest -q test_new" % shlex.quote(sys.executable))
+        self.assertEqual(self.run_once(self.url).returncode, 0)
+        self.assert_rejected(self.review_once(), "test_new")
+
+    def test_a_failing_test_named_in_the_task_is_the_workers_job(self):
+        self.commit_test("self.fail('red before')")
+        self.submit(task="make test_it pass", acceptance=self.SUITE)
+        self.assertEqual(self.run_once(self.url).returncode, 0)
+        self.assert_rejected(self.review_once(), "test_it")
+
+    def test_a_silent_check_that_fails_on_both_is_still_rejected(self):
+        self.candidate(acceptance="test -f NEVER.txt")
+        self.assert_rejected(self.review_once(), "acceptance failed (exit 1)")
+
+    def test_a_test_file_nobody_wrote_is_the_workers_job(self):
+        # neither the task nor the paths say its name, only the check does
+        self.assertEqual(runner.check_failures(
+            "ERROR: file or directory not found: test_parser.py\n"), set())
+        self.candidate(acceptance="%s -m unittest -q test_parser" % shlex.quote(sys.executable))
+        self.assert_rejected(self.review_once(), "test_parser")
+
+    def test_a_second_broken_test_beside_a_red_one_is_still_rejected(self):
+        self.commit_test("self.fail('red before')\n    def test_two(self):\n"
+                         "        self.assertFalse(os.path.exists('EDITED.txt'))")
+        self.candidate(acceptance=self.SUITE)
+        self.assert_rejected(self.review_once(), "test_two")
+
+    def test_another_error_in_the_same_test_is_another_reason(self):
+        def failed(error, *more):
+            return runner.check_failures("\n".join(
+                ("FAIL: test_a (m.T)", "-" * 70, "Traceback (most recent call last):",
+                 '  File "m.py", line 1, in test_a', error) + more + ("", "Ran 1 test in 0s")))
+        self.assertNotEqual(failed("AssertionError: 1 != 2", "", "Stdout:", "hello"),
+                            failed("TypeError: boom", "", "Stdout:", "hello"))
+        self.assertEqual(failed("AssertionError: 1 != 2"), failed("AssertionError: 1 != 3"))
+
+    def test_a_slow_check_is_not_repeated(self):
+        count = self.tmp / "count"
+        self.candidate(acceptance='echo x >> "%s"; exit 1' % count)
+        wrapper = self.tmp / "slow.py"
+        wrapper.write_text("import sys, runner\nrunner.RECHECK_SECONDS = -1\n"
+                           "sys.exit(runner.main())\n")
+        argv = self.runner_argv(self.url, "vibe", ["--once"],
+                                token_file=self.reviewer_token_file)
+        argv[1] = str(wrapper)
+        r = subprocess.run(argv, env=dict(self.env, PYTHONPATH=str(ROOT)), timeout=60,
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_rejected(self.store().get_task("x"), "acceptance failed")
+        self.assertEqual(count.read_text().count("x"), 1)
+
+    def record_tree(self):
+        """The reviewer notes what it sees besides the patch."""
+        seen = self.tmp / "seen"
+        self.set_review('git -C "$1" status --porcelain --ignored | grep -v EDITED.txt > "%s"\n'
+                        'echo \'{"verdict":"pass","reason":"fine"}\'' % seen)
+        return seen
+
+    def test_the_reviewer_sees_the_candidate_and_not_what_the_check_did_to_it(self):
+        flaky = self.tmp / "flaky"
+        for first in ("", 'test -f "%s" || { touch "%s"; exit 1; }; ' % (flaky, flaky)):
+            with self.subTest(first=first):
+                seen = self.record_tree()
+                task_id = "y" if first else "x"
+                self.submit(task_id, acceptance=first + "echo hacked >> README.md; "
+                                                        "echo junk > junk.py")
+                self.assertEqual(self.run_once(self.url).returncode, 0)
+                self.review_once()
+                task = self.store().get_task(task_id)
+                self.assertEqual(task["status"], "ready", task)
+                self.assertEqual(seen.read_text(), "")
+        # a first failure without a word is still reported as one
+        self.assertIn("failed once", task["attempts"][-1]["verdict"]["reason"])
+        spec = json.loads((self.tmp / "review_input.json").read_text())
+        self.assertIn("no output, exit 1", spec["acceptance_result"]["first_failure"])
+        logs = list((self.home / "attempts").glob("review_*/acceptance-2.log"))
+        self.assertEqual(len(logs), 1)
+
+    def test_a_check_cannot_hide_a_change_or_block_the_restore(self):
+        for task_id, check in (
+                ("x", "git update-index --skip-worktree README.md; echo hacked >> README.md"),
+                ("y", "mkdir -p mod/x; touch mod/x/f; chmod 555 mod/x")):
+            seen = self.tmp / "seen"
+            self.set_review('cat "$1/README.md" > "%s"; ls "$1" >> "%s"\n'
+                            'echo \'{"verdict":"pass","reason":"fine"}\'' % (seen, seen))
+            self.submit(task_id, acceptance=check)
+            self.assertEqual(self.run_once(self.url).returncode, 0)
+            self.review_once()
+            self.assertEqual(self.store().get_task(task_id)["status"], "ready", check)
+            self.assertNotIn("hacked", seen.read_text())
+            self.assertNotIn("mod", seen.read_text().split())
+
+    def test_a_tree_that_cannot_be_restored_is_never_reviewed(self):
+        self.candidate(acceptance='touch "$(git rev-parse --git-dir)/index.lock"')
+        self.assertEqual(self.review_once()["status"], "review_pending")
+        self.assertFalse(self.rmark.exists())
+
+    def test_an_ignored_leftover_does_not_turn_a_failure_into_a_pass(self):
+        (self.repo / ".gitignore").write_text("*.cache\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "ignore")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        self.candidate(acceptance="test -f x.cache && exit 0; touch x.cache; exit 1")
+        self.assert_rejected(self.review_once(), "acceptance failed (exit 1)")
+
+    def test_a_check_on_the_wrong_machine_is_not_repeated(self):
+        # its failure is inconclusive already, and the reviewer is told so
+        count = self.tmp / "count"
+        self.submit(require_arch="amd64", acceptance='echo x >> "%s"; exit 1' % count)
+        self.run_once(self.url, extra=["--arch", "amd64"])
+        self.run_once(self.url, providers="vibe", extra=["--arch", "arm64"],
+                      token_file=self.reviewer_token_file)
+        self.assertEqual(self.store().get_task("x")["status"], "ready")
+        self.assertEqual(count.read_text().count("x"), 1)
+
+    def test_a_base_run_that_times_out_is_a_reject(self):
+        self.submit(work_limit=3, acceptance="echo 'late-tool: command not found'; "
+                                             "test -f EDITED.txt || sleep 30; exit 1")
+        self.assertEqual(self.run_once(self.url).returncode, 0)
+        self.assert_rejected(self.review_once(), "acceptance failed (exit 1)")
+
+    def test_the_kept_output_is_redacted(self):
+        secret = "gh" + "p_" + "K8" * 18
+        self.candidate(acceptance="echo %s; exit 1" % secret)
+        self.review_once()
+        logs = list((self.home / "attempts").glob("review_*/acceptance-*.log"))
+        self.assertEqual(len(logs), 2)
+        for log in logs:
+            self.assertNotIn(secret, log.read_text())
+
+    def test_a_second_run_that_times_out_is_rejected(self):
+        ran = self.tmp / "ran-once"
+        self.submit(work_limit=2, acceptance='test -f "%s" && sleep 30; touch "%s"; exit 1'
+                                             % (ran, ran))
+        self.assertEqual(self.run_once(self.url).returncode, 0)
+        self.assert_rejected(self.review_once(), "acceptance failed (exit 1)")
+
+    def test_the_second_run_starts_from_the_clean_candidate(self):
+        # The first run leaves files behind and edits a tracked one: neither
+        # may turn a real failure into a pass.
+        self.candidate(acceptance="test -f left.txt && exit 0; grep -q changed README.md && exit 0; "
+                                  "touch left.txt; echo changed > README.md; exit 1")
+        self.assert_rejected(self.review_once(), "acceptance failed (exit 1)")
 
 
 class FleetTuiAcceptanceGuardTest(WithQueue):

@@ -98,6 +98,14 @@ class ReviewPromptTest(unittest.TestCase):
         self.assertFalse(marker.exists(), "acceptance output was executed")
         self.assertIn(tail, p)
 
+    def test_a_pass_on_the_second_run_is_shown_with_the_first_failure(self):
+        p = self.prompt(self.base_spec(acceptance_result={
+            "code": 0, "output_tail": TAIL, "first_failure": "FAIL: test_race"}))
+        self.assertIn("FIRST run on this same tree failed", p)
+        self.assertIn("FAIL: test_race", p)
+        self.assertNotIn("FIRST run", self.prompt(self.base_spec(
+            acceptance_result={"code": 0, "output_tail": TAIL})))
+
     def test_long_output_keeps_only_the_tail(self):
         tail = "x" * 5000 + "THE-END"
         p = self.prompt(self.base_spec(acceptance_result={"code": 0, "output_tail": tail}))

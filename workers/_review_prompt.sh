@@ -57,6 +57,12 @@ if isinstance(result, dict):
         lines.append("Command: " + str(acceptance))
         lines.append("Output (last lines):")
         lines.append(tail)
+        first = result.get("first_failure")
+        if isinstance(first, str) and first:
+            lines.append("But its FIRST run on this same tree failed, and only the "
+                         "second passed. If the change adds, edits or could cause what "
+                         "failed there, reject it. The first failure:")
+            lines.append(first[-2000:])
     else:
         reason = result.get("reason")
         lines.append("The acceptance check already ran on this exact tree and "
