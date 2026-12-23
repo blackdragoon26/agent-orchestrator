@@ -3219,7 +3219,8 @@ class TestDeferredProgram(unittest.TestCase):
                       "token_file": self.token_file})
         return steps
 
-    def program(self, machines_status=401, restart_ok=True, post_answers=None):
+    def program(self, machines_status=401, restart_ok=True, post_answers=None,
+                listed=None, extra=()):
         """Exec the helper and wire its four outside calls to recorders."""
         script = admin.deferred_script(self.steps(), delay=0)
         namespace = {"__name__": "fleet_deferred_helper"}
@@ -3236,7 +3237,7 @@ class TestDeferredProgram(unittest.TestCase):
         healthy = json.dumps([
             {"runner": runner, "online": True, "paused": False,
              "health": {"ok": True}, "task_id": None}
-            for runner in self.RUNNERS]).encode("utf-8")
+            for runner in (listed or self.RUNNERS)] + list(extra)).encode("utf-8")
 
         def fake_get(url, token="", timeout=15):
             if "/v1/runners" in url:      # the final "everyone is back" check
@@ -3290,6 +3291,16 @@ class TestDeferredProgram(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("step restart failed", out.getvalue())
         self.assertIn("resumes: vivobook, worker1, oracle-main", out.getvalue())
+
+    def test_the_last_check_ignores_a_gpu_runner_but_not_a_missing_normal_one(self):
+        for state in ({"online": False, "task_id": None, "health": None},
+                      {"online": True, "task_id": "t-gpu", "health": {"ok": True}}):
+            gpu = {"runner": "gpu-laptop", "paused": False, **state}
+            run, out = self.program(extra=[gpu])
+            self.assertEqual(run(), 0, out.getvalue())
+            run, out = self.program(listed=self.RUNNERS[1:], extra=[gpu])
+            self.assertEqual(run(), 1)
+            self.assertIn("runner vivobook is not listed", out.getvalue())
 
     def test_a_healthy_tail_resumes_once_and_says_so(self):
         run, out = self.program()
