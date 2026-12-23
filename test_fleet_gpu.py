@@ -73,6 +73,20 @@ class StopWhileStartingTest(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 fleet_gpu.GpuRunner.__new__(fleet_gpu.GpuRunner)._capacity_short()
 
+    def test_a_stop_that_python_loses_ends_the_wait_for_the_machine(self):
+        hold = types.SimpleNamespace(on=False, pending=False)
+
+        def lost(_):
+            self.assertFalse(hold.pending, "still waiting after a stop")
+            with contextlib.suppress(KeyboardInterrupt):
+                fleet_gpu._interrupt(signal.SIGTERM, None)
+        with mock.patch.object(fleet_gpu, "_hold", hold), \
+                mock.patch.object(fleet_gpu.signal, "signal"), \
+                mock.patch.object(fleet_gpu, "detect", side_effect=fleet_gpu.GpuError("off")), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(KeyboardInterrupt):
+            fleet_gpu.wait_for("me@laptop", 0, lost)
+
 
 class DetectTest(unittest.TestCase):
     def setUp(self):

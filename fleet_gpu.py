@@ -188,6 +188,8 @@ def wait_for(host, idle, sleep=time.sleep):
     """detect(host), waiting while it fails and saying each new reason once."""
     said = None
     while True:
+        if _hold.pending:  # Python lost the exception of a stop
+            raise KeyboardInterrupt
         try:
             return detect(host)
         except GpuError as error:

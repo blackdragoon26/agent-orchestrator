@@ -86,8 +86,11 @@ try {
         $share = Start-Process cmd.exe "/d /s /c `"`"$PSScriptRoot\gpu-share.exe`" -name MACHINE -dir `"$PSScriptRoot\tailnet`" > `"$PSScriptRoot\log.txt`" 2>&1`"" -NoNewWindow -PassThru
     }
 } finally { $turn.ReleaseMutex() }
-while ($share -and -not $share.HasExited -and (Test-Window)) { Start-Sleep 1 }
-& "$PSScriptRoot\off.ps1"
+# "off" does nothing if a new window opened just now, so then keep watching that one.
+do {
+    while ($share -and -not $share.HasExited -and (Test-Window)) { Start-Sleep 1 }
+    & "$PSScriptRoot\off.ps1"
+} while ($share -and -not $share.HasExited)
 '@ -replace 'MACHINE', $Machine)
 
 # Stopping the service leaves open sessions and their commands running, so end those too.
