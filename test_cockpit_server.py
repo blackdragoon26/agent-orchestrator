@@ -1867,7 +1867,8 @@ class MultiRepoProjectTest(unittest.TestCase):
         tmp = Path(cls._tmp.name)
         cls.fake_queue = FakeQueue(tmp / "qhome")
         cls.srv = Cockpit(tmp / "multi", queue_url=cls.fake_queue.url,
-                          remotes=("p4c", "behavioral-model", "extra", "unforked"),
+                          remotes=("p4c", "behavioral-model", "extra",
+                                   "unforked", "unforked-extra"),
                           forks=("p4c", "behavioral-model", "extra"),
                           extra_args=("--fork-owner", FORK_OWNER))
         cls.srv.wait_listening()
@@ -1997,20 +1998,61 @@ class MultiRepoProjectTest(unittest.TestCase):
                          os.path.realpath(str(self.srv.projects_root / "resolveproj-extra")))
         self.assertIsNone(project_repo(str(projects_path), "nope"))
 
-    def test_missing_fork_is_refused_clearly_before_cloning(self):
-        """Adding an upstream repo with no fork fails immediately with a clear
-        400 naming the missing fork URL, leaving no clone behind."""
+    def test_missing_fork_clones_original_with_one_line_warning(self):
+        """Adding an upstream repo with no fork still clones the original so
+        the operator can read, build and work locally, and returns a one-line
+        warning saying pushing won't work until forked (for both new projects
+        and repos added to an existing project)."""
         s = self.srv
-        before = len(self.fake_queue.calls())
+        orig_url = ALLOWED_PREFIX + "unforked"
         status, doc = s.call("POST", "/v1/projects", token=s.chat,
-                             body={"name": "noforkproj",
-                                   "url": ALLOWED_PREFIX + "unforked"})
-        self.assertEqual(status, 400, doc)
-        error = str(doc.get("error") or "")
-        self.assertIn("no fork found", error.lower())
-        self.assertIn(FORK_PREFIX + "unforked", error)
-        self.assertFalse((s.projects_root / "noforkproj").exists())
-        self.assertEqual(len(self.fake_queue.calls()), before)
+                             body={"name": "noforkproj", "url": orig_url})
+        self.assertEqual(status, 201, doc)
+        warning = str(doc.get("warning") or "")
+        self.assertIn("no fork yet", warning.lower())
+        self.assertIn(FORK_PREFIX + "unforked", warning)
+        self.assertIn("pushing won't work", warning.lower())
+        self.assertNotIn("\n", warning)
+        self.assertEqual(doc["project"].get("warning"), warning)
+        repo_path = Path(doc["project"]["repo"])
+        self.assertTrue((repo_path / ".git").is_dir())
+        remotes = self.remotes(str(repo_path))
+        self.assertEqual(remotes["origin"], orig_url)
+        self.assertNotIn("upstream", remotes)
+        last_reg = json.loads(self.fake_queue.calls()[-1]["body"])
+        self.assertEqual(last_reg, {"name": "noforkproj", "url": orig_url})
+        # GET /v1/projects does not carry the one-shot create warning.
+        _, listed = s.call("GET", "/v1/projects", token=s.chat)
+        stored = [p for p in listed["projects"] if p["name"] == "noforkproj"][0]
+        self.assertNotIn("warning", stored)
+
+        # Adding an unforked repo to an existing project behaves the same way.
+        extra_url = ALLOWED_PREFIX + "unforked-extra"
+        status, added = s.call("POST", "/v1/projects/noforkproj/repos",
+                               token=s.chat, body={"url": extra_url})
+        self.assertEqual(status, 201, added)
+        add_warn = str(added.get("warning") or "")
+        self.assertIn("no fork yet", add_warn.lower())
+        self.assertIn(FORK_PREFIX + "unforked-extra", add_warn)
+        self.assertIn("pushing won't work", add_warn.lower())
+        self.assertNotIn("\n", add_warn)
+        extra_path = Path(added["repo"]["path"])
+        self.assertTrue((extra_path / ".git").is_dir())
+        extra_remotes = self.remotes(str(extra_path))
+        self.assertEqual(extra_remotes["origin"], extra_url)
+        self.assertNotIn("upstream", extra_remotes)
+        last_reg = json.loads(self.fake_queue.calls()[-1]["body"])
+        self.assertEqual(last_reg, {"name": added["repo"]["name"], "url": extra_url})
+
+        # Adding a repo whose fork DOES exist uses the fork and emits no warning.
+        forked_url = ALLOWED_PREFIX + "extra"
+        status, forked = s.call("POST", "/v1/projects/noforkproj/repos",
+                                token=s.chat, body={"url": forked_url})
+        self.assertEqual(status, 201, forked)
+        self.assertNotIn("warning", forked)
+        forked_remotes = self.remotes(forked["repo"]["path"])
+        self.assertEqual(forked_remotes["origin"], FORK_PREFIX + "extra")
+        self.assertEqual(forked_remotes["upstream"], forked_url)
 
     def test_fork_only_branch_works_for_worker_tasks_and_unpushed_is_refused(self):
         """A branch that exists only on the operator's fork is fetched into the

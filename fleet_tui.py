@@ -3610,15 +3610,17 @@ class NewProjectScreen(Screen):
             # may still exist, so refresh the list behind the user -- but never
             # pop again (that would close whatever screen they are on now).
             created = str(project.get("name") or "") if isinstance(project, dict) else ""
+            warning = (str(project.get("warning") or "").strip()
+                       if isinstance(project, dict) else "")
             try:
                 await app._rebuild()
             except Exception:
                 pass
             try:
-                if created:
-                    app._set_status("project %s created" % created)
-                else:
-                    app._set_status("project created")
+                status = ("project %s created" % created) if created else "project created"
+                if warning:
+                    status = "%s - %s" % (status, warning)
+                app._set_status(status)
             except Exception:
                 pass
             return
@@ -3697,6 +3699,13 @@ class RepoScreen(Screen):
         except Exception:
             pass
 
+    def _set_note(self, text) -> None:
+        try:
+            self.query_one("#repos-error", Static).update(
+                Text(_clean(text), style="yellow"))
+        except Exception:
+            pass
+
     def _set_list(self) -> None:
         try:
             self.query_one("#repos-list", Static).update(Text(self.repos_text()))
@@ -3762,12 +3771,18 @@ class RepoScreen(Screen):
             return
         done = dict((result or {}).get("project") or {})
         repo = dict((result or {}).get("repo") or {})
+        warning = str((result or {}).get("warning") or "").strip()
+        status = "repository %s added to %s" % (repo.get("name") or url, name)
+        if warning:
+            status = "%s - %s" % (status, warning)
         if not self.is_mounted or app.screen is not self:
+            app._set_status(status)
             await self._refresh_app(app)
             return
         self._show_project(done)
-        app._set_status("repository %s added to %s"
-                        % (repo.get("name") or url, name))
+        if warning:
+            self._set_note("note: %s" % warning)
+        app._set_status(status)
         await self._refresh_app(app)
 
     async def _remove(self, client, repo) -> None:
@@ -8773,12 +8788,17 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         confirms it.
         """
         name = str(project.get("name") or "") if isinstance(project, dict) else ""
+        warning = (str(project.get("warning") or "").strip()
+                   if isinstance(project, dict) else "")
         await self._rebuild()
         if name:
             await self.set_project(name)
-            self._set_status("project %s created" % name)
+            status = "project %s created" % name
         else:
-            self._set_status("project created")
+            status = "project created"
+        if warning:
+            status = "%s - %s" % (status, warning)
+        self._set_status(status)
 
     def boss_settings_changed(self) -> None:
         """The provider/model/effort behind the chat may have changed.
