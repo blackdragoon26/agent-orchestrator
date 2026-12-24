@@ -207,6 +207,40 @@ class CockpitClient:
                urllib.parse.quote(str(repo), safe="")), {}),
             "POST /v1/projects/{name}/repos/{repo}/remove")
 
+    def preview_delete_project(self, project):
+        """GET /v1/projects/{project}/delete-preview -> deletion preview dict."""
+        return self._request(
+            "GET",
+            "/v1/projects/%s/delete-preview" % urllib.parse.quote(str(project), safe=""),
+        )
+
+    def delete_project(self, project, confirm):
+        """POST /v1/projects/{project}/delete {"confirm": name} -> deletion result."""
+        return self._request(
+            "POST",
+            "/v1/projects/%s/delete" % urllib.parse.quote(str(project), safe=""),
+            {"confirm": str(confirm or "")},
+        )
+
+    def project_deletions(self):
+        """GET /v1/projects/deletions -> list of project deletion tombstones."""
+        doc = self._request("GET", "/v1/projects/deletions")
+        if isinstance(doc, dict) and isinstance(doc.get("deletions"), list):
+            return [item for item in doc["deletions"] if isinstance(item, dict)]
+        return []
+
+    def dismiss_project_deletion(self, deletion_id, machine, action="dismiss"):
+        """POST /v1/projects/deletions/{id}/dismiss -> updated deletion dict.
+
+        ``action="dismiss"`` marks a retired or offline machine as done;
+        ``action="retry"`` retries local cockpit folder cleanup for a local error.
+        """
+        return self._request(
+            "POST",
+            "/v1/projects/deletions/%s/dismiss" % urllib.parse.quote(str(deletion_id), safe=""),
+            {"machine": str(machine or ""), "action": str(action or "dismiss")},
+        )
+
     def list_conversations(self, project=None):
         """GET /v1/conversations[?project=NAME] -> [conversation, ...]."""
         path = "/v1/conversations"

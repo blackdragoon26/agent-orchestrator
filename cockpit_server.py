@@ -785,6 +785,36 @@ def append_runner_project(path, name, repo):
     return True
 
 
+def remove_runner_projects(path, names):
+    """Remove entries whose ``name`` is in ``names`` from the runner projects
+    file atomically, preserving its mode. Missing files are a no-op."""
+    targets = {str(n) for n in (names or ()) if n and n != "agent-orchestrator"}
+    if not path or not targets:
+        return False
+    file_path = os.path.abspath(os.path.expanduser(str(path)))
+    try:
+        mode = os.stat(file_path).st_mode & 0o777
+    except OSError:
+        return False
+    try:
+        with open(file_path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(doc, dict) or not isinstance(doc.get("projects"), list):
+        return False
+    before = len(doc["projects"])
+    doc["projects"] = [
+        entry for entry in doc["projects"]
+        if not (isinstance(entry, dict) and entry.get("name") in targets)
+    ]
+    if len(doc["projects"]) == before:
+        return False
+    atomic_write_bytes(file_path, json.dumps(doc).encode("utf-8"))
+    os.chmod(file_path, mode)
+    return True
+
+
 # -- queue registration ------------------------------------------------------
 
 
@@ -1027,6 +1057,59 @@ class QueueActions:
         except (UnicodeDecodeError, ValueError):
             return 0
         return int(doc.get("updated") or 0) if isinstance(doc, dict) else 0
+
+    def delete_project(self, project, repo_names=None, machines=None,
+                       keep_registered=None):
+        """POST /v1/projects/delete with the actions token -> deletion dict."""
+        payload = {"project": str(project)}
+        if repo_names is not None:
+            payload["repo_names"] = [str(n) for n in repo_names]
+        if machines is not None:
+            payload["machines"] = [str(m) for m in machines]
+        if keep_registered is not None:
+            payload["keep_registered"] = [str(n) for n in keep_registered]
+        _status, raw = self._request(
+            "POST", "/v1/projects/delete", payload, self._actions_token
+        )
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise QueueRejected(0, "malformed answer from the queue") from None
+        if not isinstance(doc, dict) or not isinstance(doc.get("deletion"), dict):
+            raise QueueRejected(0, "malformed answer from the queue")
+        return doc["deletion"]
+
+    def project_deletions(self):
+        """GET /v1/projects/deletions with the actions token -> list of deletions."""
+        _status, raw = self._request(
+            "GET", "/v1/projects/deletions", None, self._actions_token
+        )
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise QueueRejected(0, "malformed answer from the queue") from None
+        if not isinstance(doc, dict) or not isinstance(doc.get("deletions"), list):
+            raise QueueRejected(0, "malformed answer from the queue")
+        return [entry for entry in doc["deletions"] if isinstance(entry, dict)]
+
+    def ack_project_deletion(self, deletion_id, machine, status="done", detail=""):
+        """POST /v1/projects/deletions/{id}/ack with the actions token."""
+        path = "/v1/projects/deletions/%s/ack" % urllib.parse.quote(
+            str(deletion_id), safe=""
+        )
+        _status, raw = self._request(
+            "POST",
+            path,
+            {"machine": str(machine), "status": str(status), "detail": str(detail or "")},
+            self._actions_token,
+        )
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise QueueRejected(0, "malformed answer from the queue") from None
+        if not isinstance(doc, dict) or not isinstance(doc.get("deletion"), dict):
+            raise QueueRejected(0, "malformed answer from the queue")
+        return doc["deletion"]
 
     def export_task(self, task_id):
         """GET /v1/tasks/{id}/export with the submit token (its own role) -> the
@@ -3231,6 +3314,8 @@ class CockpitState:
         # Serializes submit-spool drains across parallel conversations.
         self.spool_lock = threading.Lock()
         self.projects_lock = threading.Lock()
+        self._deleting_lock = threading.Lock()
+        self._deleting_projects = set()
         # Serializes the read-modify-write of ai_settings.json: two settings
         # saves at once must never interleave a stale document over a fresh one.
         self.ai_settings_lock = threading.Lock()
@@ -3600,6 +3685,18 @@ class CockpitState:
                 lock = threading.Lock()
                 self._conversation_locks[conversation_id] = lock
             return lock
+
+    def mark_deleting_project(self, name):
+        with self._deleting_lock:
+            self._deleting_projects.add(str(name))
+
+    def unmark_deleting_project(self, name):
+        with self._deleting_lock:
+            self._deleting_projects.discard(str(name))
+
+    def is_deleting_project(self, name):
+        with self._deleting_lock:
+            return str(name) in self._deleting_projects
 
 
 def _token_total(value):
@@ -4203,7 +4300,7 @@ def clone_project_repo(state, project_name, url, repos, own=None):
             raise HttpError(500, str(error))
         origin, upstream = str(url or ""), None
     return {"name": repo_name, "path": path, "url": url,
-            "origin": origin, "upstream": upstream}, missing_fork
+            "origin": origin, "upstream": upstream, "fleet_owned": True}, missing_fork
 
 
 def register_project_repo(state, repo):
@@ -4266,8 +4363,13 @@ def add_remote_project(state, name, urls):
             registered = True
             for repo in repos:
                 registered = register_project_repo(state, repo) and registered
-            project, created = state.store.add_project(
-                name, repos[0]["path"], repos[0]["url"], "remote", repos=repos)
+            if isinstance(state.store, CockpitStore):
+                project, created = state.store.add_project(
+                    name, repos[0]["path"], repos[0]["url"], "remote",
+                    repos=repos, fleet_owned=True)
+            else:
+                project, created = state.store.add_project(
+                    name, repos[0]["path"], repos[0]["url"], "remote", repos=repos)
         except ProjectConflict:
             for repo in repos:
                 remove_tree(repo["path"])
@@ -4301,7 +4403,11 @@ def add_local_project(state, name):
         except GitError as error:
             raise HttpError(500, str(error))
         try:
-            project, created = state.store.add_project(name, repo, None, "local")
+            if isinstance(state.store, CockpitStore):
+                project, created = state.store.add_project(
+                    name, repo, None, "local", fleet_owned=True)
+            else:
+                project, created = state.store.add_project(name, repo, None, "local")
         except Exception:
             # Never leave a directory behind that makes the name unwaddable.
             remove_tree(dest)
@@ -4340,9 +4446,14 @@ def add_project_repository(state, name, url):
         repo, missing_fork = clone_project_repo(state, name, url, repos)
         try:
             registered = register_project_repo(state, repo)
-            project, record = state.store.add_project_repo(
-                name, repo["path"], url, repo["origin"], repo["upstream"],
-                repo_name=repo["name"])
+            if isinstance(state.store, CockpitStore):
+                project, record = state.store.add_project_repo(
+                    name, repo["path"], url, repo["origin"], repo["upstream"],
+                    repo_name=repo["name"], fleet_owned=True)
+            else:
+                project, record = state.store.add_project_repo(
+                    name, repo["path"], url, repo["origin"], repo["upstream"],
+                    repo_name=repo["name"])
         except BaseException:
             remove_tree(repo["path"])
             raise
@@ -4359,6 +4470,827 @@ def remove_project_repository(state, name, repo_name):
     """
     with state.projects_lock:
         return state.store.remove_project_repo(name, repo_name)
+
+
+def _is_fleet_owned_folder(projects_root, path):
+    """True only when ``path`` is a direct, non-symlink child of ``projects_root``
+    and is never ``agent-orchestrator``.
+
+    Guarantees we NEVER touch user-owned directories outside ``projects_root``,
+    parent/sibling paths, or symlinks pointing anywhere else.
+    """
+    if not projects_root or not path:
+        return False
+    raw_root = os.path.abspath(os.path.expanduser(str(projects_root)))
+    real_root = os.path.realpath(raw_root)
+    abs_path = os.path.abspath(os.path.expanduser(str(path)))
+    if os.path.islink(abs_path):
+        return False
+    base = os.path.basename(abs_path)
+    if not base or base in (".", "..", "agent-orchestrator"):
+        return False
+    parent = os.path.realpath(os.path.dirname(abs_path))
+    if parent != real_root:
+        return False
+    if os.path.exists(abs_path):
+        real_path = os.path.realpath(abs_path)
+        if real_path != os.path.join(real_root, base):
+            return False
+    return True
+
+
+def _paths_overlap(path_a, path_b):
+    """True if two paths resolve to the same directory or one contains the other."""
+    if not path_a or not path_b:
+        return False
+    ra = os.path.realpath(os.path.abspath(os.path.expanduser(str(path_a))))
+    rb = os.path.realpath(os.path.abspath(os.path.expanduser(str(path_b))))
+    return (ra == rb
+            or ra.startswith(rb + os.sep)
+            or rb.startswith(ra + os.sep))
+
+
+def _other_project_bindings(store, exclude_name):
+    """Return ``(names_set, realpaths_set)`` of repos still bound to other projects."""
+    other_names = {"agent-orchestrator"}
+    other_paths = set()
+    for entry in store.list_projects():
+        if not isinstance(entry, dict) or entry.get("name") == exclude_name:
+            continue
+        pname = entry.get("name")
+        if pname:
+            other_names.add(str(pname))
+        for repo in project_repos(entry):
+            rname = repo.get("name")
+            rpath = repo.get("path")
+            if rname:
+                other_names.add(str(rname))
+            if rpath:
+                other_paths.add(os.path.realpath(os.path.abspath(os.path.expanduser(str(rpath)))))
+    return other_names, other_paths
+
+
+def _is_repo_fleet_owned(projects_root, project_entry, repo_entry):
+    """True only when the folder is BOTH a direct non-symlink child of
+    ``projects_root`` AND carries fleet-created provenance.
+
+    A folder created by the user inside ``projects_root`` and hand-registered
+    as a ``local`` project without ``fleet_owned=True`` is never deleted.
+    """
+    rpath = str((repo_entry or {}).get("path") or "")
+    if not _is_fleet_owned_folder(projects_root, rpath):
+        return False
+    repo_flag = (repo_entry or {}).get("fleet_owned")
+    if repo_flag is False:
+        return False
+    proj_flag = (project_entry or {}).get("fleet_owned")
+    if proj_flag is False:
+        return False
+    if repo_flag is True or proj_flag is True:
+        return True
+    # Legacy records created before provenance tracking: remote projects were
+    # exclusively created via git clone into a non-existent dir in projects_root.
+    return str((project_entry or {}).get("kind") or "") == "remote"
+
+
+def _inspect_repo_git_warnings(path):
+    """Inspect a local git repo for unpushed commits, unsaved changes, and stashes.
+
+    Purely read-only (never fetches, never touches remotes or GitHub).
+    Records any git command error/timeout in ``check_errors`` so failures never
+    masquerade as "no warnings".
+    """
+    result = {
+        "unpushed_commits": [],
+        "unpushed_count": 0,
+        "unsaved_changes": [],
+        "unsaved_count": 0,
+        "stashes": [],
+        "stash_count": 0,
+        "no_remote": False,
+        "check_errors": [],
+    }
+    if not path or os.path.islink(path) or not os.path.isdir(path):
+        return result
+    if not os.path.exists(os.path.join(path, ".git")):
+        return result
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+
+    def _run_git(argv, label):
+        try:
+            proc = subprocess.run(
+                ["git", "-C", path] + argv,
+                capture_output=True, text=True, env=env, timeout=10,
+            )
+            if proc.returncode != 0:
+                err = " ".join((proc.stderr or "").split())[:120]
+                result["check_errors"].append(
+                    "%s check failed%s" % (label, (": " + err) if err else "")
+                )
+            return proc.returncode, proc.stdout
+        except subprocess.TimeoutExpired:
+            result["check_errors"].append("%s check timed out" % label)
+            return 1, ""
+        except (OSError, subprocess.SubprocessError) as exc:
+            result["check_errors"].append("%s check failed: %s" % (label, exc))
+            return 1, ""
+
+    rc, out = _run_git(["status", "--porcelain"], "git status")
+    if rc == 0:
+        dirty = [line.rstrip() for line in out.splitlines() if line.strip()]
+        result["unsaved_count"] = len(dirty)
+        result["unsaved_changes"] = dirty[:20]
+
+    rc_st, st_out = _run_git(["stash", "list"], "git stash")
+    if rc_st == 0:
+        stashes = [line.strip() for line in st_out.splitlines() if line.strip()]
+        result["stash_count"] = len(stashes)
+        result["stashes"] = stashes[:20]
+
+    rc_rem, rem_out = _run_git(["remote"], "git remote")
+    if rc_rem != 0:
+        return result
+    remotes = [r.strip() for r in rem_out.splitlines() if r.strip()]
+    # Check if repository has any commits at all (an empty git-init repo has no HEAD).
+    has_head = False
+    try:
+        probe = subprocess.run(
+            ["git", "-C", path, "rev-parse", "--verify", "HEAD^{commit}"],
+            capture_output=True, text=True, env=env, timeout=10,
+        )
+        has_head = probe.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        has_head = False
+
+    if remotes:
+        rev_args = (["--branches", "HEAD"] if has_head else ["--branches"]) + ["--not", "--remotes"]
+        rc_log, log_out = _run_git(["log"] + rev_args + ["--oneline", "-n", "20"], "unpushed commits")
+        if rc_log == 0:
+            commits = [line.strip() for line in log_out.splitlines() if line.strip()]
+            result["unpushed_commits"] = commits
+            rc_cnt, cnt_out = _run_git(["rev-list", "--count"] + rev_args, "unpushed count")
+            if rc_cnt == 0 and cnt_out.strip().isdigit():
+                result["unpushed_count"] = int(cnt_out.strip())
+            else:
+                result["unpushed_count"] = len(commits)
+    else:
+        result["no_remote"] = True
+        if has_head:
+            rc_log, log_out = _run_git(["log", "--all", "--oneline", "-n", "20"], "local commits")
+            if rc_log == 0:
+                commits = [line.strip() for line in log_out.splitlines() if line.strip()]
+                result["unpushed_commits"] = commits
+                rc_cnt, cnt_out = _run_git(["rev-list", "--count", "--all"], "local commit count")
+                if rc_cnt == 0 and cnt_out.strip().isdigit():
+                    result["unpushed_count"] = int(cnt_out.strip())
+                else:
+                    result["unpushed_count"] = len(commits)
+    return result
+
+
+def _known_machines(state):
+    """Return ``(machines_list, runner_names_set, runners_ok, runner_error, local_active_tasks)``."""
+    by_name = {}
+    runner_names = set()
+    runners_ok = True
+    runner_error = None
+    local = fleet_cockpit_chat.local_machine()
+    local_active_tasks = set()
+    queue = getattr(state, "queue_actions", None)
+    if queue is not None:
+        try:
+            for entry in queue.list_runners():
+                rname = str(entry.get("runner") or "").strip()
+                if not rname:
+                    continue
+                runner_names.add(rname)
+                online = bool(entry.get("online"))
+                by_name[rname] = {
+                    "machine": rname,
+                    "online": online,
+                    "status": "online" if online else "offline",
+                }
+                if local and rname == local:
+                    tid = entry.get("task_id")
+                    if tid:
+                        local_active_tasks.add(str(tid))
+                    for act in entry.get("active_attempts") or ():
+                        if isinstance(act, dict) and act.get("task_id"):
+                            local_active_tasks.add(str(act["task_id"]))
+        except (QueueRejected, QueueUnreachable, Exception) as exc:
+            runners_ok = False
+            runner_error = "could not check remote machines: %s" % exc
+    if local and local not in by_name:
+        by_name[local] = {
+            "machine": local,
+            "online": True,
+            "status": "online (local)",
+        }
+    return ([by_name[k] for k in sorted(by_name)],
+            runner_names, runners_ok, runner_error, local_active_tasks)
+
+
+def _plan_project_deletion(state, name):
+    """Compute what will be deleted, what will be kept, and all safety warnings."""
+    if str(name or "").strip() == "agent-orchestrator":
+        raise HttpError(400, "cannot delete agent-orchestrator")
+    try:
+        project = state.store.get_project(name)
+    except UnknownProject:
+        raise HttpError(404, "unknown project")
+    all_convs = [c for c in state.store.list_conversations(name) if isinstance(c, dict)]
+    if any(c.get("pinned") for c in all_convs):
+        raise HttpError(400, "cannot delete project that owns the pinned boss conversation")
+    other_names, other_paths = _other_project_bindings(state.store, name)
+    repos = project_repos(project)
+    delete_folders = []
+    kept_folders = []
+    unshared_repo_names = []
+    keep_registered = []
+    unpushed_warnings = []
+    unsaved_warnings = []
+    stash_warnings = []
+    check_errors = []
+
+    # If another project uses a repo literally named after this project, keep it
+    # registered on the queue even if this project's own repos have other names.
+    if name in other_names and name not in keep_registered:
+        keep_registered.append(name)
+
+    for repo in repos:
+        rname = str(repo.get("name") or name)
+        rpath = str(repo.get("path") or "")
+        shared = (
+            rname in other_names
+            or rname == "agent-orchestrator"
+            or any(_paths_overlap(rpath, op) for op in other_paths)
+        )
+        fleet_owned = _is_repo_fleet_owned(state.projects_root, project, repo)
+        if shared:
+            kept_folders.append({
+                "name": rname,
+                "path": rpath,
+                "reason": "used by another project",
+            })
+            if rname not in keep_registered:
+                keep_registered.append(rname)
+            continue
+        if rname not in unshared_repo_names:
+            unshared_repo_names.append(rname)
+        if fleet_owned:
+            delete_folders.append({"name": rname, "path": rpath, "_repo": dict(repo)})
+            git_warn = _inspect_repo_git_warnings(rpath)
+            if git_warn["unpushed_count"] > 0:
+                unpushed_warnings.append({
+                    "repo": rname,
+                    "count": git_warn["unpushed_count"],
+                    "commits": git_warn["unpushed_commits"],
+                    "no_remote": git_warn["no_remote"],
+                })
+            if git_warn["unsaved_count"] > 0:
+                unsaved_warnings.append({
+                    "repo": rname,
+                    "count": git_warn["unsaved_count"],
+                    "files": git_warn["unsaved_changes"],
+                })
+            if git_warn["stash_count"] > 0:
+                stash_warnings.append({
+                    "repo": rname,
+                    "count": git_warn["stash_count"],
+                    "stashes": git_warn["stashes"],
+                })
+            for cerr in git_warn.get("check_errors") or ():
+                check_errors.append("%s: %s" % (rname, cerr))
+        else:
+            kept_folders.append({
+                "name": rname,
+                "path": rpath,
+                "reason": "not a fleet-owned folder (kept on disk)",
+            })
+
+    # If project name itself is not shared, ensure it's in unshared_repo_names
+    # so any queue entry under the project name is cleaned too.
+    if name not in other_names and name not in keep_registered and name not in unshared_repo_names:
+        unshared_repo_names.insert(0, name)
+
+    convs = [c for c in all_convs if not c.get("pinned")]
+    active_chats = []
+    turns = getattr(state, "active_turns", None)
+    for c in convs:
+        cid = str(c.get("id") or "")
+        if cid and turns is not None and turns.get(cid) is not None:
+            active_chats.append({
+                "id": cid,
+                "title": str(c.get("title") or "chat"),
+            })
+
+    has_settings = bool((state.ai_settings().get("projects") or {}).get(name))
+
+    running_tasks = []
+    queued_tasks = []
+    tasks_ok = True
+    target_task_projects = set(unshared_repo_names)
+    queue = getattr(state, "queue_actions", None)
+    if queue is not None and target_task_projects:
+        try:
+            for task in queue.list_tasks():
+                if str(task.get("project") or "") not in target_task_projects:
+                    continue
+                st = str(task.get("status") or "")
+                entry = {
+                    "id": str(task.get("id") or ""),
+                    "name": str(task.get("short_name") or task.get("id") or ""),
+                    "project": str(task.get("project") or ""),
+                    "status": st,
+                }
+                if st in ("running", "reviewing"):
+                    running_tasks.append(entry)
+                elif st in ("queued", "review_pending"):
+                    queued_tasks.append(entry)
+        except (QueueRejected, QueueUnreachable, Exception) as exc:
+            tasks_ok = False
+            check_errors.append("could not check queue tasks: %s" % exc)
+
+    machines, runner_names, runners_ok, runner_error, local_active_tasks = _known_machines(state)
+    if runner_error:
+        check_errors.append(runner_error)
+    local_machine = fleet_cockpit_chat.local_machine()
+    uninspected_machines = [
+        m["machine"] for m in machines
+        if m["machine"] and m["machine"] != local_machine
+    ]
+    public_delete_folders = [{"name": f["name"], "path": f["path"]} for f in delete_folders]
+    local_running_tasks = [
+        t for t in running_tasks if t["id"] in local_active_tasks
+    ]
+    return {
+        "project": name,
+        "local_machine": local_machine or "this machine",
+        "will_delete": {
+            "folders": public_delete_folders,
+            "queue_entries": unshared_repo_names,
+            "conversations": len(convs),
+            "conversation_titles": [str(c.get("title") or "chat") for c in convs[:10]],
+            "settings": has_settings,
+        },
+        "will_keep": {
+            "folders": kept_folders,
+            "github": "never touched",
+        },
+        "warnings": {
+            "unpushed_commits": unpushed_warnings,
+            "unsaved_changes": unsaved_warnings,
+            "stashes": stash_warnings,
+            "running_tasks": running_tasks,
+            "queued_tasks": queued_tasks,
+            "active_chats": active_chats,
+            "check_errors": check_errors,
+            "uninspected_machines": uninspected_machines,
+        },
+        "machines": machines,
+        "_internal": {
+            "project": project,
+            "delete_folders": delete_folders,
+            "kept_folders": kept_folders,
+            "unshared_repo_names": unshared_repo_names,
+            "keep_registered": keep_registered,
+            "conversation_ids": [str(c.get("id") or "") for c in convs if c.get("id")],
+            "runner_names": runner_names,
+            "runners_ok": runners_ok,
+            "tasks_ok": tasks_ok,
+            "local_running_tasks": local_running_tasks,
+        },
+    }
+
+
+def preview_delete_project(state, name):
+    """Dry-run preview of deleting a project: what goes, what stays, and all warnings."""
+    with state.projects_lock:
+        plan = _plan_project_deletion(state, name)
+    plan.pop("_internal", None)
+    return plan
+
+
+def delete_project_everywhere(state, name, confirm_name, stop_wait_seconds=5.0):
+    """Delete a project across the cockpit, queue, and every machine.
+
+    Requires ``confirm_name == name``. Never touches GitHub, never deletes
+    ``agent-orchestrator``, never deletes user-owned folders outside
+    ``projects_root`` or without fleet provenance, never follows symlinks,
+    refuses if an active chat turn does not stop in time or if the queue runner
+    list cannot be read, and never deletes or unregisters a repository still
+    bound to another project.
+    """
+    if str(name or "").strip() == "agent-orchestrator":
+        raise HttpError(400, "cannot delete agent-orchestrator")
+    if str(confirm_name or "").strip() != str(name):
+        raise HttpError(400, "type the exact project name to confirm")
+
+    state.mark_deleting_project(name)
+    try:
+        with state.projects_lock:
+            return _delete_project_everywhere_locked(
+                state, name, stop_wait_seconds=stop_wait_seconds
+            )
+    finally:
+        state.unmark_deleting_project(name)
+
+
+def _failed_deletions_path(state):
+    return os.path.join(str(state.store.home), "failed_deletions.json")
+
+
+def _load_failed_deletions(state):
+    path = _failed_deletions_path(state)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _save_failed_deletions(state, doc):
+    path = _failed_deletions_path(state)
+    try:
+        atomic_write_bytes(path, json.dumps(doc, indent=2, sort_keys=True).encode("utf-8"))
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _record_failed_deletion_paths(state, deletion_id, paths):
+    """Persist the exact verified fleet-owned paths that failed to delete."""
+    clean = [str(p) for p in (paths or ()) if p]
+    if not deletion_id:
+        return
+    doc = _load_failed_deletions(state)
+    if clean:
+        doc[str(deletion_id)] = clean
+    else:
+        doc.pop(str(deletion_id), None)
+    _save_failed_deletions(state, doc)
+
+
+def _local_runner_busy_on_repos(state, unshared_repo_names):
+    """Re-check whether the local runner currently has an active task on
+    ``unshared_repo_names``. Returns ``(busy, error_or_none)``."""
+    queue = getattr(state, "queue_actions", None)
+    if queue is None or not unshared_repo_names:
+        return False, None
+    _machines, _runners, runners_ok, runner_error, local_active_tasks = _known_machines(state)
+    if not runners_ok:
+        return True, runner_error or "could not re-check local runner state"
+    if not local_active_tasks:
+        return False, None
+    target_set = set(unshared_repo_names)
+    try:
+        for task in queue.list_tasks():
+            if (str(task.get("id") or "") in local_active_tasks
+                    and str(task.get("project") or "") in target_set
+                    and str(task.get("status") or "") in ("running", "reviewing")):
+                return True, "local runner is actively working on %s (%s)" % (
+                    task.get("project"), task.get("short_name") or task.get("id")
+                )
+    except (QueueRejected, QueueUnreachable, Exception) as exc:
+        return True, "could not re-check active tasks: %s" % exc
+    return False, None
+
+
+def _delete_project_everywhere_locked(state, name, stop_wait_seconds=5.0):
+    """Body of ``delete_project_everywhere`` with projects_lock held and
+    ``name`` marked as deleting so no new chat turn can start mid-delete."""
+    plan = _plan_project_deletion(state, name)
+    internal = plan["_internal"]
+    project_entry = internal["project"]
+    delete_folders = internal["delete_folders"]
+    kept_folders = internal["kept_folders"]
+    unshared_repo_names = internal["unshared_repo_names"]
+    keep_registered = internal["keep_registered"]
+    conv_ids = internal["conversation_ids"]
+    runner_names = internal["runner_names"]
+    runners_ok = internal["runners_ok"]
+    tasks_ok = internal["tasks_ok"]
+    local_running_tasks = internal["local_running_tasks"]
+    queue = getattr(state, "queue_actions", None)
+
+    # Refuse to delete if the queue is configured but its runner or task list
+    # could not be read: never fail open on safety checks.
+    if queue is not None and not runners_ok:
+        raise HttpError(
+            502,
+            "could not read machine list from queue; refusing to delete "
+            "until the queue is reachable",
+        )
+    if queue is not None and not tasks_ok:
+        raise HttpError(
+            502,
+            "could not read task list from queue; refusing to delete "
+            "without checking for active tasks",
+        )
+
+    # Refuse to remove local folders while this machine's runner is actively
+    # executing a task in them (otherwise rmtree would rip out its repo mid-run).
+    if local_running_tasks and delete_folders:
+        task_names = ", ".join(t["name"] for t in local_running_tasks[:3])
+        raise HttpError(
+            409,
+            "a task on this machine is still using %s (%s); cancel or wait "
+            "for it to finish before deleting" % (name, task_names),
+        )
+
+    machine_names = [m["machine"] for m in plan["machines"]]
+    local_machine = fleet_cockpit_chat.local_machine()
+    if local_machine and local_machine not in machine_names:
+        machine_names.append(local_machine)
+
+    # 1. Stop any active chat turns for this project and WAIT for them to
+    #    finish before touching folders or transcripts. If any turn is still
+    #    live after stop_wait_seconds, refuse cleanly (409) before deleting.
+    for cid in conv_ids:
+        try:
+            state.request_stop(cid)
+        except Exception:
+            pass
+    turns = getattr(state, "active_turns", None)
+    if conv_ids and turns is not None:
+        deadline = time.monotonic() + max(0.0, float(stop_wait_seconds))
+        while True:
+            still_live = [cid for cid in conv_ids if turns.get(cid) is not None]
+            if not still_live:
+                break
+            if time.monotonic() >= deadline:
+                raise HttpError(
+                    409,
+                    "a chat turn for %s is still running; stop it and try again" % name,
+                )
+            time.sleep(0.05)
+
+    # 2. Remove from queue registry & record per-machine tombstone FIRST so
+    #    no runner can ever auto-clone or lease the project again.
+    deletion_doc = None
+    if queue is not None:
+        try:
+            deletion_doc = queue.delete_project(
+                name,
+                repo_names=unshared_repo_names,
+                machines=machine_names,
+                keep_registered=keep_registered,
+            )
+        except QueueRejected as exc:
+            raise HttpError(502, "queue rejected project deletion: %s" % exc.message)
+        except QueueUnreachable as exc:
+            raise HttpError(502, "queue is unreachable: %s" % exc)
+
+    # 3. Re-check local runner right after the tombstone (no new leases can
+    #    start now): if the local runner leased a task during the chat-stop
+    #    wait gap, defer local folder deletion and record the exact verified
+    #    paths as a retryable local cockpit error rather than ripping out a
+    #    live task's repo.
+    other_names, other_paths = _other_project_bindings(state.store, name)
+    verified_targets = []
+    for entry in delete_folders:
+        rname = entry["name"]
+        rpath = entry["path"]
+        repo_meta = entry.get("_repo") or entry
+        if (rname in other_names
+                or rname == "agent-orchestrator"
+                or any(_paths_overlap(rpath, op) for op in other_paths)
+                or not _is_repo_fleet_owned(state.projects_root, project_entry, repo_meta)):
+            continue
+        verified_targets.append((rname, rpath))
+
+    removed_folders = []
+    folder_errors = []
+    failed_paths = []
+    busy_now, busy_reason = (
+        _local_runner_busy_on_repos(state, unshared_repo_names)
+        if verified_targets else (False, None)
+    )
+    if busy_now:
+        folder_errors.append(busy_reason or "local runner busy; retry once task exits")
+        failed_paths.extend(rpath for _rname, rpath in verified_targets)
+    else:
+        for rname, rpath in verified_targets:
+            if os.path.lexists(rpath) and not os.path.islink(rpath):
+                try:
+                    shutil.rmtree(rpath)
+                    removed_folders.append(rpath)
+                except OSError as exc:
+                    folder_errors.append("%s: %s" % (rname, exc))
+                    failed_paths.append(rpath)
+            else:
+                removed_folders.append(rpath)
+
+    if deletion_doc is not None and failed_paths:
+        _record_failed_deletion_paths(state, deletion_doc["id"], failed_paths)
+
+    # 4. Remove unshared entries from local runner projects file if configured.
+    if state.runner_projects and unshared_repo_names:
+        try:
+            remove_runner_projects(state.runner_projects, unshared_repo_names)
+        except Exception:
+            pass
+
+    # 5. Remove per-project AI settings override (best-effort so an unrelated
+    #    settings validation error never leaves a half-deleted project).
+    removed_settings = False
+    try:
+        with state.ai_settings_lock:
+            settings = state.ai_settings()
+            projects_cfg = dict(settings.get("projects") or {})
+            if name in projects_cfg:
+                projects_cfg.pop(name, None)
+                clean = fleet_ai_config.validate_settings(
+                    {"defaults": settings["defaults"], "projects": projects_cfg},
+                    state.ai_catalog(),
+                )
+                state.save_ai_settings(clean)
+                removed_settings = True
+    except Exception as exc:
+        sys.stderr.write("cockpit_server: could not remove AI settings for %s: %s\n"
+                         % (name, exc))
+        sys.stderr.flush()
+
+    # 6. Delete project, its conversations, transcript files, and turn dirs.
+    store_result = state.store.delete_project(name)
+    deleted_cids = store_result.get("deleted_conversations") or []
+    turns_root = getattr(state, "turns_dir", None)
+    for cid in deleted_cids:
+        try:
+            state.active_turns.finish(cid, status="stopped")
+        except Exception:
+            pass
+        try:
+            state.viewers.clear(cid)
+        except Exception:
+            pass
+        if turns_root and cid:
+            cdir = os.path.join(str(turns_root), str(cid))
+            if (os.path.lexists(cdir) and not os.path.islink(cdir)
+                    and _is_fleet_owned_folder(turns_root, cdir)):
+                try:
+                    shutil.rmtree(cdir)
+                except OSError:
+                    pass
+
+    # 7. Record local cockpit status on the tombstone.
+    if deletion_doc is not None and local_machine:
+        if local_machine not in runner_names:
+            local_status = "error" if folder_errors else "done"
+            local_detail = (
+                "errors: " + "; ".join(folder_errors)
+                if folder_errors
+                else "cockpit copy, chats, and settings removed"
+            )
+            try:
+                deletion_doc = queue.ack_project_deletion(
+                    deletion_doc["id"], local_machine,
+                    status=local_status, detail=local_detail,
+                )
+            except (QueueRejected, QueueUnreachable) as exc:
+                folder_errors.append("local ACK failed: %s" % exc)
+        elif folder_errors:
+            try:
+                deletion_doc = queue.ack_project_deletion(
+                    deletion_doc["id"], local_machine + "-cockpit",
+                    status="error",
+                    detail="cockpit delete failed: " + "; ".join(folder_errors),
+                )
+            except (QueueRejected, QueueUnreachable) as exc:
+                folder_errors.append("local error ACK failed: %s" % exc)
+    elif deletion_doc is None:
+        now = time.time()
+        local_status = "error" if folder_errors else "done"
+        local_detail = (
+            "errors: " + "; ".join(folder_errors)
+            if folder_errors
+            else "cockpit copy, chats, and settings removed"
+        )
+        deletion_doc = {
+            "id": "local_" + uuid4().hex[:12],
+            "project": name,
+            "repo_names": unshared_repo_names,
+            "created": now,
+            "machines": {
+                (local_machine or "local"): {
+                    "status": local_status,
+                    "updated": now,
+                    "detail": local_detail,
+                }
+            },
+        }
+
+    return {
+        "deleted": True,
+        "project": name,
+        "deletion": deletion_doc,
+        "removed_folders": removed_folders,
+        "kept_folders": kept_folders,
+        "deleted_conversations": deleted_cids,
+        "removed_settings": removed_settings,
+        "errors": folder_errors,
+    }
+
+
+def resolve_project_deletion_machine(state, deletion_id, machine, action="dismiss"):
+    """Dismiss a retired/offline machine or retry a local cockpit deletion error."""
+    queue = getattr(state, "queue_actions", None)
+    if queue is None:
+        raise HttpError(502, "queue is not configured")
+    machine = str(machine or "").strip()
+    if not machine:
+        raise HttpError(400, "machine is required")
+    action = str(action or "dismiss").strip().lower()
+    if action not in ("dismiss", "retry"):
+        raise HttpError(400, "action must be dismiss or retry")
+    try:
+        deletions = queue.project_deletions()
+    except (QueueRejected, QueueUnreachable) as exc:
+        raise HttpError(502, "could not read deletions from queue: %s" % exc)
+    target = next((d for d in deletions if str(d.get("id") or "") == str(deletion_id)), None)
+    if target is None:
+        raise HttpError(404, "unknown deletion")
+
+    local_machine = fleet_cockpit_chat.local_machine()
+    if action == "retry":
+        m_entry = (target.get("machines") or {}).get(machine)
+        if not isinstance(m_entry, dict) or m_entry.get("status") != "error":
+            raise HttpError(400, "retry is only allowed for a machine in error state")
+        _machines, runner_names, runners_ok, _rerr, _active = _known_machines(state)
+        if not runners_ok:
+            raise HttpError(502, "could not read runner list from queue")
+        if local_machine and local_machine in runner_names:
+            if machine != local_machine + "-cockpit":
+                raise HttpError(
+                    400,
+                    "when a local runner exists, retry only accepts %s-cockpit"
+                    % local_machine,
+                )
+        elif machine not in (local_machine, (local_machine or "") + "-cockpit"):
+            raise HttpError(400, "retry is only supported for the local cockpit machine")
+
+        busy_now, busy_reason = _local_runner_busy_on_repos(
+            state, target.get("repo_names") or ()
+        )
+        if busy_now:
+            raise HttpError(409, busy_reason or "local runner is still busy on this project")
+
+        with state.projects_lock:
+            recorded = _load_failed_deletions(state).get(str(deletion_id)) or []
+            if not recorded:
+                raise HttpError(
+                    400,
+                    "no recorded failed paths to retry for this deletion; "
+                    "remove any leftover folder manually or use dismiss",
+                )
+            # Exclude NOTHING: the deleted project is already gone from the
+            # store, so any live project with the same name is a newly recreated
+            # project whose folder MUST be protected!
+            other_names, other_paths = _other_project_bindings(state.store, None)
+            errors = []
+            still_failed = []
+            kept_live = []
+            removed_any = False
+            for rpath in recorded:
+                base = os.path.basename(os.path.abspath(str(rpath)))
+                if base in other_names or base == "agent-orchestrator":
+                    kept_live.append(base)
+                    continue
+                if any(_paths_overlap(rpath, op) for op in other_paths):
+                    kept_live.append(base)
+                    continue
+                if not _is_fleet_owned_folder(state.projects_root, rpath):
+                    kept_live.append(base)
+                    continue
+                if os.path.lexists(rpath) and not os.path.islink(rpath):
+                    try:
+                        shutil.rmtree(rpath)
+                        removed_any = True
+                    except OSError as exc:
+                        errors.append("%s: %s" % (base, exc))
+                        still_failed.append(rpath)
+            _record_failed_deletion_paths(state, deletion_id, still_failed)
+        status = "error" if errors else "done"
+        if errors:
+            detail = "cockpit retry failed: " + "; ".join(errors)
+        elif kept_live and not removed_any:
+            detail = "kept folder in use by current project: " + ", ".join(kept_live)
+        elif kept_live:
+            detail = "removed leftover copy; kept in-use folder: " + ", ".join(kept_live)
+        else:
+            detail = "local cockpit copy removed on retry"
+    else:
+        status = "done"
+        detail = "dismissed by operator"
+    try:
+        updated = queue.ack_project_deletion(deletion_id, machine, status=status, detail=detail)
+    except QueueRejected as exc:
+        raise HttpError(exc.status if exc.status in (400, 404) else 502, exc.message)
+    except QueueUnreachable as exc:
+        raise HttpError(502, "queue is unreachable: %s" % exc)
+    return {"deletion": updated}
 
 
 def run_turn(state, conversation, text, stop=None, finish_board=True):
@@ -4487,6 +5419,9 @@ def start_async_turn(state, conversation_id, text, auto=None):
                         payload={"turn": state.active_turns.view(conversation_id)})
     try:
         conversation = state.store.get_conversation(conversation_id)
+        if (callable(getattr(state, "is_deleting_project", None))
+                and state.is_deleting_project(conversation.get("project"))):
+            raise HttpError(409, "project is being deleted")
         project = state.store.get_project(conversation["project"])
         repo = project.get("repo")
         if not repo or not os.path.isdir(repo):
@@ -4797,6 +5732,69 @@ def remove_project_repo(handler, body, role, groups):
     handler._reply(200, {"project": project_view(state, project), "removed": True})
 
 
+@route("GET", "/v1/projects/deletions", r"/v1/projects/deletions", {"chat", "actions"})
+def list_project_deletions(handler, body, role, groups):
+    """Return recorded project deletions and each machine's completion status."""
+    state = handler.server.state
+    queue = getattr(state, "queue_actions", None)
+    if queue is None:
+        handler._reply(200, {"deletions": []})
+        return
+    try:
+        deletions = queue.project_deletions()
+    except (QueueRejected, QueueUnreachable):
+        deletions = []
+    handler._reply(200, {"deletions": deletions})
+
+
+@route("POST", "/v1/projects/deletions/{id}/dismiss",
+       r"/v1/projects/deletions/([^/]+)/dismiss", {"chat", "actions"})
+def post_project_deletion_dismiss(handler, body, role, groups):
+    """Dismiss a retired/offline machine or retry a local cockpit deletion error."""
+    error = require_keys(body, {"machine", "action"}, {"machine"})
+    if error:
+        raise HttpError(400, error)
+    machine = body.get("machine")
+    action = body.get("action", "dismiss")
+    if not isinstance(machine, str) or not isinstance(action, str):
+        raise HttpError(400, "machine and action must be strings")
+    result = resolve_project_deletion_machine(
+        handler.server.state, urllib.parse.unquote(groups[0]), machine, action=action
+    )
+    handler._reply(200, result)
+
+
+@route("GET", "/v1/projects/{name}/delete-preview",
+       r"/v1/projects/([^/]+)/delete-preview", {"chat", "actions"})
+def get_project_delete_preview(handler, body, role, groups):
+    """Dry-run preview of what deleting ``name`` will remove and warn about."""
+    name = urllib.parse.unquote(groups[0])
+    try:
+        validate_project_name(name)
+    except ValueError as error:
+        raise HttpError(404, str(error))
+    handler._reply(200, preview_delete_project(handler.server.state, name))
+
+
+@route("POST", "/v1/projects/{name}/delete",
+       r"/v1/projects/([^/]+)/delete", {"chat", "actions"})
+def post_project_delete(handler, body, role, groups):
+    """Delete a project everywhere after confirming by exact project name."""
+    error = require_keys(body, {"confirm"}, {"confirm"})
+    if error:
+        raise HttpError(400, error)
+    confirm = body.get("confirm")
+    if not isinstance(confirm, str):
+        raise HttpError(400, "confirm must be a string")
+    name = urllib.parse.unquote(groups[0])
+    try:
+        validate_project_name(name)
+    except ValueError as error:
+        raise HttpError(404, str(error))
+    result = delete_project_everywhere(handler.server.state, name, confirm)
+    handler._reply(200, result)
+
+
 @route("GET", "/v1/conversations", r"/v1/conversations", {"chat", "actions"})
 def list_conversations(handler, body, role, groups):
     query = urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query,
@@ -4841,6 +5839,9 @@ def create_conversation(handler, body, role, groups):
         raise HttpError(400, "pinned must be a boolean")
     wants_async = _wants_async(handler, body)
     state = handler.server.state
+    if (callable(getattr(state, "is_deleting_project", None))
+            and state.is_deleting_project(project_name)):
+        raise HttpError(409, "project is being deleted")
     try:
         state.store.get_project(project_name)
     except UnknownProject:
@@ -4941,6 +5942,9 @@ def post_message(handler, body, role, groups):
                         payload={"turn": state.active_turns.view(conversation_id)})
     try:
         conversation = state.store.get_conversation(conversation_id)
+        if (callable(getattr(state, "is_deleting_project", None))
+                and state.is_deleting_project(conversation.get("project"))):
+            raise HttpError(409, "project is being deleted")
         message = run_turn(state, conversation, text)
         updated = state.store.get_conversation(conversation_id)
         try:

@@ -3841,6 +3841,495 @@ class RepoScreen(Screen):
         self.app.pop_screen()
 
 
+def _format_delete_preview(preview) -> str:
+    """Format a GET /v1/projects/{name}/delete-preview payload in plain words."""
+    if not isinstance(preview, dict):
+        return "could not load deletion preview"
+    name = str(preview.get("project") or "?")
+    local_host = str(preview.get("local_machine") or "this machine")
+    will_del = preview.get("will_delete") or {}
+    will_keep = preview.get("will_keep") or {}
+    warnings = preview.get("warnings") or {}
+    machines = preview.get("machines") or []
+
+    lines = ["Delete project: %s" % _clean(name), ""]
+    lines.append("WILL BE DELETED:")
+    folders = will_del.get("folders") or []
+    if folders:
+        for f in folders:
+            lines.append("  - folder: %s (%s)" % (
+                _clean(f.get("name") or "?"), _clean(f.get("path") or "-")))
+    else:
+        lines.append("  - no fleet-owned folders on %s" % _clean(local_host))
+    lines.append("  - fleet clones and work folders on every machine")
+    q_entries = will_del.get("queue_entries") or []
+    if q_entries:
+        lines.append("  - queue registry: %s (no machine will download again)"
+                     % _clean(", ".join(str(x) for x in q_entries)))
+    conv_n = int(will_del.get("conversations") or 0)
+    lines.append("  - chats: %d conversation(s)" % conv_n)
+    if will_del.get("settings"):
+        lines.append("  - per-project AI settings")
+
+    lines.append("")
+    lines.append("WILL NOT BE TOUCHED:")
+    lines.append("  - GitHub remotes (never touched)")
+    lines.append("  - your own folders outside fleet storage")
+    for kf in (will_keep.get("folders") or []):
+        lines.append("  - kept: %s (%s)" % (
+            _clean(kf.get("name") or "?"), _clean(kf.get("reason") or "kept")))
+
+    unpushed = warnings.get("unpushed_commits") or []
+    unsaved = warnings.get("unsaved_changes") or []
+    stashes = warnings.get("stashes") or []
+    running = warnings.get("running_tasks") or []
+    queued = warnings.get("queued_tasks") or []
+    active_chats = warnings.get("active_chats") or []
+    check_errors = warnings.get("check_errors") or []
+    uninspected = warnings.get("uninspected_machines") or []
+    lines.append("")
+    if unpushed or unsaved or stashes or running or queued or active_chats or check_errors:
+        lines.append("WARNINGS:")
+        for cerr in check_errors:
+            lines.append("  ! could not check: %s" % _clean(cerr))
+        for u in unpushed:
+            note = " (no remote)" if u.get("no_remote") else ""
+            lines.append("  ! unpushed commits in %s: %d%s" % (
+                _clean(u.get("repo") or "?"), int(u.get("count") or 0), note))
+            for commit in (u.get("commits") or [])[:5]:
+                lines.append("      %s" % _clean(commit))
+        for s in unsaved:
+            lines.append("  ! unsaved changes in %s: %d file(s)" % (
+                _clean(s.get("repo") or "?"), int(s.get("count") or 0)))
+            for f in (s.get("files") or [])[:5]:
+                lines.append("      %s" % _clean(f))
+        for st in stashes:
+            lines.append("  ! git stashes in %s: %d" % (
+                _clean(st.get("repo") or "?"), int(st.get("count") or 0)))
+            for item in (st.get("stashes") or [])[:5]:
+                lines.append("      %s" % _clean(item))
+        if running:
+            lines.append("  ! running tasks (%d):" % len(running))
+            for t in running[:5]:
+                lines.append("      %s [%s]" % (
+                    _clean(t.get("name") or t.get("id") or "?"),
+                    _clean(t.get("status") or "?")))
+        if queued:
+            lines.append("  ! queued tasks (%d): will be cancelled" % len(queued))
+        if active_chats:
+            lines.append("  ! active chats (%d): will be stopped" % len(active_chats))
+    else:
+        lines.append("WARNINGS: none on %s (no unpushed commits, unsaved changes, or running tasks)"
+                     % _clean(local_host))
+    if uninspected:
+        lines.append("  note: local files on %s were not inspected for unpushed/unsaved work"
+                     % _clean(", ".join(str(m) for m in uninspected)))
+
+    lines.append("")
+    lines.append("MACHINES:")
+    if machines:
+        for m in machines:
+            mname = _clean(m.get("machine") or "?")
+            if m.get("online"):
+                lines.append("  - %s: online (will delete now)" % mname)
+            else:
+                lines.append("  - %s: offline (will delete when back online)" % mname)
+    else:
+        lines.append("  - local machine only")
+    return "\n".join(lines)
+
+
+def _format_deletion_result(result, deletion=None) -> str:
+    """Format per-machine deletion status after confirming deletion."""
+    doc = deletion if isinstance(deletion, dict) else (result or {}).get("deletion") or {}
+    name = str(doc.get("project") or (result or {}).get("project") or "?")
+    machines = doc.get("machines") or {}
+    lines = ["Project %s deleted." % _clean(name), ""]
+    if isinstance(result, dict):
+        convs = result.get("deleted_conversations") or []
+        removed = result.get("removed_folders") or []
+        kept = result.get("kept_folders") or []
+        lines.append("Cockpit: removed %d folder(s), %d chat(s)%s." % (
+            len(removed),
+            len(convs),
+            ", settings" if result.get("removed_settings") else "",
+        ))
+        for kf in kept:
+            lines.append("Kept: %s (%s)" % (
+                _clean(kf.get("name") or "?"), _clean(kf.get("reason") or "kept")))
+        lines.append("")
+    lines.append("PER-MACHINE STATUS:")
+    pending_count = 0
+    error_count = 0
+    for mname in sorted(machines):
+        info = machines.get(mname) or {}
+        st = str(info.get("status") or "pending")
+        detail = str(info.get("detail") or "").strip()
+        if st == "done":
+            suffix = " (%s)" % _clean(detail) if detail else ""
+            lines.append("  [done]    %s%s" % (_clean(mname), suffix))
+        elif st == "error":
+            error_count += 1
+            suffix = " (%s)" % _clean(detail) if detail else ""
+            lines.append("  [error]   %s%s" % (_clean(mname), suffix))
+        else:
+            pending_count += 1
+            lines.append("  [pending] %s (waiting for machine to sync / come back online)"
+                         % _clean(mname))
+    if not machines:
+        lines.append("  [done]    local machine")
+    lines.append("")
+    if error_count and pending_count:
+        lines.append("%d machine(s) had errors and %d still pending."
+                     % (error_count, pending_count))
+    elif error_count:
+        lines.append("%d machine(s) reported deletion errors (runners retry automatically)."
+                     % error_count)
+    elif pending_count:
+        lines.append("%d machine(s) still pending. Offline machines delete automatically when back online."
+                     % pending_count)
+    else:
+        lines.append("All machines confirmed gone.")
+    return "\n".join(lines)
+
+
+class DeleteProjectScreen(Screen):
+    """``D``: preview and permanently delete a fleet project across every machine.
+
+    Shows everything that will be removed, everything kept (GitHub, user
+    folders, shared repos), and any unpushed commits, unsaved changes, or
+    running tasks. Requires typing the exact project name to confirm, then
+    shows per-machine completion status (and live-polls while any machine is
+    still pending).
+    """
+
+    CSS = """
+    DeleteProjectScreen { layout: vertical; }
+    #delete-root { height: 1fr; padding: 1 2; }
+    #delete-title { height: 1; text-style: bold; }
+    #delete-scroll { height: 1fr; border: solid $surface-lighten-2; padding: 0 1; }
+    #delete-body { height: auto; }
+    #delete-confirm { width: 1fr; height: 3; }
+    #delete-hint { height: 1; color: $text-muted; }
+    #delete-error { height: auto; max-height: 3; color: $error; }
+    """
+
+    BINDINGS = [Binding("escape", "back", "Close", show=False)]
+
+    def __init__(self, project_name=None, pending_deletions=None, **kwargs):
+        super().__init__(**kwargs)
+        self.project_name = str(project_name or "").strip()
+        self.pending_deletions = list(pending_deletions or [])
+        self._preview = None
+        self._preview_loaded = False
+        self._result = None
+        self._deletion_id = None
+        self._busy = False
+        self._done = False
+        self._poll_timer = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="delete-root"):
+            title = (
+                "Delete project: %s" % _clean(self.project_name)
+                if self.project_name
+                else "Pending project deletions"
+            )
+            yield NoSelectStatic(Text(title), id="delete-title")
+            with VerticalScroll(id="delete-scroll"):
+                yield NoSelectStatic(Text("loading..."), id="delete-body")
+            if self.project_name:
+                yield Input(
+                    placeholder="type %s to confirm delete" % self.project_name,
+                    id="delete-confirm",
+                    disabled=True,
+                )
+                yield NoSelectStatic(
+                    Text("loading preview...   esc: cancel"),
+                    id="delete-hint",
+                )
+            else:
+                yield Input(
+                    placeholder="machine to dismiss (or 'retry <machine>')",
+                    id="delete-dismiss",
+                )
+                yield NoSelectStatic(
+                    Text("type a retired/errored machine name + enter to dismiss (or 'retry <name>')   esc: close"),
+                    id="delete-hint",
+                )
+            yield NoSelectStatic(Text(""), id="delete-error")
+
+    async def on_mount(self) -> None:
+        if not self.project_name:
+            self._render_pending_list(self.pending_deletions)
+            self._poll_timer = self.set_interval(2.0, self._poll_pending)
+            return
+        self._busy = True
+        _spawn(self, self._load_preview())
+
+    def on_unmount(self) -> None:
+        if self._poll_timer is not None:
+            try:
+                self._poll_timer.stop()
+            except Exception:
+                pass
+            self._poll_timer = None
+
+    def _set_body(self, text) -> None:
+        try:
+            self.query_one("#delete-body", Static).update(Text(str(text or "")))
+        except Exception:
+            pass
+
+    def _set_error(self, text) -> None:
+        try:
+            self.query_one("#delete-error", Static).update(Text(_clean(text)))
+        except Exception:
+            pass
+
+    def _set_hint(self, text) -> None:
+        try:
+            self.query_one("#delete-hint", Static).update(Text(_clean(text)))
+        except Exception:
+            pass
+
+    def _render_pending_list(self, deletions) -> None:
+        pending = []
+        for d in (deletions or ()):
+            machines = (d or {}).get("machines") or {}
+            if any((info or {}).get("status") in ("pending", "error") for info in machines.values()):
+                pending.append(d)
+        if not pending:
+            self._set_body("No pending project deletions. All machines are up to date.")
+            return
+        lines = ["Projects waiting for offline or errored machines to finish deleting:", ""]
+        for d in pending:
+            lines.append(_format_deletion_result(None, deletion=d))
+            lines.append("-" * 40)
+        self._set_body("\n".join(lines))
+
+    async def _load_preview(self) -> None:
+        client = self.app.cockpit()
+        if client is None or not hasattr(client, "preview_delete_project"):
+            self._busy = False
+            self._preview_loaded = False
+            self._set_body("cockpit delete-project is not configured")
+            self._set_error(COCKPIT_NOT_CONFIGURED)
+            self._set_hint("preview failed — deletion is disabled   esc: close")
+            return
+        try:
+            preview = await asyncio.to_thread(
+                client.preview_delete_project, self.project_name
+            )
+        except CockpitError as exc:
+            self._busy = False
+            self._preview_loaded = False
+            msg = _cockpit_error_message(exc)
+            self._set_body("could not load preview: %s" % msg)
+            self._set_error("error: %s" % msg)
+            self._set_hint("preview failed — deletion is disabled   esc: close")
+            return
+        except Exception as exc:
+            self._busy = False
+            self._preview_loaded = False
+            self._set_body("could not load preview: %s" % _clean(str(exc)))
+            self._set_error("error: %s" % _clean(str(exc)))
+            self._set_hint("preview failed — deletion is disabled   esc: close")
+            return
+        self._preview = preview if isinstance(preview, dict) else {}
+        self._preview_loaded = True
+        self._busy = False
+        if not self.is_mounted:
+            return
+        self._set_body(_format_delete_preview(self._preview))
+        self._set_hint("type the exact project name and press enter to delete   esc: cancel")
+        try:
+            inp = self.query_one("#delete-confirm", Input)
+            inp.disabled = False
+            inp.focus()
+        except Exception:
+            pass
+
+    async def on_input_submitted(self, event) -> None:
+        input_id = getattr(getattr(event, "input", None), "id", None)
+        if input_id == "delete-dismiss":
+            await self._submit_dismiss(str(getattr(event, "value", "") or "").strip())
+            return
+        if input_id != "delete-confirm":
+            return
+        if self._busy or self._done:
+            return
+        if not self._preview_loaded:
+            self._set_error("cannot delete until the preview loads successfully")
+            return
+        typed = str(getattr(event, "value", "") or "").strip()
+        if typed != self.project_name:
+            self._set_error(
+                "type the exact project name (%s) to confirm" % self.project_name
+            )
+            return
+        client = self.app.cockpit()
+        if client is None or not hasattr(client, "delete_project"):
+            self._set_error(COCKPIT_NOT_CONFIGURED)
+            return
+        self._busy = True
+        self._set_error("")
+        self._set_hint("deleting %s across the fleet..." % self.project_name)
+        try:
+            self.query_one("#delete-confirm", Input).disabled = True
+        except Exception:
+            pass
+        _spawn(self, self._run_delete(client, typed))
+
+    async def _submit_dismiss(self, raw) -> None:
+        if self._busy or not raw:
+            return
+        parts = raw.split()
+        if len(parts) == 2 and parts[0].lower() == "retry":
+            action, machine = "retry", parts[1]
+        elif len(parts) == 1:
+            action, machine = "dismiss", parts[0]
+        else:
+            self._set_error("enter a machine name or 'retry <machine>'")
+            return
+        client = self.app.cockpit()
+        if client is None or not hasattr(client, "dismiss_project_deletion"):
+            self._set_error(COCKPIT_NOT_CONFIGURED)
+            return
+        targets = []
+        for d in (self.pending_deletions or ()):
+            m = (d.get("machines") or {}).get(machine)
+            if isinstance(m, dict) and m.get("status") in ("pending", "error"):
+                targets.append(str(d.get("id") or ""))
+        if not targets:
+            self._set_error("no pending/error deletion found for machine %s" % machine)
+            return
+        self._busy = True
+        self._set_error("")
+        _spawn(self, self._run_dismiss(client, targets, machine, action))
+
+    async def _run_dismiss(self, client, del_ids, machine, action) -> None:
+        try:
+            for did in del_ids:
+                await asyncio.to_thread(
+                    client.dismiss_project_deletion, did, machine, action=action
+                )
+            deletions = await asyncio.to_thread(client.project_deletions)
+        except Exception as exc:
+            self._busy = False
+            if self.is_mounted:
+                self._set_error("error: %s" % _clean(str(exc)))
+            return
+        self._busy = False
+        self.pending_deletions = list(deletions or [])
+        if self.is_mounted:
+            self._render_pending_list(self.pending_deletions)
+            try:
+                self.query_one("#delete-dismiss", Input).value = ""
+            except Exception:
+                pass
+        try:
+            await self.app._rebuild()
+        except Exception:
+            pass
+
+    async def _run_delete(self, client, typed) -> None:
+        app = self.app
+        try:
+            result = await asyncio.to_thread(
+                client.delete_project, self.project_name, typed
+            )
+        except CockpitError as exc:
+            self._busy = False
+            msg = _cockpit_error_message(exc)
+            if self.is_mounted:
+                try:
+                    self.query_one("#delete-confirm", Input).disabled = False
+                except Exception:
+                    pass
+                self._set_error("error: %s" % msg)
+                self._set_hint("type the exact project name and press enter to delete   esc: cancel")
+            app._set_status("delete failed: %s" % msg)
+            return
+        except Exception as exc:
+            self._busy = False
+            msg = _clean(str(exc))
+            if self.is_mounted:
+                try:
+                    self.query_one("#delete-confirm", Input).disabled = False
+                except Exception:
+                    pass
+                self._set_error("error: %s" % msg)
+            app._set_status("delete failed: %s" % msg)
+            return
+
+        self._busy = False
+        self._done = True
+        self._result = result if isinstance(result, dict) else {}
+        deletion = self._result.get("deletion") or {}
+        self._deletion_id = str(deletion.get("id") or "") or None
+        if self.is_mounted:
+            self._set_body(_format_deletion_result(self._result, deletion=deletion))
+            self._set_hint("esc: close")
+            machines = deletion.get("machines") or {}
+            if any((m or {}).get("status") in ("pending", "error") for m in machines.values()):
+                self._poll_timer = self.set_interval(1.5, self._poll_deletion)
+        app._set_status("deleted project %s" % self.project_name)
+        try:
+            if app._active_project == self.project_name:
+                await app.set_project(fleet_tui_model.ALL_PROJECT)
+            await app._rebuild()
+        except Exception:
+            pass
+
+    def _poll_deletion(self) -> None:
+        if not self._deletion_id or not self.is_mounted:
+            return
+        _spawn(self, self._refresh_deletion())
+
+    async def _refresh_deletion(self) -> None:
+        client = self.app.cockpit()
+        if client is None or not hasattr(client, "project_deletions"):
+            return
+        try:
+            deletions = await asyncio.to_thread(client.project_deletions)
+        except Exception:
+            return
+        for entry in (deletions or ()):
+            if isinstance(entry, dict) and str(entry.get("id") or "") == self._deletion_id:
+                if self.is_mounted:
+                    self._set_body(_format_deletion_result(self._result, deletion=entry))
+                machines = entry.get("machines") or {}
+                if not any((m or {}).get("status") in ("pending", "error") for m in machines.values()):
+                    if self._poll_timer is not None:
+                        try:
+                            self._poll_timer.stop()
+                        except Exception:
+                            pass
+                        self._poll_timer = None
+                break
+
+    def _poll_pending(self) -> None:
+        if not self.is_mounted:
+            return
+        _spawn(self, self._refresh_pending_list())
+
+    async def _refresh_pending_list(self) -> None:
+        client = self.app.cockpit()
+        if client is None or not hasattr(client, "project_deletions"):
+            return
+        try:
+            deletions = await asyncio.to_thread(client.project_deletions)
+        except Exception:
+            return
+        if self.is_mounted:
+            self.pending_deletions = list(deletions or [])
+            self._render_pending_list(self.pending_deletions)
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+
 class CopyButton(Button):
     """The compact ``copy`` button of one transcript message.
 
@@ -8321,6 +8810,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # ``R`` (shift+r) edits the active project's repository list: ``r``
         # already requeues the selected task.
         Binding("R", "edit_project_repos", "Repositories", show=False),
+        Binding("D", "delete_project", "Delete project", show=False),
         Binding("a", "apply_ready", "Apply", show=False),
         # The autonomous boss watcher's quiet switch: ``Q`` (shift+q) so ``q``
         # keeps quitting; the compact badge next to the top summary line shows
@@ -8435,6 +8925,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # The cockpit's own project records from the last refresh that could
         # read them: kept so a restart never shrinks the sidebar.
         self._cockpit_projects_raw = []
+        self._project_deletions = []
         # One rolling cpu history per machine for the map's sparkline, owned
         # here (not by a screen) so it survives opening and closing the map.
         # Sampled only when new runner data is applied, never per animation
@@ -8932,6 +9423,27 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             return
         self.push_screen(RepoScreen(project))
 
+    def action_delete_project(self) -> None:
+        """``D``: preview and delete the active project across every machine.
+
+        When ``all`` is selected and offline machines still have pending
+        deletions, opens the pending-deletions status screen instead.
+        """
+        if not self._is_main_screen():
+            return
+        name = fleet_tui_model.project_name(self._active_project)
+        if not name or name == fleet_tui_model.ALL_PROJECT:
+            pending = self._pending_deletions()
+            if pending:
+                self.push_screen(DeleteProjectScreen(pending_deletions=pending))
+            else:
+                self._set_status("select a project to delete")
+            return
+        if name == "agent-orchestrator":
+            self._set_status("cannot delete agent-orchestrator")
+            return
+        self.push_screen(DeleteProjectScreen(project_name=name))
+
     async def new_project_created(self, project) -> None:
         """Refresh the project list and select a project just created.
 
@@ -9419,6 +9931,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "cache_ok": cache_ok,
             "applied_ids": applied_ids,
             "boss_auto": self._fetch_boss_auto(probe),
+            "project_deletions": self._fetch_project_deletions(probe),
             "disconnected": "disconnect" in probe,
         }
 
@@ -9467,6 +9980,30 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             return None
         return doc if isinstance(doc, dict) else None
 
+    def _fetch_project_deletions(self, probe=None):
+        """Pending/recent project deletions from the cockpit, best effort."""
+        client = self.cockpit()
+        lister = getattr(client, "project_deletions", None)
+        if not callable(lister):
+            return None
+        try:
+            items = lister()
+        except Exception as exc:
+            if isinstance(probe, dict) and "disconnect" not in probe:
+                if _is_disconnect_error(exc):
+                    probe["disconnect"] = exc
+            return None
+        return [dict(item) for item in (items or []) if isinstance(item, dict)]
+
+    def _pending_deletions(self):
+        """Return project deletion entries that still have a pending or errored machine."""
+        out = []
+        for entry in (self._project_deletions or ()):
+            machines = (entry or {}).get("machines") or {}
+            if any((m or {}).get("status") in ("pending", "error") for m in machines.values()):
+                out.append(entry)
+        return out
+
     async def _apply_payload(self, payload) -> None:
         """UI thread: apply a finished fetch payload to the widgets."""
         # The fetch is over whichever way it ended: the waiting line comes down
@@ -9482,6 +10019,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             # badge stays up with the rest of the last good data instead of
             # blanking while the restart lasts.
             self._boss_auto = boss_auto if isinstance(boss_auto, dict) else None
+        deletions = payload.get("project_deletions")
+        if deletions is not None:
+            self._project_deletions = list(deletions)
         # A transient failure (the cockpit or the queue is away: a restart)
         # is not the same news as a broken call. It sets the dashboard's
         # ``disconnected`` state -- the last good data stays on screen, the
@@ -10074,6 +10614,17 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             text += "%s disconnected" % sep
         if escalated:
             text += "%s %d escalated" % (sep, escalated)
+        pending_del = self._pending_deletions()
+        if pending_del:
+            parts = []
+            for entry in pending_del[:2]:
+                proj = str(entry.get("project") or "?")
+                waiting = sorted(
+                    m for m, info in (entry.get("machines") or {}).items()
+                    if isinstance(info, dict) and info.get("status") in ("pending", "error")
+                )
+                parts.append("%s (%s)" % (proj, ",".join(waiting)) if waiting else proj)
+            text += " %s pending delete: %s" % (sep, ", ".join(parts))
         return _clean(text)
 
     def _updated_age_text(self):
@@ -10164,6 +10715,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             ("P/U: machine", 8),
             ("p: project", 2),
             ("a: apply", 1),
+            ("D: delete", 1),
             # The map is also on ``g`` and in the help panel; like ``a`` it is
             # the first segment a narrow footer drops, so the task keys, the
             # filter and the quit key keep their room.
@@ -11246,6 +11798,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "  s      settings: which provider/model/effort each role runs on",
             "  +      new project (name + one or more GitHub urls)",
             "  R      repositories of the active project (add one / remove one)",
+            "  D      delete the active project from every machine (or view pending deletes)",
             "  click  a task-pane tab (running/recent/all) filters at once",
             "  c      cancel selected task (press twice)",
             "  r      requeue selected task (press twice)",

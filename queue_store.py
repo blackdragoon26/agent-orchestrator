@@ -129,6 +129,13 @@ CREATE TABLE IF NOT EXISTS projects (
     url TEXT NOT NULL,
     created REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS project_deletions (
+    id TEXT PRIMARY KEY NOT NULL,
+    project TEXT NOT NULL,
+    repo_names TEXT NOT NULL,
+    created REAL NOT NULL,
+    machines TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS placement_failures (
     task_id TEXT NOT NULL REFERENCES tasks(id),
     runner TEXT NOT NULL,
@@ -941,6 +948,74 @@ def _is_known_project(db, project):
     return False
 
 
+def _pending_deletions_for_runner_db(db, runner):
+    """Return deletion tombstones still pending or errored for ``runner``."""
+    rows = db.execute(
+        "SELECT id, project, repo_names, created, machines "
+        "FROM project_deletions ORDER BY created DESC, id DESC"
+    ).fetchall()
+    pending = []
+    for row in rows:
+        machines = json.loads(row["machines"]) if row["machines"] else {}
+        mstate = machines.get(runner)
+        if isinstance(mstate, dict) and mstate.get("status") in ("pending", "error"):
+            pending.append({
+                "id": str(row["id"]),
+                "project": str(row["project"]),
+                "repo_names": json.loads(row["repo_names"]) if row["repo_names"] else [],
+                "created": float(row["created"]),
+                "machines": machines,
+            })
+    return pending
+
+
+def _has_pending_deletion(db, name):
+    """True when any deletion tombstone targeting ``name`` still has an unfinished machine."""
+    rows = db.execute(
+        "SELECT repo_names, machines FROM project_deletions"
+    ).fetchall()
+    for row in rows:
+        repos = json.loads(row["repo_names"]) if row["repo_names"] else []
+        if name not in repos:
+            continue
+        machines = json.loads(row["machines"]) if row["machines"] else {}
+        if any(
+            isinstance(m, dict) and m.get("status") in ("pending", "error")
+            for m in machines.values()
+        ):
+            return True
+    return False
+
+
+def _was_project_deleted(db, name, task_created=None):
+    """True if ``name`` has an unfinished deletion OR was deleted after ``task_created``."""
+    if _has_pending_deletion(db, name):
+        return True
+    rows = db.execute(
+        "SELECT repo_names, created FROM project_deletions"
+    ).fetchall()
+    if task_created is not None:
+        tc = float(task_created)
+        for row in rows:
+            repos = json.loads(row["repo_names"]) if row["repo_names"] else []
+            if name not in repos:
+                continue
+            if float(row["created"]) >= tc:
+                return True
+        return False
+    proj_row = db.execute(
+        "SELECT created FROM projects WHERE name = ?", (name,)
+    ).fetchone()
+    proj_created = float(proj_row["created"]) if proj_row is not None else None
+    for row in rows:
+        repos = json.loads(row["repo_names"]) if row["repo_names"] else []
+        if name not in repos:
+            continue
+        if proj_created is None or float(row["created"]) >= proj_created:
+            return True
+    return False
+
+
 class QueueStore:
     """Store queue state in a SQLite database shared by runner processes."""
 
@@ -1137,6 +1212,10 @@ class QueueStore:
                     "unknown project %s: not registered and served by no runner (fleet project add)"
                     % project
                 )
+            if _has_pending_deletion(db, project):
+                raise ValueError(
+                    "project %s is being deleted and cannot accept new tasks" % project
+                )
             short_name = _dedupe_short_name(db, short_name)
             if task_id is None:
                 while True:
@@ -1170,6 +1249,10 @@ class QueueStore:
         _validate_project_name(name)
         _validate_project_url(url)
         with self._transaction() as db:
+            if _has_pending_deletion(db, name):
+                raise ProjectConflict(
+                    "project %s still has pending deletions on offline machines" % name
+                )
             row = db.execute("SELECT url FROM projects WHERE name = ?", (name,)).fetchone()
             if row is not None:
                 if row["url"] == url:
@@ -1188,6 +1271,172 @@ class QueueStore:
                 {"name": row["name"], "url": row["url"]}
                 for row in db.execute("SELECT name, url FROM projects ORDER BY name")
             ]
+
+    def list_projects_for_runner(self, runner):
+        """Read registered projects and pending/error deletions for ``runner``
+        in one consistent read transaction."""
+        _validate_name(runner, "runner")
+        with self._transaction(write=False) as db:
+            projects = [
+                {"name": row["name"], "url": row["url"]}
+                for row in db.execute("SELECT name, url FROM projects ORDER BY name")
+            ]
+            deletions = _pending_deletions_for_runner_db(db, runner)
+            return projects, deletions
+
+    def delete_project(self, project, repo_names=None, machines=None,
+                       keep_registered=None):
+        """Remove a project (and its unshared repos) from the queue registry and
+        record a per-machine deletion tombstone so offline runners delete their
+        copies when they come back online.
+
+        Never deletes ``agent-orchestrator`` or empty/invalid names.
+        ``keep_registered`` names any repo still used by another project so it
+        is left in ``projects`` and never deleted on any runner.
+        """
+        _validate_project_name(project)
+        if project == "agent-orchestrator":
+            raise ValueError("cannot delete agent-orchestrator")
+        keep = {str(n) for n in (keep_registered or ()) if n}
+        raw_repos = [project] + [str(n) for n in (repo_names or ()) if n]
+        clean_repos = []
+        seen = set()
+        for rname in raw_repos:
+            _validate_project_name(rname)
+            if rname == "agent-orchestrator" or rname in keep or rname in seen:
+                continue
+            seen.add(rname)
+            clean_repos.append(rname)
+
+        now = self._clock()
+        clean_set = set(clean_repos)
+        with self._transaction() as db:
+            for rname in clean_repos:
+                db.execute("DELETE FROM projects WHERE name = ?", (rname,))
+                db.execute(
+                    "UPDATE tasks SET status = 'cancelled', cancel_requested = 1, "
+                    "cancel_confirmed = 1 WHERE project = ? AND status IN ('queued', 'review_pending')",
+                    (rname,),
+                )
+                db.execute(
+                    "UPDATE tasks SET cancel_requested = 1 "
+                    "WHERE project = ? AND status IN ('running', 'reviewing')",
+                    (rname,),
+                )
+            # Strip deleted repos from every runner's cached advertised projects
+            # so an offline runner's stale list never keeps is_known_project True.
+            if clean_set:
+                for rrow in db.execute(
+                    "SELECT runner, projects FROM runners WHERE projects IS NOT NULL"
+                ).fetchall():
+                    parsed = _parse_projects(rrow["projects"])
+                    if parsed is None:
+                        continue
+                    filtered = {k: v for k, v in parsed.items() if k not in clean_set}
+                    if len(filtered) != len(parsed):
+                        db.execute(
+                            "UPDATE runners SET projects = ? WHERE runner = ?",
+                            (json.dumps(filtered), rrow["runner"]),
+                        )
+            known_runners = [
+                str(row["runner"]) for row in db.execute(
+                    "SELECT runner FROM runners ORDER BY runner"
+                ).fetchall()
+                if row["runner"]
+            ]
+            machine_set = list(known_runners)
+            for m in (machines or ()):
+                ms = str(m or "").strip()
+                if ms and ms not in machine_set:
+                    machine_set.append(ms)
+            machine_map = {
+                m: {"status": "pending", "updated": now, "detail": ""}
+                for m in sorted(machine_set)
+            }
+            deletion_id = "del_" + secrets.token_hex(6)
+            db.execute(
+                "INSERT INTO project_deletions (id, project, repo_names, created, machines) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (deletion_id, project, json.dumps(clean_repos), now, json.dumps(machine_map)),
+            )
+            return {
+                "id": deletion_id,
+                "project": project,
+                "repo_names": clean_repos,
+                "created": now,
+                "machines": machine_map,
+            }
+
+    def list_project_deletions(self):
+        """Return all recorded project deletions, newest first."""
+        with self._transaction(write=False) as db:
+            rows = db.execute(
+                "SELECT id, project, repo_names, created, machines "
+                "FROM project_deletions ORDER BY created DESC, id DESC"
+            ).fetchall()
+            out = []
+            for row in rows:
+                out.append({
+                    "id": str(row["id"]),
+                    "project": str(row["project"]),
+                    "repo_names": json.loads(row["repo_names"]) if row["repo_names"] else [],
+                    "created": float(row["created"]),
+                    "machines": json.loads(row["machines"]) if row["machines"] else {},
+                })
+            return out
+
+    def get_project_deletion(self, deletion_id):
+        with self._transaction(write=False) as db:
+            row = db.execute(
+                "SELECT id, project, repo_names, created, machines "
+                "FROM project_deletions WHERE id = ?",
+                (str(deletion_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "id": str(row["id"]),
+                "project": str(row["project"]),
+                "repo_names": json.loads(row["repo_names"]) if row["repo_names"] else [],
+                "created": float(row["created"]),
+                "machines": json.loads(row["machines"]) if row["machines"] else {},
+            }
+
+    def pending_deletions_for_runner(self, runner):
+        """Return project deletion tombstones still pending or errored for ``runner``."""
+        _validate_name(runner, "runner")
+        with self._transaction(write=False) as db:
+            return _pending_deletions_for_runner_db(db, runner)
+
+    def ack_project_deletion(self, deletion_id, runner, status="done", detail=""):
+        """Record one machine's completion (or error) on a project deletion."""
+        _validate_name(runner, "runner")
+        status = str(status or "").strip().lower()
+        if status not in ("done", "error", "pending"):
+            raise ValueError("status must be done, error, or pending")
+        detail = _safe_text(str(detail or ""))[:300]
+        now = self._clock()
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT id, project, repo_names, created, machines "
+                "FROM project_deletions WHERE id = ?",
+                (str(deletion_id),),
+            ).fetchone()
+            if row is None:
+                raise UnknownTask(deletion_id)
+            machines = json.loads(row["machines"]) if row["machines"] else {}
+            machines[runner] = {"status": status, "updated": now, "detail": detail}
+            db.execute(
+                "UPDATE project_deletions SET machines = ? WHERE id = ?",
+                (json.dumps(machines), str(deletion_id)),
+            )
+            return {
+                "id": str(row["id"]),
+                "project": str(row["project"]),
+                "repo_names": json.loads(row["repo_names"]) if row["repo_names"] else [],
+                "created": float(row["created"]),
+                "machines": machines,
+            }
 
     def is_known_project(self, project):
         """True if project is registered or listed in any runner's latest projects."""
@@ -2174,8 +2423,12 @@ class QueueStore:
         is handed over, though all of them stay stored.
         """
         with self._transaction() as db:
-            row = _find_task(db, task_id, "id, status")
-            canonical_id, status = row["id"], row["status"]
+            row = _find_task(db, task_id, "id, status, project, created")
+            canonical_id, status, project, created = (
+                row["id"], row["status"], row["project"], row["created"]
+            )
+            if _was_project_deleted(db, project, task_created=created):
+                raise ValueError(f"cannot requeue task for deleted project {project}")
             if status not in ("escalated", "rejected", "cancelled"):
                 raise ValueError(f"cannot requeue a {status} task")
             db.execute(
@@ -2201,8 +2454,12 @@ class QueueStore:
         deleted and the patch bytes are never rewritten.
         """
         with self._transaction() as db:
-            row = _find_task(db, task_id, "id, status")
-            canonical_id, status = row["id"], row["status"]
+            row = _find_task(db, task_id, "id, status, project, created")
+            canonical_id, status, project, created = (
+                row["id"], row["status"], row["project"], row["created"]
+            )
+            if _was_project_deleted(db, project, task_created=created):
+                raise ValueError(f"cannot re-review task for deleted project {project}")
             if status not in ("escalated", "rejected", "ready"):
                 raise ValueError(f"cannot re-review a {status} task")
             stored = db.execute(

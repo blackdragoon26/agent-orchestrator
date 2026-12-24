@@ -977,9 +977,15 @@ class Runner:
             urllib.request.ProxyHandler({}), _NoRedirect())
         # attempt_id -> (repo, worktree) for worktrees this runner created.
         self._created = {}
+        self._active_projects = {}
         self._created_lock = threading.Lock()
         self._repo_locks_guard = threading.Lock()
         self._repo_locks = {}
+        self._projects_op_lock = threading.RLock()
+        self._deleted_project_mtimes = {}
+        self._known_repo_paths = self._load_known_repo_paths()
+        self._remember_project_paths(self.projects)
+        self._pending_deletions_hint = False
 
     # -- HTTP -------------------------------------------------------------
 
@@ -1001,6 +1007,8 @@ class Runner:
         try:
             with self.opener.open(req, timeout=HTTP_TIMEOUT) as resp:
                 status = resp.status
+                if resp.headers.get("X-Fleet-Pending-Deletions") == "1":
+                    self._pending_deletions_hint = True
                 raw = resp.read()
         except urllib.error.HTTPError as error:
             raw = b""
@@ -1030,6 +1038,8 @@ class Runner:
         try:
             with self.opener.open(req, timeout=HTTP_TIMEOUT) as resp:
                 status = resp.status
+                if resp.headers.get("X-Fleet-Pending-Deletions") == "1":
+                    self._pending_deletions_hint = True
                 raw = resp.read()
         except urllib.error.HTTPError as error:
             raw = b""
@@ -1052,18 +1062,114 @@ class Runner:
     def _auto_projects_path(self):
         return os.path.join(self.home, "projects.auto.json")
 
+    def _known_repo_paths_file(self):
+        return os.path.join(self.home, "repo_paths.json")
+
+    def _load_known_repo_paths(self):
+        """Load persisted project->paths map so worktree cleanup survives
+        ``remove_runner_projects()`` and runner restarts."""
+        path = self._known_repo_paths_file()
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
+            return {}
+        if not isinstance(doc, dict):
+            return {}
+        out = {}
+        for name, val in doc.items():
+            if isinstance(name, str) and isinstance(val, list):
+                paths = [str(p) for p in val if isinstance(p, str) and p]
+                if paths:
+                    out[name] = paths
+        return out
+
+    def _save_known_repo_paths(self):
+        path = self._known_repo_paths_file()
+        try:
+            os.makedirs(self.home, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".repo_paths.", suffix=".tmp",
+                                            dir=self.home)
+            fd_owned = True
+            try:
+                os.fchmod(fd, 0o600)
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+                fd_owned = False
+                with handle:
+                    json.dump(self._known_repo_paths, handle, indent=2, sort_keys=True)
+                    handle.write("\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, path)
+            except Exception:
+                if fd_owned:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _remember_project_paths(self, projects_map):
+        changed = False
+        for name, info in (projects_map or {}).items():
+            ppath = info.get("path") if isinstance(info, dict) else None
+            if not isinstance(name, str) or not ppath:
+                continue
+            abs_p = os.path.abspath(os.path.expanduser(str(ppath)))
+            existing = self._known_repo_paths.setdefault(name, [])
+            if abs_p not in existing:
+                existing.append(abs_p)
+                changed = True
+        if changed:
+            self._save_known_repo_paths()
+
+    def _projects_file_mtime(self):
+        if not self.projects_path:
+            return None
+        try:
+            st = os.stat(self.projects_path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _visible_projects(self):
+        """Projects currently active for leasing (hides tombstoned names without
+        dropping ``_auto_projects`` ownership records before retry succeeds)."""
+        merged = {**self._auto_projects, **self._manual_projects}
+        return {k: v for k, v in merged.items()
+                if k not in self._deleted_project_mtimes}
+
     def reload_projects(self):
         """Reload --projects (when configured) and HOME/projects.auto.json.
         The --projects file wins on a name clash. If a file becomes unreadable
         or invalid, keep the last good set and log one stderr line."""
-        if self.projects_path is not None:
-            loaded = _load_projects(self.projects_path)
-            if loaded is not None:
-                self._manual_projects = loaded
-        auto_loaded = _load_projects(self._auto_projects_path(), missing_ok=True)
-        if auto_loaded is not None:
-            self._auto_projects = auto_loaded
-        self.projects = {**self._auto_projects, **self._manual_projects}
+        with self._projects_op_lock:
+            auto_loaded = _load_projects(self._auto_projects_path(), missing_ok=True)
+            if auto_loaded is not None:
+                self._auto_projects = auto_loaded
+            if self.projects_path is not None:
+                mtime = self._projects_file_mtime()
+                loaded = _load_projects(self.projects_path)
+                if loaded is not None:
+                    # If the projects file changed after a deletion (e.g. the
+                    # user recreated a local project with the same name), stop
+                    # filtering that name out; never unhide an auto-cloned
+                    # project whose clone removal failed and is still pending.
+                    for dname, old_mtime in list(self._deleted_project_mtimes.items()):
+                        if dname in loaded:
+                            unhide = mtime is not None and mtime != old_mtime
+                        else:
+                            unhide = dname not in self._auto_projects
+                        if unhide:
+                            self._deleted_project_mtimes.pop(dname, None)
+                    self._manual_projects = loaded
+            self.projects = self._visible_projects()
+            self._remember_project_paths(self.projects)
 
     def _is_git_work_tree(self, path):
         if not os.path.isdir(path):
@@ -1139,7 +1245,42 @@ class Runner:
             "acceptance_prefix": None,
             "url": url,
         }
-        self.projects = {**self._auto_projects, **self._manual_projects}
+        self.projects = self._visible_projects()
+
+    def _save_auto_projects(self):
+        """Atomically persist ``self._auto_projects`` to ``projects.auto.json``."""
+        auto_path = self._auto_projects_path()
+        entries = []
+        for existing_name, existing_info in sorted(self._auto_projects.items()):
+            item = {"name": existing_name, "path": existing_info["path"]}
+            if "url" in existing_info and existing_info["url"] is not None:
+                item["url"] = existing_info["url"]
+            entries.append(item)
+        os.makedirs(self.home, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".projects.auto.", suffix=".tmp",
+                                        dir=self.home)
+        fd_owned = True
+        try:
+            os.fchmod(fd, 0o600)
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+            fd_owned = False
+            with handle:
+                json.dump({"projects": entries}, handle, indent=2)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, auto_path)
+        except Exception:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
     def _clone_project(self, name, url, dest):
         tmpdir = None
@@ -1219,40 +1360,297 @@ class Runner:
             with self._rebuild_cv:
                 self._rebuild_in_flight = False
 
+    def _is_direct_fleet_child(self, root, path):
+        """True only when ``path`` is a real, non-symlink direct child of ``root``."""
+        if not root or not path or os.path.islink(path):
+            return False
+        real_root = os.path.realpath(root)
+        parent = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+        if parent != real_root:
+            return False
+        real_path = os.path.realpath(path)
+        return real_path != real_root and real_path.startswith(real_root + os.sep)
+
+    def _gitdir_belongs_to_repo(self, worktree_dir, repo_paths):
+        """True only when ``worktree_dir/.git`` points to ``<repo>/.git/worktrees/<...>``."""
+        git_ptr = os.path.join(worktree_dir, ".git")
+        if not os.path.isfile(git_ptr) or os.path.islink(git_ptr):
+            return False
+        try:
+            with open(git_ptr, "r", encoding="utf-8", errors="replace") as fh:
+                first_line = fh.readline(2048).strip()
+        except OSError:
+            return False
+        if not first_line.lower().startswith("gitdir:"):
+            return False
+        raw_target = first_line.split(":", 1)[1].strip()
+        if not raw_target:
+            return False
+        if os.path.isabs(raw_target):
+            target_real = os.path.realpath(raw_target)
+        else:
+            target_real = os.path.realpath(os.path.join(worktree_dir, raw_target))
+        for rpath in repo_paths:
+            if not rpath:
+                continue
+            real_repo = os.path.realpath(rpath)
+            wt_root = os.path.join(real_repo, ".git", "worktrees")
+            if target_real.startswith(wt_root + os.sep):
+                return True
+        return False
+
+    def _cleanup_work_for_project(self, rname, repo_paths):
+        """Remove fleet-owned worktrees and attempt dirs belonging to ``rname``.
+
+        Removes worktrees BEFORE their attempt dirs (which hold ``meta.json``)
+        and returns ``(removed_count, errors_list)`` so any ``OSError`` triggers
+        an ``error`` ACK and an automatic retry on the next sync.
+        """
+        removed = 0
+        errors = []
+        with self._created_lock:
+            active_attempts = set(self._created.keys()) | set(self._active_projects.keys())
+        # Phase 1 (read-only): find attempt dirs matching this project via meta.json.
+        matched_attempts = {}  # entry -> adir
+        attempts_dir = os.path.join(self.home, "attempts")
+        if os.path.isdir(attempts_dir):
+            for entry in list(os.listdir(attempts_dir)):
+                if entry in active_attempts:
+                    continue
+                adir = os.path.join(attempts_dir, entry)
+                if not self._is_direct_fleet_child(attempts_dir, adir):
+                    continue
+                for fname in ("meta.json", "spec.json", "task.json", "review_input.json"):
+                    fpath = os.path.join(adir, fname)
+                    if os.path.isfile(fpath) and not os.path.islink(fpath):
+                        try:
+                            with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+                                doc = json.load(fh)
+                            if isinstance(doc, dict) and doc.get("project") == rname:
+                                matched_attempts[entry] = adir
+                                break
+                        except (OSError, ValueError):
+                            pass
+        # Phase 2: remove worktrees FIRST so meta.json survives if rmtree fails.
+        failed_worktrees = set()
+        work_dir = os.path.join(self.home, "work")
+        clean_paths = [p for p in (repo_paths or ()) if p]
+        if os.path.isdir(work_dir) and (clean_paths or matched_attempts):
+            for entry in list(os.listdir(work_dir)):
+                if entry in active_attempts:
+                    continue
+                wt = os.path.join(work_dir, entry)
+                if not self._is_direct_fleet_child(work_dir, wt):
+                    continue
+                if entry in matched_attempts or self._gitdir_belongs_to_repo(wt, clean_paths):
+                    try:
+                        shutil.rmtree(wt)
+                        removed += 1
+                    except OSError as exc:
+                        failed_worktrees.add(entry)
+                        errors.append("worktree %s: %s" % (entry, exc))
+        # Phase 3: remove attempt dirs only when their worktree did not fail.
+        for entry, adir in matched_attempts.items():
+            if entry in failed_worktrees:
+                continue
+            try:
+                shutil.rmtree(adir)
+                removed += 1
+            except OSError as exc:
+                errors.append("attempt %s: %s" % (entry, exc))
+        return removed, errors
+
+    def _apply_project_deletions(self, deletions):
+        """Apply pending project deletion tombstones and ACK per machine.
+
+        Only deletes clones strictly inside ``self.clone_dir`` and work folders
+        strictly inside ``self.home``. Never deletes user-owned folders outside
+        ``self.clone_dir``, never follows symlinks, never deletes a folder
+        still referenced by another remaining project, and never deletes while
+        an active attempt on this runner is using that project.
+        """
+        tombstoned = set()
+        with self._projects_op_lock:
+            for item in (deletions or ()):
+                if not isinstance(item, dict):
+                    continue
+                del_id = str(item.get("id") or "")
+                project = str(item.get("project") or "")
+                raw_names = item.get("repo_names")
+                if not del_id or not project or project == "agent-orchestrator":
+                    continue
+                # Use ONLY the explicit unshared repo_names from the queue tombstone
+                # (queue_store.delete_project already excludes any shared repo in
+                # keep_registered, even if its name equals project).
+                if not isinstance(raw_names, list):
+                    raw_names = [project]
+                target_names = []
+                for name in raw_names:
+                    if (isinstance(name, str) and _PROJECT.fullmatch(name)
+                            and name not in (".", "..", "agent-orchestrator")
+                            and name not in target_names):
+                        target_names.append(name)
+                tombstoned.update(target_names)
+
+                # Never delete a project that has an active attempt in flight on
+                # this runner: leave the tombstone pending so the next tick
+                # cleans it up as soon as the cancelled attempt exits.
+                with self._created_lock:
+                    busy_projects = set(self._active_projects.values())
+                if any(rname in busy_projects for rname in target_names):
+                    continue
+
+                # Compute paths still used by OTHER remaining projects on this runner.
+                target_set = set(target_names)
+                shared_realpaths = set()
+                for pname, info in list(self.projects.items()):
+                    if pname in target_set:
+                        continue
+                    ppath = info.get("path") if isinstance(info, dict) else None
+                    if ppath:
+                        shared_realpaths.add(os.path.realpath(os.path.expanduser(str(ppath))))
+
+                removed_parts = []
+                kept_parts = []
+                errors = []
+                auto_changed = False
+                paths_changed = False
+                cur_mtime = self._projects_file_mtime()
+                for rname in target_names:
+                    clone_path = os.path.join(self.clone_dir, rname)
+                    known_paths = [clone_path]
+                    for source in (self._auto_projects, self._manual_projects):
+                        info = source.get(rname)
+                        ppath = info.get("path") if isinstance(info, dict) else None
+                        if ppath and ppath not in known_paths:
+                            known_paths.append(ppath)
+                    for prev_path in self._known_repo_paths.get(rname) or ():
+                        if prev_path and prev_path not in known_paths:
+                            known_paths.append(prev_path)
+                    # Check if ANY known path for rname is shared before cleaning!
+                    unshared_paths = [
+                        p for p in known_paths
+                        if os.path.realpath(os.path.expanduser(str(p))) not in shared_realpaths
+                    ]
+                    was_auto_cloned = rname in self._auto_projects
+                    self._manual_projects.pop(rname, None)
+                    self._deleted_project_mtimes[rname] = cur_mtime
+                    self._clone_failed_at.pop(rname, None)
+                    self._disallowed_logged.discard(rname)
+
+                    if not unshared_paths:
+                        if was_auto_cloned:
+                            self._auto_projects.pop(rname, None)
+                            auto_changed = True
+                        kept_parts.append("%s (shared)" % rname)
+                        continue
+
+                    repo_errors = []
+                    with self._repo_lock(clone_path):
+                        work_removed, work_errors = self._cleanup_work_for_project(
+                            rname, unshared_paths
+                        )
+                        if work_removed:
+                            removed_parts.append("%d work dir(s)" % work_removed)
+                        if work_errors:
+                            repo_errors.extend(work_errors)
+                        if os.path.lexists(clone_path):
+                            real_clone = os.path.realpath(clone_path)
+                            if real_clone in shared_realpaths:
+                                kept_parts.append("%s (shared)" % rname)
+                            elif (was_auto_cloned
+                                  and self._is_direct_fleet_child(self.clone_dir, clone_path)):
+                                try:
+                                    shutil.rmtree(clone_path)
+                                    removed_parts.append("clone %s" % rname)
+                                except OSError as exc:
+                                    repo_errors.append("%s: %s" % (rname, exc))
+                            else:
+                                kept_parts.append("%s (not runner-cloned)" % rname)
+                    if repo_errors:
+                        errors.extend(repo_errors)
+                    else:
+                        if was_auto_cloned:
+                            self._auto_projects.pop(rname, None)
+                            auto_changed = True
+                        if rname in self._known_repo_paths:
+                            self._known_repo_paths.pop(rname, None)
+                            paths_changed = True
+                if paths_changed:
+                    self._save_known_repo_paths()
+                if auto_changed:
+                    try:
+                        self._save_auto_projects()
+                    except Exception as exc:
+                        errors.append("auto-projects save: %s" % exc)
+                self.projects = self._visible_projects()
+                ack_status = "error" if errors else "done"
+                detail_parts = []
+                if removed_parts:
+                    detail_parts.append("removed " + ", ".join(removed_parts))
+                if kept_parts:
+                    detail_parts.append("kept " + ", ".join(kept_parts))
+                if errors:
+                    detail_parts.append("errors: " + "; ".join(errors))
+                detail = "; ".join(detail_parts) or "nothing to remove (already gone)"
+                self.post(
+                    "/v1/projects/deletions/%s/ack" % urllib.parse.quote(del_id, safe=""),
+                    {"status": ack_status, "detail": detail},
+                )
+        return tombstoned
+
+    def _sync_project_deletions(self):
+        """Fetch and apply pending project deletions from the queue."""
+        self._pending_deletions_hint = False
+        status, body = self.get("/v1/projects/deletions")
+        if (status != 200 or not isinstance(body, dict)
+                or not isinstance(body.get("deletions"), list)):
+            return
+        self._apply_project_deletions(body["deletions"])
+
     def _sync_projects_once(self):
         status, body = self.get("/v1/projects")
         if (status != 200 or not isinstance(body, dict)
                 or not isinstance(body.get("projects"), list)):
             sys.stderr.write("runner: project sync failed (status %s)\n" % status)
             return
+        with self._projects_op_lock:
+            # Always process pending deletions BEFORE auto-cloning so a deleted
+            # project is cleaned up and never re-cloned.
+            tombstoned = set()
+            if isinstance(body.get("deletions"), list) and body["deletions"]:
+                tombstoned = self._apply_project_deletions(body["deletions"])
 
-        for entry in body["projects"]:
-            if not isinstance(entry, dict):
-                continue
-            name = entry.get("name")
-            url = entry.get("url")
-            if (not isinstance(name, str) or not _PROJECT.fullmatch(name)
-                    or name in (".", "..")):
-                continue
-            if name in self.projects:
-                continue
-            if not is_allowed_remote_url(url, self.allowed_remotes):
-                if name not in self._disallowed_logged:
-                    self._disallowed_logged.add(name)
+            for entry in body["projects"]:
+                if not isinstance(entry, dict):
+                    continue
+                name = entry.get("name")
+                url = entry.get("url")
+                if (not isinstance(name, str) or not _PROJECT.fullmatch(name)
+                        or name in (".", "..")):
+                    continue
+                if name in tombstoned:
+                    continue
+                self._deleted_project_mtimes.pop(name, None)
+                if name in self.projects:
+                    continue
+                if not is_allowed_remote_url(url, self.allowed_remotes):
+                    if name not in self._disallowed_logged:
+                        self._disallowed_logged.add(name)
+                        sys.stderr.write(
+                            "runner: skipping disallowed remote for project %s\n" % name)
+                    continue
+                last_fail = self._clone_failed_at.get(name)
+                if (last_fail is not None
+                        and (self.clock() - last_fail) < CLONE_RETRY_INTERVAL):
+                    continue
+                dest = os.path.join(self.clone_dir, name)
+                if os.path.lexists(dest):
                     sys.stderr.write(
-                        "runner: skipping disallowed remote for project %s\n" % name)
-                continue
-            last_fail = self._clone_failed_at.get(name)
-            if (last_fail is not None
-                    and (self.clock() - last_fail) < CLONE_RETRY_INTERVAL):
-                continue
-            dest = os.path.join(self.clone_dir, name)
-            if os.path.lexists(dest):
-                sys.stderr.write(
-                    "runner: clone destination already exists for project %s; skipping\n"
-                    % name)
-                continue
-            self._clone_project(name, url, dest)
+                        "runner: clone destination already exists for project %s; skipping\n"
+                        % name)
+                    continue
+                self._clone_project(name, url, dest)
 
     def _maybe_fetch_origin(self, repo):
         """When --allowed-remotes is configured and repo's origin remote URL
@@ -1366,6 +1764,8 @@ class Runner:
         on success, or (None, reason) on any error (3xx, bad status, bad
         JSON, unreachable)."""
         self.reload_projects()
+        if self._pending_deletions_hint:
+            self._sync_project_deletions()
         if self.allowed_remotes is not None:
             self.sync_projects()
 
@@ -1408,6 +1808,8 @@ class Runner:
             payload["health"] = self._lease_health()
 
         status, body = self.post("/v1/lease", payload)
+        if self._pending_deletions_hint:
+            self._sync_project_deletions()
         if level >= 2 and status == 400 and _is_unknown_keys_error(body):
             if self.opt_in_tags:
                 return None, "queue server rejected lease metadata; refusing to lease without opt_in_tags"
@@ -1773,6 +2175,15 @@ class Runner:
 
         attempt_id = lease["attempt_id"]
         project = lease["project"]
+        with self._created_lock:
+            self._active_projects[attempt_id] = project
+        try:
+            return self._handle_active_lease(lease, kind, attempt_id, project)
+        finally:
+            with self._created_lock:
+                self._active_projects.pop(attempt_id, None)
+
+    def _handle_active_lease(self, lease, kind, attempt_id, project):
         base_sha = lease["base_sha"]
 
         # Placement checks, before any worktree exists.
@@ -1822,6 +2233,16 @@ class Runner:
 
         attempt_dir = os.path.join(self.home, "attempts", attempt_id)
         os.makedirs(attempt_dir, exist_ok=True)
+        try:
+            with open(os.path.join(attempt_dir, "meta.json"), "w", encoding="utf-8") as mf:
+                json.dump({
+                    "project": project,
+                    "task_id": lease.get("task_id"),
+                    "attempt_id": attempt_id,
+                    "kind": kind,
+                }, mf)
+        except OSError:
+            pass
 
         if kind == "review":
             return self._handle_review(lease, attempt_id, repo, base_sha,

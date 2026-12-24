@@ -2343,6 +2343,10 @@ class StartupTest(unittest.TestCase):
             # disk). Both behind the chat/actions token.
             ("POST", "/v1/projects/{name}/repos"),
             ("POST", "/v1/projects/{name}/repos/{repo}/remove"),
+            ("GET", "/v1/projects/deletions"),
+            ("POST", "/v1/projects/deletions/{id}/dismiss"),
+            ("GET", "/v1/projects/{name}/delete-preview"),
+            ("POST", "/v1/projects/{name}/delete"),
             ("GET", "/v1/conversations"),
             ("POST", "/v1/conversations"),
             ("POST", "/v1/conversations/{id}/messages"),

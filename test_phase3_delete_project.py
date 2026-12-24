@@ -1,0 +1,1225 @@
+"""Stress tests for Phase 3 (Item 8): delete a project across every machine.
+
+Exercises real git repos, SQLite QueueStore, QueueHTTPServer, CockpitHTTPServer,
+CockpitClient, simulated multi-machine Runners (node-a, node-b, node-c),
+offline-machine pending tombstones, unpushed commits & unsaved changes warnings,
+shared-repo & user-folder safety boundaries, local runner worktree/active-task
+protection, dismiss/retry recovery, recreated local projects, and the Fleet TUI
+DeleteProjectScreen.
+"""
+
+import asyncio
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+import cockpit_server
+import fleet_cockpit_client
+import fleet_cockpit_store
+import queue_server
+import queue_store
+import runner as runner_mod
+
+try:
+    import fleet_tui
+except ImportError:
+    fleet_tui = None
+
+
+def _git(repo, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_AUTHOR_NAME"] = "Test User"
+    env["GIT_AUTHOR_EMAIL"] = "test@example.com"
+    env["GIT_COMMITTER_NAME"] = "Test User"
+    env["GIT_COMMITTER_EMAIL"] = "test@example.com"
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True, text=True, env=env, check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _init_repo_with_commit(path, filename="README.md", content="hello\n"):
+    os.makedirs(path, exist_ok=True)
+    _git(path, "init", "-b", "main")
+    (Path(path) / filename).write_text(content, encoding="utf-8")
+    _git(path, "add", filename)
+    _git(path, "commit", "-m", "initial commit")
+    return _git(path, "rev-parse", "HEAD")
+
+
+def _init_bare_remote(path):
+    os.makedirs(path, exist_ok=True)
+    _git(path, "init", "--bare", "-b", "main")
+    return str(path)
+
+
+def _q_token_entry(token, role, runner=None):
+    return (hashlib.sha256(token.encode("utf-8")).hexdigest(), role, runner)
+
+
+def _c_token_entry(token, role):
+    return (hashlib.sha256(token.encode("utf-8")).hexdigest(), role)
+
+
+def _make_runner_instance(home, clone_dir, queue_url, token, projects=None,
+                          projects_path=None,
+                          allowed_remotes=("https://github.com/test/",)):
+    class _Args:
+        pass
+
+    args = _Args()
+    args.queue = queue_url
+    args.token = token
+    args.home = str(home)
+    args.clone_dir = str(clone_dir)
+    args.projects = projects or {}
+    args.projects_path = str(projects_path) if projects_path else None
+    args.allowed_remotes = list(allowed_remotes) if allowed_remotes is not None else None
+    args.providers = ["vibe"]
+    args.adapters = {}
+    args.reviews = {}
+    args.arch = "arm64"
+    args.tags = []
+    args.opt_in_tags = []
+    args.roles = None
+    args.idle = 0.05
+    args.pool = 1
+    args.heartbeat = 30.0
+    return runner_mod.Runner(args)
+
+
+class _Harness:
+    """Real QueueHTTPServer + real CockpitHTTPServer wired together in-process."""
+
+    def __init__(self, tmpdir):
+        self.tmp = Path(tmpdir)
+        self.now = 1_700_000_000.0
+        self.queue_db = str(self.tmp / "queue.db")
+        self.qstore = queue_store.QueueStore(self.queue_db, clock=lambda: self.now)
+
+        self.submit_tok = "tok-submit-1"
+        self.actions_tok = "tok-actions-1"
+        self.chat_tok = "tok-chat-1"
+        self.local_host = cockpit_server.fleet_cockpit_chat.local_machine() or "local-host"
+        self.runner_tokens = {
+            "node-a": "tok-runner-a",
+            "node-b": "tok-runner-b",
+            "node-c": "tok-runner-c",
+            self.local_host: "tok-runner-local",
+        }
+        q_entries = [
+            _q_token_entry(self.submit_tok, "submit"),
+            _q_token_entry(self.actions_tok, "actions"),
+        ] + [
+            _q_token_entry(tok, "runner", name)
+            for name, tok in self.runner_tokens.items()
+        ]
+        self.qserver = queue_server.QueueHTTPServer(
+            ("127.0.0.1", 0), queue_server.Handler, self.qstore, q_entries,
+            300.0, 10.0, 30.0,
+        )
+        self.qthread = threading.Thread(target=self.qserver.serve_forever, daemon=True)
+        self.qthread.start()
+        self.queue_url = "http://127.0.0.1:%d" % self.qserver.server_address[1]
+
+        self.cockpit_home = self.tmp / "cockpit_home"
+        self.cockpit_home.mkdir()
+        self.projects_root = self.tmp / "fleet-projects"
+        self.projects_root.mkdir()
+        self.runner_projects_file = self.tmp / "local-runner-projects.json"
+        self.runner_projects_file.write_text(json.dumps({"projects": []}), encoding="utf-8")
+        os.chmod(self.runner_projects_file, 0o600)
+
+        self.cstore = fleet_cockpit_store.CockpitStore(str(self.cockpit_home))
+        self.qactions = cockpit_server.QueueActions(
+            self.queue_url, self.actions_tok, submit_token=self.submit_tok,
+        )
+        self.qreg = cockpit_server.QueueRegistrar(self.queue_url, self.submit_tok)
+        self.state = cockpit_server.CockpitState(
+            store=self.cstore,
+            vibe=None,
+            projects_root=str(self.projects_root),
+            turns_dir=str(self.cockpit_home / "turns"),
+            allowed_prefixes=("https://github.com/test/",),
+            runner_projects=str(self.runner_projects_file),
+            queue=self.qreg,
+            queue_actions=self.qactions,
+            ai_home=str(self.cockpit_home),
+        )
+        c_entries = [
+            _c_token_entry(self.chat_tok, "chat"),
+            _c_token_entry(self.actions_tok, "actions"),
+        ]
+        self.cserver = cockpit_server.CockpitHTTPServer(
+            ("127.0.0.1", 0), cockpit_server.Handler, self.state, c_entries,
+            10.0, 30.0,
+        )
+        self.cthread = threading.Thread(target=self.cserver.serve_forever, daemon=True)
+        self.cthread.start()
+        self.cockpit_url = "http://127.0.0.1:%d" % self.cserver.server_address[1]
+        self.chat_tok_file = self.tmp / "chat.token"
+        self.chat_tok_file.write_text(self.chat_tok + "\n", encoding="utf-8")
+        os.chmod(self.chat_tok_file, 0o600)
+        self.client = fleet_cockpit_client.CockpitClient(
+            self.cockpit_url, str(self.chat_tok_file),
+        )
+
+    def close(self):
+        self.cserver.shutdown()
+        self.cserver.server_close()
+        self.qserver.shutdown()
+        self.qserver.server_close()
+
+    def register_runner_heartbeat(self, name, online=True):
+        saved = self.now
+        if not online:
+            self.now = saved - 600.0
+        self.qstore.report_health(name, {"ok": True})
+        self.now = saved
+
+    def make_runner(self, name, projects=None, projects_path=None):
+        rhome = self.tmp / ("runner_" + name)
+        cdir = rhome / "clones"
+        rhome.mkdir(parents=True, exist_ok=True)
+        cdir.mkdir(parents=True, exist_ok=True)
+        r = _make_runner_instance(
+            rhome, cdir, self.queue_url, self.runner_tokens[name],
+            projects=projects, projects_path=projects_path,
+        )
+        r.clone_fn = lambda url, tmpdir: os.makedirs(tmpdir, exist_ok=True)
+        return r, rhome, cdir
+
+
+class TestDeleteProjectEndToEnd(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.h = _Harness(self._td.name)
+
+    def tearDown(self):
+        self.h.close()
+        self._td.cleanup()
+
+    def test_end_to_end_three_machines_with_offline_node_and_warnings(self):
+        # 1. Bare remote (simulates GitHub -- MUST NEVER be touched).
+        bare_remote = _init_bare_remote(self.h.tmp / "github_remote" / "throwaway.git")
+
+        # 2. Cockpit fleet-owned clone under projects_root/throwaway with
+        #    unpushed commits + unsaved changes.
+        repo_path = self.h.projects_root / "throwaway"
+        head_sha = _init_repo_with_commit(repo_path)
+        _git(repo_path, "remote", "add", "origin", bare_remote)
+        _git(repo_path, "push", "-u", "origin", "main")
+        (repo_path / "a.txt").write_text("v1\n", encoding="utf-8")
+        _git(repo_path, "add", "a.txt")
+        _git(repo_path, "commit", "-m", "unpushed one")
+        (repo_path / "b.txt").write_text("v2\n", encoding="utf-8")
+        _git(repo_path, "add", "b.txt")
+        _git(repo_path, "commit", "-m", "unpushed two")
+        (repo_path / "README.md").write_text("dirty edit\n", encoding="utf-8")
+        (repo_path / "scratch.tmp").write_text("untracked\n", encoding="utf-8")
+
+        self.h.cstore.add_project(
+            "throwaway", str(repo_path), "https://github.com/test/throwaway", "remote",
+            fleet_owned=True,
+        )
+        cockpit_server.append_runner_project(
+            str(self.h.runner_projects_file), "throwaway", str(repo_path),
+        )
+        self.h.qstore.register_project("throwaway", "https://github.com/test/throwaway")
+
+        conv = self.h.cstore.create_conversation("throwaway", "sess-throwaway-1")
+        self.h.cstore.append_message(conv["id"], "user", "hello throwaway")
+        transcript_path = self.h.cstore.transcript_path(conv["id"])
+        self.assertTrue(os.path.exists(transcript_path))
+
+        self.h.state.update_ai_settings({
+            "scope": "project",
+            "project": "throwaway",
+            "roles": {"worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017", "effort": "high"}},
+        })
+        self.assertIn("throwaway", self.h.state.ai_settings()["projects"])
+
+        # Add a running task on remote node-a and a queued task
+        t_run = self.h.qstore.submit(
+            "throwaway", head_sha, "running work", "README.md", "true",
+            short_name="throwaway: build",
+        )
+        self.h.qstore.lease_work("node-a", ["vibe"], projects={"throwaway": ["work"]})
+        t_queued = self.h.qstore.submit(
+            "throwaway", head_sha, "queued work", "README.md", "true",
+            short_name="throwaway: test",
+        )
+
+        # Register 3 runners: node-a & node-b online, node-c OFFLINE.
+        self.h.register_runner_heartbeat("node-a", online=True)
+        self.h.register_runner_heartbeat("node-b", online=True)
+        self.h.register_runner_heartbeat("node-c", online=False)
+
+        runners = {}
+        for mname in ("node-a", "node-b", "node-c"):
+            r, rhome, cdir = self.h.make_runner(mname)
+            clone_dir = cdir / "throwaway"
+            _init_repo_with_commit(clone_dir)
+            r._auto_projects["throwaway"] = {
+                "path": str(clone_dir),
+                "url": "https://github.com/test/throwaway",
+                "roles": ["work", "review"],
+            }
+            r._save_auto_projects()
+            r.projects = dict(r._auto_projects)
+            wt = rhome / "work" / "wt-throwaway"
+            wt.mkdir(parents=True)
+            (wt / ".git").write_text("gitdir: %s/.git/worktrees/wt1\n" % os.path.realpath(clone_dir))
+            wt_other = rhome / "work" / "wt-other"
+            wt_other.mkdir(parents=True)
+            (wt_other / ".git").write_text("gitdir: /somewhere/else/.git/worktrees/o1\n")
+
+            att = rhome / "attempts" / "att-throwaway"
+            att.mkdir(parents=True)
+            (att / "spec.json").write_text(json.dumps({"project": "throwaway"}))
+            att_other = rhome / "attempts" / "att-other"
+            att_other.mkdir(parents=True)
+            (att_other / "spec.json").write_text(json.dumps({"project": "otherproj"}))
+            runners[mname] = (r, rhome, cdir, clone_dir, wt, wt_other, att, att_other)
+
+        # 3. Preview deletion via CockpitClient
+        preview = self.h.client.preview_delete_project("throwaway")
+        self.assertEqual(preview["project"], "throwaway")
+        self.assertEqual(len(preview["will_delete"]["folders"]), 1)
+        self.assertEqual(preview["will_delete"]["conversations"], 1)
+        self.assertTrue(preview["will_delete"]["settings"])
+        self.assertEqual(preview["warnings"]["unpushed_commits"][0]["count"], 2)
+        self.assertEqual(preview["warnings"]["unsaved_changes"][0]["count"], 2)
+        self.assertEqual(len(preview["warnings"]["running_tasks"]), 1)
+        self.assertEqual(len(preview["warnings"]["queued_tasks"]), 1)
+        m_by_name = {m["machine"]: m for m in preview["machines"]}
+        self.assertTrue(m_by_name["node-a"]["online"])
+        self.assertTrue(m_by_name["node-b"]["online"])
+        self.assertFalse(m_by_name["node-c"]["online"])
+
+        # 4. Wrong confirmation name is refused (nothing deleted!)
+        with self.assertRaises(fleet_cockpit_client.CockpitError) as ctx:
+            self.h.client.delete_project("throwaway", "wrong-name")
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertTrue(repo_path.exists())
+
+        # 5. Confirm with exact project name + verify turn_dir cleanup
+        turn_dir = Path(self.h.state.turns_dir) / conv["id"] / "1"
+        turn_dir.mkdir(parents=True, exist_ok=True)
+        (turn_dir / "out.txt").write_text("turn output\n", encoding="utf-8")
+
+        result = self.h.client.delete_project("throwaway", "throwaway")
+        self.assertTrue(result["deleted"])
+        del_id = result["deletion"]["id"]
+
+        self.assertFalse(repo_path.exists())
+        self.assertNotIn("throwaway", [p["name"] for p in self.h.cstore.list_projects()])
+        self.assertEqual(self.h.cstore.list_conversations("throwaway"), [])
+        self.assertFalse(os.path.exists(transcript_path))
+        self.assertFalse((Path(self.h.state.turns_dir) / conv["id"]).exists())
+        self.assertNotIn("throwaway", self.h.state.ai_settings()["projects"])
+        rp_doc = json.loads(self.h.runner_projects_file.read_text(encoding="utf-8"))
+        self.assertEqual(rp_doc["projects"], [])
+
+        # Queue registry empty, queued cancelled, running cancel_requested
+        self.assertEqual(self.h.qstore.list_projects(), [])
+        self.assertEqual(self.h.qstore.get_task(t_queued)["status"], "cancelled")
+        self.assertTrue(self.h.qstore.get_task(t_run)["cancel_requested"])
+        with self.assertRaises(ValueError):
+            self.h.qstore.requeue(t_queued)
+        with self.assertRaises(ValueError):
+            self.h.qstore.submit("throwaway", head_sha, "new work", "README.md", "true")
+        with self.assertRaises(queue_store.ProjectConflict):
+            self.h.qstore.register_project("throwaway", "https://github.com/test/throwaway")
+
+        # Bare remote untouched
+        self.assertTrue(os.path.isdir(bare_remote))
+        self.assertEqual(_git(bare_remote, "rev-parse", "refs/heads/main"), head_sha)
+
+        # 6. Online runners (node-a, node-b) poll lease -> get
+        #    X-Fleet-Pending-Deletions: 1 -> immediately delete & ACK!
+        for mname in ("node-a", "node-b"):
+            r, rhome, cdir, clone_dir, wt, wt_other, att, att_other = runners[mname]
+            r.lease()
+            self.assertFalse(clone_dir.exists(), "%s clone should be gone" % mname)
+            self.assertFalse(wt.exists(), "%s worktree should be gone" % mname)
+            self.assertFalse(att.exists(), "%s attempt dir should be gone" % mname)
+            self.assertTrue(wt_other.exists(), "%s unrelated worktree kept" % mname)
+            self.assertTrue(att_other.exists(), "%s unrelated attempt dir kept" % mname)
+            self.assertNotIn("throwaway", r.projects)
+
+        deletions = self.h.client.project_deletions()
+        entry = next(d for d in deletions if d["id"] == del_id)
+        self.assertEqual(entry["machines"]["node-a"]["status"], "done")
+        self.assertEqual(entry["machines"]["node-b"]["status"], "done")
+        self.assertEqual(entry["machines"]["node-c"]["status"], "pending")
+
+        # 7. Offline node-c comes back online later and runs sync_projects() ->
+        #    deletes its copy, NEVER re-clones, and ACKs done!
+        r_c, _rh, _cd, clone_c, wt_c, wt_other_c, att_c, att_other_c = runners["node-c"]
+        cloned_urls = []
+        r_c.clone_fn = lambda url, tmpdir: cloned_urls.append(url)
+        r_c.sync_projects()
+        self.assertEqual(cloned_urls, [])
+        self.assertFalse(clone_c.exists())
+        self.assertFalse(wt_c.exists())
+        self.assertFalse(att_c.exists())
+        self.assertTrue(wt_other_c.exists())
+        self.assertTrue(att_other_c.exists())
+
+        deletions_after = self.h.client.project_deletions()
+        entry_after = next(d for d in deletions_after if d["id"] == del_id)
+        self.assertEqual(entry_after["machines"]["node-c"]["status"], "done")
+
+    def test_local_runner_pointing_at_cockpit_folder_protects_active_task_and_cleans_worktree(self):
+        # Local runner uses cockpit's own projects_root/<name> via projects_path.
+        repo_path = self.h.projects_root / "localshared"
+        head_sha = _init_repo_with_commit(repo_path)
+        self.h.cstore.add_project(
+            "localshared", str(repo_path), "https://github.com/test/localshared", "remote",
+            fleet_owned=True,
+        )
+        cockpit_server.append_runner_project(
+            str(self.h.runner_projects_file), "localshared", str(repo_path),
+        )
+        self.h.qstore.register_project("localshared", "https://github.com/test/localshared")
+        self.h.register_runner_heartbeat(self.h.local_host, online=True)
+
+        # Build local runner pointing at runner_projects_file and create a
+        # real worktree pointing into projects_root/localshared/.git/worktrees
+        r_local, rhome, _cdir = self.h.make_runner(
+            self.h.local_host, projects_path=self.h.runner_projects_file,
+        )
+        r_local.reload_projects()
+        wt = rhome / "work" / "wt-local-1"
+        wt.mkdir(parents=True)
+        (wt / ".git").write_text("gitdir: %s/.git/worktrees/wt-local-1\n" % os.path.realpath(repo_path))
+
+        # Lease an active task on the local runner -> cockpit MUST refuse 409!
+        tid = self.h.qstore.submit(
+            "localshared", head_sha, "active local work", "README.md", "true",
+            short_name="localshared: active",
+        )
+        lease = self.h.qstore.lease_work(
+            self.h.local_host, ["vibe"], projects={"localshared": ["work"]},
+        )
+        with self.assertRaises(fleet_cockpit_client.CockpitError) as ctx:
+            self.h.client.delete_project("localshared", "localshared")
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertTrue(repo_path.exists())
+
+        # Finish the local runner's attempt, then delete succeeds!
+        self.h.qstore.complete_work(
+            lease["attempt_id"], self.h.local_host, exit_code=1, patch=b"",
+        )
+        result = self.h.client.delete_project("localshared", "localshared")
+        self.assertTrue(result["deleted"])
+        self.assertFalse(repo_path.exists())
+        # Cockpit ALREADY removed localshared from runner_projects_file!
+        # Simulate a brand-new restarted local runner calling reload_projects()
+        # and then lease(): it MUST still find and delete wt-local-1!
+        r_restarted, _, _ = self.h.make_runner(
+            self.h.local_host, projects_path=self.h.runner_projects_file,
+        )
+        r_restarted.lease()
+        self.assertFalse(wt.exists(), "worktree for cockpit folder must be deleted even after reload & restart")
+        entry = self.h.qstore.get_project_deletion(result["deletion"]["id"])
+        self.assertEqual(entry["machines"][self.h.local_host]["status"], "done")
+
+    def test_recreated_local_project_can_requeue_and_runner_reloads_without_restart(self):
+        repo_path = self.h.projects_root / "reborn"
+        head1 = _init_repo_with_commit(repo_path)
+        self.h.cstore.add_project("reborn", str(repo_path), None, "local", fleet_owned=True)
+        cockpit_server.append_runner_project(
+            str(self.h.runner_projects_file), "reborn", str(repo_path),
+        )
+        self.h.register_runner_heartbeat(self.h.local_host, online=True)
+        r_local, _rh, _cd = self.h.make_runner(
+            self.h.local_host, projects_path=self.h.runner_projects_file,
+        )
+        r_local.reload_projects()
+        self.assertIn("reborn", r_local.projects)
+
+        # Delete reborn and let local runner ACK done
+        self.h.client.delete_project("reborn", "reborn")
+        r_local.lease()
+        self.assertNotIn("reborn", r_local.projects)
+
+        # Advance clock and recreate local project "reborn"
+        self.h.now += 10.0
+        head2 = _init_repo_with_commit(repo_path, filename="v2.txt", content="reborn\n")
+        self.h.cstore.add_project("reborn", str(repo_path), None, "local", fleet_owned=True)
+        cockpit_server.append_runner_project(
+            str(self.h.runner_projects_file), "reborn", str(repo_path),
+        )
+        # Running runner reloads projects_path and picks up recreated local project!
+        r_local.reload_projects()
+        self.assertIn("reborn", r_local.projects)
+
+        # Submit a new task on recreated local project, cancel it, and requeue it!
+        t_new = self.h.qstore.submit("reborn", head2, "new task", "v2.txt", "true")
+        self.h.qstore.cancel(t_new)
+        self.h.qstore.requeue(t_new)
+        self.assertEqual(self.h.qstore.get_task(t_new)["status"], "queued")
+
+    def test_dismiss_retired_machine_and_retry_local_error(self):
+        repo_path = self.h.projects_root / "stuckproj"
+        _init_repo_with_commit(repo_path)
+        self.h.cstore.add_project(
+            "stuckproj", str(repo_path), "https://github.com/test/stuckproj", "remote",
+            fleet_owned=True,
+        )
+        self.h.qstore.register_project("stuckproj", "https://github.com/test/stuckproj")
+        self.h.register_runner_heartbeat("node-c", online=False)
+        self.h.register_runner_heartbeat(self.h.local_host, online=True)
+
+        # Simulate local rmtree failing on first delete
+        orig_rmtree = cockpit_server.shutil.rmtree
+
+        def _boom(path, *a, **kw):
+            if os.path.realpath(str(path)) == os.path.realpath(str(repo_path)):
+                raise OSError("temporary lock")
+            return orig_rmtree(path, *a, **kw)
+
+        cockpit_server.shutil.rmtree = _boom
+        try:
+            result = self.h.client.delete_project("stuckproj", "stuckproj")
+        finally:
+            cockpit_server.shutil.rmtree = orig_rmtree
+
+        del_id = result["deletion"]["id"]
+        cockpit_key = self.h.local_host + "-cockpit"
+        self.assertEqual(result["deletion"]["machines"][cockpit_key]["status"], "error")
+        self.assertTrue(repo_path.exists())
+
+        # Retry local cockpit cleanup via dismiss endpoint with action="retry"!
+        retried = self.h.client.dismiss_project_deletion(del_id, cockpit_key, action="retry")
+        self.assertEqual(retried["deletion"]["machines"][cockpit_key]["status"], "done")
+        self.assertFalse(repo_path.exists())
+
+        # Dismiss retired offline node-c AND local runner -> unblocks re-register!
+        self.h.client.dismiss_project_deletion(del_id, "node-c", action="dismiss")
+        self.h.client.dismiss_project_deletion(del_id, self.h.local_host, action="dismiss")
+        # Now re-registering "stuckproj" succeeds cleanly!
+        proj, created = self.h.qstore.register_project(
+            "stuckproj", "https://github.com/test/stuckproj",
+        )
+        self.assertTrue(created)
+        self.assertEqual(proj["name"], "stuckproj")
+
+    def test_safety_never_deletes_agent_orchestrator(self):
+        ao_path = self.h.projects_root / "agent-orchestrator"
+        _init_repo_with_commit(ao_path)
+        self.h.cstore.add_project(
+            "agent-orchestrator", str(ao_path),
+            "https://github.com/test/agent-orchestrator", "remote",
+        )
+        with self.assertRaises(fleet_cockpit_client.CockpitError) as ctx:
+            self.h.client.preview_delete_project("agent-orchestrator")
+        self.assertEqual(ctx.exception.status, 400)
+        with self.assertRaises(fleet_cockpit_client.CockpitError) as ctx2:
+            self.h.client.delete_project("agent-orchestrator", "agent-orchestrator")
+        self.assertEqual(ctx2.exception.status, 400)
+        with self.assertRaises(ValueError):
+            self.h.qstore.delete_project("agent-orchestrator")
+        with self.assertRaises(ValueError):
+            self.h.cstore.delete_project("agent-orchestrator")
+        self.assertTrue(ao_path.exists())
+
+    def test_safety_keeps_shared_repo_used_by_another_project(self):
+        shared_path = self.h.projects_root / "shared-lib"
+        alpha_only_path = self.h.projects_root / "alpha-only"
+        _init_repo_with_commit(shared_path)
+        _init_repo_with_commit(alpha_only_path)
+
+        self.h.cstore.add_project(
+            "alpha", str(alpha_only_path), "https://github.com/test/alpha-only", "remote",
+            repos=[
+                {"name": "alpha-only", "path": str(alpha_only_path),
+                 "url": "https://github.com/test/alpha-only",
+                 "origin": "https://github.com/test/alpha-only", "upstream": None,
+                 "fleet_owned": True},
+                {"name": "shared-lib", "path": str(shared_path),
+                 "url": "https://github.com/test/shared-lib",
+                 "origin": "https://github.com/test/shared-lib", "upstream": None,
+                 "fleet_owned": True},
+            ],
+            fleet_owned=True,
+        )
+        self.h.cstore.add_project(
+            "beta", str(shared_path), "https://github.com/test/shared-lib", "remote",
+            repos=[
+                {"name": "shared-lib", "path": str(shared_path),
+                 "url": "https://github.com/test/shared-lib",
+                 "origin": "https://github.com/test/shared-lib", "upstream": None,
+                 "fleet_owned": True},
+            ],
+            fleet_owned=True,
+        )
+        self.h.qstore.register_project("alpha-only", "https://github.com/test/alpha-only")
+        self.h.qstore.register_project("shared-lib", "https://github.com/test/shared-lib")
+
+        self.h.register_runner_heartbeat("node-a", online=True)
+        r, _rh, cdir = self.h.make_runner("node-a")
+        r_shared = cdir / "shared-lib"
+        r_alpha = cdir / "alpha-only"
+        _init_repo_with_commit(r_shared)
+        _init_repo_with_commit(r_alpha)
+        r._auto_projects = {
+            "shared-lib": {"path": str(r_shared), "url": "https://github.com/test/shared-lib", "roles": ["work"]},
+            "alpha-only": {"path": str(r_alpha), "url": "https://github.com/test/alpha-only", "roles": ["work"]},
+        }
+        r._save_auto_projects()
+        r.projects = dict(r._auto_projects)
+
+        preview = self.h.client.preview_delete_project("alpha")
+        kept_names = [k["name"] for k in preview["will_keep"]["folders"]]
+        del_names = [f["name"] for f in preview["will_delete"]["folders"]]
+        self.assertIn("shared-lib", kept_names)
+        self.assertIn("alpha-only", del_names)
+
+        result = self.h.client.delete_project("alpha", "alpha")
+        self.assertTrue(result["deleted"])
+        self.assertFalse(alpha_only_path.exists())
+        self.assertTrue(shared_path.exists())
+        q_names = [p["name"] for p in self.h.qstore.list_projects()]
+        self.assertIn("shared-lib", q_names)
+        self.assertNotIn("alpha-only", q_names)
+
+        r.sync_projects()
+        self.assertFalse(r_alpha.exists())
+        self.assertTrue(r_shared.exists())
+
+    def test_safety_never_deletes_user_owned_folder_or_follows_symlink(self):
+        user_dir = self.h.tmp / "my_own_folder" / "precious"
+        _init_repo_with_commit(user_dir, filename="important.txt", content="do not lose\n")
+
+        self.h.cstore.add_project("myproj", str(user_dir), None, "local")
+        preview = self.h.client.preview_delete_project("myproj")
+        self.assertEqual(preview["will_delete"]["folders"], [])
+        self.assertEqual(preview["will_keep"]["folders"][0]["name"], "myproj")
+        self.h.client.delete_project("myproj", "myproj")
+        self.assertTrue((user_dir / "important.txt").exists())
+
+        sym_cockpit = self.h.projects_root / "sneaky"
+        os.symlink(str(user_dir), str(sym_cockpit))
+        self.h.cstore.add_project("sneaky", str(sym_cockpit), None, "local")
+
+        self.h.register_runner_heartbeat("node-a", online=True)
+        r, _rh, cdir = self.h.make_runner("node-a")
+        sym_runner = cdir / "sneaky"
+        os.symlink(str(user_dir), str(sym_runner))
+        r.projects["sneaky"] = {"path": str(sym_runner), "roles": ["work"]}
+
+        preview2 = self.h.client.preview_delete_project("sneaky")
+        self.assertEqual(preview2["will_delete"]["folders"], [])
+        self.h.client.delete_project("sneaky", "sneaky")
+        r.sync_projects()
+        self.assertTrue((user_dir / "important.txt").exists())
+        self.assertEqual((user_dir / "important.txt").read_text(encoding="utf-8"), "do not lose\n")
+
+    def test_local_only_project_lists_unpushed_commits_with_no_remote(self):
+        local_repo = self.h.projects_root / "localonly"
+        _init_repo_with_commit(local_repo)
+        self.h.cstore.add_project("localonly", str(local_repo), None, "local", fleet_owned=True)
+        preview = self.h.client.preview_delete_project("localonly")
+        self.assertEqual(len(preview["warnings"]["unpushed_commits"]), 1)
+        self.assertTrue(preview["warnings"]["unpushed_commits"][0]["no_remote"])
+        self.assertEqual(preview["warnings"]["unpushed_commits"][0]["count"], 1)
+
+    def test_prefix_named_project_does_not_delete_sibling_worktree(self):
+        self.h.register_runner_heartbeat("node-a", online=True)
+        r, rhome, cdir = self.h.make_runner("node-a")
+        app_clone = cdir / "app"
+        app_web_clone = cdir / "app-web"
+        _init_repo_with_commit(app_clone)
+        _init_repo_with_commit(app_web_clone)
+        r._auto_projects = {
+            "app": {"path": str(app_clone), "url": "https://github.com/test/app", "roles": ["work"]},
+            "app-web": {"path": str(app_web_clone), "url": "https://github.com/test/app-web", "roles": ["work"]},
+        }
+        r._save_auto_projects()
+        r.projects = dict(r._auto_projects)
+
+        wt_app = rhome / "work" / "wt-app"
+        wt_app.mkdir(parents=True)
+        (wt_app / ".git").write_text("gitdir: %s/.git/worktrees/w1\n" % os.path.realpath(app_clone))
+        wt_web = rhome / "work" / "wt-app-web"
+        wt_web.mkdir(parents=True)
+        (wt_web / ".git").write_text("gitdir: %s/.git/worktrees/w2\n" % os.path.realpath(app_web_clone))
+
+        self.h.qstore.delete_project("app", repo_names=["app"], machines=["node-a"])
+        r.sync_projects()
+        self.assertFalse(app_clone.exists())
+        self.assertFalse(wt_app.exists())
+        self.assertTrue(app_web_clone.exists())
+        self.assertTrue(wt_web.exists())
+
+    def test_runner_defers_deletion_while_attempt_is_active(self):
+        self.h.register_runner_heartbeat("node-a", online=True)
+        r, rhome, cdir = self.h.make_runner("node-a")
+        clone_dir = cdir / "busyproj"
+        _init_repo_with_commit(clone_dir)
+        r._auto_projects["busyproj"] = {
+            "path": str(clone_dir), "url": "https://github.com/test/busyproj", "roles": ["work"],
+        }
+        r._save_auto_projects()
+        r.projects = dict(r._auto_projects)
+        del_doc = self.h.qstore.delete_project("busyproj", repo_names=["busyproj"], machines=["node-a"])
+
+        r._active_projects["worker_active1"] = "busyproj"
+        r.sync_projects()
+        self.assertTrue(clone_dir.exists())
+        self.assertEqual(
+            self.h.qstore.get_project_deletion(del_doc["id"])["machines"]["node-a"]["status"],
+            "pending",
+        )
+        r._active_projects.pop("worker_active1", None)
+        r._last_sync = None
+        r.sync_projects()
+        self.assertFalse(clone_dir.exists())
+        self.assertEqual(
+            self.h.qstore.get_project_deletion(del_doc["id"])["machines"]["node-a"]["status"],
+            "done",
+        )
+
+    def test_delete_refuses_while_chat_turn_stays_live_and_blocks_new_chats(self):
+        repo_path = self.h.projects_root / "chatbusy"
+        _init_repo_with_commit(repo_path)
+        self.h.cstore.add_project("chatbusy", str(repo_path), None, "local", fleet_owned=True)
+        conv = self.h.cstore.create_conversation("chatbusy", "sess-live-1")
+        self.h.state.active_turns.start(conv["id"], role="chat")
+        with self.assertRaises(cockpit_server.HttpError) as ctx:
+            cockpit_server.delete_project_everywhere(
+                self.h.state, "chatbusy", "chatbusy", stop_wait_seconds=0.1,
+            )
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertTrue(repo_path.exists())
+        self.h.state.active_turns.finish(conv["id"])
+
+        # While marked deleting, creating a conversation is rejected with 409
+        self.h.state.mark_deleting_project("chatbusy")
+        try:
+            with self.assertRaises(fleet_cockpit_client.CockpitError) as ctx2:
+                self.h.client.create_conversation("chatbusy", None)
+            self.assertEqual(ctx2.exception.status, 409)
+        finally:
+            self.h.state.unmark_deleting_project("chatbusy")
+
+    def test_project_name_used_as_another_projects_repo_is_kept(self):
+        alpha_own = self.h.projects_root / "alpha-own"
+        alpha_shared = self.h.projects_root / "alpha"
+        _init_repo_with_commit(alpha_own)
+        _init_repo_with_commit(alpha_shared)
+        self.h.cstore.add_project(
+            "alpha", str(alpha_own), "https://github.com/test/alpha-own", "remote",
+            repos=[{"name": "alpha-own", "path": str(alpha_own),
+                    "url": "https://github.com/test/alpha-own",
+                    "origin": "https://github.com/test/alpha-own", "upstream": None,
+                    "fleet_owned": True}],
+            fleet_owned=True,
+        )
+        self.h.cstore.add_project(
+            "beta", str(alpha_shared), "https://github.com/test/alpha", "remote",
+            repos=[{"name": "alpha", "path": str(alpha_shared),
+                    "url": "https://github.com/test/alpha",
+                    "origin": "https://github.com/test/alpha", "upstream": None,
+                    "fleet_owned": True}],
+            fleet_owned=True,
+        )
+        self.h.qstore.register_project("alpha-own", "https://github.com/test/alpha-own")
+        self.h.qstore.register_project("alpha", "https://github.com/test/alpha")
+
+        self.h.client.delete_project("alpha", "alpha")
+        self.assertFalse(alpha_own.exists())
+        self.assertTrue(alpha_shared.exists())
+        q_names = [p["name"] for p in self.h.qstore.list_projects()]
+        self.assertIn("alpha", q_names)
+        self.assertNotIn("alpha-own", q_names)
+
+    def test_user_created_local_folder_inside_projects_root_is_kept(self):
+        hand_folder = self.h.projects_root / "handcrafted"
+        _init_repo_with_commit(hand_folder, filename="mine.txt", content="user work\n")
+        self.h.cstore.add_project("handcrafted", str(hand_folder), None, "local")
+        preview = self.h.client.preview_delete_project("handcrafted")
+        self.assertEqual(preview["will_delete"]["folders"], [])
+        self.assertEqual(preview["will_keep"]["folders"][0]["name"], "handcrafted")
+        result = self.h.client.delete_project("handcrafted", "handcrafted")
+        self.assertTrue((hand_folder / "mine.txt").exists())
+        # Calling retry on a kept/done deletion MUST be refused (400) and MUST
+        # NEVER touch the user's kept folder!
+        del_id = result["deletion"]["id"]
+        with self.assertRaises(fleet_cockpit_client.CockpitError) as ctx:
+            self.h.client.dismiss_project_deletion(
+                del_id, self.h.local_host, action="retry",
+            )
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertTrue((hand_folder / "mine.txt").exists())
+
+        # Even if a runner's clone_dir IS projects_root, the runner must NEVER
+        # delete a folder it did not auto-clone!
+        self.h.register_runner_heartbeat("node-a", online=True)
+        r_same = _make_runner_instance(
+            self.h.tmp / "runner_same_dir", self.h.projects_root,
+            self.h.queue_url, self.h.runner_tokens["node-a"],
+        )
+        self.h.qstore.delete_project("handcrafted", repo_names=["handcrafted"], machines=["node-a"])
+        r_same.sync_projects()
+        self.assertTrue((hand_folder / "mine.txt").exists())
+
+    def test_retry_after_recreating_project_with_same_name_preserves_new_folder(self):
+        repo_path = self.h.projects_root / "recreated"
+        _init_repo_with_commit(repo_path, filename="old.txt", content="old\n")
+        self.h.cstore.add_project(
+            "recreated", str(repo_path), "https://github.com/test/recreated", "remote",
+            fleet_owned=True,
+        )
+        self.h.register_runner_heartbeat(self.h.local_host, online=True)
+        orig_rmtree = cockpit_server.shutil.rmtree
+
+        def _boom(path, *a, **kw):
+            if os.path.realpath(str(path)) == os.path.realpath(str(repo_path)):
+                raise OSError("locked")
+            return orig_rmtree(path, *a, **kw)
+
+        cockpit_server.shutil.rmtree = _boom
+        try:
+            res = self.h.client.delete_project("recreated", "recreated")
+        finally:
+            cockpit_server.shutil.rmtree = orig_rmtree
+        del_id = res["deletion"]["id"]
+        cockpit_key = self.h.local_host + "-cockpit"
+        self.assertEqual(res["deletion"]["machines"][cockpit_key]["status"], "error")
+
+        # Operator removes old folder by hand and creates a brand-new project
+        # with the SAME name at the SAME path!
+        orig_rmtree(repo_path)
+        _init_repo_with_commit(repo_path, filename="precious_new.txt", content="brand new\n")
+        self.h.cstore.add_project("recreated", str(repo_path), None, "local", fleet_owned=True)
+
+        # Calling retry on the stale cockpit error MUST NOT delete the new folder!
+        retried = self.h.client.dismiss_project_deletion(del_id, cockpit_key, action="retry")
+        self.assertEqual(
+            retried["deletion"]["machines"][cockpit_key]["detail"],
+            "kept folder in use by current project: recreated",
+        )
+        self.assertTrue((repo_path / "precious_new.txt").exists())
+        self.assertEqual(
+            (repo_path / "precious_new.txt").read_text(encoding="utf-8"),
+            "brand new\n",
+        )
+
+    def test_list_tasks_failure_refuses_delete_and_mid_delete_lease_defers_rmtree(self):
+        repo_path = self.h.projects_root / "guardproj"
+        head_sha = _init_repo_with_commit(repo_path)
+        self.h.cstore.add_project(
+            "guardproj", str(repo_path), "https://github.com/test/guardproj", "remote",
+            fleet_owned=True,
+        )
+        self.h.qstore.register_project("guardproj", "https://github.com/test/guardproj")
+        self.h.register_runner_heartbeat(self.h.local_host, online=True)
+        tid = self.h.qstore.submit("guardproj", head_sha, "work", "README.md", "true")
+
+        # 1. If list_tasks raises during delete, refuse 502 (fail closed!).
+        orig_list_tasks = self.h.qactions.list_tasks
+        self.h.qactions.list_tasks = lambda: (_ for _ in ()).throw(
+            cockpit_server.QueueUnreachable("tasks down")
+        )
+        try:
+            with self.assertRaises(fleet_cockpit_client.CockpitError) as ctx:
+                self.h.client.delete_project("guardproj", "guardproj")
+            self.assertEqual(ctx.exception.status, 502)
+            self.assertTrue(repo_path.exists())
+        finally:
+            self.h.qactions.list_tasks = orig_list_tasks
+
+        # 2. If the local runner leases a task BETWEEN the plan and the tombstone,
+        #    the post-tombstone re-check catches it, keeps the folder, and records
+        #    a retryable <local>-cockpit error!
+        orig_q_delete = self.h.qactions.delete_project
+        leased = {}
+
+        def _delete_with_mid_race(*a, **kw):
+            leased["lease"] = self.h.qstore.lease_work(
+                self.h.local_host, ["vibe"], projects={"guardproj": ["work"]},
+            )
+            return orig_q_delete(*a, **kw)
+
+        self.h.qactions.delete_project = _delete_with_mid_race
+        try:
+            result = self.h.client.delete_project("guardproj", "guardproj")
+        finally:
+            self.h.qactions.delete_project = orig_q_delete
+        self.assertTrue(repo_path.exists(), "folder must be kept while mid-race local lease is active")
+        del_id = result["deletion"]["id"]
+        cockpit_key = self.h.local_host + "-cockpit"
+        self.assertEqual(result["deletion"]["machines"][cockpit_key]["status"], "error")
+        # Retrying while still busy refuses 409; after attempt completes, retry deletes it!
+        with self.assertRaises(fleet_cockpit_client.CockpitError) as ctx_busy:
+            self.h.client.dismiss_project_deletion(del_id, cockpit_key, action="retry")
+        self.assertEqual(ctx_busy.exception.status, 409)
+        self.h.qstore.complete_work(leased["lease"]["attempt_id"], self.h.local_host, exit_code=1, patch=b"")
+        retried = self.h.client.dismiss_project_deletion(del_id, cockpit_key, action="retry")
+        self.assertEqual(retried["deletion"]["machines"][cockpit_key]["status"], "done")
+        self.assertFalse(repo_path.exists())
+
+    def test_runner_worktree_rmtree_error_acks_error_then_retries_to_done(self):
+        self.h.register_runner_heartbeat("node-a", online=True)
+        r, rhome, cdir = self.h.make_runner("node-a")
+        clone_dir = cdir / "flakywt"
+        _init_repo_with_commit(clone_dir)
+        r._auto_projects["flakywt"] = {
+            "path": str(clone_dir), "url": "https://github.com/test/flakywt", "roles": ["work"],
+        }
+        r._save_auto_projects()
+        r.projects = dict(r._auto_projects)
+        r._remember_project_paths(r.projects)
+
+        wt = rhome / "work" / "att_flaky1"
+        wt.mkdir(parents=True)
+        (wt / ".git").write_text("gitdir: %s/.git/worktrees/att_flaky1\n" % os.path.realpath(clone_dir))
+        att = rhome / "attempts" / "att_flaky1"
+        att.mkdir(parents=True)
+        (att / "meta.json").write_text(json.dumps({"project": "flakywt"}))
+
+        del_doc = self.h.qstore.delete_project("flakywt", repo_names=["flakywt"], machines=["node-a"])
+        # Make worktree rmtree fail ONCE
+        orig_rmtree = runner_mod.shutil.rmtree
+        calls = {"n": 0}
+
+        def _fail_once(path, *a, **kw):
+            if os.path.realpath(str(path)) == os.path.realpath(str(wt)) and calls["n"] == 0:
+                calls["n"] += 1
+                raise OSError("temporary busy")
+            return orig_rmtree(path, *a, **kw)
+
+        runner_mod.shutil.rmtree = _fail_once
+        try:
+            r.sync_projects()
+        finally:
+            runner_mod.shutil.rmtree = orig_rmtree
+
+        # First sync must ACK error and preserve attempt meta.json + known path for retry!
+        entry1 = self.h.qstore.get_project_deletion(del_doc["id"])
+        self.assertEqual(entry1["machines"]["node-a"]["status"], "error")
+        self.assertTrue(wt.exists())
+        self.assertTrue(att.exists())
+
+        # Second sync retries automatically, removes worktree & attempt dir, and ACKs done!
+        r._last_sync = None
+        r.sync_projects()
+        entry2 = self.h.qstore.get_project_deletion(del_doc["id"])
+        self.assertEqual(entry2["machines"]["node-a"]["status"], "done")
+        self.assertFalse(wt.exists())
+        self.assertFalse(att.exists())
+
+    def test_runner_clone_rmtree_error_survives_reload_and_retries(self):
+        self.h.register_runner_heartbeat("node-a", online=True)
+        r, _rh, cdir = self.h.make_runner(
+            "node-a", projects_path=self.h.runner_projects_file,
+        )
+        clone = cdir / "flaky"
+        _init_repo_with_commit(clone)
+        r._auto_projects["flaky"] = {
+            "path": str(clone), "url": "https://github.com/test/flaky",
+            "roles": ["work"],
+        }
+        r._save_auto_projects()
+        r.projects = dict(r._auto_projects)
+        doc = self.h.qstore.delete_project("flaky", machines=["node-a"])
+
+        orig = runner_mod.shutil.rmtree
+
+        def fail_clone(path, *a, **kw):
+            if os.path.realpath(str(path)) == os.path.realpath(str(clone)):
+                raise OSError("busy")
+            return orig(path, *a, **kw)
+
+        runner_mod.shutil.rmtree = fail_clone
+        try:
+            r._sync_project_deletions()
+        finally:
+            runner_mod.shutil.rmtree = orig
+
+        r.reload_projects()
+        self.assertNotIn("flaky", r.projects)
+        r._sync_project_deletions()
+        self.assertFalse(clone.exists())
+        state = self.h.qstore.get_project_deletion(doc["id"])["machines"]["node-a"]
+        self.assertEqual(state["status"], "done")
+
+    def test_stashes_and_detached_head_and_check_errors_reported(self):
+        bare_remote = _init_bare_remote(self.h.tmp / "github_remote" / "stashed.git")
+        repo_path = self.h.projects_root / "stashed"
+        _init_repo_with_commit(repo_path)
+        _git(repo_path, "remote", "add", "origin", bare_remote)
+        _git(repo_path, "push", "-u", "origin", "main")
+        (repo_path / "README.md").write_text("stashed edit\n", encoding="utf-8")
+        _git(repo_path, "stash", "push", "-m", "wip stash")
+        _git(repo_path, "checkout", "--detach", "HEAD")
+        (repo_path / "det.txt").write_text("detached\n", encoding="utf-8")
+        _git(repo_path, "add", "det.txt")
+        _git(repo_path, "commit", "-m", "detached unpushed commit")
+
+        self.h.cstore.add_project(
+            "stashed", str(repo_path), "https://github.com/test/stashed", "remote",
+            fleet_owned=True,
+        )
+        orig_list_tasks = self.h.qactions.list_tasks
+        self.h.qactions.list_tasks = lambda: (_ for _ in ()).throw(
+            cockpit_server.QueueUnreachable("queue down")
+        )
+        try:
+            preview = self.h.client.preview_delete_project("stashed")
+        finally:
+            self.h.qactions.list_tasks = orig_list_tasks
+        self.assertEqual(preview["warnings"]["unpushed_commits"][0]["count"], 1)
+        self.assertEqual(preview["warnings"]["stashes"][0]["count"], 1)
+        self.assertTrue(any("queue tasks" in e for e in preview["warnings"]["check_errors"]))
+
+    def test_list_runners_failure_refuses_and_non_fatal_ai_settings_failure_completes(self):
+        repo_path = self.h.projects_root / "resilient"
+        _init_repo_with_commit(repo_path)
+        self.h.cstore.add_project(
+            "resilient", str(repo_path), "https://github.com/test/resilient", "remote",
+            fleet_owned=True,
+        )
+        self.h.state.update_ai_settings({
+            "scope": "project",
+            "project": "resilient",
+            "roles": {"worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017", "effort": "high"}},
+        })
+        orig_list_runners = self.h.qactions.list_runners
+        self.h.qactions.list_runners = lambda: (_ for _ in ()).throw(
+            cockpit_server.QueueUnreachable("runner list down")
+        )
+        try:
+            with self.assertRaises(fleet_cockpit_client.CockpitError) as ctx:
+                self.h.client.delete_project("resilient", "resilient")
+            self.assertEqual(ctx.exception.status, 502)
+            self.assertTrue(repo_path.exists())
+        finally:
+            self.h.qactions.list_runners = orig_list_runners
+
+        # Broken save_ai_settings must not abort deletion halfway!
+        orig_save = self.h.state.save_ai_settings
+        self.h.state.save_ai_settings = lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk hiccup"))
+        try:
+            result = self.h.client.delete_project("resilient", "resilient")
+        finally:
+            self.h.state.save_ai_settings = orig_save
+        self.assertTrue(result["deleted"])
+        self.assertFalse(repo_path.exists())
+        self.assertNotIn("resilient", [p["name"] for p in self.h.cstore.list_projects()])
+
+    def test_atomic_list_projects_for_runner_never_reclones_tombstoned_project(self):
+        self.h.register_runner_heartbeat("node-a", online=True)
+        r, _rh, cdir = self.h.make_runner("node-a")
+        cloned = []
+        r.clone_fn = lambda url, tmpdir: cloned.append(url)
+        # Simulate a stale/racing response carrying BOTH project and deletion
+        r.get = lambda path: (200, {
+            "projects": [{"name": "raceproj", "url": "https://github.com/test/raceproj"}],
+            "deletions": [{"id": "del_race", "project": "raceproj", "repo_names": ["raceproj"]}],
+        })
+        r.post = lambda path, body: (200, {"ok": True})
+        r._sync_projects_once()
+        self.assertEqual(cloned, [], "tombstoned project must never be cloned even if listed")
+
+
+@unittest.skipIf(fleet_tui is None, "textual/rich not installed")
+class TestDeleteProjectTui(unittest.TestCase):
+    def test_tui_preview_confirm_by_name_and_pending_offline_indicator(self):
+        class FakeQueueClient:
+            def __init__(self):
+                self.projects = [
+                    {"name": "agent-orchestrator", "url": "https://github.com/t/ao"},
+                    {"name": "throwaway", "url": "https://github.com/t/throwaway"},
+                ]
+
+            def status(self):
+                return []
+
+            def list_runners(self):
+                return [
+                    {"runner": "node-a", "online": True, "projects": ["throwaway"]},
+                    {"runner": "node-c", "online": False, "projects": ["throwaway"]},
+                ]
+
+            def list_projects(self):
+                return list(self.projects)
+
+        class FakeCockpitClient:
+            def __init__(self, qclient):
+                self.qclient = qclient
+                self.deleted_calls = []
+                self.deletions = []
+                self.fail_preview = False
+
+            def list_projects(self):
+                return list(self.qclient.projects)
+
+            def boss_auto_status(self):
+                return None
+
+            def project_deletions(self):
+                return list(self.deletions)
+
+            def preview_delete_project(self, name):
+                if self.fail_preview:
+                    raise fleet_cockpit_client.CockpitError(502, "preview timeout")
+                return {
+                    "project": name,
+                    "local_machine": "node-a",
+                    "will_delete": {
+                        "folders": [{"name": name, "path": "/fleet/" + name}],
+                        "queue_entries": [name],
+                        "conversations": 2,
+                        "conversation_titles": ["chat 1", "chat 2"],
+                        "settings": True,
+                    },
+                    "will_keep": {"folders": [], "github": "never touched"},
+                    "warnings": {
+                        "unpushed_commits": [{"repo": name, "count": 1, "commits": ["abc1234 wip"], "no_remote": False}],
+                        "unsaved_changes": [{"repo": name, "count": 1, "files": [" M foo.py"]}],
+                        "stashes": [],
+                        "running_tasks": [{"id": "t_1", "name": "throwaway: build", "status": "running"}],
+                        "queued_tasks": [],
+                        "active_chats": [],
+                        "check_errors": [],
+                        "uninspected_machines": ["node-c"],
+                    },
+                    "machines": [
+                        {"machine": "node-a", "online": True, "status": "online"},
+                        {"machine": "node-c", "online": False, "status": "offline"},
+                    ],
+                }
+
+            def delete_project(self, name, confirm):
+                self.deleted_calls.append((name, confirm))
+                self.qclient.projects = [p for p in self.qclient.projects if p["name"] != name]
+                deletion = {
+                    "id": "del_abc123",
+                    "project": name,
+                    "repo_names": [name],
+                    "created": time.time(),
+                    "machines": {
+                        "node-a": {"status": "done", "updated": time.time(), "detail": "removed clone"},
+                        "node-c": {"status": "pending", "updated": time.time(), "detail": ""},
+                    },
+                }
+                self.deletions = [deletion]
+                return {
+                    "deleted": True,
+                    "project": name,
+                    "deletion": deletion,
+                    "removed_folders": ["/fleet/" + name],
+                    "kept_folders": [],
+                    "deleted_conversations": ["c1", "c2"],
+                    "removed_settings": True,
+                    "errors": [],
+                }
+
+            def dismiss_project_deletion(self, deletion_id, machine, action="dismiss"):
+                for d in self.deletions:
+                    if d["id"] == deletion_id:
+                        d["machines"][machine] = {"status": "done", "updated": time.time(), "detail": "dismissed"}
+                        return {"deletion": d}
+                return {"deletion": {}}
+
+        async def _run():
+            qclient = FakeQueueClient()
+            cclient = FakeCockpitClient(qclient)
+            with tempfile.TemporaryDirectory() as cache_dir:
+                app = fleet_tui.FleetTuiApp(
+                    qclient, cockpit_client=cclient, cache_dir=cache_dir, refresh=60.0,
+                )
+                async with app.run_test(size=(110, 34)) as pilot:
+                    await pilot.pause(0.2)
+                    # Refuses agent-orchestrator
+                    await app.set_project("agent-orchestrator")
+                    app.action_delete_project()
+                    await pilot.pause(0.1)
+                    self.assertNotIsInstance(app.screen, fleet_tui.DeleteProjectScreen)
+
+                    # Preview failure keeps delete disabled and refuses confirmation!
+                    cclient.fail_preview = True
+                    await app.set_project("throwaway")
+                    app.action_delete_project()
+                    await pilot.pause(0.2)
+                    self.assertIsInstance(app.screen, fleet_tui.DeleteProjectScreen)
+                    inp_fail = app.screen.query_one("#delete-confirm")
+                    self.assertTrue(inp_fail.disabled)
+                    await app.screen.on_input_submitted(
+                        type("E", (), {"input": inp_fail, "value": "throwaway"})()
+                    )
+                    self.assertEqual(cclient.deleted_calls, [])
+                    app.screen.action_back()
+                    await pilot.pause(0.1)
+
+                    # Now succeed preview load
+                    cclient.fail_preview = False
+                    app.action_delete_project()
+                    await pilot.pause(0.2)
+                    self.assertIsInstance(app.screen, fleet_tui.DeleteProjectScreen)
+                    body_text = str(app.screen.query_one("#delete-body").render())
+                    self.assertIn("unpushed commits", body_text)
+                    self.assertIn("unsaved changes", body_text)
+                    self.assertIn("running tasks", body_text)
+                    self.assertIn("node-c: offline", body_text)
+
+                    # Wrong name is rejected without calling server
+                    inp = app.screen.query_one("#delete-confirm")
+                    self.assertFalse(inp.disabled)
+                    inp.value = "wrong"
+                    await app.screen.on_input_submitted(
+                        type("E", (), {"input": inp, "value": "wrong"})()
+                    )
+                    await pilot.pause(0.1)
+                    self.assertEqual(cclient.deleted_calls, [])
+
+                    # Exact name deletes and displays per-machine status
+                    inp.value = "throwaway"
+                    await app.screen.on_input_submitted(
+                        type("E", (), {"input": inp, "value": "throwaway"})()
+                    )
+                    await pilot.pause(0.3)
+                    self.assertEqual(cclient.deleted_calls, [("throwaway", "throwaway")])
+                    done_text = str(app.screen.query_one("#delete-body").render())
+                    self.assertIn("[done]", done_text)
+                    self.assertIn("node-a", done_text)
+                    self.assertIn("[pending]", done_text)
+                    self.assertIn("node-c", done_text)
+
+                    # Close back to main screen: summary shows pending offline delete!
+                    app.screen.action_back()
+                    await pilot.pause(0.2)
+                    self.assertIn("pending delete: throwaway (node-c)", app._summary_text())
+
+                    # Pressing D on "all" opens pending deletions view & dismissing clears it
+                    app.action_delete_project()
+                    await pilot.pause(0.1)
+                    self.assertIsInstance(app.screen, fleet_tui.DeleteProjectScreen)
+                    pending_text = str(app.screen.query_one("#delete-body").render())
+                    self.assertIn("node-c", pending_text)
+                    dis_inp = app.screen.query_one("#delete-dismiss")
+                    await app.screen.on_input_submitted(
+                        type("E", (), {"input": dis_inp, "value": "node-c"})()
+                    )
+                    await pilot.pause(0.2)
+                    cleared_text = str(app.screen.query_one("#delete-body").render())
+                    self.assertIn("No pending project deletions", cleared_text)
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()

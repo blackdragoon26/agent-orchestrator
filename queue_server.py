@@ -630,7 +630,73 @@ def create_project(handler, body, runner, groups):
 
 @route("GET", "/v1/projects", r"/v1/projects", {"submit", "actions", "runner"})
 def list_projects(handler, body, runner, groups):
-    handler._reply(200, {"projects": handler.server.store.list_projects()})
+    if runner:
+        projects, pending = handler.server.store.list_projects_for_runner(runner)
+        payload = {"projects": projects}
+        if pending:
+            payload["deletions"] = pending
+    else:
+        payload = {"projects": handler.server.store.list_projects()}
+    handler._reply(200, payload)
+
+
+@route("POST", "/v1/projects/delete", r"/v1/projects/delete", {"submit", "actions"})
+def delete_project(handler, body, runner, groups):
+    error = require_keys(
+        body,
+        {"project", "repo_names", "machines", "keep_registered"},
+        {"project"},
+    )
+    if error:
+        handler._reply(400, {"error": error})
+        return
+    for key in ("repo_names", "machines", "keep_registered"):
+        val = body.get(key)
+        if val is not None and (not isinstance(val, list)
+                                or not all(isinstance(x, str) for x in val)):
+            handler._reply(400, {"error": "%s must be a list of strings" % key})
+            return
+    deletion = handler.server.store.delete_project(
+        body["project"],
+        repo_names=body.get("repo_names"),
+        machines=body.get("machines"),
+        keep_registered=body.get("keep_registered"),
+    )
+    handler._reply(200, {"deletion": deletion})
+
+
+@route("GET", "/v1/projects/deletions", r"/v1/projects/deletions",
+       {"submit", "actions", "runner"})
+def list_project_deletions(handler, body, runner, groups):
+    if runner:
+        deletions = handler.server.store.pending_deletions_for_runner(runner)
+    else:
+        deletions = handler.server.store.list_project_deletions()
+    handler._reply(200, {"deletions": deletions})
+
+
+@route("POST", "/v1/projects/deletions/{id}/ack",
+       r"/v1/projects/deletions/([^/]+)/ack", {"runner", "actions"})
+def ack_project_deletion(handler, body, runner, groups):
+    error = require_keys(body, {"status", "detail", "machine"}, {"status"})
+    if error:
+        handler._reply(400, {"error": error})
+        return
+    target = runner or body.get("machine")
+    if not isinstance(target, str) or not target.strip():
+        handler._reply(400, {"error": "machine is required"})
+        return
+    try:
+        updated = handler.server.store.ack_project_deletion(
+            urllib.parse.unquote(groups[0]),
+            target.strip(),
+            status=body.get("status", "done"),
+            detail=body.get("detail", ""),
+        )
+    except UnknownTask:
+        handler._reply(404, {"error": "unknown deletion"})
+        return
+    handler._reply(200, {"ok": True, "deletion": updated})
 
 
 @route("GET", "/v1/tasks", r"/v1/tasks", {"submit", "actions"})
@@ -735,8 +801,10 @@ def lease(handler, body, runner, groups):
         lease_dict = store.lease_work(runner, work_providers,
                                       lease_seconds=lease_seconds, projects=projects,
                                       advertise=advertise, **meta)
+    pending_deletions = store.pending_deletions_for_runner(runner)
+    extra_headers = {"X-Fleet-Pending-Deletions": "1"} if pending_deletions else None
     if lease_dict is None:
-        handler._reply(204)
+        handler._reply(204, headers=extra_headers)
     else:
         if "patch" in lease_dict:
             lease_dict = dict(lease_dict)
@@ -745,7 +813,7 @@ def lease(handler, body, runner, groups):
             lease_dict = dict(lease_dict)
             lease_dict["commits_b64"] = base64.b64encode(
                 lease_dict.pop("commits")).decode("ascii")
-        handler._reply(200, lease_dict)
+        handler._reply(200, lease_dict, headers=extra_headers)
 
 
 @route("POST", "/v1/attempts/{id}/heartbeat", r"/v1/attempts/([^/]+)/heartbeat", {"runner"})

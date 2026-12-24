@@ -425,7 +425,7 @@ class CockpitStore:
 
     # -- projects -----------------------------------------------------------
 
-    def add_project(self, name, repo, url, kind, repos=None):
+    def add_project(self, name, repo, url, kind, repos=None, fleet_owned=None):
         """Insert a project; returns (project dict, created). Raises
         ProjectConflict when the name exists with a different url or repo,
         ValueError on a bad name.
@@ -447,6 +447,8 @@ class CockpitStore:
                     raise ProjectConflict(name)
             entry = {"name": name, "repo": repo, "url": url, "kind": kind,
                      "created": self._clock()}
+            if fleet_owned is not None:
+                entry["fleet_owned"] = bool(fleet_owned)
             if wanted:
                 entry["repos"] = wanted
             doc["projects"].append(entry)
@@ -454,7 +456,7 @@ class CockpitStore:
             return dict(entry), True
 
     def add_project_repo(self, name, path, url=None, origin=None, upstream=None,
-                         repo_name=None):
+                         repo_name=None, fleet_owned=None):
         """Bind one repository to an existing project; returns (project, repo).
 
         The folder is *not* cloned, moved or created here: the caller clones
@@ -483,6 +485,8 @@ class CockpitStore:
                 raise ValueError("repository name %r is taken in the project" % repo_name)
             record = {"name": repo_name, "path": path, "url": url,
                       "origin": origin, "upstream": upstream}
+            if fleet_owned is not None:
+                record["fleet_owned"] = bool(fleet_owned)
             repos.append(record)
             entry["repos"] = repos
             # The first repository also answers the single-repo fields an older
@@ -521,6 +525,56 @@ class CockpitStore:
                 entry["url"] = None
             self._save(self.projects_path, doc)
             return dict(entry)
+
+    def delete_project(self, name):
+        """Remove a project, all its conversations, and their transcript files.
+
+        Refuses ``agent-orchestrator`` (the fleet's own project). Never deletes
+        repository folders on disk -- the caller handles fleet-owned folder
+        cleanup after checking for shared repos and user-owned paths.
+        Returns ``{"project": dict, "deleted_conversations": [id, ...]}``.
+        """
+        if str(name or "").strip() == "agent-orchestrator":
+            raise ValueError("cannot delete agent-orchestrator")
+        with self._lock:
+            pdoc = self._load(self.projects_path, "projects")
+            target = None
+            kept_projects = []
+            for entry in pdoc["projects"]:
+                if entry.get("name") == name and target is None:
+                    target = dict(entry)
+                else:
+                    kept_projects.append(entry)
+            if target is None:
+                raise UnknownProject(name)
+            cdoc = self._load(self.conversations_path, "conversations")
+            deleted_cids = []
+            kept_convs = []
+            for conv in cdoc["conversations"]:
+                if conv.get("project") == name:
+                    if conv.get("pinned"):
+                        raise ValueError(
+                            "cannot delete project that owns the pinned boss conversation"
+                        )
+                    cid = str(conv.get("id") or "")
+                    if cid:
+                        deleted_cids.append(cid)
+                else:
+                    kept_convs.append(conv)
+            pdoc["projects"] = kept_projects
+            self._save(self.projects_path, pdoc)
+            cdoc["conversations"] = kept_convs
+            self._save(self.conversations_path, cdoc)
+
+            for cid in deleted_cids:
+                tpath = self.transcript_path(cid)
+                try:
+                    os.unlink(tpath)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+            return {"project": target, "deleted_conversations": deleted_cids}
 
     def get_project(self, name):
         with self._lock:
