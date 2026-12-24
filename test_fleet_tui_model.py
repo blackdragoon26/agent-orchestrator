@@ -343,9 +343,9 @@ class TestFleetTuiModel(unittest.TestCase):
 
     def test_project_tabs_and_filtering(self):
         tasks, runners = _sample_data()
-        projects = model.extract_projects(tasks, runners, [{"name": "proofinfer"}])
+        projects = model.extract_projects(tasks, runners, [{"name": "alpha"}])
         self.assertEqual(projects[0], "all")
-        for expected in ("agent-orchestrator", "fleet-src", "Myprod", "proofinfer", "sandbox"):
+        for expected in ("agent-orchestrator", "fleet-src", "Myprod", "alpha", "sandbox"):
             self.assertIn(expected, projects)
 
         ao_state = model.build_graph_state(tasks, runners, project="agent-orchestrator", now=2000.0)

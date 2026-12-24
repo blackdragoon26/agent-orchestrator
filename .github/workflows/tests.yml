@@ -1,0 +1,36 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # The same venv the dashboard uses, so the TUI tests run instead of skipping.
+      - name: Install Textual
+        run: |
+          python -m venv ~/.local/share/fleet-tui-venv
+          ~/.local/share/fleet-tui-venv/bin/python -m pip install --quiet textual==8.2.8
+      - name: Run all tests
+        env:
+          FLEET_REQUIRE_TEXTUAL: "1"  # a missing Textual fails instead of skipping
+        run: ~/.local/share/fleet-tui-venv/bin/python -W ignore -m unittest
