@@ -2,13 +2,15 @@
 # adapters cannot drift apart. Source it after _scrub.sh, then:
 #     PROMPT="$(review_prompt "$SPEC")"
 # where $SPEC is the review_input.json the runner wrote:
-#   {task, acceptance, paths, base,
-#    optionally acceptance_result {"code": 0, "output_tail": "..."},
+#   {task, acceptance, paths, base, changed_files,
+#    optionally acceptance_result {"code": 0, "output_tail": "...",
+#    "first_failure": "..." when only a second run passed},
 #    optionally arch_pin {"require_arch": ..., "runner_arch": ...},
 #    optionally tags_pin {"require_tags": [...], "runner_tags": [...]}}
 #
 # The reviewer is a strict, skeptical judge of the candidate tree it is standing
-# in: it reads the diff and what the diff touches, decides, and prints one JSON
+# in: it reads the whole diff, tests too, and what the diff touches, says which
+# changed files it did not read, decides, and prints one JSON
 # verdict as the final line. It is told never to run tests (the runner runs
 # them), never to explore the rest of the repo, and that the declared paths are
 # what the change is expected to touch -- not a prohibition.
@@ -22,6 +24,7 @@ review_prompt() {
     python3 -I - "$spec" <<'PY'
 import json
 import os
+import re
 import sys
 
 spec_path = sys.argv[1]
@@ -57,6 +60,12 @@ if isinstance(result, dict):
         lines.append("Command: " + str(acceptance))
         lines.append("Output (last lines):")
         lines.append(tail)
+        first = result.get("first_failure")
+        if isinstance(first, str) and first:
+            lines.append("But its FIRST run on this same tree failed, and only the "
+                         "second passed. If the change adds, edits or could cause what "
+                         "failed there, reject it. The first failure:")
+            lines.append(first[-2000:])
     else:
         reason = result.get("reason")
         lines.append("The acceptance check already ran on this exact tree and "
@@ -99,11 +108,11 @@ if paths:
                  "not a prohibition: an edit outside them is allowed but must be "
                  "justified by the task, and is grounds for a reject only when it "
                  "is unrelated to the task.")
-    lines.append("You may read the diff, the touched paths and the files they "
+    lines.append("Around the change you may read the touched paths, the files they "
                  "touch, and their callers and tests, only as far as you need to "
                  "decide - then stop. Do not explore the rest of the repo.")
 else:
-    lines.append("No touched paths were declared: read the diff and what it "
+    lines.append("No touched paths were declared: around the change read what it "
                  "touches, and its callers and tests, only as far as you need to "
                  "decide - then stop. Do not explore the rest of the repo.")
 
@@ -126,6 +135,20 @@ if isinstance(tpin, dict) and tpin.get("require_tags"):
 lines.append("The runner runs acceptance tests itself and gives you the result, "
              "do not try to run tests.")
 lines.append("See exactly what changed with: git diff %s" % base)
+changed = [str(path) for path in spec.get("changed_files") or []]
+if changed:
+    # A file name is the worker's text: quoted when it is more than plain.
+    names = [path if re.fullmatch(r"[\w./+@-]+", path, re.ASCII) else json.dumps(path)
+             for path in changed[:200]]
+    if len(changed) > 200:
+        names.append("and %d more, see: git diff --name-only %s"
+                     % (len(changed) - 200, base))
+    lines.append("Changed files (%d): %s" % (len(changed), " ".join(names)))
+lines.append("Read the change to every changed file completely, tests too. When "
+             "the output is cut, go on file by file: git diff %s -- <file>. For each "
+             "new or edited test ask whether it would fail without the change. Name "
+             "every changed file you did not read completely in the reason, also when "
+             "you pass." % base)
 lines.append("Do not run the tests, the acceptance command or any other test "
              "command yourself: test commands are denied here. Judge the change "
              "by reading it.")
@@ -133,7 +156,7 @@ lines.append("Pass only if the change correctly and minimally does the task with
              "no obvious bug, scope creep, or slop. Reject otherwise, with a short "
              "concrete reason.")
 lines.append("Output ONLY one JSON object as the final line, nothing after it:")
-lines.append('{"verdict":"pass"}  or  {"verdict":"reject","reason":"<short reason>"}')
+lines.append('{"verdict":"pass"}  or  {"verdict":"pass","reason":"not read: <files>"}  or  {"verdict":"reject","reason":"<short reason>"}')
 
 sys.stdout.write("\n".join(lines))
 PY

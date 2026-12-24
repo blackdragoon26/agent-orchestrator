@@ -58,9 +58,9 @@ The review adapters (`workers/vibe_review.sh`, `workers/codex_review.sh`,
   collapsed, at most 40) as what the change is **expected** to touch, not a
   prohibition: an edit outside them is allowed but must be justified by the
   task, and is grounds for a reject only when it is unrelated to the task. The
-  reviewer may read the diff, the declared files and the files they touch, and
-  their callers and tests, only as far as needed to decide — then stop; plus,
-  when a touched file is a module, its own test file. No repo-wide
+  reviewer reads the change to every changed file completely, tests too, and
+  says which part it did not read. Around that it may read the files they touch
+  and their callers and tests, only as far as needed to decide. No repo-wide
   exploration.
 - one hidden runaway guard bounds every worker and review run, however many
   model chunks it takes: `ORCH_RUNAWAY_TOKENS` (default **2000000** tokens) and

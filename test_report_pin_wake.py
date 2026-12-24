@@ -304,6 +304,12 @@ class TestMidTurnSpoolAndPreamble(unittest.TestCase):
             self.assertIn("stop immediately", text)
             self.assertIn("never sit waiting", text)
 
+    def test_preambles_agree_with_the_worker_about_tests(self):
+        for is_boss in (False, True):
+            text = cockpit_server.build_preamble("p4lang", "", is_boss=is_boss)
+            self.assertIn("paste the real last line of its output", text)
+            self.assertIn("never the whole suite", text)
+
 
 class TestTuiLiveTasksLineDuringTurn(unittest.TestCase):
     def test_poll_updates_tasks_line_and_agents_while_chat_is_working(self):

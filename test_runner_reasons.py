@@ -15,6 +15,10 @@ from pathlib import Path
 import runner
 
 ROOT = Path(__file__).resolve().parent
+WORKER_TEST_LINE = (
+    "The runner runs the acceptance check after you. Run a test yourself only "
+    "when the task tells you to, and then only that one."
+)
 NO_TEST_LINE = (
     "The runner runs acceptance tests itself and gives you the result, "
     "do not try to run tests."
@@ -322,7 +326,8 @@ class RunnerReasonsTest(unittest.TestCase):
 
         aid_fail = "review_" + "1" * 12
         lease_fail = self._review_lease(
-            aid_fail, acceptance='cat "%s"; exit 2' % fail_file
+            aid_fail, acceptance='grep -q candidate README.md || exit 0; '
+                                 'cat "%s"; exit 2' % fail_file
         )
         self.assertEqual(r.handle(lease_fail), 0)
 
@@ -480,9 +485,11 @@ class RunnerReasonsTest(unittest.TestCase):
         )
         lines = prompt.splitlines()
         acc_idx = lines.index("Acceptance: python3 -m unittest discover")
-        self.assertEqual(lines[acc_idx + 1], NO_TEST_LINE)
-        self.assertEqual(lines.count(NO_TEST_LINE), 1)
-        self.assertEqual(prompt.count(NO_TEST_LINE), 1)
+        self.assertEqual(lines[acc_idx + 1], WORKER_TEST_LINE)
+        self.assertEqual(lines.count(WORKER_TEST_LINE), 1)
+        self.assertEqual(prompt.count(WORKER_TEST_LINE), 1)
+        # a brief that asks for a test run is not contradicted
+        self.assertNotIn("do not try to run", prompt)
 
     def _shared_review_prompt(self):
         """The prompt a review adapter hands its reviewer, as built by the one
@@ -536,7 +543,7 @@ class RunnerReasonsTest(unittest.TestCase):
         prompt_text = (self.home / "attempts" / attempt_id / "prompt.txt").read_text(
             encoding="utf-8"
         )
-        self.assertEqual(prompt_text.count(NO_TEST_LINE), 1)
+        self.assertEqual(prompt_text.count(WORKER_TEST_LINE), 1)
 
         # every review adapter gets it from the one shared prompt
         shared = self._shared_review_prompt()

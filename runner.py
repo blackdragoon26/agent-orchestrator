@@ -23,6 +23,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -102,7 +103,8 @@ WORKER_PROMPT = (
     "Task: %(task)s\n"
     "Only edit files under: %(paths)s\n"
     "Acceptance: %(acceptance)s\n"
-    "The runner runs acceptance tests itself and gives you the result, do not try to run tests.\n"
+    "The runner runs the acceptance check after you. Run a test yourself only when the "
+    "task tells you to, and then only that one.\n"
     "Edit files in this working directory only. Do not commit or push.\n"
     "Work in few, wide turns: batch related file reads and greps together instead "
     "of one small lookup per turn, and start editing as soon as the relevant files "
@@ -658,6 +660,89 @@ def acceptance_excerpt(output, limit=1500) -> str:
     return "\n".join(kept) + "\n... (%d more failure blocks)" % remaining
 
 
+_PYTEST_FAILURE_RE = re.compile(r"^(?:FAILED|ERROR) (\S+)(?: - (\w+))?")
+_NO_COMMAND_RE = re.compile(r"(?:^|\s)([^\s:/]+): command not found$"
+                            r"|^\S*sh: (?:line )?\d+: ([^\s:/]+): not found$")
+_NO_MODULE_RE = re.compile(r"^ModuleNotFoundError: No module named '([^']+)'")
+# "python -m tool" says it another way. Only for tools: any other module may be
+# the one the worker had to write.
+_NO_TOOL_RE = re.compile(r"^\S+: No module named "
+                         r"(pytest|ruff|mypy|flake8|black|pylint|coverage|tox|nox|build)$")
+
+
+_ERROR_LINE_RE = re.compile(r"([A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt|Warning)"
+                            r"|\w+(?:\.\w+)+)(?::|$)")
+#: A check that took longer than this is not repeated: two more hours of
+#: building to excuse one failure is a bad trade.
+RECHECK_SECONDS = 900
+
+
+def check_failures(output):
+    """What a failed check names as its problem, as a set of tuples: every
+    failing test with its kind of error, or, when no test is named, a command
+    or python module the machine lacks. Empty when the output names nothing, or
+    names a test that does not exist: writing that one was the worker's job."""
+    lines = (output or "").splitlines()
+    tests, missing = set(), set()
+    for index, line in enumerate(lines):
+        if line.startswith("ERROR: file or directory not found"):
+            return set()
+        if line.startswith(("FAIL: ", "ERROR: ")):
+            error = ""
+            for later in lines[index + 1:]:
+                if (later.startswith(("FAIL: ", "ERROR: ", "Stdout:", "Stderr:"))
+                        or _RAN_LINE_RE.match(later)):
+                    break
+                if _ERROR_LINE_RE.match(later):
+                    error = later
+            if "_FailedTest" in line:
+                # A file that cannot be loaded: the same header may hide another
+                # reason, so the whole error line counts.
+                module = _NO_MODULE_RE.match(error)
+                if error.startswith("AttributeError") or (
+                        module and module.group(1).split(".")[-1] == line.split()[1]):
+                    return set()
+                tests.add((line, error))
+            else:
+                tests.add((line, error.split(":")[0]))
+            continue
+        match = _PYTEST_FAILURE_RE.match(line)
+        if match and ("::" in match.group(1) or ".py" in match.group(1)):
+            tests.add(("pytest " + match.group(1), match.group(2) or line))
+            continue
+        match = (_NO_COMMAND_RE.search(line) or _NO_MODULE_RE.match(line)
+                 or _NO_TOOL_RE.match(line))
+        if match:
+            missing.add(("missing", next(filter(None, match.groups())).split(".")[0]))
+    return tests or missing
+
+
+def failure_words(failures):
+    """The names in ``check_failures`` output: test, class, test file, tool. Not
+    the folders around them, which name half of a repo."""
+    words = set()
+    for name, detail in failures:
+        if name == "missing":
+            words.add(detail)
+        elif name.startswith("pytest "):
+            path, *parts = name[len("pytest "):].split("::")
+            words.add(os.path.splitext(os.path.basename(path))[0])
+            words.update(part.split("[")[0] for part in parts)
+        else:
+            # "FAIL: test_a (pkg.test_mod.Class.test_a)", without the last
+            # part before Python 3.11
+            match = re.match(r"\w+: (\S+)(?: \(([\w.]+)\))?", name)
+            if match is None:
+                continue
+            parts = (match.group(2) or "").split(".")
+            if parts[-1] == match.group(1):
+                parts.pop()
+            words.add(match.group(1))
+            if "_FailedTest" not in parts:
+                words.update(parts[-2:])
+    return words - {""}
+
+
 # The Textual TUI: its pilot tests are skipped (not failed) when textual is
 # not installed, so a run on such an interpreter exits 0 having tested nothing.
 FLEET_TUI_BASENAMES = ("fleet_tui.py", "test_fleet_tui.py")
@@ -778,6 +863,15 @@ def _machine_load():
     except Exception:
         pass
     return metrics
+
+
+class _CheckStopped(Exception):
+    """A check ended because the lease was lost or the task cancelled."""
+
+    def __init__(self, proc, state):
+        super().__init__("stopped")
+        self.proc = proc
+        self.state = state
 
 
 class _LeaseState:
@@ -2038,6 +2132,52 @@ class Runner:
             heartbeat.join(timeout=5)
         return proc, state, code, out.decode("utf-8", "replace")
 
+    def _set_tree(self, worktree, tree):
+        """Put the review worktree on exactly ``tree``. Ignored files go too: a
+        leftover of one run must not decide the next one. The index is emptied
+        first, so no flag a check set in it can protect a changed file."""
+        for folder, names, _ in os.walk(worktree):
+            for name in names:
+                path = os.path.join(folder, name)
+                try:
+                    mode = os.lstat(path).st_mode
+                    if stat.S_ISDIR(mode) and mode & 0o700 != 0o700:
+                        # git cannot delete from a folder that is read-only
+                        os.chmod(path, stat.S_IMODE(mode) | 0o700)
+                except OSError:
+                    pass  # git reports what it cannot clean
+        return all(self._git(worktree, *args).returncode == 0 for args in (
+            ("read-tree", "--empty"), ("clean", "-ffdqx"),
+            ("read-tree", "--reset", "-u", tree)))
+
+    def _recheck(self, check, worktree, base_sha, tree_id, lease, code, output):
+        """Find out whose fault a failed check is, by running it again on the
+        clean candidate and, when it fails again, on the base without the patch.
+
+        Returns ("flaky", output of the run that passed), ("base", None) when
+        the same things fail without the patch, or ("patch", None). Anything
+        unclear is the patch's fault, so nothing is let through by this."""
+        if code != 127:
+            if not self._set_tree(worktree, tree_id):
+                return "patch", None
+            state, code, output = check()
+            if state.timed_out:
+                return "patch", None
+            if code == 0:
+                return "flaky", output
+        failures = check_failures(output)
+        # What the task itself names is the worker's job, red base or not.
+        asked = set(re.findall(r"[A-Za-z_][\w-]*",
+                               lease["task"] + " " + lease["paths"]))
+        if not failures or failure_words(failures) & asked:
+            return "patch", None
+        if not self._set_tree(worktree, base_sha):
+            return "patch", None
+        state, code, output = check()
+        if code != 0 and not state.timed_out and failures <= check_failures(output):
+            return "base", None
+        return "patch", None
+
     @staticmethod
     def _parse_review_output(out_s):
         """Parse the JSON object between the last '{' and the last '}' of the
@@ -2150,17 +2290,44 @@ class Runner:
             requires_textual = touches_fleet_tui(
                 lease["paths"], added + modified_or_deleted, acceptance)
             if acceptance.strip():
-                proc_a, astate, acode, aout = self._run_acceptance(
-                    attempt_id, worktree, acceptance, lease["work_limit"],
-                    acceptance_prefix=acceptance_prefix,
-                    extra_env=acceptance_env(worktree, acceptance, requires_textual))
-                if astate.stale:
-                    # A 409 heartbeat: the attempt is no longer ours, report nothing.
-                    return 0
-                if astate.cancel:
+                extra_env = acceptance_env(worktree, acceptance, requires_textual)
+                runs = []
+
+                def check():
+                    proc, state, code, output = self._run_acceptance(
+                        attempt_id, worktree, acceptance, lease["work_limit"],
+                        acceptance_prefix=acceptance_prefix, extra_env=extra_env)
+                    if state.stale or state.cancel:
+                        raise _CheckStopped(proc, state)
+                    # The verdict quotes an excerpt; the whole output stays here.
+                    runs.append(output)
+                    log = os.path.join(attempt_dir, "acceptance-%d.log" % len(runs))
+                    with open(log, "w", encoding="utf-8") as handle:
+                        handle.write(redact.redact(output))
+                    return state, code, output
+
+                verdict = "reject"
+                first_failure = None
+                try:
+                    began = time.monotonic()
+                    astate, acode, aout = check()
+                    if (acode != 0 and not astate.timed_out and pin_mismatch is None
+                            and time.monotonic() - began <= RECHECK_SECONDS):
+                        fault, passed = self._recheck(check, worktree, base_sha,
+                                                      tree_id, lease, acode, aout)
+                        if fault == "flaky":
+                            first_failure = (acceptance_excerpt(aout).strip()
+                                             or "(no output, exit %d)" % acode)
+                            acode, aout = 0, passed
+                        elif fault == "base":
+                            verdict = "escalate"
+                except _CheckStopped as stopped:
+                    if stopped.state.stale:
+                        # A 409 heartbeat: the attempt is no longer ours, report nothing.
+                        return 0
                     # Cancelled while acceptance ran: the review adapter is
                     # NOT run; the outcome is posted as a reject.
-                    confirmed = self._group_gone(proc_a)
+                    confirmed = self._group_gone(stopped.proc)
                     ok = self.report("/v1/attempts/%s/review" % attempt_id, {
                         "verdict": "reject",
                         "reason": redact.redact("cancelled while acceptance was running"),
@@ -2169,6 +2336,13 @@ class Runner:
                     return 0 if ok else 1
                 if astate.timed_out:
                     reason = "acceptance timed out after %ds" % lease["work_limit"]
+                elif verdict == "escalate":
+                    reason = ("acceptance fails the same way without this patch, so the "
+                              "patch was not judged. If it should have fixed this: requeue. "
+                              "If the machine lacks something: fix it, then rereview. If the "
+                              "base is broken: fix it and submit again on the new commit "
+                              "(exit %d): %s"
+                              % (acode, acceptance_excerpt(aout)))
                 elif acode != 0:
                     reason = "acceptance failed (exit %d): %s" % (acode, acceptance_excerpt(aout))
                 elif requires_textual and skipped_textual_tests(aout):
@@ -2179,9 +2353,11 @@ class Runner:
                 else:
                     acceptance_result = {"code": 0,
                                          "output_tail": redact.redact(acceptance_excerpt(aout))}
+                    if first_failure is not None:
+                        acceptance_result["first_failure"] = redact.redact(first_failure)
                 if acceptance_result is None and pin_mismatch is None:
                     ok = self.report("/v1/attempts/%s/review" % attempt_id, {
-                        "verdict": "reject", "reason": redact.redact(reason),
+                        "verdict": verdict, "reason": redact.redact(reason),
                         "tree_id": tree_id, "digest": digest,
                         "cancel_confirmed": False})
                     return 0 if ok else 1
@@ -2192,9 +2368,19 @@ class Runner:
                     acceptance_result = {"code": acode, "reason": reason,
                                          "output_tail": redact.redact(acceptance_excerpt(aout))}
 
+            if acceptance.strip() and not self._set_tree(worktree, tree_id):
+                # The check may have changed files, and the reviewer judges what
+                # it sees: exactly the candidate, or nothing.
+                ok = self.report("/v1/attempts/%s/review" % attempt_id, {
+                    "verdict": "retry",
+                    "reason": "the candidate could not be restored after the check",
+                    "tree_id": tree_id, "digest": digest, "cancel_confirmed": False})
+                return 0 if ok else 1
+
             spec = {"task": task_text, "acceptance": lease["acceptance"],
                     "paths": lease["paths"], "base": base_sha,
-                    "outside_paths": outside}
+                    "outside_paths": outside,
+                    "changed_files": sorted(added + modified_or_deleted)}
             if acceptance_result is not None:
                 spec["acceptance_result"] = acceptance_result
             if pin_mismatch is not None:
@@ -2288,6 +2474,11 @@ class Runner:
                     guard_reason = _runaway_guard_reason(out_s, err_s)
                     if guard_reason is not None:
                         reason = guard_reason
+            if verdict == "pass" and (acceptance_result or {}).get("first_failure"):
+                # A pass after a failed first run says so, wherever it is read.
+                failed = sorted(name for name, _ in check_failures(first_failure))
+                reason = ("%s (the check failed once and passed when run again: %s)"
+                          % (reason, ", ".join(failed)[:300] or "no test named")).strip()
             ok = self.report("/v1/attempts/%s/review" % attempt_id, {
                 "verdict": verdict, "reason": redact.redact(reason),
                 "tree_id": tree_id, "digest": digest,

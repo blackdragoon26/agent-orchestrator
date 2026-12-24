@@ -227,14 +227,12 @@ class TestAdapterHardening(unittest.TestCase):
             self.assertNotIn("ORCH_REVIEW_MAXTOKENS", src, name)
             self.assertIn("ORCH_REVIEW_TIMELIMIT", src, name)
             self.assertIn("time_limit", src, name)
-        # codex keeps its own copy of the prompt (it is disabled and outside
-        # this change): it must carry the same rules rather than older ones.
-        codex = (ROOT / "workers" / "codex_review.sh").read_text(encoding="utf-8")
-        for phrase in ("expected to touch these", "prohibition",
-                       "must be justified by the",
-                       "only when it is unrelated to the task",
-                       "only as far as you need to decide"):
-            self.assertIn(phrase, codex, "codex_review.sh")
+        # no adapter keeps its own copy of the prompt: a copy misses new rules
+        for name in ("vibe_review.sh", "codex_review.sh", "antigravity_review.sh",
+                     "claude_review.sh"):
+            src = (ROOT / "workers" / name).read_text(encoding="utf-8")
+            self.assertIn('PROMPT="$(review_prompt "$SPEC")"', src, name)
+            self.assertNotIn("skeptical code reviewer", src, name)
         stub = (ROOT / "workers" / "stub_review.sh").read_text(encoding="utf-8")
         self.assertIn('{"verdict":"pass"}', stub)
         self.assertNotIn("may only touch", stub)
@@ -335,8 +333,9 @@ class TestAdapterHardening(unittest.TestCase):
         """The prompt a worker attempt receives tells it to batch its reads and
         to start editing sooner: many small one-file exploration turns over a
         long context are what spent the token budget before any edit landed."""
-        no_test_line = ("The runner runs acceptance tests itself and gives you "
-                        "the result, do not try to run tests.")
+        no_test_line = ("The runner runs the acceptance check after you. Run a test "
+                        "yourself only when the task tells you to, and then only "
+                        "that one.")
         prompt = runner.WORKER_PROMPT % {"task": "Update README",
                                          "paths": "README.md",
                                          "acceptance": "python3 -m unittest"}
