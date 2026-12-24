@@ -1005,6 +1005,10 @@ class CodeReviewHolesEnforcementTest(unittest.TestCase):
             self.assertEqual(rev_lbl, "claude/opus")
             self.assertEqual(w_lbls, ["claude/opus", "vibe/deepseek-v4-1-flash-1017"])
 
+            # Service version verifier accepts short 7-char SHA prefix as well as full 40-char SHA
+            self.assertIn("not actual.startswith(sha)", admin._VERIFY_HOST_SERVICES_SCRIPT)
+            self.assertIn("len(sha) < 7", admin._VERIFY_HOST_SERVICES_SCRIPT)
+
 
 if __name__ == "__main__":
     unittest.main()

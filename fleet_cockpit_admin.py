@@ -4075,7 +4075,7 @@ head_proc = subprocess.run(['git', '-C', tree, 'rev-parse', 'HEAD'],
                            capture_output=True, text=True, timeout=30,
                            stdin=subprocess.DEVNULL)
 actual = (head_proc.stdout or '').strip().lower()
-if head_proc.returncode != 0 or actual != sha:
+if head_proc.returncode != 0 or not actual or len(sha) < 7 or not actual.startswith(sha):
     raise SystemExit('tree %s is on %r, expected %s' % (tree, actual, sha[:7]))
 head_path_proc = subprocess.run(['git', '-C', tree, 'rev-parse', '--git-path', 'HEAD'],
                                 capture_output=True, text=True, timeout=30,
