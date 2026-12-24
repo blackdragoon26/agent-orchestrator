@@ -1068,6 +1068,7 @@ class Runner:
         self._remember_project_paths(self.projects)
         self._pending_deletions_hint = False
         self._last_deletions_sync = None
+        self._deletion_gen = {}
 
     # -- HTTP -------------------------------------------------------------
 
@@ -1492,12 +1493,18 @@ class Runner:
 
     def _clear_replaced_flags(self):
         changed = False
+        now = float(self._wall_clock())
         for pmap in self._known_path_seen.values():
             if not isinstance(pmap, dict):
                 continue
             for rec in pmap.values():
-                if isinstance(rec, dict) and rec.get("replaced"):
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("replaced"):
                     rec["replaced"] = False
+                    changed = True
+                if rec.get("ts") is None and rec.get("fp") is not None:
+                    rec["ts"] = now
                     changed = True
         if changed:
             self._save_deleted_state()
@@ -1682,7 +1689,10 @@ class Runner:
                 pass
             raise
 
-    def _clone_project(self, name, url, dest):
+    def _clone_project(self, name, url, dest, deletion_gen=None):
+        # Run the slow network clone OUTSIDE self._projects_op_lock so other
+        # pool workers calling reload_projects() on lease never block. Re-acquire
+        # self._projects_op_lock only for the brief atomic rename + state update.
         tmpdir = None
         try:
             os.makedirs(self.clone_dir, exist_ok=True)
@@ -1690,29 +1700,40 @@ class Runner:
             result = self.clone_fn(url, tmpdir)
             if result is False:
                 raise RuntimeError("clone failed")
-            if os.path.lexists(dest):
-                shutil.rmtree(tmpdir, ignore_errors=True)
+            with self._projects_op_lock:
+                if (deletion_gen is not None
+                        and self._deletion_gen.get(name, 0) != deletion_gen):
+                    shutil.rmtree(tmpdir, ignore_errors=True)
+                    tmpdir = None
+                    return
+                if name in self._deleted_project_mtimes or name in self.projects:
+                    shutil.rmtree(tmpdir, ignore_errors=True)
+                    tmpdir = None
+                    return
+                if os.path.lexists(dest):
+                    shutil.rmtree(tmpdir, ignore_errors=True)
+                    tmpdir = None
+                    sys.stderr.write(
+                        "runner: clone destination already exists for project %s; skipping\n"
+                        % name)
+                    return
+                os.rename(tmpdir, dest)
                 tmpdir = None
-                sys.stderr.write(
-                    "runner: clone destination already exists for project %s; skipping\n"
-                    % name)
-                return
-            os.rename(tmpdir, dest)
-            tmpdir = None
+                self._clone_failed_at.pop(name, None)
+                try:
+                    self._record_auto_project(name, dest, url)
+                except Exception as error:
+                    sys.stderr.write(
+                        "runner: failed to update projects.auto.json for %s (%s)\n"
+                        % (name, type(error).__name__))
         except Exception as error:
             if tmpdir is not None:
                 shutil.rmtree(tmpdir, ignore_errors=True)
-            self._clone_failed_at[name] = self.clock()
+            with self._projects_op_lock:
+                self._clone_failed_at[name] = self.clock()
             sys.stderr.write("runner: clone failed for project %s (%s)\n"
                              % (name, type(error).__name__))
             return
-        self._clone_failed_at.pop(name, None)
-        try:
-            self._record_auto_project(name, dest, url)
-        except Exception as error:
-            sys.stderr.write(
-                "runner: failed to update projects.auto.json for %s (%s)\n"
-                % (name, type(error).__name__))
 
     def sync_projects(self):
         """Sync projects registered in the queue at most once per 60 s,
@@ -1927,6 +1948,7 @@ class Runner:
                 removed_manual, manual_write_err = self._remove_manual_projects(target_names)
                 cur_mtime = self._projects_file_mtime()
                 for rname in target_names:
+                    self._deletion_gen[rname] = self._deletion_gen.get(rname, 0) + 1
                     clone_path = os.path.join(self.clone_dir, rname)
                     known_paths = [clone_path]
                     for source in (self._auto_projects, self._manual_projects):
@@ -2179,6 +2201,7 @@ class Runner:
             removed_manual, write_err = self._remove_manual_projects(stale_all)
             cur_mtime = self._projects_file_mtime()
             for rname in stale_all:
+                self._deletion_gen[rname] = self._deletion_gen.get(rname, 0) + 1
                 self._manual_projects.pop(rname, None)
                 self._known_path_seen.pop(rname, None)
                 if write_err is not None or (rname not in removed_manual and self.projects_path is None):
@@ -2193,6 +2216,7 @@ class Runner:
             # project on the queue unhides it automatically.
             cur_mtime = self._projects_file_mtime()
             for rname in auto_hide_all:
+                self._deletion_gen[rname] = self._deletion_gen.get(rname, 0) + 1
                 if rname not in self._deleted_project_mtimes:
                     self._deleted_project_mtimes[rname] = cur_mtime
                     changed = True
@@ -2239,6 +2263,7 @@ class Runner:
                 or not isinstance(body.get("projects"), list)):
             sys.stderr.write("runner: project sync failed (status %s)\n" % status)
             return
+        to_clone = []
         with self._projects_op_lock:
             # Snapshot projects.json mtime before any deletion edits it, so
             # pruning multiple completed deletions in the same sync still sees
@@ -2318,7 +2343,10 @@ class Runner:
                         "runner: clone destination already exists for project %s; skipping\n"
                         % name)
                     continue
-                self._clone_project(name, url, dest)
+                to_clone.append((name, url, dest, self._deletion_gen.get(name, 0)))
+
+        for name, url, dest, gen in to_clone:
+            self._clone_project(name, url, dest, deletion_gen=gen)
 
     def _maybe_fetch_origin(self, repo):
         """When --allowed-remotes is configured and repo's origin remote URL

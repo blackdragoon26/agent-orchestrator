@@ -2229,9 +2229,30 @@ class TestDeletedProjectSidebarAndRestartPersistence(unittest.TestCase):
             projects=runner_mod._load_projects(leg_pfile),
             projects_path=leg_pfile,
         )
+        r_leg._wall_clock = lambda: self.h.now + 70.0
         r_leg.reload_projects()
         r_leg.sync_projects()
         self.assertIn("legsame", r_leg.projects)
+        # After surviving its first post-upgrade sync, ts is stamped so a FUTURE
+        # deletion + unrelated projects.json edit still prunes it!
+        self.assertIsNotNone(r_leg._known_path_seen["legsame"][str(leg_path)]["ts"])
+        self.h.now += 200.0
+        d3 = self.h.qstore.delete_project("legsame", repo_names=["legsame"], machines=["node-c"])
+        self.h.qstore.ack_project_deletion(d3["id"], "node-c", status="done", detail="dismissed")
+        other_leg = self.h.tmp / "other-leg"
+        _init_repo_with_commit(other_leg)
+        leg_pfile.write_text(json.dumps({
+            "projects": [
+                {"name": "legsame", "path": str(leg_path)},
+                {"name": "otherleg", "path": str(other_leg)},
+            ]
+        }), encoding="utf-8")
+        os.utime(leg_pfile, (self.h.now + 50.0, self.h.now + 50.0))
+        r_leg.reload_projects()
+        r_leg._last_sync = None
+        r_leg.sync_projects()
+        self.assertNotIn("legsame", r_leg.projects)
+        self.assertIn("otherleg", r_leg.projects)
 
         # (c) Read-only projects.json hides ro-same; same-path recreation unhides it
         ro_dir = self.h.tmp / "ro-same-dir"
@@ -2259,6 +2280,76 @@ class TestDeletedProjectSidebarAndRestartPersistence(unittest.TestCase):
         _init_repo_with_commit(ro_repo, content="reborn\n")
         r_ro.reload_projects()
         self.assertIn("rosame", r_ro.projects)
+
+    def test_slow_clone_in_sync_projects_does_not_block_reload_projects(self):
+        # 1455636 review finding regression: _sync_projects_once must release
+        # _projects_op_lock while _clone_project runs clone_fn so pool workers
+        # calling reload_projects() on lease never stall behind a slow clone.
+        self.h.qstore.register_project("slowclone", "https://github.com/test/slowclone")
+        r_a, _rh, _cd = self.h.make_runner("node-a", projects_path=self.h.runner_projects_file)
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_clone(url, dest):
+            started.set()
+            release.wait(timeout=5.0)
+            _init_repo_with_commit(dest)
+            return True
+
+        r_a.clone_fn = slow_clone
+        sync_thread = threading.Thread(target=r_a.sync_projects, daemon=True)
+        sync_thread.start()
+        self.assertTrue(started.wait(timeout=3.0), "clone_fn did not start")
+
+        reload_done = threading.Event()
+
+        def do_reload():
+            r_a.reload_projects()
+            reload_done.set()
+
+        t_reload = threading.Thread(target=do_reload, daemon=True)
+        t_reload.start()
+        try:
+            self.assertTrue(
+                reload_done.wait(timeout=2.0),
+                "reload_projects() blocked while _clone_project was in flight",
+            )
+        finally:
+            release.set()
+            sync_thread.join(timeout=5.0)
+            t_reload.join(timeout=2.0)
+        self.assertIn("slowclone", r_a.projects)
+
+        # Deletion applied while a clone is in flight must discard the clone
+        # and never resurrect the deleted project on disk or in projects.auto.json.
+        self.h.qstore.register_project("delmidclone", "https://github.com/test/delmidclone")
+        started2 = threading.Event()
+        release2 = threading.Event()
+
+        def slow_clone_del(url, dest):
+            started2.set()
+            release2.wait(timeout=5.0)
+            _init_repo_with_commit(dest)
+            return True
+
+        r_a.clone_fn = slow_clone_del
+        r_a._last_sync = None
+        sync_t2 = threading.Thread(target=r_a.sync_projects, daemon=True)
+        sync_t2.start()
+        self.assertTrue(started2.wait(timeout=3.0), "second clone_fn did not start")
+        try:
+            del_doc = self.h.qstore.delete_project(
+                "delmidclone", repo_names=["delmidclone"], machines=["node-a"],
+            )
+            r_a._apply_project_deletions([del_doc])
+            self.assertIn(del_doc["id"], r_a._applied_deletion_ids)
+        finally:
+            release2.set()
+            sync_t2.join(timeout=5.0)
+        self.assertNotIn("delmidclone", r_a.projects)
+        self.assertFalse((_cd / "delmidclone").exists())
+        auto_doc = json.loads((_rh / "projects.auto.json").read_text(encoding="utf-8"))
+        self.assertNotIn("delmidclone", [p["name"] for p in auto_doc.get("projects", [])])
 
 
 if __name__ == "__main__":
