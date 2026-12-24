@@ -48,12 +48,14 @@ from fleet_cockpit_admin import (
     ACTIVATION_RUNNERS,
     ACTIVATION_STALE_AFTER,
     COCKPIT_HOSTS,
+    CODE_REVIEWS_FILE,
     DEFAULT_CONFIRM_TTL,
     FLEET_ADMIN_SCRIPT,
     AdminError,
     AdminExecutor,
     AdminOps,
     AdminTokens,
+    CodeReviewStore,
     ConfirmBoard,
     check_action,
     confirm_notifier,
@@ -7110,14 +7112,58 @@ def build_parser():
 
 def make_code_reviewer(state, run_cmd=None):
     """Build the live cross-model code reviewer closure wired into ChatEngine."""
-    def _review(repo, before_head, writer_role, project):
+    def _review(repo, before_head, writer_role, project, extra_writers=None):
         critic = state.role_for("critic", project)
+        catalog = state.ai_catalog() if hasattr(state, "ai_catalog") else None
         return fleet_cockpit_chat.cross_model_review_diff(
             repo=repo, before_baseline=before_head,
             writer_role=writer_role, critic_role=critic,
-            run_cmd=run_cmd,
+            run_cmd=run_cmd, catalog=catalog,
+            extra_writers=extra_writers,
         )
     return _review
+
+
+def make_commit_reviewer(state, run_cmd=None):
+    """Build the live cross-model commit reviewer closure wired into AdminExecutor."""
+    def _review_commit(repo, sha="HEAD", base=None, project="agent-orchestrator",
+                       extra_writers=None):
+        boss_role = state.role_for("boss", project)
+        worker_role = state.role_for("worker", project)
+        critic = state.role_for("critic", project)
+        catalog = state.ai_catalog() if hasattr(state, "ai_catalog") else None
+
+        def _fmt(role):
+            return "/".join(
+                p for p in (str((role or {}).get("provider") or "").strip(),
+                            str((role or {}).get("model") or "").strip()) if p
+            )
+
+        known = [w for w in (extra_writers or ()) if isinstance(w, str) and w.strip()]
+        # If real writer(s) were recorded on the commit/tree (from apply or
+        # chat), always exclude them; also exclude the current boss and worker
+        # roles when no prior writer was recorded so neither can self-approve.
+        excluded = list(known)
+        boss_label = _fmt(boss_role)
+        worker_label = _fmt(worker_role)
+        if not excluded:
+            for lbl in (boss_label, worker_label):
+                if lbl and lbl not in excluded:
+                    excluded.append(lbl)
+        elif boss_label and boss_label not in excluded:
+            excluded.append(boss_label)
+        primary_writer = ({"provider": "", "model": excluded[0]}
+                          if known else boss_role)
+        res = fleet_cockpit_chat.cross_model_review_commit(
+            repo=repo, sha=sha, base=base,
+            writer_role=primary_writer, critic_role=critic,
+            catalog=catalog, run_cmd=run_cmd,
+            extra_writers=excluded,
+        )
+        res["writers"] = excluded
+        res["writer"] = ", ".join(excluded)
+        return res
+    return _review_commit
 
 
 def main(argv=None):
@@ -7408,6 +7454,8 @@ def main(argv=None):
                          boss_daily_cap=args.boss_daily_cap)
     live_state["state"] = state
     live_code_reviewer = make_code_reviewer(state)
+    live_commit_reviewer = make_commit_reviewer(state)
+    code_review_store = CodeReviewStore(os.path.join(home, CODE_REVIEWS_FILE))
     state.code_reviewer = live_code_reviewer
     # Built from the state, so a turn resolves the boss role and picks its
     # runner per message (and falls back to Mistral when it must).
@@ -7419,8 +7467,12 @@ def main(argv=None):
                             resolve=lambda project: state.role_for("boss", project),
                             runner_factory=state.runner_for,
                             fallback=state.fallback_role,
-                            code_reviewer=live_code_reviewer)
+                            code_reviewer=live_code_reviewer,
+                            review_store=code_review_store)
     admin_executor.ops = QueueAdminOps(state)
+    admin_executor.configure_review(review_store=code_review_store,
+                                    require_review=True,
+                                    commit_reviewer=live_commit_reviewer)
     # The activation drain's own two files: the live-turn board the detached
     # helper watches before it restarts this cockpit, and the note it leaves
     # for the chats the drain refused. Both live in the operator's home, so the

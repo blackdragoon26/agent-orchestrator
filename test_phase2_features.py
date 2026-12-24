@@ -404,5 +404,607 @@ class Item7MidProjectSettingsSwitchTest(unittest.TestCase):
         asyncio.run(_run())
 
 
+class CodeReviewHolesEnforcementTest(unittest.TestCase):
+    """Tests for Hole 1 (context-window budget, >2m timeout, whole-first +
+    file-chunked + integration review, cross-provider fallback) and Hole 2
+    (push and activate enforce a passed review for exact commit/tree SHA)."""
+
+    def test_budget_scales_with_model_window_and_timeout_exceeds_two_minutes(self):
+        self.assertGreater(chat.CHAT_REVIEW_TIMEOUT, 120)
+        claude_budget = chat.review_diff_budget({"provider": "claude", "model": "opus"})
+        vibe_budget = chat.review_diff_budget({"provider": "vibe", "model": "mistral-large-4-0"})
+        agy_budget = chat.review_diff_budget({"provider": "antigravity", "model": "Gemini Neon (High)"})
+        self.assertGreaterEqual(claude_budget, 400000)
+        self.assertGreater(vibe_budget, claude_budget)
+        self.assertLessEqual(agy_budget, chat.AGY_REVIEW_MAX_CHARS)
+
+    def test_large_diff_over_128k_sent_whole_in_one_go(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            before = chat.repo_code_signature(str(repo))
+            # 180,000-char diff (> old 128k cap, < Claude 400k budget)
+            (repo / "big.py").write_text("# line\n" * 26000, encoding="utf-8")
+            calls = []
+
+            class _Proc:
+                returncode = 0
+                stdout = '{"verdict": "pass", "reason": ""}'
+                stderr = ""
+
+            def fake_run(argv, **kw):
+                calls.append((argv, kw))
+                return _Proc()
+
+            res = chat.cross_model_review_diff(
+                str(repo), before,
+                writer_role={"provider": "antigravity", "model": "Gemini Neon (High)"},
+                critic_role={"provider": "claude", "model": "opus"},
+                run_cmd=fake_run,
+            )
+            self.assertEqual(res["verdict"], "pass")
+            self.assertEqual(res["chunks"], 1)
+            self.assertFalse(res["integrated"])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1]["timeout"], chat.CHAT_REVIEW_TIMEOUT)
+            self.assertGreater(len(calls[0][1]["input"]), 170000)
+
+    def test_oversized_diff_splits_by_files_then_runs_integration_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            before = chat.repo_code_signature(str(repo))
+            (repo / "mod_a.py").write_text("A = " + repr("x" * 10000) + "\n", encoding="utf-8")
+            (repo / "mod_b.py").write_text("B = " + repr("y" * 10000) + "\n", encoding="utf-8")
+            prompts = []
+
+            class _Proc:
+                def __init__(self, out):
+                    self.returncode = 0
+                    self.stdout = out
+                    self.stderr = ""
+
+            def fake_run(argv, **kw):
+                prompts.append(kw.get("input", ""))
+                if len(prompts) == 1:
+                    return _Proc('{"verdict": "pass", "reason": "", "summary": "mod_a defines A"}')
+                if len(prompts) == 2:
+                    return _Proc('{"verdict": "pass", "reason": "", "summary": "mod_b defines B"}')
+                return _Proc('{"verdict": "pass", "reason": ""}')
+
+            res = chat.cross_model_review_diff(
+                str(repo), before,
+                writer_role={"provider": "antigravity", "model": "Gemini Neon (High)"},
+                critic_role={"provider": "claude", "model": "opus"},
+                run_cmd=fake_run,
+                max_chars=16000,
+            )
+            self.assertEqual(res["verdict"], "pass")
+            self.assertEqual(res["chunks"], 2)
+            self.assertTrue(res["integrated"])
+            # 2 file chunks + 1 final integration pass
+            self.assertEqual(len(prompts), 3)
+            self.assertIn("chunk 1 of 2", prompts[0].lower())
+            self.assertIn("chunk 2 of 2", prompts[1].lower())
+            self.assertIn("integration review", prompts[2].lower())
+            self.assertIn("mod_a defines A", prompts[2])
+            self.assertIn("mod_b defines B", prompts[2])
+
+    def test_claude_out_of_limit_falls_back_to_other_non_writer_model_never_on_reject(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            before = chat.repo_code_signature(str(repo))
+            (repo / "app.py").write_text("x = 42\n", encoding="utf-8")
+            tried = []
+
+            class _Proc:
+                def __init__(self, rc, out, err=""):
+                    self.returncode = rc
+                    self.stdout = out
+                    self.stderr = err
+
+            def fake_run_quota(argv, **kw):
+                tried.append(argv[0])
+                if argv[0] == "claude":
+                    return _Proc(1, "", "usage limit reached")
+                if argv[0] == "vibe":
+                    # Must be strictly tool-free with --disabled-tools * and --prompt-file
+                    self.assertIn("--disabled-tools", argv)
+                    self.assertEqual(argv[argv.index("--disabled-tools") + 1], "*")
+                    self.assertIn("--prompt-file", argv)
+                    return _Proc(0, '{"verdict": "pass", "reason": ""}')
+                return _Proc(1, "", "unexpected")
+
+            # Writer is Gemini -> Claude hits limit -> falls back to vibe/mistral-large-4-0
+            res = chat.cross_model_review_diff(
+                str(repo), before,
+                writer_role={"provider": "antigravity", "model": "Gemini Neon (High)"},
+                critic_role={"provider": "claude", "model": "opus"},
+                run_cmd=fake_run_quota,
+            )
+            self.assertEqual(res["verdict"], "pass")
+            self.assertEqual(res["reviewer"], "vibe/mistral-large-4-0")
+            self.assertEqual(tried[:2], ["claude", "claude"])
+            self.assertEqual(tried[-1], "vibe")
+
+            # Writer is Mistral -> must NEVER pick mistral-large-4-0 as fallback!
+            reviewers_for_mistral = chat.pick_reviewers(
+                {"provider": "vibe", "model": "mistral-large-4-0"},
+                {"provider": "claude", "model": "opus"},
+            )
+            for cand in reviewers_for_mistral:
+                self.assertNotIn("mistral", cand["model"].lower())
+
+            # Explicit reject from Claude must NEVER fall back to another model!
+            tried2 = []
+
+            def fake_run_reject(argv, **kw):
+                tried2.append(argv[0])
+                return _Proc(0, '{"verdict": "reject", "reason": "real bug"}')
+
+            res2 = chat.cross_model_review_diff(
+                str(repo), before,
+                writer_role={"provider": "antigravity", "model": "Gemini Neon (High)"},
+                critic_role={"provider": "claude", "model": "opus"},
+                run_cmd=fake_run_reject,
+            )
+            self.assertEqual(res2["verdict"], "reject")
+            self.assertEqual(tried2, ["claude"])
+
+    def test_push_and_activate_refuse_unreviewed_or_edited_commits_and_pass_exact_reviewed_tree(self):
+        import fleet_cockpit_admin as admin
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "agent-orchestrator"
+            _init_git_repo(repo)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", admin.COMMIT_NAME], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", admin.COMMIT_EMAIL], check=True)
+            init_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", init_sha], check=True)
+            (repo / "app.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-s", "-m", "feat: update x"], check=True)
+            head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
+
+            store = admin.CodeReviewStore(root / "code_reviews.json")
+            worker = admin.AdminExecutor(
+                ops=admin.AdminOps(),
+                repo_root=str(root),
+                home=str(root / "home"),
+                privacy_scan="/bin/true",
+                review_store=store,
+                require_review=True,
+            )
+            # 1. Unreviewed commit is refused by BOTH push and activate
+            with self.assertRaises(admin.AdminDenied) as p_err:
+                worker.run_risky("push", {"repo": "agent-orchestrator"})
+            self.assertIn("no passed cross-model code review", p_err.exception.message)
+
+            with self.assertRaises(admin.AdminDenied) as a_err:
+                worker.run_risky("activate", {"sha": head})
+            self.assertIn("no passed cross-model code review", a_err.exception.message)
+
+            # 2. Self-review by same model family is refused by CodeReviewStore
+            with self.assertRaises(admin.AdminDenied):
+                store.record_pass(
+                    tree=tree, commit=head,
+                    reviewer="antigravity/Gemini Neon (High)",
+                    writer="antigravity/Gemini Neon (XHigh)",
+                )
+
+            # 3. Record a valid cross-model pass for the exact tree
+            store.record_pass(
+                tree=tree, commit=head,
+                reviewer="claude/opus",
+                writer="antigravity/Gemini Neon (High)",
+                repo="agent-orchestrator",
+                source="admin-review",
+            )
+            self.assertIsNotNone(store.find_pass(tree=tree, commit=head))
+
+            # 4. A 1-byte edit after review changes tree -> refused again!
+            (repo / "app.py").write_text("x = 3\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-s", "-m", "feat: sneaky edit"], check=True)
+            head2 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            with self.assertRaises(admin.AdminDenied):
+                worker.run_risky("push", {"repo": "agent-orchestrator"})
+            with self.assertRaises(admin.AdminDenied):
+                worker.run_risky("activate", {"sha": head2})
+
+    def test_chat_engine_records_exact_tree_receipt_and_cockpit_wires_enforcement(self):
+        import fleet_cockpit_admin as admin
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            cstore = CockpitStore(root / "home")
+            cstore.add_project("proj", str(repo), None, "local")
+            conv = cstore.create_conversation("proj", "sid-1")
+            rstore = admin.CodeReviewStore(root / "code_reviews.json")
+
+            runner = _EditingFakeRunner([
+                (lambda d: (d / "app.py").write_text("x = 77\n", encoding="utf-8"),
+                 "Updated x to 77."),
+            ])
+            engine = chat.ChatEngine(
+                store=cstore, vibe=runner, turns_dir=root / "turns",
+                code_reviewer=lambda **kw: {"verdict": "pass", "reason": "", "reviewer": "claude/opus", "chunks": 1},
+                review_store=rstore,
+            )
+            res = engine.run(conv["id"], "set x to 77")
+            self.assertIn("Reviewed by claude/opus: passed.", res.message["text"])
+
+            # Now committing that exact working tree matches the recorded tree SHA!
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "set x to 77"], check=True)
+            head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
+            found = rstore.find_pass(tree=tree, commit=head)
+            self.assertIsNotNone(found)
+            self.assertEqual(found["reviewer"], "claude/opus")
+
+        # Verify cockpit_server.main wires require_review=True into AdminExecutor
+        source = Path(cockpit_server.__file__).read_text(encoding="utf-8")
+        self.assertIn("admin_executor.configure_review(", source)
+        self.assertIn("require_review=True", source)
+
+    def test_partial_base_review_mid_review_edit_dirty_baseline_and_apply_guards(self):
+        import fleet_cockpit_admin as admin
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "agent-orchestrator"
+            _init_git_repo(repo)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", admin.COMMIT_NAME], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", admin.COMMIT_EMAIL], check=True)
+            base0 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", base0], check=True)
+
+            # Create TWO unpushed commits: base0 -> c1 -> c2
+            (repo / "app.py").write_text("x = 10\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-s", "-m", "c1"], check=True)
+            c1 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            t1 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
+
+            (repo / "app.py").write_text("x = 20\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-s", "-m", "c2"], check=True)
+            c2 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            t2 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
+
+            rstore = admin.CodeReviewStore(root / "code_reviews.json")
+            worker = admin.AdminExecutor(
+                ops=admin.AdminOps(),
+                repo_root=str(root),
+                home=str(root / "home"),
+                privacy_scan="/bin/true",
+                review_store=rstore,
+                require_review=True,
+            )
+
+            # (1) Reviewing ONLY c1..c2 (HEAD~1) must NOT let push ship unreviewed c1!
+            rstore.record_pass(
+                tree=t2, commit=c2, base=c1,
+                reviewer="claude/opus", writer="antigravity/Gemini Neon (High)",
+                repo="agent-orchestrator", source="admin-review",
+            )
+            with self.assertRaises(admin.AdminDenied):
+                worker._require_reviewed_range(str(repo), "origin/main", c2)
+
+            # Once c1 is also reviewed (base0..c1), the full chain base0..c2 passes!
+            rstore.record_pass(
+                tree=t1, commit=c1, base=base0,
+                reviewer="claude/opus", writer="antigravity/Gemini Neon (High)",
+                repo="agent-orchestrator", source="admin-review",
+            )
+            rec = worker._require_reviewed_range(str(repo), "origin/main", c2)
+            self.assertIsNotNone(rec)
+
+            # (2) Mid-review edit in ChatEngine must NOT pass or record a receipt
+            cstore = CockpitStore(root / "chome")
+            cstore.add_project("proj", str(repo), None, "local")
+            conv = cstore.create_conversation("proj", "sid-mid")
+            rstore2 = admin.CodeReviewStore(root / "code_reviews_mid.json")
+
+            def mid_edit_reviewer(repo, before_head, writer_role, project):
+                # Mutate file WHILE review is running!
+                (Path(repo) / "app.py").write_text("x = 999\n", encoding="utf-8")
+                return {"verdict": "pass", "reason": "", "reviewer": "claude/opus"}
+
+            runner = _EditingFakeRunner([
+                (lambda d: (d / "app.py").write_text("x = 30\n", encoding="utf-8"), "Done."),
+            ])
+            engine = chat.ChatEngine(
+                store=cstore, vibe=runner, turns_dir=root / "turns-mid",
+                code_reviewer=mid_edit_reviewer, review_store=rstore2,
+            )
+            res = engine.run(conv["id"], "edit app")
+            self.assertIn("Not done yet", res.message["text"])
+            self.assertIn("changed while code review was running", res.message["text"])
+            _, post_tree, _ = chat.repo_head_and_tree(str(repo))
+            self.assertIsNone(rstore2.find_pass(tree=post_tree))
+
+            # (3) Pre-existing dirty work excluded from diff must NOT bless tree in review_store
+            (repo / "app.py").write_text("x = 40\n", encoding="utf-8")  # dirty BEFORE turn!
+            conv2 = cstore.create_conversation("proj", "sid-dirty")
+            runner2 = _EditingFakeRunner([
+                (lambda d: (d / "extra.py").write_text("z = 1\n", encoding="utf-8"), "Added extra."),
+            ])
+            engine2 = chat.ChatEngine(
+                store=cstore, vibe=runner2, turns_dir=root / "turns-dirty",
+                code_reviewer=lambda **kw: {"verdict": "pass", "reason": "", "reviewer": "claude/opus"},
+                review_store=rstore2,
+            )
+            res2 = engine2.run(conv2["id"], "add extra")
+            self.assertIn("Reviewed by claude/opus: passed.", res2.message["text"])
+            _, dirty_tree, _ = chat.repo_head_and_tree(str(repo))
+            self.assertIsNone(rstore2.find_pass(tree=dirty_tree))
+
+            # (4) apply refuses same-family or missing review BEFORE git commit (HEAD unchanged)
+            subprocess.run(["git", "-C", str(repo), "checkout", "--", "app.py"], check=True)
+            (repo / "extra.py").unlink()
+            patch_bytes = (
+                b"diff --git a/app.py b/app.py\n"
+                b"--- a/app.py\n"
+                b"+++ b/app.py\n"
+                b"@@ -1 +1 @@\n"
+                b"-x = 20\n"
+                b"+x = 21\n"
+            )
+            import hashlib as _hl
+
+            class _BadTaskOps(admin.AdminOps):
+                def __init__(self, attempts):
+                    self._attempts = attempts
+
+                def task(self, ref):
+                    return {"id": "t_bad", "status": "ready", "base_sha": c2,
+                            "attempts": self._attempts}
+
+                def export(self, ref):
+                    return {"patch": patch_bytes,
+                            "digest": _hl.sha256(patch_bytes).hexdigest()}
+
+            # Same-family reviewer -> refused BEFORE git commit!
+            worker_same = admin.AdminExecutor(
+                ops=_BadTaskOps([
+                    {"kind": "worker", "provider": "vibe", "model": "mistral-large-4-0"},
+                    {"kind": "review", "provider": "vibe", "model": "mistral-medium-latest", "verdict": "pass"},
+                ]),
+                repo_root=str(root), home=str(root / "home"),
+                review_store=rstore2, require_review=True,
+            )
+            with self.assertRaises(admin.AdminDenied):
+                worker_same.run_risky("apply", {"repo": "agent-orchestrator", "task": "t_bad"})
+            self.assertEqual(
+                subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip(),
+                c2,
+            )
+            # Missing passing review attempt -> refused BEFORE git commit!
+            worker_none = admin.AdminExecutor(
+                ops=_BadTaskOps([{"kind": "worker", "provider": "vibe", "model": "deepseek-v4-1-flash-1017"}]),
+                repo_root=str(root), home=str(root / "home"),
+                review_store=rstore2, require_review=True,
+            )
+            with self.assertRaises(admin.AdminDenied):
+                worker_none.run_risky("apply", {"repo": "agent-orchestrator", "task": "t_bad"})
+            self.assertEqual(
+                subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip(),
+                c2,
+            )
+
+    def test_commit_reviewer_excludes_recorded_writers_across_boss_switch_and_rebase(self):
+        import fleet_cockpit_admin as admin
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "agent-orchestrator"
+            _init_git_repo(repo)
+            base0 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", base0], check=True)
+            (repo / "app.py").write_text("x = 55\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "opus-written"], check=True)
+            c1 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            t1 = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
+
+            rstore = admin.CodeReviewStore(root / "code_reviews.json")
+            # Suppose claude/opus wrote c1, and boss has since switched to Gemini!
+            rstore.record_writer(tree=t1, commit=c1, writer="claude/opus")
+
+            chosen_models = []
+
+            class _Proc:
+                returncode = 0
+                stdout = '{"verdict": "pass", "reason": ""}'
+                stderr = ""
+
+            def fake_run(argv, **kw):
+                if argv[0] == "claude":
+                    chosen_models.append("claude/" + argv[argv.index("--model") + 1])
+                elif argv[0] == "vibe":
+                    chosen_models.append("vibe/" + argv[argv.index("--model") + 1])
+                return _Proc()
+
+            cstore = CockpitStore(root / "home")
+            cstore.add_project("agent-orchestrator", str(repo), None, "local")
+            state = cockpit_server.CockpitState(
+                store=cstore, vibe=None, projects_root=str(root),
+                turns_dir=str(root / "turns"), ai_home=str(root / "ai"),
+            )
+            reviewer_fn = cockpit_server.make_commit_reviewer(state, run_cmd=fake_run)
+            worker = admin.AdminExecutor(
+                ops=admin.AdminOps(), repo_root=str(root), home=str(root / "home"),
+                review_store=rstore, require_review=True, commit_reviewer=reviewer_fn,
+            )
+            out = worker.run_safe("review", {"repo": "agent-orchestrator", "sha": c1})
+            self.assertIn("review: pass", out)
+            # Must NEVER select claude/opus to review opus-written code!
+            self.assertNotIn("claude/opus", chosen_models)
+            rec = rstore.find_pass(tree=t1, commit=c1, required_base=base0)
+            self.assertIsNotNone(rec)
+            self.assertIn("claude/opus", rec["writers"])
+            # Recording a pass with ANY writer's model family is refused
+            with self.assertRaises(admin.AdminDenied):
+                rstore.record_pass(
+                    tree=t1, commit=c1, base=base0,
+                    reviewer="claude/opus",
+                    writers=["antigravity/Gemini Neon (High)", "claude/opus"],
+                )
+
+    def test_pending_review_carries_earlier_writers_across_boss_switch_and_evicts_oldest(self):
+        import fleet_cockpit_admin as admin
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            cstore = CockpitStore(root / "home")
+            cstore.add_project("proj", str(repo), None, "local")
+            conv = cstore.create_conversation("proj", "sid-sw")
+            rstore = admin.CodeReviewStore(root / "code_reviews.json")
+
+            seen_extra = []
+            verdicts = [
+                {"verdict": "error", "reason": "transient outage", "reviewer": "claude/sonnet"},
+                {"verdict": "pass", "reason": "", "reviewer": "vibe/mistral-large-4-0"},
+            ]
+
+            def reviewer(repo, before_head, writer_role, project, extra_writers=None):
+                seen_extra.append(list(extra_writers or ()))
+                return verdicts.pop(0)
+
+            roles = [
+                {"provider": "claude", "model": "opus", "effort": "high"},
+                {"provider": "antigravity", "model": "Gemini Neon (High)", "effort": "high"},
+            ]
+            runner = _EditingFakeRunner([
+                (lambda d: (d / "app.py").write_text("x = 10\n", encoding="utf-8"), "Edited."),
+                (lambda d: (d / "app.py").write_text("x = 11\n", encoding="utf-8"), "Tweaked."),
+            ])
+            engine = chat.ChatEngine(
+                store=cstore, vibe=runner, turns_dir=root / "turns",
+                resolve=lambda _proj: roles.pop(0),
+                runner_factory=lambda _r: runner,
+                code_reviewer=reviewer, review_store=rstore,
+            )
+            r1 = engine.run(conv["id"], "turn 1")
+            self.assertIn("Not done yet", r1.message["text"])
+            r2 = engine.run(conv["id"], "turn 2")
+            self.assertIn("Reviewed by vibe/mistral-large-4-0: passed.", r2.message["text"])
+            # Turn 2 review MUST exclude BOTH turn 1's writer (claude/opus) AND turn 2's writer!
+            self.assertIn("claude/opus", seen_extra[1])
+            self.assertIn("antigravity/Gemini Neon (High)", seen_extra[1])
+
+            # Timestamp-based writer eviction: a low SHA recorded NEWEST must survive eviction!
+            orig_max = admin.CODE_REVIEWS_MAX_ENTRIES
+            try:
+                admin.CODE_REVIEWS_MAX_ENTRIES = 2  # max_writers = 4
+                rstore2 = admin.CodeReviewStore(root / "evict.json")
+                for i in range(1, 6):
+                    # High SHAs written first (older), low SHA '0000...' written LAST (newest!)
+                    sha = ("f" * 39 + str(i)) if i < 5 else ("0" * 40)
+                    rstore2.record_writer(tree=sha, writer="claude/opus")
+                self.assertIn("claude/opus", rstore2.writers_for(["0" * 40]))
+            finally:
+                admin.CODE_REVIEWS_MAX_ENTRIES = orig_max
+
+            # Uncommitted Turn 1 (claude/opus, passes) + boss switch to Gemini in Turn 2
+            # -> Turn 2's tree MUST inherit claude/opus so opus cannot approve it later!
+            repo2 = root / "agent-orchestrator"
+            _init_git_repo(repo2)
+            base_m = subprocess.check_output(["git", "-C", str(repo2), "rev-parse", "HEAD"], text=True).strip()
+            cstore2 = CockpitStore(root / "home2")
+            cstore2.add_project("agent-orchestrator", str(repo2), None, "local")
+            conv2 = cstore2.create_conversation("agent-orchestrator", "sid-inherit")
+            rstore3 = admin.CodeReviewStore(root / "inherit.json")
+            roles2 = [
+                {"provider": "claude", "model": "opus", "effort": "high"},
+                {"provider": "antigravity", "model": "Gemini Neon (High)", "effort": "high"},
+            ]
+            runner2 = _EditingFakeRunner([
+                (lambda d: (d / "app.py").write_text("x = 100\n", encoding="utf-8"), "T1."),
+                (lambda d: (d / "app.py").write_text("x = 200\n", encoding="utf-8"), "T2."),
+            ])
+            engine2 = chat.ChatEngine(
+                store=cstore2, vibe=runner2, turns_dir=root / "turns2",
+                resolve=lambda _proj: roles2.pop(0),
+                runner_factory=lambda _r: runner2,
+                code_reviewer=lambda **kw: {"verdict": "pass", "reason": "", "reviewer": "vibe/mistral-large-4-0"},
+                review_store=rstore3,
+            )
+            engine2.run(conv2["id"], "turn 1")
+            engine2.run(conv2["id"], "turn 2")
+            subprocess.run(["git", "-C", str(repo2), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo2), "commit", "-q", "-m", "both turns"], check=True)
+            both_tree = subprocess.check_output(["git", "-C", str(repo2), "rev-parse", "HEAD^{tree}"], text=True).strip()
+            inherited = rstore3.writers_for([both_tree])
+            self.assertIn("claude/opus", inherited)
+            self.assertIn("antigravity/Gemini Neon (High)", inherited)
+
+            # Activate checks FULL range from live fleet-run commit (not just sha^!)
+            live_home = root / "live_home"
+            fleet_run = live_home / "fleet-run"
+            subprocess.run(["git", "clone", "-q", str(repo2), str(fleet_run)], check=True)
+            subprocess.run(["git", "-C", str(fleet_run), "checkout", "-q", base_m], check=True)
+            # Add a second commit c2 on top of unreviewed c1 (both on origin/main!)
+            c1 = subprocess.check_output(["git", "-C", str(repo2), "rev-parse", "HEAD"], text=True).strip()
+            (repo2 / "app.py").write_text("x = 300\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo2), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo2), "commit", "-q", "-m", "c2"], check=True)
+            c2 = subprocess.check_output(["git", "-C", str(repo2), "rev-parse", "HEAD"], text=True).strip()
+            t2 = subprocess.check_output(["git", "-C", str(repo2), "rev-parse", "HEAD^{tree}"], text=True).strip()
+            subprocess.run(["git", "-C", str(repo2), "update-ref", "refs/remotes/origin/main", c2], check=True)
+            # Only c1..c2 is reviewed, NOT base_m..c1 -> activate MUST refuse!
+            rstore3.record_pass(
+                tree=t2, commit=c2, base=c1,
+                reviewer="claude/sonnet", writer="antigravity/Gemini Neon (High)",
+                repo="agent-orchestrator", source="admin-review",
+            )
+            act_worker = admin.AdminExecutor(
+                ops=admin.AdminOps(), repo_root=str(root), home=str(live_home),
+                review_store=rstore3, require_review=True,
+            )
+            with self.assertRaises(admin.AdminDenied):
+                act_worker.run_risky("activate", {"sha": c2})
+
+            # Chained adjacent range receipts (base_m..c2 + c2..c3) cover base_m..c3!
+            (repo2 / "app.py").write_text("x = 400\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo2), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo2), "commit", "-q", "-m", "c3"], check=True)
+            c3 = subprocess.check_output(["git", "-C", str(repo2), "rev-parse", "HEAD"], text=True).strip()
+            t3 = subprocess.check_output(["git", "-C", str(repo2), "rev-parse", "HEAD^{tree}"], text=True).strip()
+            rstore3.record_pass(
+                tree=t2, commit=c2, base=base_m,
+                reviewer="claude/sonnet", writer="antigravity/Gemini Neon (High)",
+                repo="agent-orchestrator", source="admin-review",
+            )
+            rstore3.record_pass(
+                tree=t3, commit=c3, base=c2,
+                reviewer="claude/opus", writer="antigravity/Gemini Neon (High)",
+                repo="agent-orchestrator", source="admin-review",
+            )
+            chained = act_worker._require_reviewed_range(str(repo2), base_m, c3)
+            self.assertIsNotNone(chained)
+            self.assertEqual(chained["commit"], c3)
+
+            # Multi-worker task: earlier worker model A cannot approve retry by model B!
+            rev_lbl, w_lbls = admin.AdminExecutor._extract_task_reviewers({
+                "attempts": [
+                    {"kind": "worker", "provider": "claude", "model": "opus"},
+                    {"kind": "worker", "provider": "vibe", "model": "deepseek-v4-1-flash-1017"},
+                    {"kind": "review", "provider": "claude", "model": "opus", "verdict": "pass"},
+                ]
+            })
+            self.assertEqual(rev_lbl, "claude/opus")
+            self.assertEqual(w_lbls, ["claude/opus", "vibe/deepseek-v4-1-flash-1017"])
+
+
 if __name__ == "__main__":
     unittest.main()

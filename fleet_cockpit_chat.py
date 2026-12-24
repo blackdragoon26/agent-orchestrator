@@ -41,9 +41,10 @@ import threading
 import time
 from uuid import uuid4
 
-from fleet_ai_config import (admin_boss_role, fallback_note,
-                            is_read_only_planner, rollover_token_budget,
-                            runaway_tokens_for)
+from fleet_ai_config import (admin_boss_role, canonical_provider,
+                            context_window, fallback_note,
+                            is_read_only_planner, load_catalog,
+                            rollover_token_budget, runaway_tokens_for)
 from fleet_cockpit_store import (atomic_write_bytes, counter, project_repos,
                                 user_turn_count)
 from fleet_cockpit_vibe import (CHUNK_STOP_REASONS, ConfirmWaits,
@@ -1331,10 +1332,32 @@ def multi_repos(project):
     return repos if len(repos) > 1 else None
 
 
-#: Maximum diff bytes sent to the cross-model reviewer for chat-written code.
-CHAT_REVIEW_DIFF_CHARS = 128000
-#: Wall-clock timeout (seconds) for an automated cross-model code review.
-CHAT_REVIEW_TIMEOUT = 120
+#: Default diff char budget when a reviewer model's context window is unknown.
+CHAT_REVIEW_DIFF_CHARS = 400000
+#: Conservative chars-per-token budget factor (~2 chars/token leaves 35-45% of
+#: the model's context window for instructions, thinking, and the reply).
+CHAT_REVIEW_CHARS_PER_TOKEN = 2
+#: Minimum and maximum per-request diff character budgets for stdin/file CLIs.
+CHAT_REVIEW_MIN_CHARS = 128000
+CHAT_REVIEW_MAX_CHARS = 1500000
+#: Per-request diff cap for ``agy -p`` (prompt passed as one argv string, so it
+#: must stay safely below Linux's 128 KiB MAX_ARG_STRLEN).
+AGY_REVIEW_MAX_CHARS = 100000
+#: Wall-clock timeout (seconds) for an automated cross-model code review call.
+CHAT_REVIEW_TIMEOUT = 600
+#: Context-length error markers that trigger automatic file-chunked review.
+_CONTEXT_LIMIT_MARKERS = (
+    "prompt is too long",
+    "context length exceeded",
+    "maximum context length",
+    "too many tokens",
+    "exceeds the context window",
+    "context window",
+    "input is too long",
+    "request too large",
+)
+#: Providers supported for automated tool-free/read-only code review.
+_REVIEW_PROVIDERS = ("claude", "vibe", "antigravity")
 
 
 def _untracked_files(repo):
@@ -1430,22 +1453,142 @@ def repo_code_signature(repo):
         hasher.update(rel.encode("utf-8", "replace"))
         hasher.update(b"\x00")
         hasher.update(data)
+    if not status_raw:
+        tree_sha = ""
+        try:
+            tp = subprocess.run(
+                ["git", "-C", repo, "rev-parse", "HEAD^{tree}"],
+                capture_output=True, text=True, errors="replace",
+                timeout=15, stdin=subprocess.DEVNULL,
+            )
+            if tp.returncode == 0:
+                tree_sha = tp.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    else:
+        _h, tree_sha, _c = repo_head_and_tree(repo)
     return {
         "head": head,
         "base_ref": base_ref,
+        "tree": tree_sha,
         "sig": hasher.hexdigest(),
         "untracked_hashes": untracked_hashes,
     }
 
 
-def repo_diff_for_review(repo, before_baseline, max_chars=CHAT_REVIEW_DIFF_CHARS):
-    """Collect redacted git diff + newly added/modified untracked files since ``before_baseline``.
+def _extract_diff_path(header_line):
+    """Extract the destination path from a ``diff --git a/... b/...`` header."""
+    text = str(header_line or "").strip()
+    if not text.startswith("diff --git "):
+        return "unknown"
+    rest = text[len("diff --git "):]
+    idx = rest.find(" b/")
+    if idx != -1:
+        return rest[idx + 3:].strip().strip('"')
+    parts = rest.split()
+    if len(parts) >= 2:
+        p = parts[-1].strip('"')
+        return p[2:] if p.startswith("b/") else p
+    return "unknown"
 
-    ``before_baseline`` may be a dict from :func:`repo_code_signature` (using
-    its ``base_ref`` and ``untracked_hashes`` so pre-existing uncommitted work
-    is excluded) or a plain git commit SHA string.
-    Returns ``(diff_text, truncated, error)``. Never silently succeeds on git
-    failure or truncated diff.
+
+def _split_unified_diff_by_file(diff_text):
+    """Split ``git diff`` output into ``[(rel_path, section_text), ...]``.
+
+    In unified git diff format, content lines always begin with ``' '``,
+    ``'+'``, ``'-'``, ``'\\\\'``, or ``'@@'``; only true file headers begin at
+    column 0 with ``diff --git ``.
+    """
+    if not diff_text:
+        return []
+    sections = []
+    cur_lines = []
+    cur_path = None
+    for line in diff_text.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            if cur_lines:
+                sections.append((cur_path or "unknown", "".join(cur_lines)))
+            cur_lines = [line]
+            cur_path = _extract_diff_path(line)
+        else:
+            if cur_lines or line.strip():
+                cur_lines.append(line)
+    if cur_lines:
+        sections.append((cur_path or "unknown", "".join(cur_lines)))
+    return sections
+
+
+def repo_head_and_tree(repo):
+    """Return ``(head_sha, tree_sha, is_clean)`` for ``repo``.
+
+    When the working tree is clean, ``tree_sha`` is ``HEAD^{tree}``. When
+    there are uncommitted edits or untracked files, computes the exact git tree
+    SHA that ``git add -A && git commit`` would produce using a temporary
+    ``GIT_INDEX_FILE`` so the repository's real index is never modified.
+    Returns ``("", "", False)`` on git failure.
+    """
+    if not repo or not os.path.isdir(repo):
+        return "", "", False
+    try:
+        head_proc = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "HEAD^{commit}", "HEAD^{tree}"],
+            capture_output=True, text=True, errors="replace",
+            timeout=15, stdin=subprocess.DEVNULL,
+        )
+        if head_proc.returncode != 0:
+            return "", "", False
+        lines = [l.strip() for l in head_proc.stdout.splitlines() if l.strip()]
+        if len(lines) < 2:
+            return "", "", False
+        head_sha, head_tree = lines[0], lines[1]
+        status_proc = subprocess.run(
+            ["git", "-C", repo, "status", "--porcelain=v1", "--untracked-files=all"],
+            capture_output=True, text=True, errors="replace",
+            timeout=15, stdin=subprocess.DEVNULL,
+        )
+        if status_proc.returncode != 0:
+            return "", "", False
+        if not status_proc.stdout.strip():
+            return head_sha, head_tree, True
+        import tempfile as _tf
+        with _tf.TemporaryDirectory(prefix="fleet-tree-") as tmpdir:
+            tmp_index = os.path.join(tmpdir, "index")
+            env = dict(os.environ)
+            env["GIT_INDEX_FILE"] = tmp_index
+            read_p = subprocess.run(
+                ["git", "-C", repo, "read-tree", "HEAD"],
+                capture_output=True, text=True, errors="replace",
+                env=env, timeout=15, stdin=subprocess.DEVNULL,
+            )
+            if read_p.returncode != 0:
+                return "", "", False
+            add_p = subprocess.run(
+                ["git", "-C", repo, "add", "-A"],
+                capture_output=True, text=True, errors="replace",
+                env=env, timeout=20, stdin=subprocess.DEVNULL,
+            )
+            if add_p.returncode != 0:
+                return "", "", False
+            write_p = subprocess.run(
+                ["git", "-C", repo, "write-tree"],
+                capture_output=True, text=True, errors="replace",
+                env=env, timeout=15, stdin=subprocess.DEVNULL,
+            )
+            if write_p.returncode != 0:
+                return "", "", False
+            return head_sha, write_p.stdout.strip(), False
+    except (OSError, subprocess.SubprocessError):
+        return "", "", False
+
+
+def repo_diff_files_for_review(repo, before_baseline, end_ref=None):
+    """Collect redacted per-file diffs ``[(rel_path, diff_text), ...]`` with no
+    truncation.
+
+    When ``end_ref`` is given, diffs the committed range ``<ref>..<end_ref>``
+    only (never untracked files). Otherwise diffs working tree since
+    ``before_baseline`` plus newly added/modified untracked files.
+    Returns ``(file_entries, error)``.
     """
     if isinstance(before_baseline, dict):
         ref = before_baseline.get("base_ref") or before_baseline.get("head") or "HEAD"
@@ -1453,41 +1596,55 @@ def repo_diff_for_review(repo, before_baseline, max_chars=CHAT_REVIEW_DIFF_CHARS
     else:
         ref = str(before_baseline or "HEAD")
         prior_untracked = {}
-    parts = []
-    truncated = False
+    diff_args = (["git", "-C", repo, "diff", "%s..%s" % (ref, end_ref)]
+                 if end_ref else ["git", "-C", repo, "diff", ref])
     try:
         diff_proc = subprocess.run(
-            ["git", "-C", repo, "diff", ref],
+            diff_args,
             capture_output=True, text=True, errors="replace",
-            timeout=20, stdin=subprocess.DEVNULL,
+            timeout=30, stdin=subprocess.DEVNULL,
         )
         if diff_proc.returncode != 0:
-            return "", False, "git diff failed"
-        if diff_proc.stdout.strip():
-            parts.append(diff_proc.stdout)
+            return [], "git diff failed"
     except (OSError, subprocess.SubprocessError) as exc:
-        return "", False, "git diff error (%s)" % type(exc).__name__
-    status_raw, untracked = _untracked_files(repo)
-    if status_raw is None:
-        return "", False, "git status failed"
-    for rel in untracked:
-        full = os.path.join(repo, rel)
-        try:
-            with open(full, "rb") as fh:
-                raw_bytes = fh.read(max(262144, max_chars + 1))
-        except OSError:
-            return "", False, "unreadable new file %s" % rel
-        file_hash = hashlib.sha256(raw_bytes[:262144]).hexdigest()
-        if rel in prior_untracked and prior_untracked[rel] == file_hash:
-            # Pre-existing untracked file untouched by this chat turn.
-            continue
-        if len(raw_bytes) > max_chars:
-            truncated = True
-            raw_bytes = raw_bytes[:max_chars]
-        body = raw_bytes.decode("utf-8", "replace")
-        parts.append("=== NEW FILE: %s ===\n%s" % (rel, body))
-    combined = redact("\n".join(parts))
-    if len(combined) > max_chars:
+        return [], "git diff error (%s)" % type(exc).__name__
+    entries = []
+    if diff_proc.stdout.strip():
+        for rel, section in _split_unified_diff_by_file(diff_proc.stdout):
+            entries.append((rel, redact(section)))
+    if end_ref is None:
+        status_raw, untracked = _untracked_files(repo)
+        if status_raw is None:
+            return [], "git status failed"
+        for rel in untracked:
+            full = os.path.join(repo, rel)
+            try:
+                with open(full, "rb") as fh:
+                    raw_bytes = fh.read()
+            except OSError:
+                return [], "unreadable new file %s" % rel
+            file_hash = hashlib.sha256(raw_bytes[:262144]).hexdigest()
+            if rel in prior_untracked and prior_untracked[rel] == file_hash:
+                # Pre-existing untracked file untouched by this chat turn.
+                continue
+            body = raw_bytes.decode("utf-8", "replace")
+            entries.append((rel, redact("=== NEW FILE: %s ===\n%s" % (rel, body))))
+    return entries, ""
+
+
+def repo_diff_for_review(repo, before_baseline, max_chars=CHAT_REVIEW_DIFF_CHARS,
+                         end_ref=None):
+    """Collect redacted git diff + newly added/modified untracked files since ``before_baseline``.
+
+    Returns ``(diff_text, truncated, error)``. Never silently succeeds on git
+    failure.
+    """
+    entries, err = repo_diff_files_for_review(repo, before_baseline, end_ref=end_ref)
+    if err:
+        return "", False, err
+    combined = "\n".join(text for _rel, text in entries)
+    truncated = False
+    if max_chars is not None and len(combined) > max_chars:
         truncated = True
         combined = combined[:max_chars] + "\n[...diff truncated...]"
     return combined, truncated, ""
@@ -1496,42 +1653,116 @@ def repo_diff_for_review(repo, before_baseline, max_chars=CHAT_REVIEW_DIFF_CHARS
 def _model_family(provider, model):
     """Normalize model aliases across providers so ``antigravity/sonnet`` matches ``claude/sonnet``."""
     mod = str(model or "").strip().lower()
-    for fam in ("opus", "sonnet", "haiku", "mistral", "deepseek", "gemini", "codex", "gpt"):
+    for fam in ("opus", "sonnet", "haiku", "mistral", "deepseek", "gemini", "codex", "gpt", "glm"):
         if fam in mod:
             return fam
-    prov = str(provider or "").strip().lower()
-    if prov in ("agy", "antigravity"):
-        prov = "antigravity"
+    for gem_alias in ("neon", "carbon", "hydrogen"):
+        if gem_alias in mod:
+            return "gemini"
+    prov = canonical_provider(str(provider or "").strip().lower())
     return "%s/%s" % (prov, mod) if mod else prov
 
 
-def pick_other_reviewer(writer_role, critic_role=None):
-    """Choose a strictly read-only, tool-free reviewer from a different model family."""
-    w_fam = _model_family((writer_role or {}).get("provider"),
-                          (writer_role or {}).get("model"))
-    candidates = []
+def review_diff_budget(reviewer, catalog=None):
+    """Return the realistic diff character budget for ``reviewer`` derived from
+    the model's real ``context_window`` in ``fleet_ai_config``."""
+    prov = canonical_provider(str((reviewer or {}).get("provider") or "").strip().lower())
+    model = str((reviewer or {}).get("model") or "").strip()
+    cat = catalog if catalog is not None else load_catalog()
+    ctx = context_window(cat, prov, model)
+    budget = int(ctx * CHAT_REVIEW_CHARS_PER_TOKEN)
+    budget = max(CHAT_REVIEW_MIN_CHARS, min(CHAT_REVIEW_MAX_CHARS, budget))
+    if prov == "antigravity":
+        budget = min(budget, AGY_REVIEW_MAX_CHARS)
+    return budget
+
+
+def pick_reviewers(writer_role, critic_role=None, catalog=None, extra_writers=None):
+    """Return an ordered fallback list of read-only/tool-free reviewers from
+    different model families than ``writer_role`` and any ``extra_writers``
+    (never a writer's own model family).
+
+    Starts with the configured ``critic_role`` (if runnable and a different
+    family), then Claude (sonnet, opus), then Mistral/Vibe (mistral-large-4-0,
+    deepseek-v4-1-flash-1017, zai-glm-5-3), then Antigravity (Gemini Neon).
+    """
+    excluded_fams = set()
+    excluded_pairs = set()
+
+    def _add_writer(w):
+        if isinstance(w, dict):
+            wp = canonical_provider(str(w.get("provider") or "").strip().lower())
+            wm = str(w.get("model") or "").strip()
+        elif isinstance(w, str) and w.strip():
+            txt = w.strip()
+            if "/" in txt:
+                wp_raw, wm = txt.split("/", 1)
+                wp = canonical_provider(wp_raw.strip().lower())
+                wm = wm.strip()
+            else:
+                wp, wm = "", txt
+        else:
+            return
+        fam = _model_family(wp, wm)
+        if fam:
+            excluded_fams.add(fam)
+        if wp and wm:
+            excluded_pairs.add((wp, wm.lower()))
+
+    _add_writer(writer_role)
+    for ew in (extra_writers or ()):
+        _add_writer(ew)
+
+    raw_candidates = []
     if isinstance(critic_role, dict) and critic_role.get("provider"):
-        c_prov = str(critic_role.get("provider") or "").strip().lower()
+        c_prov = canonical_provider(str(critic_role.get("provider") or "").strip().lower())
         c_model = str(critic_role.get("model") or "").strip()
-        if c_prov == "claude" and c_model:
-            candidates.append({"provider": "claude", "model": c_model})
-    candidates.append({"provider": "claude", "model": "sonnet"})
-    candidates.append({"provider": "claude", "model": "opus"})
-    for cand in candidates:
-        if _model_family(cand["provider"], cand["model"]) != w_fam:
-            return cand
+        if c_prov in _REVIEW_PROVIDERS and c_model:
+            raw_candidates.append({"provider": c_prov, "model": c_model})
+    raw_candidates.extend([
+        {"provider": "claude", "model": "sonnet"},
+        {"provider": "claude", "model": "opus"},
+        {"provider": "vibe", "model": "mistral-large-4-0"},
+        {"provider": "vibe", "model": "deepseek-v4-1-flash-1017"},
+        {"provider": "vibe", "model": "zai-glm-5-3"},
+        {"provider": "antigravity", "model": "Gemini Neon (High)"},
+    ])
+    chosen = []
+    seen = set()
+    for cand in raw_candidates:
+        prov = canonical_provider(cand["provider"])
+        mod = cand["model"]
+        key = (prov, mod.lower())
+        if key in seen:
+            continue
+        if _model_family(prov, mod) in excluded_fams:
+            continue
+        if key in excluded_pairs:
+            continue
+        seen.add(key)
+        chosen.append({"provider": prov, "model": mod})
+    return chosen
+
+
+def pick_other_reviewer(writer_role, critic_role=None, catalog=None):
+    """Choose the primary strictly read-only, tool-free reviewer from a
+    different model family than ``writer_role``."""
+    reviewers = pick_reviewers(writer_role, critic_role, catalog=catalog)
+    if reviewers:
+        return reviewers[0]
     return {"provider": "claude", "model": "opus"}
 
 
-def _parse_review_verdict(text):
-    """Strictly parse ``{"verdict": "pass"|"reject", "reason": "..."}`` from output.
+def _parse_review_verdict_full(text):
+    """Strictly parse ``{"verdict": "pass"|"reject", "reason": "...", ...}``.
 
-    Strips markdown code fences and uses ``raw_decode`` so braces inside
-    ``reason`` never break parsing. Never guesses ``pass`` from prose.
+    Returns ``(verdict, reason, summary)``. Strips markdown code fences and
+    uses ``raw_decode`` so braces inside strings never break parsing. Never
+    guesses ``pass`` from prose.
     """
     raw = str(text or "").strip()
     if not raw:
-        return "error", "reviewer returned empty output"
+        return "error", "reviewer returned empty output", ""
     cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
     decoder = json.JSONDecoder()
     found = None
@@ -1545,56 +1776,450 @@ def _parse_review_verdict(text):
         if isinstance(obj, dict) and str(obj.get("verdict") or "").lower() in ("pass", "reject"):
             found = obj
     if found is not None:
-        return str(found["verdict"]).lower(), str(found.get("reason") or "").strip()
-    return "error", "reviewer did not return a valid verdict JSON"
+        return (
+            str(found["verdict"]).lower(),
+            str(found.get("reason") or "").strip(),
+            str(found.get("summary") or "").strip(),
+        )
+    return "error", "reviewer did not return a valid verdict JSON", ""
 
 
-def cross_model_review_diff(repo, before_baseline, writer_role, critic_role=None,
-                            run_cmd=None, timeout=CHAT_REVIEW_TIMEOUT):
-    """Run another model (strictly tool-free, isolated cwd, no MCP) to review a chat's diff."""
-    reviewer = pick_other_reviewer(writer_role, critic_role)
-    label = "/".join(p for p in (reviewer.get("provider"), reviewer.get("model")) if p)
-    diff_text, truncated, diff_err = repo_diff_for_review(repo, before_baseline)
-    if diff_err:
-        return {"verdict": "error", "reason": diff_err, "reviewer": label}
-    if not diff_text.strip():
-        return {"verdict": "error", "reason": "changes could not be diffed for review",
-                "reviewer": label}
-    if truncated:
-        return {"verdict": "reject", "skip_fix": True,
-                "reason": "diff exceeded automatic review size limit; split or review in chunks",
-                "reviewer": label}
-    prompt = (
-        "Review this git diff written directly by a chat agent for bugs, "
-        "regressions, or security issues. Reply ONLY with a single JSON object: "
-        '{"verdict": "pass", "reason": ""} or '
-        '{"verdict": "reject", "reason": "<short concrete reason>"}.\n\n'
-        + diff_text
-    )
+def _parse_review_verdict(text):
+    """Strictly parse ``{"verdict": "pass"|"reject", "reason": "..."}`` from output."""
+    verdict, reason, _summary = _parse_review_verdict_full(text)
+    return verdict, reason
+
+
+def _looks_context_too_long(text):
+    low = str(text or "").lower()
+    return any(marker in low for marker in _CONTEXT_LIMIT_MARKERS)
+
+
+def _split_oversized_file_diff(rel_path, text, chunk_budget):
+    """Split a single file diff that exceeds ``chunk_budget`` along hunk
+    (``@@ ``) or line boundaries without dropping any lines."""
+    if len(text) <= chunk_budget:
+        return [(rel_path, text)]
+    lines = text.splitlines(keepends=True)
+    header_lines = []
+    hunks = []
+    cur_hunk = []
+    in_hunk = False
+    for line in lines:
+        if line.startswith("@@ "):
+            if in_hunk and cur_hunk:
+                hunks.append("".join(cur_hunk))
+            cur_hunk = [line]
+            in_hunk = True
+        elif in_hunk:
+            cur_hunk.append(line)
+        else:
+            header_lines.append(line)
+    if cur_hunk:
+        hunks.append("".join(cur_hunk))
+    header = "".join(header_lines)
+    if not hunks:
+        # New file or headerless diff: split by lines.
+        body_pieces = []
+        buf = []
+        buf_len = 0
+        limit = max(2000, chunk_budget - 200)
+        for line in lines:
+            if buf and buf_len + len(line) > limit:
+                body_pieces.append("".join(buf))
+                buf = [line]
+                buf_len = len(line)
+            else:
+                buf.append(line)
+                buf_len += len(line)
+        if buf:
+            body_pieces.append("".join(buf))
+        total = len(body_pieces)
+        return [
+            ("%s (part %d/%d)" % (rel_path, i + 1, total),
+             "=== %s (part %d/%d) ===\n%s" % (rel_path, i + 1, total, piece))
+            for i, piece in enumerate(body_pieces)
+        ]
+    # Pack hunks with header prefix; split any single huge hunk by lines.
+    raw_parts = []
+    limit = max(2000, chunk_budget - len(header) - 200)
+    cur = []
+    cur_len = 0
+    for hunk in hunks:
+        if len(hunk) > limit:
+            if cur:
+                raw_parts.append("".join(cur))
+                cur, cur_len = [], 0
+            lbuf = []
+            llen = 0
+            for ln in hunk.splitlines(keepends=True):
+                if lbuf and llen + len(ln) > limit:
+                    raw_parts.append("".join(lbuf))
+                    lbuf, llen = [ln], len(ln)
+                else:
+                    lbuf.append(ln)
+                    llen += len(ln)
+            if lbuf:
+                raw_parts.append("".join(lbuf))
+        elif cur and cur_len + len(hunk) > limit:
+            raw_parts.append("".join(cur))
+            cur, cur_len = [hunk], len(hunk)
+        else:
+            cur.append(hunk)
+            cur_len += len(hunk)
+    if cur:
+        raw_parts.append("".join(cur))
+    total = len(raw_parts)
+    return [
+        ("%s (part %d/%d)" % (rel_path, i + 1, total),
+         "%s[part %d/%d of %s]\n%s" % (header, i + 1, total, rel_path, part))
+        for i, part in enumerate(raw_parts)
+    ]
+
+
+def _pack_diff_chunks(file_entries, chunk_budget):
+    """Greedily pack ``[(rel_path, diff_text), ...]`` into file-grouped chunks
+    each within ``chunk_budget`` characters."""
+    expanded = []
+    for rel, text in file_entries:
+        if len(text) > chunk_budget:
+            expanded.extend(_split_oversized_file_diff(rel, text, chunk_budget))
+        else:
+            expanded.append((rel, text))
+    chunks = []
+    cur_files = []
+    cur_parts = []
+    cur_len = 0
+    for rel, text in expanded:
+        add_len = len(text) + (1 if cur_parts else 0)
+        if cur_parts and cur_len + add_len > chunk_budget:
+            chunks.append({"files": cur_files, "text": "\n".join(cur_parts)})
+            cur_files = [rel]
+            cur_parts = [text]
+            cur_len = len(text)
+        else:
+            cur_files.append(rel)
+            cur_parts.append(text)
+            cur_len += add_len
+    if cur_parts:
+        chunks.append({"files": cur_files, "text": "\n".join(cur_parts)})
+    return chunks
+
+
+def _invoke_reviewer(reviewer, prompt, run_cmd=None, timeout=CHAT_REVIEW_TIMEOUT):
+    """Run one read-only/tool-free reviewer invocation in an isolated empty cwd.
+
+    Returns ``(verdict, reason, summary, context_too_long)``.
+    """
+    prov = canonical_provider(str(reviewer.get("provider") or "").strip().lower())
+    model = str(reviewer.get("model") or "").strip()
     runner = run_cmd or subprocess.run
     import tempfile as _tf
     try:
         with _tf.TemporaryDirectory(prefix="fleet-review-") as empty_dir:
-            argv = [
-                "claude", "-p",
-                "--model", reviewer.get("model") or "sonnet",
-                "--output-format", "text",
-                "--no-session-persistence",
-                "--tools", "",
-                "--strict-mcp-config",
-                "--mcp-config", '{"mcpServers":{}}',
-            ]
-            proc = runner(argv, input=prompt, capture_output=True, text=True,
-                          cwd=empty_dir, timeout=timeout)
+            if prov == "claude":
+                argv = [
+                    "claude", "-p",
+                    "--model", model or "sonnet",
+                    "--output-format", "text",
+                    "--no-session-persistence",
+                    "--tools", "",
+                    "--strict-mcp-config",
+                    "--mcp-config", '{"mcpServers":{}}',
+                ]
+                proc = runner(argv, input=prompt, capture_output=True, text=True,
+                              cwd=empty_dir, timeout=timeout)
+            elif prov == "vibe":
+                prompt_path = os.path.join(empty_dir, "review_prompt.txt")
+                with open(prompt_path, "w", encoding="utf-8") as fh:
+                    fh.write(prompt)
+                os.chmod(prompt_path, 0o600)
+                argv = [
+                    "vibe",
+                    "--workdir", empty_dir,
+                    "--prompt-file", prompt_path,
+                    "--output", "text",
+                    "--model", model or "mistral-large-4-0",
+                    "--max-turns", "1",
+                    "--disabled-tools", "*",
+                    "--time-limit", str(max(1, int(timeout))),
+                ]
+                proc = runner(argv, capture_output=True, text=True,
+                              cwd=empty_dir, timeout=timeout + 15)
+            elif prov == "antigravity":
+                argv = [
+                    "agy",
+                    "--mode", "plan",
+                    "--output-format", "text",
+                    "--print-timeout", "%ds" % max(1, int(timeout)),
+                    "--model", model or "Gemini Neon (High)",
+                    "-p", prompt,
+                ]
+                proc = runner(argv, capture_output=True, text=True,
+                              cwd=empty_dir, timeout=timeout + 15)
+            else:
+                return "error", "unsupported reviewer provider %s" % prov, "", False
     except Exception as exc:
-        return {"verdict": "error", "reason": "reviewer unavailable (%s)" % type(exc).__name__,
-                "reviewer": label}
+        return "error", "reviewer unavailable (%s)" % type(exc).__name__, "", False
     if getattr(proc, "returncode", 1) != 0:
-        err = sanitize_line(getattr(proc, "stderr", "") or getattr(proc, "stdout", ""), 160)
-        return {"verdict": "error", "reason": err or "reviewer exited non-zero",
+        raw_err = (getattr(proc, "stderr", "") or "") + "\n" + (getattr(proc, "stdout", "") or "")
+        err = sanitize_line(raw_err, 200)
+        return "error", err or "reviewer exited non-zero", "", _looks_context_too_long(raw_err)
+    stdout = getattr(proc, "stdout", "") or ""
+    verdict, reason, summary = _parse_review_verdict_full(stdout)
+    if verdict == "error":
+        return "error", reason, "", _looks_context_too_long(stdout)
+    return verdict, reason, summary, False
+
+
+def _review_files_with_reviewer(file_entries, reviewer, catalog=None,
+                                run_cmd=None, timeout=CHAT_REVIEW_TIMEOUT,
+                                max_chars=None, scope_label="git diff"):
+    """Review ``file_entries`` with one reviewer: whole diff in one go first;
+    only if it truly exceeds the reviewer's context budget (or hits a context
+    limit error), split by files and finish with one cross-part integration
+    review."""
+    label = "/".join(p for p in (reviewer.get("provider"), reviewer.get("model")) if p)
+    budget = (int(max_chars) if max_chars is not None
+              else review_diff_budget(reviewer, catalog=catalog))
+    whole_diff = "\n".join(text for _rel, text in file_entries)
+
+    if len(whole_diff) <= budget:
+        prompt = (
+            "Review this %s for bugs, regressions, edge cases, or security issues. "
+            "Reply ONLY with a single JSON object: "
+            '{"verdict": "pass", "reason": ""} or '
+            '{"verdict": "reject", "reason": "<short concrete reason>"}.\n\n'
+            % scope_label
+            + whole_diff
+        )
+        verdict, reason, _summary, ctx_err = _invoke_reviewer(
+            reviewer, prompt, run_cmd=run_cmd, timeout=timeout,
+        )
+        if not ctx_err:
+            return {"verdict": verdict, "reason": reason, "reviewer": label,
+                    "chunks": 1, "integrated": False}
+        # Model rejected prompt as too long despite budget estimate: shrink
+        # budget and fall through to file-chunked review.
+        budget = max(16000, min(budget // 2, len(whole_diff) // 2))
+
+    chunk_budget = max(8000, budget - min(16000, budget // 5))
+    chunks = _pack_diff_chunks(file_entries, chunk_budget)
+    if len(chunks) == 1 and len(whole_diff) > chunk_budget:
+        chunks = _pack_diff_chunks(file_entries, max(4000, chunk_budget // 2))
+    manifest_lines = ["  - %s (%d chars)" % (rel, len(txt)) for rel, txt in file_entries]
+    manifest = "\n".join(manifest_lines)
+    summaries = []
+    total = len(chunks)
+    for idx, chunk in enumerate(chunks, 1):
+        chunk_files = ", ".join(chunk["files"])
+        chunk_prompt = (
+            "You are reviewing chunk %d of %d of a large %s that was split by files.\n"
+            "All changed files in the full change:\n%s\n\n"
+            "This chunk covers: %s\n"
+            "Review this chunk thoroughly for bugs, regressions, edge cases, or security issues, "
+            "and also summarize the key interfaces/behavior changed so a final integration pass "
+            "can verify how all chunks fit together.\n"
+            "Reply ONLY with a single JSON object: "
+            '{"verdict": "pass", "reason": "", "summary": "<2-3 sentence summary>"} or '
+            '{"verdict": "reject", "reason": "<short concrete reason>", "summary": ""}.\n\n'
+            % (idx, total, scope_label, manifest, chunk_files)
+            + chunk["text"]
+        )
+        verdict, reason, summary, _ctx_err = _invoke_reviewer(
+            reviewer, chunk_prompt, run_cmd=run_cmd, timeout=timeout,
+        )
+        if verdict == "reject":
+            return {
+                "verdict": "reject",
+                "reason": "[chunk %d/%d: %s] %s" % (idx, total, chunk_files, reason),
+                "reviewer": label,
+                "chunks": total,
+                "integrated": False,
+            }
+        if verdict != "pass":
+            return {
+                "verdict": "error",
+                "reason": "[chunk %d/%d] %s" % (idx, total, reason),
+                "reviewer": label,
+                "chunks": total,
+                "integrated": False,
+            }
+        summaries.append("Chunk %d/%d (%s): %s" % (
+            idx, total, chunk_files, summary or "passed without notes",
+        ))
+
+    integration_prompt = (
+        "All %d file chunks of this %s passed individual review.\n"
+        "All changed files:\n%s\n\n"
+        "Chunk summaries:\n%s\n\n"
+        "Now perform one final integration review of how all parts work together "
+        "across files: check callers vs callees, shared state/schema consistency, "
+        "missing wiring, edge cases across module boundaries, and security invariants.\n"
+        "Reply ONLY with a single JSON object: "
+        '{"verdict": "pass", "reason": ""} or '
+        '{"verdict": "reject", "reason": "<short concrete cross-file issue>"}.\n'
+        % (total, scope_label, manifest, "\n".join(summaries))
+    )
+    verdict, reason, _summary, _ctx_err = _invoke_reviewer(
+        reviewer, integration_prompt, run_cmd=run_cmd, timeout=timeout,
+    )
+    if verdict == "reject":
+        return {
+            "verdict": "reject",
+            "reason": "[integration] %s" % reason,
+            "reviewer": label,
+            "chunks": total,
+            "integrated": True,
+        }
+    if verdict != "pass":
+        return {
+            "verdict": "error",
+            "reason": "[integration] %s" % reason,
+            "reviewer": label,
+            "chunks": total,
+            "integrated": True,
+        }
+    return {
+        "verdict": "pass",
+        "reason": "",
+        "reviewer": label,
+        "chunks": total,
+        "integrated": True,
+    }
+
+
+def _review_files_with_fallback(file_entries, writer_role, critic_role=None,
+                                catalog=None, run_cmd=None,
+                                timeout=CHAT_REVIEW_TIMEOUT, max_chars=None,
+                                scope_label="git diff", extra_writers=None):
+    """Try reviewers from ``pick_reviewers`` in order. Falls back to the next
+    non-writer model family ONLY when a reviewer errors (e.g. out of quota,
+    rate-limited, CLI unavailable), NEVER on an explicit ``reject`` verdict."""
+    reviewers = pick_reviewers(writer_role, critic_role, catalog=catalog,
+                               extra_writers=extra_writers)
+    if not reviewers:
+        return {"verdict": "error", "reason": "no alternate reviewer model available",
+                "reviewer": "another model", "chunks": 0, "integrated": False}
+    errors = []
+    for reviewer in reviewers:
+        res = _review_files_with_reviewer(
+            file_entries, reviewer, catalog=catalog, run_cmd=run_cmd,
+            timeout=timeout, max_chars=max_chars, scope_label=scope_label,
+        )
+        if res.get("verdict") in ("pass", "reject"):
+            return res
+        errors.append("%s: %s" % (res.get("reviewer") or "reviewer",
+                                  res.get("reason") or "error"))
+    return {
+        "verdict": "error",
+        "reason": "; ".join(errors[-3:]) or "all reviewers unavailable",
+        "reviewer": reviewers[0]["provider"] + "/" + reviewers[0]["model"],
+        "chunks": 0,
+        "integrated": False,
+    }
+
+
+def cross_model_review_diff(repo, before_baseline, writer_role, critic_role=None,
+                            run_cmd=None, timeout=CHAT_REVIEW_TIMEOUT,
+                            catalog=None, max_chars=None, extra_writers=None):
+    """Run another model (strictly read-only/tool-free, isolated cwd) to review
+    a chat's diff, sending the whole change in one go whenever it fits the
+    reviewer's context window, splitting by files + integration pass only when
+    it truly doesn't fit, and falling back to another non-writer model if the
+    primary reviewer is unavailable or out of limit."""
+    file_entries, diff_err = repo_diff_files_for_review(repo, before_baseline)
+    primary = pick_other_reviewer(writer_role, critic_role, catalog=catalog)
+    label = "/".join(p for p in (primary.get("provider"), primary.get("model")) if p)
+    if diff_err:
+        return {"verdict": "error", "reason": diff_err, "reviewer": label}
+    if not file_entries:
+        return {"verdict": "error", "reason": "changes could not be diffed for review",
                 "reviewer": label}
-    verdict, reason = _parse_review_verdict(getattr(proc, "stdout", ""))
-    return {"verdict": verdict, "reason": reason, "reviewer": label}
+    return _review_files_with_fallback(
+        file_entries, writer_role=writer_role, critic_role=critic_role,
+        catalog=catalog, run_cmd=run_cmd, timeout=timeout, max_chars=max_chars,
+        scope_label="git diff written directly by a chat agent",
+        extra_writers=extra_writers,
+    )
+
+
+def cross_model_review_commit(repo, sha="HEAD", base=None, writer_role=None,
+                              critic_role=None, catalog=None, run_cmd=None,
+                              timeout=CHAT_REVIEW_TIMEOUT, max_chars=None,
+                              extra_writers=None):
+    """Review a committed git range ``<base>..<sha>`` using another model
+    family than ``writer_role``, returning exact ``commit`` and ``tree`` SHAs."""
+    try:
+        rev_proc = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "%s^{commit}" % sha, "%s^{tree}" % sha],
+            capture_output=True, text=True, errors="replace",
+            timeout=15, stdin=subprocess.DEVNULL,
+        )
+        if rev_proc.returncode != 0:
+            return {"verdict": "error", "reason": "cannot resolve commit %s" % sha,
+                    "reviewer": "another model"}
+        lines = [l.strip() for l in rev_proc.stdout.splitlines() if l.strip()]
+        if len(lines) < 2:
+            return {"verdict": "error", "reason": "cannot resolve commit/tree for %s" % sha,
+                    "reviewer": "another model"}
+        full_sha, tree_sha = lines[0], lines[1]
+        if base:
+            base_proc = subprocess.run(
+                ["git", "-C", repo, "rev-parse", "%s^{commit}" % base],
+                capture_output=True, text=True, errors="replace",
+                timeout=15, stdin=subprocess.DEVNULL,
+            )
+            if base_proc.returncode != 0:
+                return {"verdict": "error", "reason": "cannot resolve base %s" % base,
+                        "reviewer": "another model"}
+            base_sha = base_proc.stdout.strip()
+        else:
+            # Unpushed commits: diff from merge-base with origin/main.
+            # Already-on-main commit: diff against its first parent.
+            base_sha = ""
+            mb_proc = subprocess.run(
+                ["git", "-C", repo, "merge-base", "origin/main", full_sha],
+                capture_output=True, text=True, errors="replace",
+                timeout=15, stdin=subprocess.DEVNULL,
+            )
+            if mb_proc.returncode == 0:
+                mb = mb_proc.stdout.strip()
+                if mb and mb != full_sha:
+                    base_sha = mb
+            if not base_sha:
+                parent_proc = subprocess.run(
+                    ["git", "-C", repo, "rev-parse", "%s^" % full_sha],
+                    capture_output=True, text=True, errors="replace",
+                    timeout=15, stdin=subprocess.DEVNULL,
+                )
+                if parent_proc.returncode == 0 and parent_proc.stdout.strip():
+                    base_sha = parent_proc.stdout.strip()
+                else:
+                    # Root commit: diff against empty tree.
+                    base_sha = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"verdict": "error", "reason": "git error (%s)" % type(exc).__name__,
+                "reviewer": "another model"}
+
+    file_entries, diff_err = repo_diff_files_for_review(repo, base_sha, end_ref=full_sha)
+    if diff_err:
+        return {"verdict": "error", "reason": diff_err, "reviewer": "another model",
+                "commit": full_sha, "tree": tree_sha, "base": base_sha}
+    if not file_entries:
+        return {"verdict": "error", "reason": "empty diff for %s..%s" % (base_sha[:7], full_sha[:7]),
+                "reviewer": "another model",
+                "commit": full_sha, "tree": tree_sha, "base": base_sha}
+    res = _review_files_with_fallback(
+        file_entries, writer_role=writer_role, critic_role=critic_role,
+        catalog=catalog, run_cmd=run_cmd, timeout=timeout, max_chars=max_chars,
+        scope_label="git commit diff (%s..%s)" % (base_sha[:7], full_sha[:7]),
+        extra_writers=extra_writers,
+    )
+    res["commit"] = full_sha
+    res["tree"] = tree_sha
+    res["base"] = base_sha
+    return res
 
 
 class ChatEngine:
@@ -1626,7 +2251,7 @@ class ChatEngine:
     def __init__(self, store, vibe, turns_dir, preamble=None, config=None,
                  board=None, clock=time.time, waits=None, resolve=None,
                  runner_factory=None, fallback=None, plan_preamble=None,
-                 sleep=None, code_reviewer=None):
+                 sleep=None, code_reviewer=None, review_store=None):
         self.store = store
         self.vibe = vibe
         self.turns_dir = str(turns_dir)
@@ -1652,9 +2277,16 @@ class ChatEngine:
         self._sleep = time.sleep if sleep is None else sleep
         # Optional cross-model reviewer for code edited directly by a chat.
         self.code_reviewer = code_reviewer
+        # Optional persistent review ledger shared with AdminExecutor so push
+        # and activate verify that exact reviewed code trees passed review.
+        self.review_store = review_store
         # Per-conversation unreviewed baseline kept across turns until passed
         # or reverted: {conversation_id: {repo_path: {"head": ..., "sig": ...}}}.
         self._pending_reviews = {}
+        # Accumulated writer labels per unreviewed repo across turns so a boss
+        # switch after an errored/stopped review never lets an earlier writer
+        # approve its own code: {conversation_id: {repo_path: [writer_label, ...]}}.
+        self._pending_review_writers = {}
 
     # -- which provider answers this message -------------------------------
 
@@ -1925,9 +2557,59 @@ class ChatEngine:
         changed = self._changed_repos(before_by_repo)
         if not changed:
             self._pending_reviews.pop(conversation_id, None)
+            self._pending_review_writers.pop(conversation_id, None)
             return reply, run
+
+        writer = run.role or role or {
+            "provider": getattr(runner, "provider", ""),
+            "model": getattr(runner, "model", ""),
+        }
+        writer_label = "/".join(
+            p for p in (str((writer or {}).get("provider") or "").strip(),
+                        str((writer or {}).get("model") or "").strip()) if p
+        )
+        conv_writers = self._pending_review_writers.setdefault(conversation_id, {})
+
+        def _record_turn_writers(target_list, turn_writer_label):
+            for rpath, bsnap, err in target_list:
+                if err:
+                    continue
+                wlist = conv_writers.setdefault(rpath, [])
+                # If the turn started on an already-dirty working tree (e.g.
+                # Turn 1 passed review uncommitted and then the boss switched
+                # models for Turn 2), inherit every writer recorded for that
+                # pre-turn tree so no earlier writer can later approve itself.
+                if self.review_store is not None and isinstance(bsnap, dict):
+                    pre_tree = str(bsnap.get("tree") or "").strip().lower()
+                    bhead = str(bsnap.get("head") or "")
+                    bref = str(bsnap.get("base_ref") or bhead)
+                    was_dirty = (bref != bhead) or bool(bsnap.get("untracked_hashes"))
+                    if was_dirty and pre_tree:
+                        try:
+                            for prev_w in self.review_store.writers_for([pre_tree]):
+                                if prev_w and prev_w not in wlist:
+                                    wlist.append(prev_w)
+                        except Exception:
+                            pass
+                if turn_writer_label and turn_writer_label not in wlist:
+                    wlist.append(turn_writer_label)
+                if self.review_store is not None and wlist:
+                    cur_head, cur_tree, cur_clean = repo_head_and_tree(rpath)
+                    if cur_tree:
+                        for wlbl in wlist:
+                            try:
+                                self.review_store.record_writer(
+                                    tree=cur_tree, writer=wlbl,
+                                    commit=cur_head if cur_clean else "",
+                                )
+                            except Exception:
+                                pass
+
+        _record_turn_writers(changed, writer_label)
+
         if run.stopped:
-            # Stopped mid-edit: remember baseline so the next turn cannot claim done.
+            # Stopped mid-edit: remember baseline & writers so the next turn
+            # cannot claim done or let this writer review its own edits.
             self._pending_reviews[conversation_id] = {
                 rp: snap for rp, snap, _err in changed
             }
@@ -1936,22 +2618,31 @@ class ChatEngine:
             reply = (notice + "\n\n" + reply.strip()) if reply.strip() else notice
             return reply, run
 
-        writer = run.role or role or {
-            "provider": getattr(runner, "provider", ""),
-            "model": getattr(runner, "model", ""),
-        }
-
         def review_all(target_list):
             results = []
             for rpath, bsnap, err in target_list:
                 if err:
                     results.append((rpath, bsnap, {
                         "verdict": "error", "reason": err, "reviewer": "another model"
-                    }))
+                    }, ("", "", False)))
                 else:
-                    results.append((rpath, bsnap, self._run_review_once(
-                        conversation_id, rpath, bsnap, writer, project["name"]
-                    )))
+                    # Snapshot exact tree BEFORE review so edits made during
+                    # the review (up to 600s) can never be blessed as passed.
+                    pre_snap = repo_head_and_tree(rpath)
+                    extra_w = list(conv_writers.get(rpath) or ())
+                    res = self._run_review_once(
+                        conversation_id, rpath, bsnap, writer, project["name"],
+                        extra_writers=extra_w,
+                    )
+                    if str(res.get("verdict") or "").lower() == "pass":
+                        post_snap = repo_head_and_tree(rpath)
+                        if not pre_snap[1] or post_snap[1] != pre_snap[1]:
+                            res = {
+                                "verdict": "error",
+                                "reason": "repository changed while code review was running",
+                                "reviewer": res.get("reviewer") or "another model",
+                            }
+                    results.append((rpath, bsnap, res, pre_snap))
             return results
 
         results = review_all(changed)
@@ -1961,7 +2652,7 @@ class ChatEngine:
             reasons = "; ".join(
                 "%s (%s)" % (r.get("reason") or "changes need fixes",
                              r.get("reviewer") or "another model")
-                for _rp, _bs, r in rejected
+                for _rp, _bs, r, _ts in rejected
             )
             fix_prompt = (
                 "Code review rejected your changes: %s\n"
@@ -1981,7 +2672,14 @@ class ChatEngine:
             if not changed_after:
                 # Reverted all edits back to baseline -> nothing unreviewed left.
                 self._pending_reviews.pop(conversation_id, None)
+                self._pending_review_writers.pop(conversation_id, None)
                 return reply, run
+            fix_writer = fix_run.role or writer
+            fix_writer_label = "/".join(
+                p for p in (str((fix_writer or {}).get("provider") or "").strip(),
+                            str((fix_writer or {}).get("model") or "").strip()) if p
+            )
+            _record_turn_writers(changed_after, fix_writer_label)
             if run.stopped:
                 self._pending_reviews[conversation_id] = {
                     rp: snap for rp, snap, _err in changed_after
@@ -1995,33 +2693,78 @@ class ChatEngine:
         unpassed = [item for item in results if str(item[2].get("verdict") or "").lower() != "pass"]
         if not unpassed:
             self._pending_reviews.pop(conversation_id, None)
-            reviewers = sorted({str(r.get("reviewer") or "another model") for _rp, _bs, r in results})
+            all_conv_writers = self._pending_review_writers.pop(conversation_id, {})
+            if self.review_store is not None:
+                for rpath, bsnap, r, pre_snap in results:
+                    head_sha, tree_sha, is_clean = pre_snap
+                    # Never record a push/activate receipt if pre-existing
+                    # uncommitted edits or untracked files were excluded from
+                    # the reviewed diff (otherwise unreviewed code would be
+                    # blessed as part of tree_sha).
+                    if isinstance(bsnap, dict):
+                        base_head = str(bsnap.get("head") or "")
+                        base_ref = str(bsnap.get("base_ref") or base_head)
+                        had_preexisting = (
+                            (base_ref != base_head)
+                            or bool(bsnap.get("untracked_hashes"))
+                        )
+                    else:
+                        base_head = str(bsnap or "")
+                        had_preexisting = False
+                    repo_writers = list(all_conv_writers.get(rpath) or ())
+                    if writer_label and writer_label not in repo_writers:
+                        repo_writers.append(writer_label)
+                    if tree_sha and base_head and not had_preexisting:
+                        try:
+                            self.review_store.record_pass(
+                                tree=tree_sha,
+                                commit=head_sha if is_clean else "",
+                                base=base_head,
+                                repo=os.path.basename(os.path.realpath(rpath)),
+                                reviewer=str(r.get("reviewer") or "another model"),
+                                writers=repo_writers,
+                                source="chat:%s" % conversation_id,
+                                chunks=int(r.get("chunks") or 1),
+                            )
+                        except Exception:
+                            pass
+            reviewers = sorted({str(r.get("reviewer") or "another model") for _rp, _bs, r, _ts in results})
             badge = "Reviewed by %s: passed." % ", ".join(reviewers)
             reply = (reply.rstrip() + "\n\n" + badge) if reply.strip() else badge
             return reply, run
 
-        # Keep the unreviewed baseline so a follow-up turn cannot claim done
-        # without first passing review on these changes.
+        # Keep the unreviewed baseline (and accumulated writers) so a follow-up
+        # turn cannot claim done or let any prior writer approve its own code.
         self._pending_reviews[conversation_id] = {
-            rp: bsnap for rp, bsnap, _r in unpassed
+            rp: bsnap for rp, bsnap, _r, _ts in unpassed
         }
         details = "; ".join(
             "%s: %s" % (r.get("reviewer") or "another model",
                         r.get("reason") or "did not pass")
-            for _rp, _bs, r in unpassed
+            for _rp, _bs, r, _ts in unpassed
         )
         notice = "Not done yet — code review did not pass (%s)." % details
         self.store.append_message(conversation_id, "system", notice)
         reply = (notice + "\n\n" + reply.strip()) if reply.strip() else notice
         return reply, run
 
-    def _run_review_once(self, conversation_id, repo, before_baseline, writer, project_name):
+    def _run_review_once(self, conversation_id, repo, before_baseline, writer, project_name,
+                         extra_writers=None):
         self.board.set_activity(conversation_id, "reviewing code changes")
         try:
-            result = self.code_reviewer(
-                repo=repo, before_head=before_baseline,
-                writer_role=writer, project=project_name,
-            )
+            kwargs = {
+                "repo": repo,
+                "before_head": before_baseline,
+                "writer_role": writer,
+                "project": project_name,
+            }
+            if extra_writers:
+                try:
+                    result = self.code_reviewer(**kwargs, extra_writers=extra_writers)
+                except TypeError:
+                    result = self.code_reviewer(**kwargs)
+            else:
+                result = self.code_reviewer(**kwargs)
             if isinstance(result, dict):
                 return result
             return {"verdict": "error", "reason": "malformed review response",

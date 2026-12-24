@@ -55,7 +55,7 @@ import urllib.parse
 import urllib.request
 
 # The two action classes. Anything not listed is refused outright.
-SAFE_ACTIONS = ("status", "runners", "machines", "logs")
+SAFE_ACTIONS = ("status", "runners", "machines", "logs", "review")
 RISKY_ACTIONS = ("apply", "push", "restart", "activate", "remote")
 
 #: The one repository this fleet may push, and the identity every commit uses.
@@ -211,9 +211,303 @@ _SCAN_COUNT = re.compile(r"^(\d+)\s+hits?\b")
 ACTIVATION_STATE_DIR = ".fleet-admin"
 ACTIVATION_STATE_FILE = "activation.json"
 ACTIVATION_STALE_AFTER = 1800.0
+#: Persistent ledger of passed cross-model code reviews (exact commit/tree SHA,
+#: reviewer model, writer model). Both ``push`` and ``activate`` verify against
+#: this ledger and refuse any commit whose exact tree has no passed review.
+CODE_REVIEWS_FILE = "code_reviews.json"
+CODE_REVIEWS_MAX_ENTRIES = 500
 
 _MAX_OUTPUT = 20000
 _SHA = re.compile(r"[0-9a-f]{7,40}")
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def _review_model_family(label):
+    """Normalize a ``provider/model`` label to its model family so a model can
+    never self-approve its own code."""
+    text = str(label or "").strip().lower()
+    if not text:
+        return ""
+    model = text.split("/", 1)[1] if "/" in text else text
+    for fam in ("opus", "sonnet", "haiku", "mistral", "deepseek", "gemini", "codex", "gpt", "glm"):
+        if fam in model:
+            return fam
+    for gem_alias in ("neon", "carbon", "hydrogen"):
+        if gem_alias in model:
+            return "gemini"
+    return text
+
+
+class CodeReviewStore:
+    """Atomic 0600 ledger of passed cross-model code reviews.
+
+    Every entry binds a passed verdict to an exact 40-character git tree SHA
+    (and commit SHA when committed), plus the reviewer and writer labels so
+    neither an unreviewed commit nor a 1-byte post-review edit nor a
+    self-review can pass ``push`` or ``activate``.
+    """
+
+    def __init__(self, path):
+        self.path = os.path.abspath(os.path.expanduser(str(path)))
+        self._lock = threading.Lock()
+
+    def _load_doc_unlocked(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
+            return [], {}
+        if not isinstance(doc, dict):
+            return [], {}
+        entries = [item for item in (doc.get("reviews") or ()) if isinstance(item, dict)]
+        writers_map = {}
+        raw_wm = doc.get("writers")
+        if isinstance(raw_wm, dict):
+            for key, val in raw_wm.items():
+                if not isinstance(key, str):
+                    continue
+                if isinstance(val, list):
+                    cleaned = [str(w).strip() for w in val if isinstance(w, str) and w.strip()]
+                    if cleaned:
+                        writers_map[key.lower()] = {"writers": cleaned, "updated": 0.0}
+                elif isinstance(val, dict) and isinstance(val.get("writers"), list):
+                    cleaned = [str(w).strip() for w in val["writers"] if isinstance(w, str) and w.strip()]
+                    try:
+                        upd = float(val.get("updated") or 0.0)
+                    except (TypeError, ValueError):
+                        upd = 0.0
+                    if cleaned:
+                        writers_map[key.lower()] = {"writers": cleaned, "updated": upd}
+        return entries, writers_map
+
+    def _save_doc_unlocked(self, entries, writers_map):
+        parent = os.path.dirname(self.path) or "."
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        # Keep writers map bounded by timestamp (evict oldest, NEVER by sorted SHA).
+        max_writers = CODE_REVIEWS_MAX_ENTRIES * 2
+        if len(writers_map) > max_writers:
+            ordered = sorted(
+                writers_map.items(),
+                key=lambda kv: float((kv[1] or {}).get("updated") or 0.0),
+            )
+            writers_map = dict(ordered[-max_writers:])
+        temp = ""
+        try:
+            fd, temp = tempfile.mkstemp(prefix=".code_reviews-", dir=parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "reviews": entries[-CODE_REVIEWS_MAX_ENTRIES:],
+                    "writers": writers_map,
+                }, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(temp, 0o600)
+            os.replace(temp, self.path)
+            os.chmod(self.path, 0o600)
+        except BaseException:
+            if temp:
+                _remove(temp)
+            raise
+
+    @staticmethod
+    def _normalize_writers(writer="", writers=None):
+        out = []
+        seen = set()
+        for raw in ([writer] if isinstance(writer, str) else []) + list(writers or ()):
+            for part in str(raw or "").split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    out.append(cleaned)
+        return out
+
+    def record_writer(self, tree, writer, commit=""):
+        """Remember which model wrote ``tree`` / ``commit`` so a later manual
+        review or rebased auto-review can never let that model approve its own
+        code even after a boss switch or provider fallback."""
+        tree_clean = str(tree or "").strip().lower()
+        commit_clean = str(commit or "").strip().lower()
+        wlist = self._normalize_writers(writer=writer)
+        if not wlist or not _FULL_SHA.fullmatch(tree_clean):
+            return
+        with self._lock:
+            entries, writers_map = self._load_doc_unlocked()
+            now = time.time()
+            changed = False
+            for key in ([tree_clean] + ([commit_clean] if _FULL_SHA.fullmatch(commit_clean) else [])):
+                rec_w = writers_map.get(key) or {}
+                cur = list(rec_w.get("writers") or ())
+                for w in wlist:
+                    if w not in cur:
+                        cur.append(w)
+                        changed = True
+                if cur:
+                    if rec_w.get("updated") != now:
+                        changed = True
+                    writers_map[key] = {"writers": cur, "updated": now}
+            if changed:
+                self._save_doc_unlocked(entries, writers_map)
+
+    def writers_for(self, keys):
+        """Return all recorded writer labels associated with any commit/tree SHA in ``keys``."""
+        targets = {str(k or "").strip().lower() for k in (keys or ()) if _FULL_SHA.fullmatch(str(k or "").strip().lower())}
+        if not targets:
+            return []
+        with self._lock:
+            entries, writers_map = self._load_doc_unlocked()
+        found = []
+        seen = set()
+        for key in targets:
+            rec_w = writers_map.get(key) or {}
+            for w in (rec_w.get("writers") or ()):
+                if w not in seen:
+                    seen.add(w)
+                    found.append(w)
+        for entry in entries:
+            if (str(entry.get("commit") or "").lower() in targets
+                    or str(entry.get("tree") or "").lower() in targets):
+                for w in self._normalize_writers(entry.get("writer") or "", entry.get("writers")):
+                    if w not in seen:
+                        seen.add(w)
+                        found.append(w)
+        return found
+
+    @classmethod
+    def _entry_valid_pass(cls, entry, tree, commit="", required_base="", is_ancestor=None):
+        if not isinstance(entry, dict):
+            return False
+        if str(entry.get("verdict") or "").lower() != "pass":
+            return False
+        if str(entry.get("tree") or "").lower() != tree:
+            return False
+        reviewer = str(entry.get("reviewer") or "").strip()
+        if not reviewer:
+            return False
+        rev_fam = _review_model_family(reviewer)
+        for w in cls._normalize_writers(entry.get("writer") or "", entry.get("writers")):
+            if rev_fam == _review_model_family(w):
+                return False
+        if required_base:
+            entry_base = str(entry.get("base") or "").strip().lower()
+            if not _FULL_SHA.fullmatch(entry_base):
+                return False
+            if entry_base != required_base:
+                if is_ancestor is None or not is_ancestor(entry_base, required_base):
+                    return False
+        return True
+
+    def record_pass(self, tree, reviewer, writer="", writers=None, commit="",
+                    base="", repo="", source="", chunks=1):
+        """Persist one passed cross-model review receipt for ``tree``."""
+        tree_clean = str(tree or "").strip().lower()
+        if not _FULL_SHA.fullmatch(tree_clean):
+            raise AdminError(400, "code review record needs a 40-char tree sha")
+        commit_clean = str(commit or "").strip().lower()
+        if commit_clean and not _FULL_SHA.fullmatch(commit_clean):
+            raise AdminError(400, "invalid commit sha for code review record")
+        base_clean = str(base or "").strip().lower()
+        if base_clean and not _FULL_SHA.fullmatch(base_clean):
+            raise AdminError(400, "invalid base sha for code review record")
+        reviewer_clean = str(reviewer or "").strip()
+        if not reviewer_clean:
+            raise AdminError(400, "code review record needs a reviewer")
+        wlist = self._normalize_writers(writer=writer, writers=writers)
+        rev_fam = _review_model_family(reviewer_clean)
+        for w in wlist:
+            if rev_fam == _review_model_family(w):
+                raise AdminDenied(
+                    "refused: reviewer %s is in the same model family as writer %s"
+                    % (reviewer_clean, w)
+                )
+        rec = {
+            "verdict": "pass",
+            "tree": tree_clean,
+            "commit": commit_clean,
+            "base": base_clean,
+            "repo": str(repo or "").strip(),
+            "reviewer": reviewer_clean,
+            "writer": ", ".join(wlist),
+            "writers": wlist,
+            "source": str(source or "").strip(),
+            "chunks": max(1, int(chunks or 1)),
+            "reviewed_at": time.time(),
+        }
+        with self._lock:
+            entries, writers_map = self._load_doc_unlocked()
+            entries = [
+                e for e in entries
+                if not (str(e.get("tree") or "").lower() == tree_clean
+                        and str(e.get("commit") or "").lower() == commit_clean
+                        and str(e.get("base") or "").lower() == base_clean)
+            ]
+            entries.append(rec)
+            now = rec["reviewed_at"]
+            for key in ([tree_clean] + ([commit_clean] if commit_clean else [])):
+                rec_w = writers_map.get(key) or {}
+                cur = list(rec_w.get("writers") or ())
+                for w in wlist:
+                    if w not in cur:
+                        cur.append(w)
+                if cur:
+                    writers_map[key] = {"writers": cur, "updated": now}
+            self._save_doc_unlocked(entries, writers_map)
+        return rec
+
+    def find_pass(self, tree, commit="", required_base="", is_ancestor=None):
+        """Return the newest valid passed review receipt matching ``tree``
+        (and covering ``required_base`` when specified), or None."""
+        tree_clean = str(tree or "").strip().lower()
+        commit_clean = str(commit or "").strip().lower()
+        req_base = str(required_base or "").strip().lower()
+        if not _FULL_SHA.fullmatch(tree_clean):
+            return None
+        if req_base and not _FULL_SHA.fullmatch(req_base):
+            return None
+        with self._lock:
+            entries, _writers_map = self._load_doc_unlocked()
+        exact = None
+        tree_only = None
+        for entry in reversed(entries):
+            if not self._entry_valid_pass(entry, tree_clean, commit_clean,
+                                          required_base=req_base,
+                                          is_ancestor=is_ancestor):
+                continue
+            entry_commit = str(entry.get("commit") or "").lower()
+            if commit_clean and entry_commit == commit_clean:
+                exact = dict(entry)
+                break
+            if tree_only is None:
+                tree_only = dict(entry)
+        return exact or tree_only
+
+    def find_stepping_pass(self, tree, commit="", is_strict_ancestor=None):
+        """Return the newest valid passed review receipt for ``(tree, commit)``
+        whose ``base`` is a valid 40-char SHA satisfying ``is_strict_ancestor(base)``,
+        used to chain adjacent range receipts backwards across a commit range."""
+        tree_clean = str(tree or "").strip().lower()
+        commit_clean = str(commit or "").strip().lower()
+        if not _FULL_SHA.fullmatch(tree_clean):
+            return None
+        with self._lock:
+            entries, _writers_map = self._load_doc_unlocked()
+        exact = None
+        tree_only = None
+        for entry in reversed(entries):
+            if not self._entry_valid_pass(entry, tree_clean, commit_clean):
+                continue
+            ebase = str(entry.get("base") or "").strip().lower()
+            if not _FULL_SHA.fullmatch(ebase):
+                continue
+            if is_strict_ancestor is not None and not is_strict_ancestor(ebase):
+                continue
+            entry_commit = str(entry.get("commit") or "").lower()
+            if commit_clean and entry_commit == commit_clean:
+                exact = dict(entry)
+                break
+            if tree_only is None:
+                tree_only = dict(entry)
+        return exact or tree_only
 #: A rev a push may name as its base: a branch, a tag, ``origin/main`` or a
 #: sha, and never an option (the first character is never ``-``).
 _REV = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}")
@@ -788,6 +1082,14 @@ def check_action(action, detail=None, local_host="vivobook"):
                 return kind, detail
             if not _valid_task_ref(task):
                 raise AdminError(400, "invalid task id")
+        elif verb == "review":
+            _check_repo(detail.get("repo") or PUSH_REPO)
+            sha = detail.get("sha") or ""
+            if sha and sha != "HEAD" and not _SHA.fullmatch(sha):
+                raise AdminError(400, "invalid sha")
+            base = detail.get("base") or ""
+            if base and base not in ("origin/main", "HEAD~1") and not _SHA.fullmatch(base):
+                raise AdminError(400, "invalid base sha")
         return kind, detail
     if verb == "apply":
         _check_apply(detail)
@@ -1739,7 +2041,8 @@ class AdminExecutor:
                  poll_interval=DEFAULT_POLL_INTERVAL, spawn=None,
                  queue_url="", queue_token_file="", machines_url="",
                  probe_machines=None, projects_path="", notify_url_file="",
-                 notify_token_file="", local_host="vivobook", test_runner=None):
+                 notify_token_file="", local_host="vivobook", test_runner=None,
+                 review_store=None, require_review=None, commit_reviewer=None):
         self.ops = ops if ops is not None else AdminOps()
         self._run_command = run if run is not None else self._subprocess
         self.dry_run = bool(dry_run)
@@ -1792,6 +2095,21 @@ class AdminExecutor:
         self.activation_state_dir = os.path.join(self.home, ACTIVATION_STATE_DIR)
         self.activation_state_path = os.path.join(self.activation_state_dir,
                                                   ACTIVATION_STATE_FILE)
+        # Cross-model code review enforcement for push and activate.
+        self.review_store = review_store
+        self.require_review = (
+            bool(review_store is not None)
+            if require_review is None else bool(require_review)
+        )
+        self.commit_reviewer = commit_reviewer
+
+    def configure_review(self, review_store=None, require_review=True,
+                         commit_reviewer=None):
+        """Wire the persistent code review ledger and cross-model commit
+        reviewer used to gate ``push`` and ``activate``."""
+        self.review_store = review_store
+        self.require_review = bool(require_review)
+        self.commit_reviewer = commit_reviewer
 
     # -- the activation drain ---------------------------------------------
 
@@ -2140,7 +2458,221 @@ class AdminExecutor:
             if not task:
                 raise AdminError(400, "logs needs a task id or a service")
             return self.ops.logs(task)
+        if verb == "review":
+            return self._review_commit(detail)
         raise AdminError(400, "unknown admin action")
+
+    def _resolve_commit_and_tree(self, repo, rev="HEAD", fetch_if_missing=False):
+        """Return ``(full_sha, tree_sha)`` for ``rev`` in ``repo``."""
+        res = self._local(["git", "-C", repo, "rev-parse",
+                           "%s^{commit}" % rev, "%s^{tree}" % rev])
+        if not res.ok and fetch_if_missing:
+            self._local(["git", "-C", repo, "fetch", "-q", "--prune", "origin"])
+            res = self._local(["git", "-C", repo, "rev-parse",
+                               "%s^{commit}" % rev, "%s^{tree}" % rev])
+        if not res.ok:
+            raise AdminDenied("refused: cannot verify code review for unknown commit %s"
+                              % str(rev)[:12])
+        lines = [ln.strip().lower() for ln in (res.text() or "").splitlines() if ln.strip()]
+        if len(lines) < 2 or not _FULL_SHA.fullmatch(lines[0]) or not _FULL_SHA.fullmatch(lines[1]):
+            raise AdminDenied("refused: cannot resolve commit and tree for %s"
+                              % str(rev)[:12])
+        return lines[0], lines[1]
+
+    def _collect_range_writers(self, repo, base_sha, head_sha):
+        """Collect every recorded writer model across ``base_sha..head_sha`` from
+        ``self.review_store`` (both commits and trees) so rebased auto-reviews
+        and manual reviews never let a commit's true writer approve itself."""
+        if self.review_store is None:
+            return []
+        keys = set()
+        if _FULL_SHA.fullmatch(str(head_sha or "").lower()):
+            keys.add(head_sha.lower())
+        res = self._local(["git", "-C", repo, "rev-list", "%s..%s" % (base_sha, head_sha)])
+        commits = [c.strip().lower() for c in (res.text() or "").splitlines()
+                   if _FULL_SHA.fullmatch(c.strip().lower())] if res.ok else []
+        if not commits and _FULL_SHA.fullmatch(str(head_sha or "").lower()):
+            commits = [head_sha.lower()]
+        for csha in commits:
+            keys.add(csha)
+            t_res = self._local(["git", "-C", repo, "rev-parse", "%s^{tree}" % csha])
+            if t_res.ok:
+                tsha = (t_res.text() or "").strip().lower()
+                if _FULL_SHA.fullmatch(tsha):
+                    keys.add(tsha)
+        return self.review_store.writers_for(keys)
+
+    def _require_reviewed_range(self, repo, base_ref, head_sha="HEAD",
+                                allow_auto_review=False, fetch_if_missing=False,
+                                extra_writers=None):
+        """Enforce that the FULL commit range ``base_ref..head_sha`` (and
+        ``head_sha``'s exact git tree) passed cross-model review.
+
+        Accepts either:
+        1. One whole-range passed receipt for ``(head_sha, head_tree)`` whose
+           ``base`` equals ``base_sha`` or is an ancestor of ``base_sha``; OR
+        2. Per-commit passed receipts covering EVERY commit ``c`` in
+           ``base_sha..head_sha`` (each covering at least ``c^..c``).
+        """
+        if not self.require_review or self.dry_run:
+            return None
+        if self.review_store is None:
+            raise AdminDenied("refused: code review enforcement is enabled but no review ledger is configured")
+        full_sha, tree_sha = self._resolve_commit_and_tree(
+            repo, head_sha or "HEAD", fetch_if_missing=fetch_if_missing,
+        )
+        base_sha = ""
+        if base_ref:
+            base_res = self._local(["git", "-C", repo, "rev-parse", "%s^{commit}" % base_ref])
+            if base_res.ok:
+                cand = (base_res.text() or "").strip().lower()
+                if _FULL_SHA.fullmatch(cand):
+                    base_sha = cand
+        if not base_sha:
+            # Determine required base automatically: merge-base with origin/main
+            # when ahead of main, otherwise the commit's first parent.
+            mb_res = self._local(["git", "-C", repo, "merge-base", "origin/main", full_sha])
+            if mb_res.ok:
+                mb = (mb_res.text() or "").strip().lower()
+                if _FULL_SHA.fullmatch(mb) and mb != full_sha:
+                    base_sha = mb
+            if not base_sha:
+                par_res = self._local(["git", "-C", repo, "rev-parse", "%s^" % full_sha])
+                if par_res.ok:
+                    par = (par_res.text() or "").strip().lower()
+                    if _FULL_SHA.fullmatch(par):
+                        base_sha = par
+        if not base_sha:
+            raise AdminDenied(
+                "refused: cannot determine review base for commit %s" % full_sha[:7]
+            )
+        anc_fn = lambda anc, desc: self._is_ancestor(repo, anc, of=desc)
+        # Walk backwards from full_sha to base_sha, chaining adjacent range
+        # receipts (e.g. base0..c2 + c2..c3) as well as per-commit receipts.
+        cur_sha = full_sha
+        tip_receipt = None
+        seen_commits = set()
+        while cur_sha and cur_sha not in seen_commits:
+            seen_commits.add(cur_sha)
+            cur_commit, cur_tree = self._resolve_commit_and_tree(repo, cur_sha)
+            rec = self.review_store.find_pass(
+                tree=cur_tree, commit=cur_commit,
+                required_base=base_sha, is_ancestor=anc_fn,
+            )
+            if rec is not None:
+                return tip_receipt or rec
+            step_rec = self.review_store.find_stepping_pass(
+                tree=cur_tree, commit=cur_commit,
+                is_strict_ancestor=lambda b, c=cur_commit: b != c and anc_fn(b, c),
+            )
+            if step_rec is None:
+                break
+            if tip_receipt is None:
+                tip_receipt = step_rec
+            next_base = str(step_rec.get("base") or "").lower()
+            if next_base == base_sha or anc_fn(next_base, base_sha):
+                return tip_receipt
+            if not anc_fn(base_sha, next_base):
+                break
+            cur_sha = next_base
+        if allow_auto_review and self.commit_reviewer is not None:
+            known_writers = CodeReviewStore._normalize_writers(
+                writers=list(extra_writers or ()) + self._collect_range_writers(repo, base_sha, full_sha)
+            )
+            result = self.commit_reviewer(repo=repo, sha=full_sha, base=base_sha,
+                                          extra_writers=known_writers)
+            verdict = str((result or {}).get("verdict") or "").lower()
+            reviewer = str((result or {}).get("reviewer") or "another model")
+            reason = str((result or {}).get("reason") or "did not pass")
+            all_writers = CodeReviewStore._normalize_writers(
+                writer=str((result or {}).get("writer") or ""),
+                writers=list((result or {}).get("writers") or ()) + known_writers,
+            )
+            if verdict == "pass":
+                return self.review_store.record_pass(
+                    tree=tree_sha,
+                    commit=full_sha,
+                    base=base_sha,
+                    repo=os.path.basename(os.path.realpath(repo)),
+                    reviewer=reviewer,
+                    writers=all_writers,
+                    source="admin-auto-review",
+                    chunks=int((result or {}).get("chunks") or 1),
+                )
+            raise AdminDenied("refused: commit %s failed cross-model code review (%s: %s)"
+                              % (full_sha[:7], reviewer, reason))
+        raise AdminDenied(
+            "refused: commit %s (tree %s, range %s..%s) has no passed cross-model code review"
+            % (full_sha[:7], tree_sha[:7], base_sha[:7], full_sha[:7])
+        )
+
+    def _review_commit(self, detail):
+        """Run a read-only cross-model code review for one commit/range and
+        record its receipt in ``self.review_store`` only if it passes."""
+        if self.commit_reviewer is None:
+            raise AdminError(502, "code reviewer is not configured")
+        name = detail.get("repo") or PUSH_REPO
+        repo = self.repo_path(name)
+        sha = detail.get("sha") or "HEAD"
+        base = detail.get("base") or None
+        full_sha, tree_sha = self._resolve_commit_and_tree(
+            repo, sha, fetch_if_missing=True,
+        )
+        if base:
+            base_res = self._local(["git", "-C", repo, "rev-parse", "%s^{commit}" % base])
+            if not base_res.ok:
+                raise AdminError(400, "cannot resolve base %s" % base)
+            resolved_base = (base_res.text() or "").strip().lower()
+            if not _FULL_SHA.fullmatch(resolved_base) or not self._is_ancestor(repo, resolved_base, of=full_sha):
+                raise AdminError(400, "base %s is not an ancestor of %s" % (base, full_sha[:7]))
+            base = resolved_base
+        known_base = base
+        if not known_base:
+            mb_res = self._local(["git", "-C", repo, "merge-base", "origin/main", full_sha])
+            if mb_res.ok:
+                mb = (mb_res.text() or "").strip().lower()
+                if _FULL_SHA.fullmatch(mb) and mb != full_sha:
+                    known_base = mb
+            if not known_base:
+                p_res = self._local(["git", "-C", repo, "rev-parse", "%s^" % full_sha])
+                if p_res.ok:
+                    par = (p_res.text() or "").strip().lower()
+                    if _FULL_SHA.fullmatch(par):
+                        known_base = par
+        known_writers = self._collect_range_writers(repo, known_base, full_sha) if known_base else []
+        result = self.commit_reviewer(repo=repo, sha=full_sha, base=base,
+                                      extra_writers=known_writers)
+        verdict = str((result or {}).get("verdict") or "").lower()
+        reviewer = str((result or {}).get("reviewer") or "another model")
+        reason = str((result or {}).get("reason") or "")
+        chunks = int((result or {}).get("chunks") or 1)
+        integrated = bool((result or {}).get("integrated"))
+        reviewed_base = str((result or {}).get("base") or base or "").strip().lower()
+        all_writers = CodeReviewStore._normalize_writers(
+            writer=str((result or {}).get("writer") or ""),
+            writers=list((result or {}).get("writers") or ()) + known_writers,
+        )
+        if verdict == "pass":
+            if self.review_store is not None:
+                self.review_store.record_pass(
+                    tree=tree_sha,
+                    commit=full_sha,
+                    base=reviewed_base if _FULL_SHA.fullmatch(reviewed_base) else "",
+                    repo=name,
+                    reviewer=reviewer,
+                    writers=all_writers,
+                    source="admin-review",
+                    chunks=chunks,
+                )
+            extra = ", %d chunks + integration" % chunks if integrated else ""
+            return "review: pass (%s) for %s (tree %s%s)" % (
+                reviewer, full_sha[:7], tree_sha[:7], extra,
+            )
+        if verdict == "reject":
+            raise AdminDenied("review rejected (%s) for %s: %s"
+                              % (reviewer, full_sha[:7], reason or "issues found"))
+        raise AdminError(502, "review failed (%s) for %s: %s"
+                         % (reviewer, full_sha[:7], reason or "reviewer error"))
 
     # -- risky actions ----------------------------------------------------
 
@@ -2196,10 +2728,35 @@ class AdminExecutor:
         if not task_ref:
             raise AdminError(400, "apply needs a ready task id")
         patch, base, canonical_id = self._reviewed_patch(task_ref, detail.get("sha") or "")
+        task_detail = getattr(self, "_last_reviewed_task_detail", None)
         task = canonical_id or task_ref
         message = detail.get("message") or "chore: apply %s" % task
         check_text(message)
         check_attribution(message)
+        # Validate cross-model review metadata BEFORE modifying the repo or
+        # committing so a same-family or unreviewed task never leaves a commit
+        # behind, and capture the pre-commit parent SHA so the receipt only
+        # blesses parent_sha..new_head (never unreviewed commits underneath).
+        reviewer_lbl, writer_lbls = self._extract_task_reviewers(task_detail)
+        parent_sha = ""
+        if self.review_store is not None and not self.dry_run:
+            if self.require_review:
+                if not reviewer_lbl:
+                    raise AdminDenied(
+                        "refused: task %s has no recorded passing review attempt" % task
+                    )
+                if not writer_lbls:
+                    raise AdminDenied(
+                        "refused: task %s has no recorded worker model for cross-model verification" % task
+                    )
+                rev_fam = _review_model_family(reviewer_lbl)
+                for wlbl in writer_lbls:
+                    if rev_fam == _review_model_family(wlbl):
+                        raise AdminDenied(
+                            "refused: task %s reviewer %s is in the same model family as writer %s"
+                            % (task, reviewer_lbl, wlbl)
+                        )
+            parent_sha, _ = self._resolve_commit_and_tree(repo, "HEAD")
         path = self._write_patch(patch)
         try:
             self._require(self._local(["git", "-C", repo, "apply", "--check",
@@ -2214,6 +2771,21 @@ class AdminExecutor:
             "-c", "user.email=" + COMMIT_EMAIL,
             "commit", "-s", "-m", message]), "git commit")
         head = self._verify_head(repo)
+        if (self.review_store is not None and not self.dry_run
+                and reviewer_lbl and writer_lbls
+                and all(_review_model_family(reviewer_lbl) != _review_model_family(w)
+                        for w in writer_lbls)
+                and _FULL_SHA.fullmatch(parent_sha)):
+            full_sha, tree_sha = self._resolve_commit_and_tree(repo, "HEAD")
+            self.review_store.record_pass(
+                tree=tree_sha,
+                commit=full_sha,
+                base=parent_sha,
+                repo=os.path.basename(os.path.realpath(repo)),
+                reviewer=reviewer_lbl,
+                writers=writer_lbls,
+                source="apply:%s" % task,
+            )
         lines = [("task %s: applied the reviewed patch on %s"
                   % (task, base[:7] or "the task's base")),
                  head]
@@ -2236,6 +2808,7 @@ class AdminExecutor:
         secret nor AI attribution would land with it.
         """
         detail = self.ops.task(task)
+        self._last_reviewed_task_detail = detail
         canonical_id = str(detail.get("id") or task)
         if not _matches_exact_task_ref(task, detail):
             raise AdminError(400, "task %r is a partial match; use the exact task name or id"
@@ -2270,6 +2843,29 @@ class AdminExecutor:
                               % (len(attributed),
                                  (": " + ", ".join(attributed[:5])) if attributed else ""))
         return patch, base, canonical_id
+
+    @staticmethod
+    def _extract_task_reviewers(task_detail):
+        """Extract ``(reviewer_label, [writer_labels...])`` strictly from actual
+        worker and passing review attempts on a ready task, keeping EVERY
+        worker attempt's model so an earlier writer can never approve a retry."""
+        attempts = (task_detail or {}).get("attempts") if isinstance(task_detail, dict) else None
+        reviewer = ""
+        writers = []
+        if isinstance(attempts, list):
+            for att in attempts:
+                if not isinstance(att, dict):
+                    continue
+                kind = str(att.get("kind") or "").lower()
+                prov = str(att.get("provider") or "").strip()
+                mod = str(att.get("model") or "").strip()
+                lbl = "/".join(p for p in (prov, mod) if p)
+                if kind == "worker" and lbl:
+                    if lbl not in writers:
+                        writers.append(lbl)
+                elif kind == "review" and str(att.get("verdict") or "").lower() == "pass" and lbl:
+                    reviewer = lbl
+        return reviewer, writers
 
     def _write_patch(self, patch):
         handle, path = tempfile.mkstemp(prefix="fleet-apply-", suffix=".patch")
@@ -2339,19 +2935,44 @@ class AdminExecutor:
         if not _SHA.fullmatch(head):
             raise AdminError(502, "cannot read the commit to push")
         base = self._push_base(repo, detail)
+        review_receipt = None
+        pre_rebase_writers = []
+        if self.require_review and not self.dry_run:
+            # Verify the full unpushed range BEFORE rebasing or scanning, and
+            # preserve the true writers of every pre-rebase commit so a rebase
+            # auto-review can never let any of those models approve itself.
+            pre_base = base
+            if name == PUSH_REPO and self._diverged(repo):
+                mb = self._merge_base(repo, "origin/main")
+                if mb:
+                    pre_base = mb
+            review_receipt = self._require_reviewed_range(repo, pre_base, head)
+            pre_rebase_writers = self._collect_range_writers(repo, pre_base, head)
         report = []
         if name == PUSH_REPO and self._diverged(repo):
             # Someone else pushed to main since this checkout's own commits
             # were written: replay ours on top of theirs before anything is
             # scanned, bundled or pushed. Never for another repository, never
             # over uncommitted work, never a force.
-            head, report = self._rebase_onto_main(repo, old_head=head)
+            old_head = head
+            head, report = self._rebase_onto_main(repo, old_head=old_head)
             base = "origin/main"
+            if self.require_review and not self.dry_run:
+                try:
+                    review_receipt = self._require_reviewed_range(
+                        repo, "origin/main", head, allow_auto_review=True,
+                        extra_writers=pre_rebase_writers,
+                    )
+                except Exception:
+                    self._restore_head(repo, old_head)
+                    raise
         scan_line = self._privacy_scan(repo, base)
         self._check_commits(repo, base)
         tree = self._require(self._local(
             ["git", "-C", repo, "rev-parse", "HEAD^{tree}"]),
             "git rev-parse").strip()
+        if self.require_review and not self.dry_run:
+            review_receipt = self._require_reviewed_range(repo, base, head)
         bundle = self._make_bundle(repo, base, head)
         local = host == self.local_host
         target = self.home_path(AO_PUSH) if local else AO_PUSH
@@ -2407,10 +3028,13 @@ class AdminExecutor:
                     self._remote_built(host, "rm -f %s" % staging)
                 except AdminError:
                     pass
+        review_lines = (["review: passed (%s)" % review_receipt["reviewer"]]
+                        if isinstance(review_receipt, dict) and review_receipt.get("reviewer")
+                        else [])
         return "\n".join([
             "privacy scan: %s" % scan_line,
             "base: %s" % base,
-        ] + report + [
+        ] + review_lines + report + [
             "push: %s -> main on %s" % (head[:7], host),
             "tree: %s" % tree[:7],
         ] + sync)
@@ -2959,6 +3583,27 @@ class AdminExecutor:
         nothing at all and names the chats that are still busy.
         """
         sha = str(detail["sha"] or "").strip().lower()
+        # Refuse activating any commit whose exact git tree has not passed a
+        # cross-model code review, before pausing any runner or recording state.
+        review_receipt = None
+        if self.require_review and not self.dry_run:
+            ao_repo = self.repo_path(PUSH_REPO)
+            full_target, _ = self._resolve_commit_and_tree(
+                ao_repo, sha, fetch_if_missing=True,
+            )
+            # When the currently live fleet-run commit is an ancestor of sha,
+            # require the FULL range live_sha..sha to be reviewed (not merely
+            # sha^..sha), so unreviewed commits underneath a reviewed tip on
+            # origin/main can never be activated.
+            live_sha = self._tree_head(os.path.join(self.home, "fleet-run"))
+            act_base = None
+            if (live_sha and _FULL_SHA.fullmatch(live_sha)
+                    and live_sha != full_target
+                    and self._is_ancestor(ao_repo, live_sha, of=full_target)):
+                act_base = live_sha
+            review_receipt = self._require_reviewed_range(
+                ao_repo, act_base, full_target, fetch_if_missing=True,
+            )
         # The optional prompt the restarted cockpit hands the boss once this
         # activation landed: written into the restart note by the helper's own
         # ``wait_idle``, so a rollback -- which writes its own note instead --
@@ -2969,6 +3614,11 @@ class AdminExecutor:
         self._refuse_duplicate_activation(sha)
         self.record_activation(sha, "in-flight")
         lines = []
+        if isinstance(review_receipt, dict) and review_receipt.get("reviewer"):
+            lines.append("== review: passed (%s) for %s (tree %s)" % (
+                review_receipt["reviewer"], sha[:7],
+                str(review_receipt.get("tree") or "")[:7],
+            ))
         tail = []
         paused = []
         swapping = False
@@ -4541,6 +5191,7 @@ def main(argv=None):
     parser.add_argument("--task", default=None)
     parser.add_argument("--repo", default=None)
     parser.add_argument("--sha", default=None)
+    parser.add_argument("--base", default=None)
     parser.add_argument("--branch", default=None)
     parser.add_argument("--service", default=None)
     parser.add_argument("--host", default=None)
@@ -4583,13 +5234,15 @@ def main(argv=None):
         fail("wait needs --confirm-id CONFIRM_ID")
 
     detail = {}
-    for key in ("task", "repo", "sha", "branch", "service", "host", "user",
-                "command", "message", "followup"):
+    for key in ("task", "repo", "sha", "base", "branch", "service", "host",
+                "user", "command", "message", "followup"):
         value = getattr(args, key)
         if value:
             detail[key] = value
+    req_timeout = 3600.0 if args.action == "review" else 30.0
     status, doc = request(url, token, "/v1/admin/run",
-                          {"action": args.action, "detail": detail})
+                          {"action": args.action, "detail": detail},
+                          timeout=req_timeout)
     if status == 200:
         sys.stdout.write(str(doc.get("output") or "") + "\n")
         return 0
