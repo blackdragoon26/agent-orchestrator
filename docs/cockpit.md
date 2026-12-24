@@ -472,7 +472,7 @@ python3 cockpit_server.py --host 100.64.0.1 --port 8788 --home ~/.fleet-cockpit 
   --vibe-home ~/.vibe-cockpit --vibe-cmd vibe --model mistral-large-4 \
   --projects-root ~/cockpit-projects --runner-projects ~/.fleet-runner/projects.json \
   --allowed-remotes ~/.fleet-runner/allowed_remotes.json \
-  --git-identity 'blackdragoon26 <sankalp.jha9643@gmail.com>' \
+  --git-identity 'Your Name <you@example.com>' \
   --max-turns 8 --max-tokens 90000 --time-limit 240 --turn-timeout 300
 ```
 
@@ -510,7 +510,7 @@ ExecStart=%h/fleet-runner/cockpit_server.py \
   --vibe-home %h/.vibe-cockpit --vibe-cmd vibe --model mistral-large-4 \
   --projects-root %h/cockpit-projects --runner-projects %h/.fleet-runner/projects.json \
   --allowed-remotes %h/.fleet-runner/allowed_remotes.json \
-  --git-identity 'blackdragoon26 <sankalp.jha9643@gmail.com>' \
+  --git-identity 'Your Name <you@example.com>' \
   --max-turns 8 --max-tokens 90000 --time-limit 240 --turn-timeout 300
 Restart=on-failure
 RestartSec=5

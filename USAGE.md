@@ -1,14 +1,39 @@
 # Fleet operator guide
 
-Fleet is the controller in `fleet.py`: it queues tasks in SQLite, runs a worker adapter in a disposable `fleet-wt-*` git worktree, captures the result as a patch bound to (base commit, tree id, digest), has a reviewer review the integrated result, and exports the approved patch. You apply and commit it yourself; the tool never pushes or publishes anything.
+The commands and settings for daily use. New here? Start with the [README](README.md).
 
-Run the examples from the directory containing `fleet.py`. Use the same `FLEET_HOME` for submission, execution, status, and export. One `FLEET_HOME` is the shared queue across machines; `control_server.py` serves its task status over HTTP on the control plane and `status_page.py` renders a static snapshot of it.
+**The shared queue** (what you want)
 
-Only `fleet.py`, `gc.py`, `metrics.py`, and `status_page.py` are argparse CLIs: they print their options with `--help`. The other scripts are not. `budget.py --help` just runs its report (and creates `budget.db`); `config_validate.py`, `guardrails.py`, `memory.py`, and `events.py` ignore extra arguments and run their own main; `preflight.py` takes positional arguments.
+- [Daily driver: the shared queue from your laptop](#daily-driver-the-shared-queue-from-your-laptop)
+- [fleet tui (interactive dashboard)](#fleet-tui-interactive-dashboard)
+- [Environment variables](#environment-variables), for both systems
+
+**The old local system** (`fleet.py`, one machine, no server)
+
+- [What it is](#the-old-local-system) and [its subcommands](#fleetpy-subcommands)
+- [The burner](#the-burner)
+- [Provider selection and review](#provider-selection-and-review)
+- [Usage limits](#usage-limits-and-benching), [sign-in check](#sign-in-check) and [outages](#provider-outages-the-breaker)
+- [Guardrails](#guardrails-configexclusionsjson), [project memory](#project-memory) and [verdicts](#verdicts-and-task-lifecycle)
+- [Budget ledger](#budget-ledger), [tools](#tools) and [which commands write state](#which-commands-write-state)
 
 ## Daily driver: the shared queue from your laptop
 
-**Setup once.** Keep a client checkout of this repo on your laptop and add its `bin/` directory to `PATH` so `fleet` runs `bin/fleet` (a thin wrapper around `fleet_queue_cli.py`). Create `~/.fleet-client/config.json` with mode `0600` containing `{"url": "http://QUEUE_HOST:8787", "token_file": "~/.fleet-client/submit.token", "projects_file": "~/.fleet-client/projects.json"}` (use a placeholder or your private queue host, never a real address in docs; `FLEET_QUEUE_URL`, `FLEET_QUEUE_TOKEN`, and `FLEET_QUEUE_PROJECTS` override individual keys). Create the submit token file (`~/.fleet-client/submit.token`) with mode `0600`; put only its `sha256` hex digest into the queue server's `tokens.json` `"submit"` list.
+**Setup once.**
+
+1. Keep a client checkout of this repo on your laptop and add its `bin/` directory to `PATH`, so `fleet` runs `bin/fleet` (a thin wrapper around `fleet_queue_cli.py`).
+2. Create the submit token file `~/.fleet-client/submit.token` with mode `0600`. Put only its `sha256` hex digest into the `"submit"` list of the queue server's `tokens.json`.
+3. Create `~/.fleet-client/config.json` with mode `0600`:
+
+   ```
+   {
+     "url": "http://QUEUE_HOST:8787",
+     "token_file": "~/.fleet-client/submit.token",
+     "projects_file": "~/.fleet-client/projects.json"
+   }
+   ```
+
+`FLEET_QUEUE_URL`, `FLEET_QUEUE_TOKEN` and `FLEET_QUEUE_PROJECTS` override individual keys. Never put the real address of your queue in docs.
 
 **Daily loop.**
 
@@ -35,52 +60,6 @@ fleet cancel --id TASK_ID
 **Projects on runners.** `fleet project add` registers a project on the queue and maps a local repo (or `--clone-to DIR`) in your local projects file; `fleet project list` shows registered projects and runner readiness. Runners with `--allowed-remotes` auto-clone registered URLs into `--clone-dir` (default `~/fleet-projects`) only when the URL matches one of their configured `https://.../` prefixes. Per-runner `"roles"` (`work`, `review`) and `"acceptance_prefix"` (e.g. `nice -n 10 env CARGO_BUILD_JOBS=2`) live in that runner's own `--projects` file. A manual entry in the runner's projects file stops auto-cloning for that project, so add it after the runner has cloned the repo. Starting `queue_server.py` with `--require-known-project` makes the queue refuse tasks for unknown projects.
 
 **Escalated tasks.** Check the task state with `fleet status --id TASK_ID` (which prints the task id, status, and each attempt's kind, runner, provider, and `self_review`), and read the full escalation or rejection reason from the queue API (`GET /v1/tasks/<id>`) or the dashboard. Then fix the spec and submit a new task id: `fleet requeue` resets the task as-is and cannot carry new feedback.
-
-## fleet.py subcommands
-
-```sh
-python3 fleet.py submit --repo /path/to/repo --task 'Update the operator guide' \
-  --paths 'docs,README.md' --acceptance 'test -f docs/usage.md' \
-  --work-limit 1800 --id update-guide
-python3 fleet.py submit --repo /path/to/repo --base main --task 'Fix the install command'
-python3 fleet.py submit-batch --repo /path/to/repo --file tasks.jsonl
-python3 fleet.py run
-python3 fleet.py run --once
-python3 fleet.py run --pool 2
-python3 fleet.py burn --pool 4 --forever
-python3 fleet.py burn --pool 4 --cooldown 300
-python3 fleet.py requeue --status escalated
-python3 fleet.py requeue --id update-guide
-python3 fleet.py close --id update-guide --as applied
-python3 fleet.py close --status rejected --as dropped
-python3 fleet.py status
-python3 fleet.py status --all
-python3 fleet.py status --id update-guide
-python3 fleet.py export --id update-guide --out /path/to/export
-python3 fleet.py reconcile
-python3 fleet.py watch
-python3 fleet.py watch --only codex
-python3 fleet.py watch --since 3600 --backlog 8000
-```
-
-- `fleet.py submit` requires `--repo` and `--task`. Optional: `--base REF` (default `HEAD`, resolved to a commit at submission time), `--paths` (comma-separated scope), `--acceptance` (shell check), `--work-limit SECONDS` (timeout per worker or review attempt, default 1800), `--id` (generated from the payload when omitted). Submit is idempotent: an existing ID is left as-is. The repo path is checked against the exclusions first; an excluded repo exits 1 without writing anything.
-- `fleet.py submit-batch` requires `--repo` and `--file`; `--base` as above. The file is JSON Lines with required `task` and optional `id`, `paths`, `acceptance`, `work_limit`, `writer`. Blank lines and lines starting with `#` are skipped; existing IDs are skipped.
-
-  ```json
-  {"id":"fix-guide","task":"Correct the install command","paths":"docs","acceptance":"test -f docs/install.md","work_limit":600}
-  {"id":"guide-by-vibe","task":"Reword the install command","writer":"vibe"}
-  ```
-
-  `writer` pins the task to one provider: it must be the name of an enabled worker at submit time (one of the names in the workers config, so `FLEET_CONFIG` is honored; under the `ORCH_WORKER_CMD` override only `single` is valid). A missing key, JSON `null` or `""` means unpinned. An unknown or disabled writer name, or a value that is not a string (number, list, object, whitespace-only string), refuses the whole file before anything is written to `fleet.db`: exit nonzero, one error line on stderr naming the task id and the writer, and no task from that file is queued.
-
-- `fleet.py run` reconciles interrupted attempts at startup, then drains the queue. `--pool N` sets the number of concurrent workers (default 1, minimum 1); `--once` handles at most one task and takes precedence over `--pool`. It prints "no queued tasks" and exits when nothing is queued.
-- `fleet.py burn` drains in passes. `--pool N` (default 5), `--cooldown SECONDS` (the sleep between burn passes, default `FLEET_COOLDOWN` or 1200), `--forever` (keep looping even when the queue is empty; without it, burn exits once nothing is left queued). `--cooldown` is only that sleep; how long a provider stays benched after a usage limit is `FLEET_COOLDOWN` (see "Usage limits and benching").
-- `fleet.py requeue` with `--status STATUS` (default `escalated`) or `--id ID` sets the tasks back to `queued` with `revisions=0` and clears their interrupted count: attempts marked `ambiguous` become `ambiguous_cleared`, so reconcile no longer counts them toward escalation. A writer pin survives requeue, and so does a rejected revision: a pinned task's next revision is written by the same provider again.
-- `fleet.py close` writes to `fleet.db` to retire tasks. Specify exactly one of `--id ID` for a single task or `--status STATUS` for every task in that state. You can close tasks that are `queued`, `review_pending`, `ready`, `escalated`, or `rejected`. Use `--as applied` after applying the change by hand, or `--as dropped` to discard the task. The default is `dropped`. Use `requeue --id ID` to reopen a closed task.
-- `fleet.py status` lists tasks and their attempts, hiding `applied` and `dropped` tasks by default. Use `--all` to include them or `--id ID` to show a specific task regardless of its state. A pinned task's line ends with ` writer=<name>`; unpinned tasks show nothing extra.
-- `fleet.py export` requires `--id` and accepts only `ready` tasks. It verifies the stored patch digest, then writes `change.patch` and `APPLY.md` to `--out` (default `$FLEET_HOME/export/<id>`). Read `APPLY.md`: it walks you through branching at the base, applying the patch, checking the tree id, running the acceptance check, and committing with `git commit -s`. Pushing is yours.
-- `fleet.py reconcile` resolves attempts left `launching` by a crash: with an `exit.json` receipt they become `done`, otherwise `ambiguous`. Running or reviewing tasks go back to `queued` (or `review_pending` when an intact candidate patch exists), or `escalated` after 2 ambiguous attempts.
-- `fleet.py watch` tails the live logs under `$FLEET_HOME/live`. `--only PROVIDER` (codex, vibe, antigravity), `--since SECONDS` replays logs touched in the last N seconds (default 600), `--backlog BYTES` of each recent log to replay (default 4000). It does not open `fleet.db`; it reads `$FLEET_HOME/live`. Ctrl-C stops it.
 
 ## fleet tui (interactive dashboard)
 
@@ -144,6 +123,62 @@ lands, paints nothing. The chat header (`#chat-model`, beside the title) shows
 the model that is answering right now -- the live `boss` setting, or
 `mistral-large-4-0` after a fallback -- so a switch or a fallback is visible
 without opening anything.
+
+## The old local system
+
+Everything from here on is about `fleet.py`, the first version, except where it says otherwise. It still works, but new things go into the shared queue.
+
+`fleet.py` queues tasks in SQLite, runs a worker adapter in a disposable `fleet-wt-*` git worktree, captures the result as a patch bound to (base commit, tree id, digest), has a reviewer review the integrated result, and exports the approved patch. You apply and commit it yourself; the tool never pushes or publishes anything.
+
+Run the examples from the directory containing `fleet.py`. Use the same `FLEET_HOME` for submission, execution, status, and export. One `FLEET_HOME` is the shared queue across machines; `control_server.py` serves its task status over HTTP on the control plane and `status_page.py` renders a static snapshot of it.
+
+Only `fleet.py`, `gc.py`, `metrics.py`, and `status_page.py` are argparse CLIs: they print their options with `--help`. The other scripts are not. `budget.py --help` just runs its report (and creates `budget.db`); `config_validate.py`, `guardrails.py`, `memory.py`, and `events.py` ignore extra arguments and run their own main; `preflight.py` takes positional arguments.
+
+## fleet.py subcommands
+
+```sh
+python3 fleet.py submit --repo /path/to/repo --task 'Update the operator guide' \
+  --paths 'docs,README.md' --acceptance 'test -f docs/usage.md' \
+  --work-limit 1800 --id update-guide
+python3 fleet.py submit --repo /path/to/repo --base main --task 'Fix the install command'
+python3 fleet.py submit-batch --repo /path/to/repo --file tasks.jsonl
+python3 fleet.py run
+python3 fleet.py run --once
+python3 fleet.py run --pool 2
+python3 fleet.py burn --pool 4 --forever
+python3 fleet.py burn --pool 4 --cooldown 300
+python3 fleet.py requeue --status escalated
+python3 fleet.py requeue --id update-guide
+python3 fleet.py close --id update-guide --as applied
+python3 fleet.py close --status rejected --as dropped
+python3 fleet.py status
+python3 fleet.py status --all
+python3 fleet.py status --id update-guide
+python3 fleet.py export --id update-guide --out /path/to/export
+python3 fleet.py reconcile
+python3 fleet.py watch
+python3 fleet.py watch --only codex
+python3 fleet.py watch --since 3600 --backlog 8000
+```
+
+- `fleet.py submit` requires `--repo` and `--task`. Optional: `--base REF` (default `HEAD`, resolved to a commit at submission time), `--paths` (comma-separated scope), `--acceptance` (shell check), `--work-limit SECONDS` (timeout per worker or review attempt, default 1800), `--id` (generated from the payload when omitted). Submit is idempotent: an existing ID is left as-is. The repo path is checked against the exclusions first; an excluded repo exits 1 without writing anything.
+- `fleet.py submit-batch` requires `--repo` and `--file`; `--base` as above. The file is JSON Lines with required `task` and optional `id`, `paths`, `acceptance`, `work_limit`, `writer`. Blank lines and lines starting with `#` are skipped; existing IDs are skipped.
+
+  ```json
+  {"id":"fix-guide","task":"Correct the install command","paths":"docs","acceptance":"test -f docs/install.md","work_limit":600}
+  {"id":"guide-by-vibe","task":"Reword the install command","writer":"vibe"}
+  ```
+
+  `writer` pins the task to one provider: it must be the name of an enabled worker at submit time (one of the names in the workers config, so `FLEET_CONFIG` is honored; under the `ORCH_WORKER_CMD` override only `single` is valid). A missing key, JSON `null` or `""` means unpinned. An unknown or disabled writer name, or a value that is not a string (number, list, object, whitespace-only string), refuses the whole file before anything is written to `fleet.db`: exit nonzero, one error line on stderr naming the task id and the writer, and no task from that file is queued.
+
+- `fleet.py run` reconciles interrupted attempts at startup, then drains the queue. `--pool N` sets the number of concurrent workers (default 1, minimum 1); `--once` handles at most one task and takes precedence over `--pool`. It prints "no queued tasks" and exits when nothing is queued.
+- `fleet.py burn` drains in passes. `--pool N` (default 5), `--cooldown SECONDS` (the sleep between burn passes, default `FLEET_COOLDOWN` or 1200), `--forever` (keep looping even when the queue is empty; without it, burn exits once nothing is left queued). `--cooldown` is only that sleep; how long a provider stays benched after a usage limit is `FLEET_COOLDOWN` (see "Usage limits and benching").
+- `fleet.py requeue` with `--status STATUS` (default `escalated`) or `--id ID` sets the tasks back to `queued` with `revisions=0` and clears their interrupted count: attempts marked `ambiguous` become `ambiguous_cleared`, so reconcile no longer counts them toward escalation. A writer pin survives requeue, and so does a rejected revision: a pinned task's next revision is written by the same provider again.
+- `fleet.py close` writes to `fleet.db` to retire tasks. Specify exactly one of `--id ID` for a single task or `--status STATUS` for every task in that state. You can close tasks that are `queued`, `review_pending`, `ready`, `escalated`, or `rejected`. Use `--as applied` after applying the change by hand, or `--as dropped` to discard the task. The default is `dropped`. Use `requeue --id ID` to reopen a closed task.
+- `fleet.py status` lists tasks and their attempts, hiding `applied` and `dropped` tasks by default. Use `--all` to include them or `--id ID` to show a specific task regardless of its state. A pinned task's line ends with ` writer=<name>`; unpinned tasks show nothing extra.
+- `fleet.py export` requires `--id` and accepts only `ready` tasks. It verifies the stored patch digest, then writes `change.patch` and `APPLY.md` to `--out` (default `$FLEET_HOME/export/<id>`). Read `APPLY.md`: it walks you through branching at the base, applying the patch, checking the tree id, running the acceptance check, and committing with `git commit -s`. Pushing is yours.
+- `fleet.py reconcile` resolves attempts left `launching` by a crash: with an `exit.json` receipt they become `done`, otherwise `ambiguous`. Running or reviewing tasks go back to `queued` (or `review_pending` when an intact candidate patch exists), or `escalated` after 2 ambiguous attempts.
+- `fleet.py watch` tails the live logs under `$FLEET_HOME/live`. `--only PROVIDER` (codex, vibe, antigravity), `--since SECONDS` replays logs touched in the last N seconds (default 600), `--backlog BYTES` of each recent log to replay (default 4000). It does not open `fleet.db`; it reads `$FLEET_HOME/live`. Ctrl-C stops it.
 
 ## The burner
 
