@@ -245,6 +245,13 @@ class QueueClient:
             raise QueueError(0, self._clean("malformed answer from GET /v1/projects"))
         return doc["projects"]
 
+    def list_project_deletions(self):
+        """GET /v1/projects/deletions -> list of project deletion dicts."""
+        doc = self._request("GET", "/v1/projects/deletions")
+        if not isinstance(doc, dict) or not isinstance(doc.get("deletions"), list):
+            raise QueueError(0, self._clean("malformed answer from GET /v1/projects/deletions"))
+        return doc["deletions"]
+
     def list_runners(self):
         """GET /v1/runners -> list of runner status dicts."""
         doc = self._request("GET", "/v1/runners")

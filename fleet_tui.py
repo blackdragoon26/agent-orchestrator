@@ -9551,6 +9551,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._tasks_raw = list(snapshot.get("tasks") or [])
         self._runners_raw = list(snapshot.get("runners") or [])
         self._projects_raw = list(snapshot.get("projects") or [])
+        self._project_deletions = list(snapshot.get("deletions") or [])
         try:
             self._updated_ts = float(snapshot.get("fetched_at"))
         except (TypeError, ValueError):
@@ -9888,8 +9889,6 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             return {"errors": errors, "cache_ok": True,
                     "boss_auto": boss_auto,
                     "disconnected": "disconnect" in probe}
-        if not projects:
-            projects = self._read_projects_file()
         # The cockpit's own project records carry the repository list that
         # keeps a multi-repo project on one sidebar line; they are folded into
         # the queue's registry, never fetched in place of it.
@@ -9899,6 +9898,40 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             # last good ones stay merged, so the sidebar (and everything else
             # on screen) does not shrink while the outage lasts.
             cockpit_projects = list(self._cockpit_projects_raw)
+        # Prefer the queue directly for deletion tombstones so a cockpit-to-
+        # queue hiccup never clears them; fall back to cockpit, and keep the
+        # last known list on any failure rather than resurrecting deleted tabs.
+        queue_deletions = self._fetch_queue_project_deletions(probe)
+        if queue_deletions is not None:
+            project_deletions = queue_deletions
+            effective_deletions = list(queue_deletions)
+        else:
+            cockpit_deletions = self._fetch_project_deletions(probe)
+            if cockpit_deletions is not None:
+                project_deletions = cockpit_deletions
+                effective_deletions = list(cockpit_deletions)
+            else:
+                project_deletions = None
+                effective_deletions = list(self._project_deletions)
+        if not projects:
+            file_projects = self._read_projects_file()
+            if effective_deletions:
+                deleted_map = fleet_tui_model._deleted_project_timestamps(effective_deletions)
+                pf_path = self._projects_file_path()
+                try:
+                    pf_mtime = float(os.stat(pf_path).st_mtime) if pf_path else None
+                except OSError:
+                    pf_mtime = None
+                filtered_file = []
+                for item in file_projects:
+                    fname = item.get("name") if isinstance(item, dict) else item
+                    if fname in deleted_map:
+                        del_ts = deleted_map[fname]
+                        if del_ts is None or pf_mtime is None or pf_mtime <= del_ts:
+                            continue
+                    filtered_file.append(item)
+                file_projects = filtered_file
+            projects = file_projects
         projects = fleet_tui_model.merge_projects(projects, cockpit_projects)
         if cockpit_projects:
             self._cockpit_projects_raw = [
@@ -9908,16 +9941,26 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # thread (same thread rules as the detail lines), never on the UI
         # thread; a missing/corrupt ledger reads as empty.
         applied_ids = fleet_tui_model.read_applied_ids()
-        full = self._derive_full(tasks, runners, projects, now, applied_ids)
+        full = self._derive_full(
+            tasks, runners, projects, now, applied_ids,
+            deletions=effective_deletions,
+        )
         view = dict(full)
+        active_for_view = project
+        if (active_for_view != fleet_tui_model.ALL_PROJECT
+                and active_for_view not in (full["names"] or [fleet_tui_model.ALL_PROJECT])):
+            active_name = fleet_tui_model.project_name(active_for_view)
+            if active_name in fleet_tui_model._deleted_project_timestamps(effective_deletions):
+                active_for_view = fleet_tui_model.ALL_PROJECT
         view.update(
             self._derive_visible(
-                tasks, runners, projects, full["names"], project, state_filter, now,
-                applied_ids,
+                tasks, runners, projects, full["names"], active_for_view,
+                state_filter, now, applied_ids,
             )
         )
         cache_ok = fleet_tui_cache.save_snapshot(
-            self._cache_dir(), tasks, runners, projects, now
+            self._cache_dir(), tasks, runners, projects, now,
+            deletions=effective_deletions,
         )
         return {
             "tasks": tasks,
@@ -9925,13 +9968,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "projects": projects,
             "fetched_at": now,
             "view": view,
-            "project": project,
+            "project": active_for_view,
             "state_filter": state_filter,
             "errors": [],
             "cache_ok": cache_ok,
             "applied_ids": applied_ids,
             "boss_auto": self._fetch_boss_auto(probe),
-            "project_deletions": self._fetch_project_deletions(probe),
+            "project_deletions": project_deletions,
             "disconnected": "disconnect" in probe,
         }
 
@@ -9984,6 +10027,21 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         """Pending/recent project deletions from the cockpit, best effort."""
         client = self.cockpit()
         lister = getattr(client, "project_deletions", None)
+        if not callable(lister):
+            return None
+        try:
+            items = lister()
+        except Exception as exc:
+            if isinstance(probe, dict) and "disconnect" not in probe:
+                if _is_disconnect_error(exc):
+                    probe["disconnect"] = exc
+            return None
+        return [dict(item) for item in (items or []) if isinstance(item, dict)]
+
+    def _fetch_queue_project_deletions(self, probe=None):
+        """Fallback: project deletions straight from the queue client, best effort."""
+        client = self.client
+        lister = getattr(client, "list_project_deletions", None)
         if not callable(lister):
             return None
         try:
@@ -10059,6 +10117,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._updated_stale = False
         view = dict(payload.get("view") or {})
         async with self._paint_lock:
+            valid_names = view.get("names") or [fleet_tui_model.ALL_PROJECT]
+            if (self._active_project != fleet_tui_model.ALL_PROJECT
+                    and self._active_project not in valid_names):
+                active_name = fleet_tui_model.project_name(self._active_project)
+                if active_name in fleet_tui_model._deleted_project_timestamps(self._project_deletions):
+                    self._active_project = fleet_tui_model.ALL_PROJECT
             if (self._active_project, self._state_filter) != (
                 payload.get("project"),
                 payload.get("state_filter"),
@@ -10087,11 +10151,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     # Derivation (pure; runs in the fetch thread or locally on the UI thread)
     # ------------------------------------------------------------------
 
-    def _derive_full(self, tasks, runners, projects, now, applied_ids=None):
+    def _derive_full(self, tasks, runners, projects, now, applied_ids=None,
+                     deletions=None):
         """The filter-independent picture: summaries, machines, names, badges."""
         all_state = fleet_tui_model.build_graph_state(
             tasks, runners, projects, project="all", state_filter="all", now=now,
-            applied_ids=applied_ids,
+            applied_ids=applied_ids, deletions=deletions,
         )
         all_summaries = {
             summary.get("id"): summary for summary in all_state.get("tasks") or []
@@ -10152,7 +10217,18 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         )
         # Local re-derive (filter/project change): no client call, and the
         # applied ledger is not re-read here -- it is read once per refresh.
-        full = self._derive_full(tasks, runners, projects, now, self._applied_ids)
+        full = self._derive_full(
+            tasks, runners, projects, now, self._applied_ids,
+            deletions=self._project_deletions,
+        )
+        # Only reset an active project locally when it was actually deleted
+        # (never during startup with an empty cache before the first fetch,
+        # which would clobber ``fleet tui --project X``).
+        if (self._active_project != fleet_tui_model.ALL_PROJECT
+                and self._active_project not in (full["names"] or [fleet_tui_model.ALL_PROJECT])):
+            active_name = fleet_tui_model.project_name(self._active_project)
+            if active_name in fleet_tui_model._deleted_project_timestamps(self._project_deletions):
+                self._active_project = fleet_tui_model.ALL_PROJECT
         view = dict(full)
         view.update(
             self._derive_visible(

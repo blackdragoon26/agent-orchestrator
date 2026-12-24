@@ -631,10 +631,12 @@ def create_project(handler, body, runner, groups):
 @route("GET", "/v1/projects", r"/v1/projects", {"submit", "actions", "runner"})
 def list_projects(handler, body, runner, groups):
     if runner:
-        projects, pending = handler.server.store.list_projects_for_runner(runner)
+        projects, pending, completed = handler.server.store.list_runner_sync_state(runner)
         payload = {"projects": projects}
         if pending:
             payload["deletions"] = pending
+        if completed:
+            payload["deleted_projects"] = completed
     else:
         payload = {"projects": handler.server.store.list_projects()}
     handler._reply(200, payload)
@@ -669,10 +671,16 @@ def delete_project(handler, body, runner, groups):
        {"submit", "actions", "runner"})
 def list_project_deletions(handler, body, runner, groups):
     if runner:
-        deletions = handler.server.store.pending_deletions_for_runner(runner)
+        projects, pending, completed = handler.server.store.list_runner_sync_state(runner)
+        payload = {"deletions": pending}
+        if completed:
+            payload["deleted_projects"] = completed
+        if projects:
+            payload["active_projects"] = [p["name"] for p in projects]
+        handler._reply(200, payload)
     else:
         deletions = handler.server.store.list_project_deletions()
-    handler._reply(200, {"deletions": deletions})
+        handler._reply(200, {"deletions": deletions})
 
 
 @route("POST", "/v1/projects/deletions/{id}/ack",

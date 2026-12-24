@@ -195,6 +195,21 @@ def is_valid_remote_prefix(prefix):
             and not parsed.query and not parsed.fragment)
 
 
+def _norm_remote_url(url):
+    if not isinstance(url, str):
+        return ""
+    val = url.strip().rstrip("/")
+    if val.endswith(".git"):
+        val = val[:-4]
+    return val
+
+
+def _same_remote_url(u1, u2):
+    a = _norm_remote_url(u1)
+    b = _norm_remote_url(u2)
+    return bool(a and b and a == b)
+
+
 def is_allowed_remote_url(url, prefixes):
     """True when url passes validation and starts with an allowed prefix."""
     if not prefixes or not is_valid_remote_url(url):
@@ -982,10 +997,18 @@ class Runner:
         self._repo_locks_guard = threading.Lock()
         self._repo_locks = {}
         self._projects_op_lock = threading.RLock()
-        self._deleted_project_mtimes = {}
+        self._deleted_project_mtimes, self._applied_deletion_ids, self._hidden_project_paths, self._known_path_seen = self._load_deleted_state()
+        self._url_mismatch_logged = set()
+        self.projects = self._visible_projects()
         self._known_repo_paths = self._load_known_repo_paths()
+        for kname, kpaths in self._known_repo_paths.items():
+            seen_map = self._known_path_seen.setdefault(kname, {})
+            for kp in (kpaths or ()):
+                if kp not in seen_map:
+                    seen_map[kp] = None
         self._remember_project_paths(self.projects)
         self._pending_deletions_hint = False
+        self._last_deletions_sync = None
 
     # -- HTTP -------------------------------------------------------------
 
@@ -1065,6 +1088,200 @@ class Runner:
     def _known_repo_paths_file(self):
         return os.path.join(self.home, "repo_paths.json")
 
+    def _deleted_state_file(self):
+        return os.path.join(self.home, "deleted_projects.json")
+
+    def _load_deleted_state(self):
+        """Load persisted hidden-project state, applied deletion IDs, and
+        first-seen path timestamps so deletions survive runner restarts even if
+        ``--projects`` is read-only or edited for unrelated projects."""
+        path = self._deleted_state_file()
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
+            return {}, set(), {}, {}
+        if not isinstance(doc, dict):
+            return {}, set(), {}, {}
+        mtimes = {}
+        raw_mtimes = doc.get("hidden_mtimes")
+        if isinstance(raw_mtimes, dict):
+            for name, val in raw_mtimes.items():
+                if not isinstance(name, str) or not name:
+                    continue
+                if val is None:
+                    mtimes[name] = None
+                elif isinstance(val, list) and len(val) == 2:
+                    try:
+                        mtimes[name] = (int(val[0]), int(val[1]))
+                    except (TypeError, ValueError):
+                        pass
+        applied_ids = set()
+        raw_ids = doc.get("applied_ids")
+        if isinstance(raw_ids, list):
+            for item in raw_ids:
+                if isinstance(item, str) and item:
+                    applied_ids.add(item)
+        hidden_paths = {}
+        raw_hpaths = doc.get("hidden_paths")
+        if isinstance(raw_hpaths, dict):
+            for name, val in raw_hpaths.items():
+                if isinstance(name, str) and name and isinstance(val, str) and val:
+                    hidden_paths[name] = val
+        path_seen = {}
+        raw_seen = doc.get("known_path_seen")
+        if isinstance(raw_seen, dict):
+            for name, pmap in raw_seen.items():
+                if not isinstance(name, str) or not name or not isinstance(pmap, dict):
+                    continue
+                cleaned = {}
+                for p, ts in pmap.items():
+                    if not isinstance(p, str) or not p:
+                        continue
+                    if ts is None:
+                        cleaned[p] = None
+                    elif isinstance(ts, (int, float)):
+                        cleaned[p] = float(ts)
+                if cleaned:
+                    path_seen[name] = cleaned
+        return mtimes, applied_ids, hidden_paths, path_seen
+
+    def _save_deleted_state(self):
+        path = self._deleted_state_file()
+        payload = {
+            "applied_ids": sorted(self._applied_deletion_ids),
+            "hidden_mtimes": {
+                k: (list(v) if isinstance(v, tuple) else None)
+                for k, v in sorted(self._deleted_project_mtimes.items())
+            },
+            "hidden_paths": {
+                k: v for k, v in sorted(self._hidden_project_paths.items())
+            },
+            "known_path_seen": {
+                k: {p: ts for p, ts in sorted(pmap.items())}
+                for k, pmap in sorted(self._known_path_seen.items())
+                if pmap
+            },
+        }
+        try:
+            os.makedirs(self.home, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".deleted_projects.", suffix=".tmp",
+                                            dir=self.home)
+            fd_owned = True
+            try:
+                os.fchmod(fd, 0o600)
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+                fd_owned = False
+                with handle:
+                    json.dump(payload, handle, indent=2, sort_keys=True)
+                    handle.write("\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, path)
+            except Exception:
+                if fd_owned:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _projects_file_mtime_sec(self):
+        if not self.projects_path:
+            return None
+        try:
+            return float(os.stat(self.projects_path).st_mtime)
+        except OSError:
+            return None
+
+    def _remove_manual_projects(self, names):
+        """Remove ``names`` from ``self.projects_path`` atomically under an
+        advisory file lock without touching any folder on disk. Resolves
+        symlinks so a symlinked projects file keeps its link intact.
+        Returns ``(removed_names, error_or_None)``."""
+        targets = {str(n) for n in (names or ()) if n and n != "agent-orchestrator"}
+        if not self.projects_path or not targets:
+            return [], None
+        raw_path = os.path.abspath(os.path.expanduser(str(self.projects_path)))
+        file_path = os.path.realpath(raw_path)
+        parent = os.path.dirname(file_path) or "."
+        lock_path = os.path.join(parent, ".%s.lock" % os.path.basename(file_path))
+        lock_fh = None
+        try:
+            try:
+                lock_fh = open(lock_path, "a+", encoding="utf-8")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except OSError as exc:
+                return [], exc
+            try:
+                mode = os.stat(file_path).st_mode & 0o777
+            except FileNotFoundError:
+                return [], None
+            except OSError as exc:
+                return [], exc
+            try:
+                with open(file_path, "r", encoding="utf-8") as fh:
+                    doc = json.load(fh)
+            except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError) as exc:
+                return [], exc
+            if not isinstance(doc, dict) or not isinstance(doc.get("projects"), list):
+                return [], None
+            kept = []
+            removed = []
+            for entry in doc["projects"]:
+                ename = entry.get("name") if isinstance(entry, dict) else None
+                if isinstance(ename, str) and ename in targets:
+                    removed.append(ename)
+                else:
+                    kept.append(entry)
+            if not removed:
+                return [], None
+            doc["projects"] = kept
+            tmp_path = None
+            try:
+                fd, tmp_path = tempfile.mkstemp(prefix=".projects.", suffix=".tmp", dir=parent)
+                fd_owned = True
+                try:
+                    os.fchmod(fd, mode)
+                    handle = os.fdopen(fd, "w", encoding="utf-8")
+                    fd_owned = False
+                    with handle:
+                        json.dump(doc, handle, indent=2)
+                        handle.write("\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp_path, file_path)
+                except Exception:
+                    if fd_owned:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    if tmp_path:
+                        try:
+                            os.unlink(tmp_path)
+                        except OSError:
+                            pass
+                    raise
+            except OSError as exc:
+                return [], exc
+            return removed, None
+        finally:
+            if lock_fh is not None:
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    lock_fh.close()
+                except OSError:
+                    pass
+
     def _load_known_repo_paths(self):
         """Load persisted project->paths map so worktree cleanup survives
         ``remove_runner_projects()`` and runner restarts."""
@@ -1116,6 +1333,8 @@ class Runner:
 
     def _remember_project_paths(self, projects_map):
         changed = False
+        seen_changed = False
+        now = float(time.time())
         for name, info in (projects_map or {}).items():
             ppath = info.get("path") if isinstance(info, dict) else None
             if not isinstance(name, str) or not ppath:
@@ -1125,8 +1344,14 @@ class Runner:
             if abs_p not in existing:
                 existing.append(abs_p)
                 changed = True
+            seen_map = self._known_path_seen.setdefault(name, {})
+            if abs_p not in seen_map:
+                seen_map[abs_p] = now
+                seen_changed = True
         if changed:
             self._save_known_repo_paths()
+        if seen_changed:
+            self._save_deleted_state()
 
     def _projects_file_mtime(self):
         if not self.projects_path:
@@ -1160,13 +1385,25 @@ class Runner:
                     # user recreated a local project with the same name), stop
                     # filtering that name out; never unhide an auto-cloned
                     # project whose clone removal failed and is still pending.
+                    mtimes_changed = False
                     for dname, old_mtime in list(self._deleted_project_mtimes.items()):
                         if dname in loaded:
-                            unhide = mtime is not None and mtime != old_mtime
+                            hidden_path = self._hidden_project_paths.get(dname)
+                            if hidden_path is not None:
+                                cur_path = os.path.realpath(
+                                    os.path.expanduser(str(loaded[dname]["path"]))
+                                )
+                                unhide = (cur_path != hidden_path)
+                            else:
+                                unhide = mtime is not None and mtime != old_mtime
                         else:
                             unhide = dname not in self._auto_projects
                         if unhide:
                             self._deleted_project_mtimes.pop(dname, None)
+                            self._hidden_project_paths.pop(dname, None)
+                            mtimes_changed = True
+                    if mtimes_changed:
+                        self._save_deleted_state()
                     self._manual_projects = loaded
             self.projects = self._visible_projects()
             self._remember_project_paths(self.projects)
@@ -1479,6 +1716,15 @@ class Runner:
                 raw_names = item.get("repo_names")
                 if not del_id or not project or project == "agent-orchestrator":
                     continue
+                # If a previous ACK was lost after we already applied this
+                # deletion ID, simply re-send the ACK without touching any
+                # folders or a newly recreated project with the same name.
+                if del_id in self._applied_deletion_ids:
+                    self.post(
+                        "/v1/projects/deletions/%s/ack" % urllib.parse.quote(del_id, safe=""),
+                        {"status": "done", "detail": "already applied"},
+                    )
+                    continue
                 # Use ONLY the explicit unshared repo_names from the queue tombstone
                 # (queue_store.delete_project already excludes any shared repo in
                 # keep_registered, even if its name equals project).
@@ -1515,6 +1761,7 @@ class Runner:
                 errors = []
                 auto_changed = False
                 paths_changed = False
+                removed_manual, manual_write_err = self._remove_manual_projects(target_names)
                 cur_mtime = self._projects_file_mtime()
                 for rname in target_names:
                     clone_path = os.path.join(self.clone_dir, rname)
@@ -1533,10 +1780,21 @@ class Runner:
                         if os.path.realpath(os.path.expanduser(str(p))) not in shared_realpaths
                     ]
                     was_auto_cloned = rname in self._auto_projects
+                    manual_info = self._manual_projects.get(rname)
+                    was_manual = manual_info is not None
                     self._manual_projects.pop(rname, None)
-                    self._deleted_project_mtimes[rname] = cur_mtime
+                    if manual_write_err is not None or (was_manual and self.projects_path is None):
+                        self._deleted_project_mtimes[rname] = cur_mtime
+                        if isinstance(manual_info, dict) and manual_info.get("path"):
+                            self._hidden_project_paths[rname] = os.path.realpath(
+                                os.path.expanduser(str(manual_info["path"]))
+                            )
+                    else:
+                        self._deleted_project_mtimes.pop(rname, None)
+                        self._hidden_project_paths.pop(rname, None)
                     self._clone_failed_at.pop(rname, None)
                     self._disallowed_logged.discard(rname)
+                    self._url_mismatch_logged.discard(rname)
 
                     if not unshared_paths:
                         if was_auto_cloned:
@@ -1568,6 +1826,7 @@ class Runner:
                             else:
                                 kept_parts.append("%s (not runner-cloned)" % rname)
                     if repo_errors:
+                        self._deleted_project_mtimes[rname] = cur_mtime
                         errors.extend(repo_errors)
                     else:
                         if was_auto_cloned:
@@ -1576,6 +1835,7 @@ class Runner:
                         if rname in self._known_repo_paths:
                             self._known_repo_paths.pop(rname, None)
                             paths_changed = True
+                        self._known_path_seen.pop(rname, None)
                 if paths_changed:
                     self._save_known_repo_paths()
                 if auto_changed:
@@ -1583,6 +1843,9 @@ class Runner:
                         self._save_auto_projects()
                     except Exception as exc:
                         errors.append("auto-projects save: %s" % exc)
+                if not errors:
+                    self._applied_deletion_ids.add(del_id)
+                self._save_deleted_state()
                 self.projects = self._visible_projects()
                 ack_status = "error" if errors else "done"
                 detail_parts = []
@@ -1592,6 +1855,8 @@ class Runner:
                     detail_parts.append("kept " + ", ".join(kept_parts))
                 if errors:
                     detail_parts.append("errors: " + "; ".join(errors))
+                if not detail_parts and removed_manual:
+                    detail_parts.append("removed %s from projects.json" % ", ".join(removed_manual))
                 detail = "; ".join(detail_parts) or "nothing to remove (already gone)"
                 self.post(
                     "/v1/projects/deletions/%s/ack" % urllib.parse.quote(del_id, safe=""),
@@ -1599,14 +1864,154 @@ class Runner:
                 )
         return tombstoned
 
+    def _prune_completed_deletions(self, completed_deletions, active_registered_names,
+                                   initial_file_mtime_sec=None):
+        """Remove stale entries from ``self.projects_path`` for deletions that
+        were already ACK'd before this runner started persisting manual-file
+        removals. Never deletes any folder on disk.
+
+        Uses one pre-sync ``initial_file_mtime_sec`` snapshot and batches all
+        stale removals into a single atomic write so pruning one deletion never
+        invalidates the mtime check for a second deletion in the same file.
+        """
+        file_mtime_sec = (
+            self._projects_file_mtime_sec()
+            if initial_file_mtime_sec is None
+            else initial_file_mtime_sec
+        )
+        stale_all = []
+        stale_seen = set()
+        auto_hide_all = []
+        auto_hide_seen = set()
+        ids_to_mark = []
+        for item in (completed_deletions or ()):
+            if not isinstance(item, dict):
+                continue
+            del_id = str(item.get("id") or "")
+            if not del_id or del_id in self._applied_deletion_ids:
+                continue
+            try:
+                del_created = float(item.get("created") or 0.0)
+            except (TypeError, ValueError):
+                del_created = 0.0
+            raw_names = item.get("repo_names")
+            if not isinstance(raw_names, list):
+                continue
+            target_names = [
+                name for name in raw_names
+                if (isinstance(name, str) and _PROJECT.fullmatch(name)
+                    and name not in (".", "..", "agent-orchestrator")
+                    and name not in active_registered_names)
+            ]
+            stale = [n for n in target_names if n in self._manual_projects]
+            manual_kept = set()
+            if not stale:
+                ids_to_mark.append(del_id)
+            else:
+                file_is_old = (
+                    del_created <= 0.0
+                    or file_mtime_sec is None
+                    or file_mtime_sec <= del_created + 2.0
+                )
+                for rname in stale:
+                    is_stale = file_is_old
+                    if not is_stale:
+                        entry_info = self._manual_projects.get(rname)
+                        entry_path = (
+                            entry_info.get("path") if isinstance(entry_info, dict) else None
+                        )
+                        abs_p = (
+                            os.path.abspath(os.path.expanduser(str(entry_path)))
+                            if entry_path else None
+                        )
+                        if abs_p and not os.path.exists(abs_p):
+                            is_stale = True
+                        elif abs_p:
+                            seen_map = self._known_path_seen.get(rname) or {}
+                            if abs_p in seen_map:
+                                seen_ts = seen_map[abs_p]
+                                if seen_ts is not None and seen_ts <= del_created + 2.0:
+                                    is_stale = True
+                    if is_stale:
+                        if rname not in stale_seen:
+                            stale_seen.add(rname)
+                            stale_all.append(rname)
+                    else:
+                        manual_kept.add(rname)
+                if not manual_kept:
+                    ids_to_mark.append(del_id)
+            auto_stale = [
+                n for n in target_names
+                if n in self._auto_projects and n not in manual_kept
+            ]
+            for rname in auto_stale:
+                if rname not in auto_hide_seen:
+                    auto_hide_seen.add(rname)
+                    auto_hide_all.append(rname)
+        changed = False
+        if stale_all:
+            stale_paths = {}
+            for rname in stale_all:
+                minfo = self._manual_projects.get(rname)
+                if isinstance(minfo, dict) and minfo.get("path"):
+                    stale_paths[rname] = os.path.realpath(
+                        os.path.expanduser(str(minfo["path"]))
+                    )
+            removed_manual, write_err = self._remove_manual_projects(stale_all)
+            cur_mtime = self._projects_file_mtime()
+            for rname in stale_all:
+                self._manual_projects.pop(rname, None)
+                self._known_path_seen.pop(rname, None)
+                if write_err is not None or (rname not in removed_manual and self.projects_path is None):
+                    self._deleted_project_mtimes[rname] = cur_mtime
+                    if rname in stale_paths:
+                        self._hidden_project_paths[rname] = stale_paths[rname]
+            changed = True
+        if auto_hide_all:
+            # A dismissed offline machine that later returns still has its old
+            # auto-cloned record; hide it without deleting any folder on disk
+            # so it never re-advertises the deleted project. Re-registering the
+            # project on the queue unhides it automatically.
+            cur_mtime = self._projects_file_mtime()
+            for rname in auto_hide_all:
+                if rname not in self._deleted_project_mtimes:
+                    self._deleted_project_mtimes[rname] = cur_mtime
+                    changed = True
+        for del_id in ids_to_mark:
+            if del_id not in self._applied_deletion_ids:
+                self._applied_deletion_ids.add(del_id)
+                changed = True
+        if changed:
+            self._save_deleted_state()
+            self.projects = self._visible_projects()
+
     def _sync_project_deletions(self):
-        """Fetch and apply pending project deletions from the queue."""
-        self._pending_deletions_hint = False
+        """Fetch and apply pending project deletions (and prune already-ACK'd
+        entries from ``self.projects_path`` without auto-cloning).
+        Returns True when the queue answered 200 (or 404 on an older queue)."""
         status, body = self.get("/v1/projects/deletions")
+        if status == 404:
+            self._pending_deletions_hint = False
+            return True
         if (status != 200 or not isinstance(body, dict)
                 or not isinstance(body.get("deletions"), list)):
-            return
-        self._apply_project_deletions(body["deletions"])
+            return False
+        self._pending_deletions_hint = False
+        with self._projects_op_lock:
+            initial_mtime = self._projects_file_mtime_sec()
+            if body["deletions"]:
+                self._apply_project_deletions(body["deletions"])
+            completed = body.get("deleted_projects")
+            if isinstance(completed, list) and completed:
+                active_registered = {
+                    name for name in (body.get("active_projects") or ())
+                    if isinstance(name, str) and name
+                }
+                self._prune_completed_deletions(
+                    completed, active_registered,
+                    initial_file_mtime_sec=initial_mtime,
+                )
+        return True
 
     def _sync_projects_once(self):
         status, body = self.get("/v1/projects")
@@ -1615,11 +2020,24 @@ class Runner:
             sys.stderr.write("runner: project sync failed (status %s)\n" % status)
             return
         with self._projects_op_lock:
+            # Snapshot projects.json mtime before any deletion edits it, so
+            # pruning multiple completed deletions in the same sync still sees
+            # the original file mtime.
+            initial_mtime = self._projects_file_mtime_sec()
             # Always process pending deletions BEFORE auto-cloning so a deleted
             # project is cleaned up and never re-cloned.
             tombstoned = set()
             if isinstance(body.get("deletions"), list) and body["deletions"]:
                 tombstoned = self._apply_project_deletions(body["deletions"])
+            active_registered = {
+                entry.get("name") for entry in body["projects"]
+                if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+            }
+            if isinstance(body.get("deleted_projects"), list) and body["deleted_projects"]:
+                self._prune_completed_deletions(
+                    body["deleted_projects"], active_registered,
+                    initial_file_mtime_sec=initial_mtime,
+                )
 
             for entry in body["projects"]:
                 if not isinstance(entry, dict):
@@ -1631,7 +2049,36 @@ class Runner:
                     continue
                 if name in tombstoned:
                     continue
-                self._deleted_project_mtimes.pop(name, None)
+                auto_info = self._auto_projects.get(name)
+                if auto_info is not None and name not in self._manual_projects:
+                    old_url = auto_info.get("url")
+                    if not old_url and auto_info.get("path"):
+                        try:
+                            rproc = self._git(
+                                auto_info["path"], "remote", "get-url", "origin"
+                            )
+                            if rproc.returncode == 0:
+                                old_url = rproc.stdout.strip()
+                        except OSError:
+                            old_url = None
+                    if not _same_remote_url(old_url, url):
+                        if name not in self._deleted_project_mtimes:
+                            self._deleted_project_mtimes[name] = self._projects_file_mtime()
+                            self._save_deleted_state()
+                            self.projects = self._visible_projects()
+                        if name not in self._url_mismatch_logged:
+                            self._url_mismatch_logged.add(name)
+                            sys.stderr.write(
+                                "runner: skipping project %s: auto-clone URL differs from registered URL\n"
+                                % name
+                            )
+                        continue
+                if name in self._deleted_project_mtimes:
+                    self._deleted_project_mtimes.pop(name, None)
+                    self._hidden_project_paths.pop(name, None)
+                    self._url_mismatch_logged.discard(name)
+                    self._save_deleted_state()
+                    self.projects = self._visible_projects()
                 if name in self.projects:
                     continue
                 if not is_allowed_remote_url(url, self.allowed_remotes):
@@ -1765,9 +2212,16 @@ class Runner:
         JSON, unreachable)."""
         self.reload_projects()
         if self._pending_deletions_hint:
-            self._sync_project_deletions()
+            if self._sync_project_deletions():
+                self._last_deletions_sync = self.clock()
         if self.allowed_remotes is not None:
             self.sync_projects()
+        else:
+            now_sync = self.clock()
+            if (self._last_deletions_sync is None
+                    or (now_sync - self._last_deletions_sync) >= SYNC_INTERVAL):
+                if self._sync_project_deletions():
+                    self._last_deletions_sync = now_sync
 
         active_providers = self._available_providers(self.work_providers)
         review_providers = self._available_providers(self.review_providers)

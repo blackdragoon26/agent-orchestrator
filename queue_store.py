@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS runners (
     runner TEXT PRIMARY KEY NOT NULL,
     last_seen REAL,
     projects TEXT,
+    projects_since TEXT,
     arch TEXT,
     tags TEXT,
     opt_in_tags TEXT,
@@ -824,11 +825,33 @@ def _touch_runner(db, runner, now, projects=_UNSET, arch=_UNSET, tags=_UNSET,
                   mem_available_mb=_UNSET, mem_total_mb=_UNSET,
                   load1=_UNSET, cpu_count=_UNSET):
     """Record that this runner was seen now (even when its lease came back empty)."""
+    projects_since = _UNSET
+    if projects is not _UNSET:
+        if projects is None:
+            projects_since = None
+        else:
+            prev_row = db.execute(
+                "SELECT projects, projects_since FROM runners WHERE runner = ?",
+                (runner,),
+            ).fetchone()
+            prev_projects = _parse_projects(prev_row["projects"]) if prev_row is not None else None
+            prev_since = _parse_dict(prev_row["projects_since"]) if prev_row is not None else None
+            if not isinstance(prev_since, dict):
+                prev_since = {}
+            new_since = {}
+            for pname in projects:
+                if prev_projects is not None and pname in prev_projects:
+                    if isinstance(prev_since.get(pname), (int, float)):
+                        new_since[pname] = float(prev_since[pname])
+                else:
+                    new_since[pname] = float(now)
+            projects_since = new_since
     columns = ["runner", "last_seen"]
     values = [runner, now]
     updates = ["last_seen = excluded.last_seen"]
     for col, val, encode_json in (
         ("projects", projects, True),
+        ("projects_since", projects_since, True),
         ("arch", arch, False),
         ("tags", tags, True),
         ("opt_in_tags", opt_in_tags, True),
@@ -969,6 +992,68 @@ def _pending_deletions_for_runner_db(db, runner):
     return pending
 
 
+def _completed_deletions_db(db, runner=None):
+    """Return deletion records whose deleted repo names have not been
+    re-registered in ``projects`` since the deletion.
+
+    When ``runner`` is given, excludes any deletion still pending or errored
+    for that runner (those are handled by ``_pending_deletions_for_runner_db``).
+    """
+    reg_created = {}
+    for prow in db.execute("SELECT name, created FROM projects").fetchall():
+        reg_created[str(prow["name"])] = float(prow["created"])
+    rows = db.execute(
+        "SELECT id, project, repo_names, created, machines "
+        "FROM project_deletions ORDER BY created DESC, id DESC"
+    ).fetchall()
+    out = []
+    for row in rows:
+        if runner is not None:
+            machines = json.loads(row["machines"]) if row["machines"] else {}
+            mstate = machines.get(runner)
+            if isinstance(mstate, dict) and mstate.get("status") in ("pending", "error"):
+                continue
+        del_created = float(row["created"])
+        repos = json.loads(row["repo_names"]) if row["repo_names"] else []
+        still_deleted = [
+            str(rname) for rname in repos
+            if isinstance(rname, str) and rname
+            and (rname not in reg_created or reg_created[rname] <= del_created)
+        ]
+        if not still_deleted:
+            continue
+        out.append({
+            "id": str(row["id"]),
+            "project": str(row["project"]),
+            "repo_names": still_deleted,
+            "created": del_created,
+        })
+    return out
+
+
+def _pending_deleted_repos_db(db, runner=None):
+    """Set of repo names that currently have a pending or errored deletion
+    (scoped to ``runner`` when given, so one offline machine does not hide a
+    valid recreation on another machine that already completed the deletion)."""
+    pending = set()
+    for row in db.execute("SELECT repo_names, machines FROM project_deletions").fetchall():
+        machines = json.loads(row["machines"]) if row["machines"] else {}
+        if runner is not None:
+            mstate = machines.get(runner)
+            active = isinstance(mstate, dict) and mstate.get("status") in ("pending", "error")
+        else:
+            active = any(
+                isinstance(m, dict) and m.get("status") in ("pending", "error")
+                for m in machines.values()
+            )
+        if active:
+            repos = json.loads(row["repo_names"]) if row["repo_names"] else []
+            for rname in repos:
+                if isinstance(rname, str) and rname:
+                    pending.add(rname)
+    return pending
+
+
 def _has_pending_deletion(db, name):
     """True when any deletion tombstone targeting ``name`` still has an unfinished machine."""
     rows = db.execute(
@@ -1093,6 +1178,7 @@ class QueueStore:
                 runner_columns = {row[1] for row in db.execute("PRAGMA table_info(runners)")}
                 for col, col_type in (
                     ("projects", "TEXT"),
+                    ("projects_since", "TEXT"),
                     ("arch", "TEXT"),
                     ("tags", "TEXT"),
                     ("opt_in_tags", "TEXT"),
@@ -1284,6 +1370,19 @@ class QueueStore:
             deletions = _pending_deletions_for_runner_db(db, runner)
             return projects, deletions
 
+    def list_runner_sync_state(self, runner):
+        """Read registered projects, pending/error deletions for ``runner``,
+        and historical deleted project records in one consistent transaction."""
+        _validate_name(runner, "runner")
+        with self._transaction(write=False) as db:
+            projects = [
+                {"name": row["name"], "url": row["url"]}
+                for row in db.execute("SELECT name, url FROM projects ORDER BY name")
+            ]
+            deletions = _pending_deletions_for_runner_db(db, runner)
+            completed = _completed_deletions_db(db, runner=runner)
+            return projects, deletions, completed
+
     def delete_project(self, project, repo_names=None, machines=None,
                        keep_registered=None):
         """Remove a project (and its unshared repos) from the queue registry and
@@ -1327,16 +1426,27 @@ class QueueStore:
             # so an offline runner's stale list never keeps is_known_project True.
             if clean_set:
                 for rrow in db.execute(
-                    "SELECT runner, projects FROM runners WHERE projects IS NOT NULL"
+                    "SELECT runner, projects, projects_since FROM runners "
+                    "WHERE projects IS NOT NULL OR projects_since IS NOT NULL"
                 ).fetchall():
                     parsed = _parse_projects(rrow["projects"])
-                    if parsed is None:
-                        continue
-                    filtered = {k: v for k, v in parsed.items() if k not in clean_set}
-                    if len(filtered) != len(parsed):
+                    parsed_since = _parse_dict(rrow["projects_since"])
+                    new_projects = (
+                        {k: v for k, v in parsed.items() if k not in clean_set}
+                        if parsed is not None else None
+                    )
+                    new_since = (
+                        {k: v for k, v in parsed_since.items() if k not in clean_set}
+                        if isinstance(parsed_since, dict) else None
+                    )
+                    if new_projects != parsed or new_since != parsed_since:
                         db.execute(
-                            "UPDATE runners SET projects = ? WHERE runner = ?",
-                            (json.dumps(filtered), rrow["runner"]),
+                            "UPDATE runners SET projects = ?, projects_since = ? WHERE runner = ?",
+                            (
+                                None if new_projects is None else json.dumps(new_projects),
+                                None if new_since is None else json.dumps(new_since),
+                                rrow["runner"],
+                            ),
                         )
             known_runners = [
                 str(row["runner"]) for row in db.execute(
@@ -1527,6 +1637,14 @@ class QueueStore:
         self.expire_leases()
         with self._transaction() as db:
             now = self._clock()
+            if projects is not None:
+                pending_deleted = _pending_deleted_repos_db(db, runner=runner)
+                if pending_deleted:
+                    projects = {
+                        name: proj_roles
+                        for name, proj_roles in projects.items()
+                        if name not in pending_deleted
+                    }
             _touch_runner(
                 db, runner, now, projects=projects,
                 arch=arch, tags=tags, opt_in_tags=opt_in_tags,
@@ -1694,6 +1812,14 @@ class QueueStore:
         self.expire_leases()
         with self._transaction() as db:
             now = self._clock()
+            if projects is not None:
+                pending_deleted = _pending_deleted_repos_db(db, runner=runner)
+                if pending_deleted:
+                    projects = {
+                        name: proj_roles
+                        for name, proj_roles in projects.items()
+                        if name not in pending_deleted
+                    }
             _touch_runner(
                 db, runner, now, projects=projects,
                 arch=arch, tags=tags, opt_in_tags=opt_in_tags,
@@ -2318,7 +2444,7 @@ class QueueStore:
             meta = {}
             for row in db.execute(
                 """
-                SELECT runner, last_seen, projects, arch, tags, opt_in_tags,
+                SELECT runner, last_seen, projects, projects_since, arch, tags, opt_in_tags,
                        providers, roles, health, health_ts,
                        mem_available_mb, mem_total_mb, load1, cpu_count
                 FROM runners
@@ -2365,8 +2491,12 @@ class QueueStore:
                     "health": _parse_dict(row["health"]) if row is not None else None,
                     "health_ts": row["health_ts"] if row is not None else None,
                 }
-                # Machine load is optional: a runner that never sent it has no key.
+                # Machine load and project advertisement timestamps are optional.
                 if row is not None:
+                    if row["projects_since"] is not None:
+                        parsed_since = _parse_dict(row["projects_since"])
+                        if isinstance(parsed_since, dict):
+                            entry["projects_since"] = parsed_since
                     for key in ("mem_available_mb", "mem_total_mb", "load1", "cpu_count"):
                         if row[key] is not None:
                             entry[key] = row[key]

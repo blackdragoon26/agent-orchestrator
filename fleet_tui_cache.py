@@ -73,13 +73,19 @@ def _valid_snapshot(data):
         return None
     if not isinstance(projects, list):
         return None
-    return {
+    out = {
         "version": SNAPSHOT_VERSION,
         "fetched_at": fetched_at,
         "tasks": tasks,
         "runners": runners,
         "projects": projects,
     }
+    if "deletions" in data:
+        deletions = data.get("deletions")
+        if not isinstance(deletions, list):
+            return None
+        out["deletions"] = deletions
+    return out
 
 
 def load_snapshot(directory):
@@ -99,7 +105,7 @@ def load_snapshot(directory):
         return None
 
 
-def save_snapshot(directory, tasks, runners, projects, fetched_at):
+def save_snapshot(directory, tasks, runners, projects, fetched_at, deletions=None):
     """Write ``snapshot.json`` into ``directory`` atomically; True on success.
 
     The temp file is created in the same directory and moved over the old
@@ -125,6 +131,8 @@ def save_snapshot(directory, tasks, runners, projects, fetched_at):
             "runners": list(runners or []),
             "projects": list(projects or []),
         }
+        if deletions:
+            payload["deletions"] = list(deletions)
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         fd, tmp_path = tempfile.mkstemp(
             prefix=".snapshot-", suffix=".tmp", dir=directory

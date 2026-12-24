@@ -754,35 +754,72 @@ def _boss_preamble(project_name, repo, repos=None):
     return "\n".join(lines[:15 + len(repos or ())])
 
 
+def _lock_runner_projects(path):
+    """Resolve symlinks on ``path`` and acquire an exclusive advisory lock on
+    its sibling ``.<basename>.lock`` file (shared with ``runner.py``)."""
+    raw_path = os.path.abspath(os.path.expanduser(str(path)))
+    file_path = os.path.realpath(raw_path)
+    parent = os.path.dirname(file_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    lock_path = os.path.join(parent, ".%s.lock" % os.path.basename(file_path))
+    lock_fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    except Exception:
+        lock_fh.close()
+        raise
+    return file_path, lock_fh
+
+
+def _unlock_runner_projects(lock_fh):
+    if lock_fh is None:
+        return
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        lock_fh.close()
+    except OSError:
+        pass
+
+
 def append_runner_project(path, name, repo):
     """Append {"name", "path"} to the runner's projects file atomically,
     preserving its mode (0600 for a new file). Skipped when the name is
     already listed, with this path or another. The file is only created when it
     does not exist: an unreadable or differently shaped file is refused, never
     replaced, because that file is another component's registry."""
-    file_path = os.path.abspath(os.path.expanduser(str(path)))
     try:
-        mode = os.stat(file_path).st_mode & 0o777
-    except OSError:
-        mode = 0o600
-    try:
-        with open(file_path, "r", encoding="utf-8") as handle:
-            doc = json.load(handle)
-    except FileNotFoundError:
-        doc = {"projects": []}
-    except (OSError, UnicodeDecodeError, ValueError) as error:
+        file_path, lock_fh = _lock_runner_projects(path)
+    except OSError as error:
         raise ValueError("runner projects file %s is unreadable: %s"
-                         % (file_path, error))
-    if not isinstance(doc, dict) or not isinstance(doc.get("projects"), list):
-        raise ValueError("runner projects file %s has no projects list"
-                         % (file_path,))
-    for entry in doc["projects"]:
-        if isinstance(entry, dict) and entry.get("name") == name:
-            return False
-    doc["projects"].append({"name": name, "path": repo})
-    atomic_write_bytes(file_path, json.dumps(doc).encode("utf-8"))
-    os.chmod(file_path, mode)
-    return True
+                         % (path, error))
+    try:
+        try:
+            mode = os.stat(file_path).st_mode & 0o777
+        except OSError:
+            mode = 0o600
+        try:
+            with open(file_path, "r", encoding="utf-8") as handle:
+                doc = json.load(handle)
+        except FileNotFoundError:
+            doc = {"projects": []}
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            raise ValueError("runner projects file %s is unreadable: %s"
+                             % (file_path, error))
+        if not isinstance(doc, dict) or not isinstance(doc.get("projects"), list):
+            raise ValueError("runner projects file %s has no projects list"
+                             % (file_path,))
+        for entry in doc["projects"]:
+            if isinstance(entry, dict) and entry.get("name") == name:
+                return False
+        doc["projects"].append({"name": name, "path": repo})
+        atomic_write_bytes(file_path, json.dumps(doc).encode("utf-8"))
+        os.chmod(file_path, mode)
+        return True
+    finally:
+        _unlock_runner_projects(lock_fh)
 
 
 def remove_runner_projects(path, names):
@@ -791,28 +828,34 @@ def remove_runner_projects(path, names):
     targets = {str(n) for n in (names or ()) if n and n != "agent-orchestrator"}
     if not path or not targets:
         return False
-    file_path = os.path.abspath(os.path.expanduser(str(path)))
     try:
-        mode = os.stat(file_path).st_mode & 0o777
+        file_path, lock_fh = _lock_runner_projects(path)
     except OSError:
         return False
     try:
-        with open(file_path, "r", encoding="utf-8") as handle:
-            doc = json.load(handle)
-    except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
-        return False
-    if not isinstance(doc, dict) or not isinstance(doc.get("projects"), list):
-        return False
-    before = len(doc["projects"])
-    doc["projects"] = [
-        entry for entry in doc["projects"]
-        if not (isinstance(entry, dict) and entry.get("name") in targets)
-    ]
-    if len(doc["projects"]) == before:
-        return False
-    atomic_write_bytes(file_path, json.dumps(doc).encode("utf-8"))
-    os.chmod(file_path, mode)
-    return True
+        try:
+            mode = os.stat(file_path).st_mode & 0o777
+        except OSError:
+            return False
+        try:
+            with open(file_path, "r", encoding="utf-8") as handle:
+                doc = json.load(handle)
+        except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
+            return False
+        if not isinstance(doc, dict) or not isinstance(doc.get("projects"), list):
+            return False
+        before = len(doc["projects"])
+        doc["projects"] = [
+            entry for entry in doc["projects"]
+            if not (isinstance(entry, dict) and entry.get("name") in targets)
+        ]
+        if len(doc["projects"]) == before:
+            return False
+        atomic_write_bytes(file_path, json.dumps(doc).encode("utf-8"))
+        os.chmod(file_path, mode)
+        return True
+    finally:
+        _unlock_runner_projects(lock_fh)
 
 
 # -- queue registration ------------------------------------------------------
@@ -4382,6 +4425,40 @@ def add_remote_project(state, name, urls):
         return project, created, registered, _no_fork_warning(missing_forks)
 
 
+def _pending_local_deletions_path(state):
+    home = getattr(getattr(state, "store", None), "home", None)
+    if not home:
+        return None
+    return os.path.join(str(home), "pending_project_deletions.json")
+
+
+def _load_pending_local_deletions(state):
+    path = _pending_local_deletions_path(state)
+    if not path:
+        return set()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError):
+        return set()
+    if isinstance(doc, list):
+        return {str(x) for x in doc if isinstance(x, str) and x}
+    return set()
+
+
+def _save_pending_local_deletions(state, names):
+    path = _pending_local_deletions_path(state)
+    if not path:
+        return
+    try:
+        atomic_write_bytes(path, json.dumps(sorted(names)).encode("utf-8"))
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        sys.stderr.write(
+            "cockpit: failed to save pending local deletions to %s: %s\n" % (path, exc)
+        )
+
+
 def add_local_project(state, name):
     """git init a brand new empty project under projects_root/<name>, append
     it to the runner's projects file, and store it. Returns (project,
@@ -4398,6 +4475,47 @@ def add_local_project(state, name):
             raise HttpError(409, "project conflict")
         if os.path.lexists(dest):
             raise HttpError(409, "project directory already exists")
+        pending_names = _load_pending_local_deletions(state)
+        queue = getattr(state, "queue_actions", None)
+        if queue is not None and hasattr(queue, "project_deletions"):
+            deletions = None
+            try:
+                deletions = queue.project_deletions()
+            except QueueRejected as exc:
+                if getattr(exc, "status", None) == 404:
+                    deletions = []
+                elif name in pending_names:
+                    raise HttpError(
+                        502,
+                        "could not check pending deletions on queue: %s" % exc.message,
+                    )
+            except QueueUnreachable as exc:
+                if name in pending_names:
+                    raise HttpError(
+                        502,
+                        "could not check pending deletions on queue: %s" % exc,
+                    )
+            if deletions is not None:
+                for item in (deletions or ()):
+                    if not isinstance(item, dict):
+                        continue
+                    targets = set(item.get("repo_names") or ())
+                    if item.get("project"):
+                        targets.add(str(item["project"]))
+                    if name not in targets:
+                        continue
+                    machines = item.get("machines") or {}
+                    if any(
+                        isinstance(m, dict) and m.get("status") in ("pending", "error")
+                        for m in machines.values()
+                    ):
+                        raise HttpError(
+                            409,
+                            "project %s still has pending deletions on offline machines" % name,
+                        )
+                if name in pending_names:
+                    pending_names.discard(name)
+                    _save_pending_local_deletions(state, pending_names)
         try:
             repo = git_init_local(dest, name, state.git_identity)
         except GitError as error:
@@ -5031,6 +5149,16 @@ def _delete_project_everywhere_locked(state, name, stop_wait_seconds=5.0):
     #    no runner can ever auto-clone or lease the project again.
     deletion_doc = None
     if queue is not None:
+        # Record the pending deletion locally BEFORE writing the queue tombstone
+        # so a crash right after the tombstone still fails closed on recreate.
+        pending_names = _load_pending_local_deletions(state)
+        added_pending = set()
+        for pname in [name] + [str(r) for r in (unshared_repo_names or ()) if r]:
+            if pname and pname not in pending_names:
+                pending_names.add(pname)
+                added_pending.add(pname)
+        if added_pending:
+            _save_pending_local_deletions(state, pending_names)
         try:
             deletion_doc = queue.delete_project(
                 name,
@@ -5039,8 +5167,14 @@ def _delete_project_everywhere_locked(state, name, stop_wait_seconds=5.0):
                 keep_registered=keep_registered,
             )
         except QueueRejected as exc:
+            if added_pending:
+                pending_names.difference_update(added_pending)
+                _save_pending_local_deletions(state, pending_names)
             raise HttpError(502, "queue rejected project deletion: %s" % exc.message)
         except QueueUnreachable as exc:
+            if added_pending:
+                pending_names.difference_update(added_pending)
+                _save_pending_local_deletions(state, pending_names)
             raise HttpError(502, "queue is unreachable: %s" % exc)
 
     # 3. Re-check local runner right after the tombstone (no new leases can
@@ -5742,8 +5876,8 @@ def list_project_deletions(handler, body, role, groups):
         return
     try:
         deletions = queue.project_deletions()
-    except (QueueRejected, QueueUnreachable):
-        deletions = []
+    except (QueueRejected, QueueUnreachable) as exc:
+        raise HttpError(502, "could not read project deletions from queue: %s" % exc)
     handler._reply(200, {"deletions": deletions})
 
 

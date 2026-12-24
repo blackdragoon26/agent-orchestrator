@@ -418,7 +418,49 @@ def group_project(name, groups=None):
     return (groups or {}).get(name, name)
 
 
-def extract_projects(tasks, runners, registered_projects=None):
+def _deleted_project_timestamps(deletions):
+    """``{name: latest_deleted_epoch_or_None}`` from deletion tombstones."""
+    deleted = {}
+    for entry in deletions or ():
+        if not isinstance(entry, dict):
+            continue
+        ts = _epoch(entry.get("created"))
+        candidates = []
+        pname = entry.get("project")
+        if isinstance(pname, str) and pname:
+            candidates.append(pname)
+        repos = entry.get("repo_names")
+        if isinstance(repos, list):
+            for rname in repos:
+                if isinstance(rname, str) and rname:
+                    candidates.append(rname)
+        for cname in candidates:
+            if cname not in deleted:
+                deleted[cname] = ts
+            elif ts is None:
+                deleted[cname] = None
+            elif deleted[cname] is not None and ts > deleted[cname]:
+                deleted[cname] = ts
+    return deleted
+
+
+def _latest_deletion_ts(deleted, *names):
+    """``(is_deleted, latest_ts_or_None)`` across ``names``."""
+    found = False
+    best = None
+    for name in names:
+        if not name or name not in deleted:
+            continue
+        found = True
+        ts = deleted[name]
+        if ts is None:
+            return True, None
+        if best is None or ts > best:
+            best = ts
+    return found, best
+
+
+def extract_projects(tasks, runners, registered_projects=None, deletions=None):
     """``["all"]`` plus every unique project, case-insensitively sorted.
 
     ``all`` is reserved for the "every project" tab, so a real project with
@@ -426,24 +468,58 @@ def extract_projects(tasks, runners, registered_projects=None):
     tabs stay different and each one filters to the right rows. A repository of
     a multi-repo project is folded into its project (``project_groups``), so
     the sidebar keeps exactly one line per project.
+
+    Projects recorded in ``deletions`` stay hidden when they only appear in
+    historical tasks (``created <= deletion.created``) or stale runner lists,
+    unless they are currently present in ``registered_projects`` (for instance
+    when recreated with the same name later).
     """
     groups = project_groups(registered_projects)
+    deleted = _deleted_project_timestamps(deletions)
+    registered_names = set()
     names = set()
-    for task in tasks or []:
-        name = (task or {}).get("project")
-        if name:
-            names.add(group_project(name, groups))
-    for runner in runners or []:
-        projects = (runner or {}).get("projects") or {}
-        for name in projects:
-            if name:
-                names.add(group_project(name, groups))
     for project in registered_projects or []:
         name = project.get("name") if isinstance(project, dict) else project
         if name:
             # the queue lists a multi-repo project once per repository: the
             # grouping folds those names back into the project's one row
-            names.add(group_project(name, groups))
+            grouped = group_project(name, groups)
+            registered_names.add(grouped)
+            names.add(grouped)
+    for task in tasks or []:
+        raw_name = (task or {}).get("project")
+        if not raw_name:
+            continue
+        grouped = group_project(raw_name, groups)
+        if grouped in registered_names:
+            names.add(grouped)
+            continue
+        if deleted:
+            is_del, del_ts = _latest_deletion_ts(deleted, raw_name, grouped)
+            if is_del:
+                task_ts = _epoch((task or {}).get("created"))
+                if del_ts is None or task_ts is None or task_ts <= del_ts:
+                    continue
+        names.add(grouped)
+    for runner in runners or []:
+        projects = (runner or {}).get("projects") or {}
+        projects_since = (runner or {}).get("projects_since") or {}
+        if not isinstance(projects_since, dict):
+            projects_since = {}
+        for raw_name in projects:
+            if not raw_name:
+                continue
+            grouped = group_project(raw_name, groups)
+            if grouped in registered_names:
+                names.add(grouped)
+                continue
+            if deleted:
+                is_del, del_ts = _latest_deletion_ts(deleted, raw_name, grouped)
+                if is_del:
+                    since_ts = _epoch(projects_since.get(raw_name))
+                    if del_ts is None or since_ts is None or since_ts <= del_ts:
+                        continue
+            names.add(grouped)
     return [ALL_PROJECT] + [
         project_label(name) for name in sorted(names, key=str.lower)
     ]
@@ -514,7 +590,8 @@ def filter_tasks(tasks, project="all", state_filter="all", groups=None):
 
 
 def build_graph_state(tasks, runners, projects=None, project="all",
-                      state_filter="all", now=None, applied_ids=None):
+                      state_filter="all", now=None, applied_ids=None,
+                      deletions=None):
     """Normalized graph state for the TUI.
 
     Returns projects (tabs), active project/state filter, per-status counts
@@ -526,7 +603,7 @@ def build_graph_state(tasks, runners, projects=None, project="all",
     now = time.time() if now is None else float(now)
     tasks = list(tasks or [])
     runners = list(runners or [])
-    project_names = extract_projects(tasks, runners, projects)
+    project_names = extract_projects(tasks, runners, projects, deletions=deletions)
     groups = project_groups(projects)
 
     wanted = project_filter(project)

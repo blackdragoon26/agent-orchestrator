@@ -911,6 +911,7 @@ class CockpitServerTest(unittest.TestCase):
     def test_add_remote_project_with_allowed_prefix(self):
         s = self.srv
         s.set_stub_mode("ok")
+        before = len(self.fake_queue.calls())
         url = ALLOWED_PREFIX + "remoteproj"
         status, doc = s.call("POST", "/v1/projects", token=s.chat,
                              body={"name": "remoteproj", "url": url})
@@ -925,7 +926,7 @@ class CockpitServerTest(unittest.TestCase):
         self.assertTrue((repo / ".git").is_dir())
         self.assertEqual(subprocess.run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
                                         capture_output=True, env=git_env()).stdout.strip(), b"true")
-        calls = self.fake_queue.calls()
+        calls = self.fake_queue.calls()[before:]
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["path"], "/v1/projects")
         self.assertEqual(calls[0]["authorization"], "Bearer " + s.queue_token)
@@ -935,7 +936,7 @@ class CockpitServerTest(unittest.TestCase):
                              body={"name": "remoteproj", "url": url})
         self.assertEqual(status, 200)
         self.assertEqual(doc["project"]["name"], "remoteproj")
-        self.assertEqual(len(self.fake_queue.calls()), 1)
+        self.assertEqual(len(self.fake_queue.calls()[before:]), 1)
         # same name, different url → 409
         status, _ = s.call("POST", "/v1/projects", token=s.chat,
                            body={"name": "remoteproj", "url": ALLOWED_PREFIX + "other"})

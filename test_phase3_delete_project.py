@@ -152,6 +152,7 @@ class _Harness:
             runner_projects=str(self.runner_projects_file),
             queue=self.qreg,
             queue_actions=self.qactions,
+            git_identity=("Test User", "test@example.com"),
             ai_home=str(self.cockpit_home),
         )
         c_entries = [
@@ -1219,6 +1220,820 @@ class TestDeleteProjectTui(unittest.TestCase):
                     self.assertIn("No pending project deletions", cleared_text)
 
         asyncio.run(_run())
+
+
+class TestDeletedProjectSidebarAndRestartPersistence(unittest.TestCase):
+    """Regression tests for deleted projects disappearing from the sidebar,
+    staying gone across runner & TUI restarts, and reappearing if recreated."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.h = _Harness(self._tmp.name)
+
+    def tearDown(self):
+        self.h.close()
+        self._tmp.cleanup()
+
+    def test_extract_projects_hides_deleted_from_old_tasks_and_runners_and_shows_when_recreated(self):
+        import fleet_tui_model as model
+
+        del_ts = 1_700_000_500.0
+        tasks = [
+            {"id": "t1", "project": "myprod", "status": "cancelled", "created": del_ts - 100.0,
+             "attempts": [{"kind": "worker", "started": del_ts - 10.0, "ended": del_ts + 5.0}]},
+            {"id": "t2", "project": "fleet-src", "status": "cancelled", "created": del_ts - 50.0},
+            {"id": "t3", "project": "sandbox", "status": "applied", "created": del_ts - 20.0},
+        ]
+        runners = [
+            {"runner": "oracle-main", "projects": {"myprod": ["work"], "fleet-src": ["work"], "sandbox": ["work"]}},
+        ]
+        registered = [{"name": "sandbox", "url": None}]
+        deletions = [
+            {"id": "del_1", "project": "myprod", "repo_names": ["myprod"], "created": del_ts},
+            {"id": "del_2", "project": "fleet-src", "repo_names": ["fleet-src"], "created": del_ts},
+        ]
+
+        names = model.extract_projects(tasks, runners, registered, deletions=deletions)
+        self.assertEqual(names, ["all", "sandbox"])
+
+        # Recreating a project with the same name brings it right back.
+        recreated = [{"name": "sandbox", "url": None}, {"name": "myprod", "url": None, "created": del_ts + 10.0}]
+        names_recreated = model.extract_projects(tasks, runners, recreated, deletions=deletions)
+        self.assertEqual(names_recreated, ["all", "myprod", "sandbox"])
+
+    def test_remote_runner_removes_manual_projects_entry_and_stays_gone_after_restart(self):
+        # Create a non-runner-cloned folder listed in node-a's static projects.json
+        # (just like fleet-src on oracle-main / vivobook).
+        manual_repo = self.h.tmp / "user-fleet-src"
+        _init_repo_with_commit(manual_repo)
+        self.h.cstore.add_project(
+            "fleet-src", str(manual_repo), None, "local", fleet_owned=False,
+        )
+        node_a_pfile = self.h.tmp / "node-a-projects.json"
+        node_a_pfile.write_text(json.dumps({
+            "projects": [
+                {"name": "fleet-src", "path": str(manual_repo)},
+                {"name": "agent-orchestrator", "path": str(self.h.tmp / "ao")},
+            ]
+        }), encoding="utf-8")
+        self.h.register_runner_heartbeat("node-a", online=True)
+
+        r_a, rhome_a, cdir_a = self.h.make_runner("node-a", projects_path=node_a_pfile)
+        r_a.reload_projects()
+        self.assertIn("fleet-src", r_a.projects)
+
+        # Delete via cockpit
+        res = self.h.client.delete_project("fleet-src", "fleet-src")
+        self.assertTrue(res["deleted"])
+
+        # Online runner processes deletion: keeps non-runner-cloned folder on disk,
+        # removes fleet-src from its own projects.json, and stops advertising it.
+        r_a.sync_projects()
+        self.assertTrue(manual_repo.exists(), "non-runner-cloned folder must stay untouched")
+        self.assertNotIn("fleet-src", r_a.projects)
+        doc = json.loads(node_a_pfile.read_text(encoding="utf-8"))
+        self.assertEqual([p["name"] for p in doc["projects"]], ["agent-orchestrator"])
+
+        # Simulate runner restart (brand-new Runner instance, empty in-memory state)
+        r_a_restarted = _make_runner_instance(
+            rhome_a, cdir_a, self.h.queue_url, self.h.runner_tokens["node-a"],
+            projects=runner_mod._load_projects(node_a_pfile),
+            projects_path=node_a_pfile,
+        )
+        r_a_restarted.reload_projects()
+        r_a_restarted.sync_projects()
+        self.assertNotIn("fleet-src", r_a_restarted.projects)
+
+        # Recreating a project with the same name later works normally!
+        self.h.now += 100.0
+        recreated_repo = self.h.tmp / "recreated-fleet-src"
+        _init_repo_with_commit(recreated_repo)
+        doc["projects"].append({"name": "fleet-src", "path": str(recreated_repo)})
+        node_a_pfile.write_text(json.dumps(doc), encoding="utf-8")
+        r_a_restarted.reload_projects()
+        r_a_restarted.sync_projects()
+        self.assertIn("fleet-src", r_a_restarted.projects)
+
+    def test_already_acked_deletion_prunes_stale_manual_projects_on_restart_without_deleting_files(self):
+        # Simulate pre-upgrade state: deletion was already ACK'd as done,
+        # yet node-b's projects.json still has the old entry from before deletion.
+        old_repo = self.h.tmp / "pre-upgrade-fleet-src"
+        _init_repo_with_commit(old_repo)
+        node_b_pfile = self.h.tmp / "node-b-projects.json"
+        node_b_pfile.write_text(json.dumps({
+            "projects": [{"name": "fleet-src", "path": str(old_repo)}]
+        }), encoding="utf-8")
+        # Set projects.json mtime strictly before deletion timestamp
+        old_mtime = self.h.now - 300.0
+        os.utime(node_b_pfile, (old_mtime, old_mtime))
+
+        self.h.register_runner_heartbeat("node-b", online=True)
+        deletion = self.h.qstore.delete_project(
+            "fleet-src", repo_names=["fleet-src"], machines=["node-b"],
+        )
+        self.h.qstore.ack_project_deletion(deletion["id"], "node-b", status="done", detail="kept")
+
+        # Runner restarts onto new code with no deleted_projects.json yet
+        r_b, rhome_b, cdir_b = self.h.make_runner("node-b", projects_path=node_b_pfile)
+        r_b.reload_projects()
+        self.assertIn("fleet-src", r_b.projects)
+        r_b.sync_projects()
+
+        # Entry is pruned from projects.json, folder is untouched on disk,
+        # and runner does not advertise fleet-src.
+        self.assertTrue(old_repo.exists())
+        self.assertNotIn("fleet-src", r_b.projects)
+        doc = json.loads(node_b_pfile.read_text(encoding="utf-8"))
+        self.assertEqual(doc["projects"], [])
+
+        # Recreating a local project with the same name later is NEVER pruned!
+        self.h.now += 50.0
+        doc["projects"].append({"name": "fleet-src", "path": str(old_repo)})
+        node_b_pfile.write_text(json.dumps(doc), encoding="utf-8")
+        new_mtime = self.h.now
+        os.utime(node_b_pfile, (new_mtime, new_mtime))
+        r_b2 = _make_runner_instance(
+            rhome_b, cdir_b, self.h.queue_url, self.h.runner_tokens["node-b"],
+            projects=runner_mod._load_projects(node_b_pfile),
+            projects_path=node_b_pfile,
+        )
+        r_b2.reload_projects()
+        r_b2.sync_projects()
+        self.assertIn("fleet-src", r_b2.projects)
+
+    def test_readonly_projects_file_persists_hidden_state_across_restart(self):
+        ro_repo = self.h.tmp / "ro-proj"
+        _init_repo_with_commit(ro_repo)
+        ro_dir = self.h.tmp / "ro-dir"
+        ro_dir.mkdir()
+        ro_pfile = ro_dir / "projects.json"
+        ro_pfile.write_text(json.dumps({
+            "projects": [{"name": "ro-proj", "path": str(ro_repo)}]
+        }), encoding="utf-8")
+        self.h.cstore.add_project("ro-proj", str(ro_repo), None, "local", fleet_owned=False)
+        self.h.register_runner_heartbeat("node-c", online=True)
+
+        r_c, rhome_c, cdir_c = self.h.make_runner("node-c", projects_path=ro_pfile)
+        r_c.reload_projects()
+        self.assertIn("ro-proj", r_c.projects)
+
+        # Make directory read-only so atomic temp file replacement fails
+        os.chmod(ro_dir, 0o555)
+        try:
+            self.h.client.delete_project("ro-proj", "ro-proj")
+            r_c.sync_projects()
+            self.assertNotIn("ro-proj", r_c.projects)
+
+            # Restarted runner still hides ro-proj via persisted deleted_projects.json!
+            r_c2 = _make_runner_instance(
+                rhome_c, cdir_c, self.h.queue_url, self.h.runner_tokens["node-c"],
+                projects=runner_mod._load_projects(ro_pfile),
+                projects_path=ro_pfile,
+            )
+            r_c2.reload_projects()
+            self.assertNotIn("ro-proj", r_c2.projects)
+        finally:
+            os.chmod(ro_dir, 0o755)
+
+    def test_queue_lease_strips_pending_deleted_projects_from_runner(self):
+        self.h.qstore.register_project("gone", "https://github.com/test/gone")
+        self.h.qstore.delete_project("gone", repo_names=["gone"], machines=["node-a"])
+        # Runner polls lease before processing deletion -> queue strips "gone"
+        self.h.qstore.lease_work(
+            "node-a", ["vibe"],
+            projects={"gone": ["work", "review"], "sandbox": ["work", "review"]},
+        )
+        runners = {r["runner"]: r for r in self.h.qstore.list_runners()}
+        self.assertNotIn("gone", runners["node-a"]["projects"])
+        self.assertIn("sandbox", runners["node-a"]["projects"])
+
+    @unittest.skipIf(fleet_tui is None, "textual / fleet_tui not available")
+    def test_tui_sidebar_hides_deleted_project_with_old_tasks_persists_across_restart_and_reappears_on_recreate(self):
+        import fleet_tui_cache
+
+        del_ts = 1_700_000_500.0
+
+        class FakeQueueClient:
+            def __init__(self):
+                self.tasks = [
+                    {"id": "t-old-myprod", "project": "myprod", "status": "cancelled",
+                     "created": del_ts - 100.0, "attempts": []},
+                    {"id": "t-old-fsrc", "project": "fleet-src", "status": "cancelled",
+                     "created": del_ts - 100.0, "attempts": []},
+                    {"id": "t-live", "project": "sandbox", "status": "applied",
+                     "created": del_ts - 50.0, "attempts": []},
+                ]
+                self.runners = [
+                    {"runner": "worker1", "online": True, "paused": False,
+                     "providers": ["vibe"], "health": {"ok": True},
+                     "projects": {"sandbox": ["work", "review"], "fleet-src": ["work", "review"]}},
+                ]
+                self.projects = [{"name": "sandbox", "url": None}]
+                self.deletions = [
+                    {"id": "del_m", "project": "myprod", "repo_names": ["myprod"],
+                     "created": del_ts, "machines": {"worker1": {"status": "done", "detail": ""}}},
+                    {"id": "del_f", "project": "fleet-src", "repo_names": ["fleet-src"],
+                     "created": del_ts, "machines": {"worker1": {"status": "done", "detail": ""}}},
+                ]
+
+            def status(self):
+                return list(self.tasks)
+
+            def list_runners(self):
+                return list(self.runners)
+
+            def list_projects(self):
+                return list(self.projects)
+
+            def list_project_deletions(self):
+                return list(self.deletions)
+
+        class FakeCockpitClient:
+            def __init__(self, qclient):
+                self.qclient = qclient
+
+            def list_projects(self):
+                return list(self.qclient.projects)
+
+            def project_deletions(self):
+                return list(self.qclient.deletions)
+
+            def boss_auto_status(self):
+                return None
+
+        async def _run():
+            qclient = FakeQueueClient()
+            cclient = FakeCockpitClient(qclient)
+            with tempfile.TemporaryDirectory() as cache_dir:
+                # 1. Start TUI with cockpit: myprod & fleet-src must NOT appear in sidebar
+                app = fleet_tui.FleetTuiApp(
+                    qclient, cockpit_client=cclient, cache_dir=cache_dir, refresh=60.0,
+                )
+                async with app.run_test(size=(110, 34)) as pilot:
+                    await pilot.pause(0.25)
+                    self.assertEqual(app._sidebar_names, ["all", "sandbox"])
+
+                # Snapshot cache persisted deletions so restart never flashes deleted names
+                snap = fleet_tui_cache.load_snapshot(cache_dir)
+                self.assertIsNotNone(snap)
+                self.assertEqual(len(snap.get("deletions") or []), 2)
+
+                # 2. Restart TUI (even without cockpit -> falls back to queue client deletions!)
+                app2 = fleet_tui.FleetTuiApp(
+                    qclient, cockpit_client=None, cache_dir=cache_dir, refresh=60.0,
+                )
+                async with app2.run_test(size=(110, 34)) as pilot:
+                    await pilot.pause(0.25)
+                    self.assertEqual(app2._sidebar_names, ["all", "sandbox"])
+
+                # 3. Recreate "myprod" -> immediately shows up normally in sidebar!
+                qclient.projects.append({"name": "myprod", "url": None, "created": del_ts + 50.0})
+                app3 = fleet_tui.FleetTuiApp(
+                    qclient, cockpit_client=cclient, cache_dir=cache_dir, refresh=60.0,
+                )
+                async with app3.run_test(size=(110, 34)) as pilot:
+                    await pilot.pause(0.25)
+                    self.assertEqual(app3._sidebar_names, ["all", "myprod", "sandbox"])
+
+        asyncio.run(_run())
+
+    def test_two_already_acked_deletions_both_pruned_from_same_projects_file(self):
+        # Blocker 1 regression: pruning the first deletion must NOT update mtime
+        # and cause the second stale deletion in the same file to be skipped.
+        repo_a = self.h.tmp / "stale-myprod"
+        repo_b = self.h.tmp / "stale-fleet-src"
+        repo_keep = self.h.tmp / "keep-ao"
+        _init_repo_with_commit(repo_a)
+        _init_repo_with_commit(repo_b)
+        _init_repo_with_commit(repo_keep)
+        pfile = self.h.tmp / "two-stale-projects.json"
+        pfile.write_text(json.dumps({
+            "projects": [
+                {"name": "myprod", "path": str(repo_a)},
+                {"name": "fleet-src", "path": str(repo_b)},
+                {"name": "agent-orchestrator", "path": str(repo_keep)},
+            ]
+        }), encoding="utf-8")
+        old_mtime = self.h.now - 300.0
+        os.utime(pfile, (old_mtime, old_mtime))
+
+        self.h.register_runner_heartbeat("node-a", online=True)
+        d1 = self.h.qstore.delete_project("myprod", repo_names=["myprod"], machines=["node-a"])
+        self.h.qstore.ack_project_deletion(d1["id"], "node-a", status="done", detail="done")
+        self.h.now += 10.0
+        d2 = self.h.qstore.delete_project("fleet-src", repo_names=["fleet-src"], machines=["node-a"])
+        self.h.qstore.ack_project_deletion(d2["id"], "node-a", status="done", detail="done")
+
+        r_a, _rh, _cd = self.h.make_runner("node-a", projects_path=pfile)
+        r_a.reload_projects()
+        r_a.sync_projects()
+        self.assertNotIn("myprod", r_a.projects)
+        self.assertNotIn("fleet-src", r_a.projects)
+        self.assertIn("agent-orchestrator", r_a.projects)
+        self.assertTrue(repo_a.exists() and repo_b.exists())
+        doc = json.loads(pfile.read_text(encoding="utf-8"))
+        self.assertEqual([p["name"] for p in doc["projects"]], ["agent-orchestrator"])
+
+    def test_runner_without_allowed_remotes_prunes_acked_deletions_on_lease(self):
+        # Blocker 2 regression: runner with allowed_remotes=None still prunes
+        # already-ACK'd deletions without auto-cloning, and retries if queue fails.
+        repo_f = self.h.tmp / "no-remotes-fleet-src"
+        _init_repo_with_commit(repo_f)
+        pfile = self.h.tmp / "no-remotes-projects.json"
+        pfile.write_text(json.dumps({
+            "projects": [{"name": "fleet-src", "path": str(repo_f)}]
+        }), encoding="utf-8")
+        old_mtime = self.h.now - 300.0
+        os.utime(pfile, (old_mtime, old_mtime))
+
+        self.h.register_runner_heartbeat("node-b", online=True)
+        d1 = self.h.qstore.delete_project("fleet-src", repo_names=["fleet-src"], machines=["node-b"])
+        self.h.qstore.ack_project_deletion(d1["id"], "node-b", status="done", detail="kept")
+
+        r_b = _make_runner_instance(
+            self.h.tmp / "rhome-no-remotes", self.h.tmp / "cdir-no-remotes",
+            self.h.queue_url, self.h.runner_tokens["node-b"],
+            projects=runner_mod._load_projects(pfile),
+            projects_path=pfile,
+            allowed_remotes=None,
+        )
+        r_b.lease()
+        self.assertIsNotNone(r_b._last_deletions_sync)
+        self.assertNotIn("fleet-src", r_b.projects)
+        self.assertTrue(repo_f.exists())
+        doc = json.loads(pfile.read_text(encoding="utf-8"))
+        self.assertEqual(doc["projects"], [])
+
+    def test_project_recreated_only_on_remote_runner_projects_json_shows_in_sidebar(self):
+        # Blocker 3 regression: runner drops deleted project, then later
+        # advertises a newly recreated entry -> projects_since > deletion.created
+        # -> extract_projects shows it in the sidebar!
+        import fleet_tui_model as model
+
+        self.h.qstore.lease_work("node-a", ["vibe"], projects={"remproj": ["work"], "sandbox": ["work"]})
+        self.h.now += 10.0
+        del_doc = self.h.qstore.delete_project("remproj", repo_names=["remproj"], machines=["node-a"])
+        self.h.qstore.ack_project_deletion(del_doc["id"], "node-a", status="done", detail="done")
+
+        # While still deleted, extract_projects hides it
+        runners_after_del = self.h.qstore.list_runners()
+        self.assertEqual(
+            model.extract_projects([], runners_after_del, [], deletions=[del_doc]),
+            ["all", "sandbox"],
+        )
+
+        # Later recreated on remote runner only -> runner starts advertising again
+        self.h.now += 50.0
+        self.h.qstore.lease_work("node-a", ["vibe"], projects={"remproj": ["work"], "sandbox": ["work"]})
+        runners_recreated = self.h.qstore.list_runners()
+        self.assertEqual(
+            model.extract_projects([], runners_recreated, [], deletions=[del_doc]),
+            ["all", "remproj", "sandbox"],
+        )
+
+    def test_local_recreate_refused_while_deletion_pending_and_lost_ack_does_not_delete_recreated(self):
+        # Blocker 4 regression:
+        # (a) add_local_project refuses 409 while deletion is still pending
+        # (b) lost ACK on an already-applied del_id re-ACKs without touching a recreated project
+        self.h.register_runner_heartbeat("node-c", online=False)
+        local_dir = self.h.projects_root / "locproj"
+        _init_repo_with_commit(local_dir)
+        self.h.cstore.add_project("locproj", str(local_dir), None, "local", fleet_owned=True)
+        res = self.h.client.delete_project("locproj", "locproj")
+        del_id = res["deletion"]["id"]
+
+        # While node-c is still pending, recreating locproj locally must 409!
+        with self.assertRaises(fleet_cockpit_client.CockpitError) as ctx:
+            self.h.client.create_project("locproj", "")
+        self.assertEqual(ctx.exception.status, 409)
+
+        # Simulate runner applied del_id locally, saved applied_ids, but ACK was lost
+        # and then project was recreated after dismiss -> re-receiving del_id only re-ACKs!
+        r_c, _rh, _cd = self.h.make_runner("node-c", projects_path=self.h.runner_projects_file)
+        r_c._applied_deletion_ids.add(del_id)
+        new_repo = self.h.tmp / "recreated-locproj"
+        _init_repo_with_commit(new_repo)
+        cockpit_server.append_runner_project(str(self.h.runner_projects_file), "locproj", str(new_repo))
+        r_c.reload_projects()
+        self.assertIn("locproj", r_c.projects)
+        r_c.sync_projects()
+        # Re-ACK'd without deleting the recreated entry from projects.json!
+        self.assertIn("locproj", r_c.projects)
+        doc = json.loads(self.h.runner_projects_file.read_text(encoding="utf-8"))
+        self.assertIn("locproj", [p["name"] for p in doc["projects"]])
+
+    @unittest.skipIf(fleet_tui is None, "textual / fleet_tui not available")
+    def test_tui_keeps_last_known_deletions_when_both_sources_fail(self):
+        # Blocker 5 regression: transient failure on deletion fetch must NEVER
+        # wipe last known deletions and resurrect deleted projects in the sidebar.
+        del_ts = 1_700_000_500.0
+
+        class FlakyQueueClient:
+            def __init__(self):
+                self.fail_deletions = False
+
+            def status(self):
+                return [
+                    {"id": "t-old", "project": "myprod", "status": "cancelled",
+                     "created": del_ts - 50.0, "attempts": []},
+                    {"id": "t-ok", "project": "sandbox", "status": "applied",
+                     "created": del_ts - 10.0, "attempts": []},
+                ]
+
+            def list_runners(self):
+                return []
+
+            def list_projects(self):
+                return [{"name": "sandbox", "url": None}]
+
+            def list_project_deletions(self):
+                if self.fail_deletions:
+                    raise RuntimeError("transient 502")
+                return [{"id": "del_m", "project": "myprod", "repo_names": ["myprod"], "created": del_ts}]
+
+        async def _run():
+            qclient = FlakyQueueClient()
+            with tempfile.TemporaryDirectory() as cache_dir:
+                app = fleet_tui.FleetTuiApp(
+                    qclient, cockpit_client=None, cache_dir=cache_dir, refresh=60.0,
+                )
+                async with app.run_test(size=(110, 34)) as pilot:
+                    await pilot.pause(0.25)
+                    self.assertEqual(app._sidebar_names, ["all", "sandbox"])
+
+                    # Now deletion endpoint fails -> myprod must STAY hidden!
+                    qclient.fail_deletions = True
+                    await app._rebuild()
+                    await pilot.pause(0.25)
+                    self.assertEqual(app._sidebar_names, ["all", "sandbox"])
+
+        asyncio.run(_run())
+
+    def test_dismissed_offline_machine_returning_never_readvertises_deleted_auto_clone(self):
+        # Round 2 Blocker 1 regression:
+        # 1. auto-cloned project on offline node-c; user deletes project and dismisses node-c.
+        # 2. node-c later comes back online -> receives deleted_projects (not pending).
+        # 3. node-c hides it without deleting folder, never advertises it even after restart!
+        # 4. Re-registering the project later unhides it normally.
+        self.h.register_runner_heartbeat("node-c", online=False)
+        r_c, rhome_c, cdir_c = self.h.make_runner("node-c")
+        clone_c = cdir_c / "dismissedproj"
+        _init_repo_with_commit(clone_c)
+        r_c._record_auto_project("dismissedproj", str(clone_c), "https://github.com/test/dismissedproj")
+        self.h.qstore.register_project("dismissedproj", "https://github.com/test/dismissedproj")
+
+        del_doc = self.h.qstore.delete_project(
+            "dismissedproj", repo_names=["dismissedproj"], machines=["node-c"],
+        )
+        # Operator dismisses offline node-c
+        self.h.qstore.ack_project_deletion(del_doc["id"], "node-c", status="done", detail="dismissed")
+
+        # node-c comes back online and syncs
+        r_c.sync_projects()
+        self.assertTrue(clone_c.exists(), "dismissed prune must not delete folders")
+        self.assertNotIn("dismissedproj", r_c.projects)
+
+        # Restart node-c -> STILL hidden!
+        r_c2 = _make_runner_instance(
+            rhome_c, cdir_c, self.h.queue_url, self.h.runner_tokens["node-c"],
+        )
+        r_c2.reload_projects()
+        r_c2.sync_projects()
+        self.assertNotIn("dismissedproj", r_c2.projects)
+
+        # Re-register dismissedproj later -> unhides normally!
+        self.h.now += 50.0
+        self.h.qstore.register_project("dismissedproj", "https://github.com/test/dismissedproj")
+        r_c2._last_sync = None
+        r_c2.sync_projects()
+        self.assertIn("dismissedproj", r_c2.projects)
+
+    @unittest.skipIf(fleet_tui is None, "textual / fleet_tui not available")
+    def test_tui_startup_with_empty_cache_preserves_explicit_project_arg(self):
+        # Round 2 Blocker 2 regression: fleet tui --project alpha with empty
+        # cache must NOT reset active project to "all" before the first fetch.
+        class SimpleQueueClient:
+            def status(self):
+                return []
+
+            def list_runners(self):
+                return []
+
+            def list_projects(self):
+                return [{"name": "alpha", "url": "https://github.com/test/alpha"}]
+
+            def list_project_deletions(self):
+                return []
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as cache_dir:
+                app = fleet_tui.FleetTuiApp(
+                    SimpleQueueClient(), project="alpha", cache_dir=cache_dir, refresh=60.0,
+                )
+                async with app.run_test(size=(110, 34)) as pilot:
+                    await pilot.pause(0.25)
+                    self.assertEqual(app._active_project, "alpha")
+                    self.assertEqual(app._sidebar_names, ["all", "alpha"])
+
+        asyncio.run(_run())
+
+    def test_runner_without_allowed_remotes_repeats_deletion_sync_after_sync_interval(self):
+        # Runner with allowed_remotes=None must re-check completed deletions
+        # once SYNC_INTERVAL elapses (not only once at startup).
+        repo_f = self.h.tmp / "repeat-sync-proj"
+        _init_repo_with_commit(repo_f)
+        pfile = self.h.tmp / "repeat-sync-projects.json"
+        pfile.write_text(json.dumps({
+            "projects": [{"name": "repeatsync", "path": str(repo_f)}]
+        }), encoding="utf-8")
+        old_mtime = self.h.now - 300.0
+        os.utime(pfile, (old_mtime, old_mtime))
+
+        clock_now = [1000.0]
+        r_b = _make_runner_instance(
+            self.h.tmp / "rhome-repeat", self.h.tmp / "cdir-repeat",
+            self.h.queue_url, self.h.runner_tokens["node-b"],
+            projects=runner_mod._load_projects(pfile),
+            projects_path=pfile,
+            allowed_remotes=None,
+        )
+        r_b.clock = lambda: clock_now[0]
+
+        # First lease syncs when no deletion exists yet
+        r_b.lease()
+        self.assertIn("repeatsync", r_b.projects)
+
+        # Later a deletion is recorded & dismissed while runner stays up
+        d1 = self.h.qstore.delete_project("repeatsync", repo_names=["repeatsync"], machines=["node-b"])
+        self.h.qstore.ack_project_deletion(d1["id"], "node-b", status="done", detail="dismissed")
+
+        # Advance runner clock past SYNC_INTERVAL and call lease() again -> pruned!
+        clock_now[0] += runner_mod.SYNC_INTERVAL + 5.0
+        r_b.lease()
+        self.assertNotIn("repeatsync", r_b.projects)
+        self.assertTrue(repo_f.exists())
+        doc = json.loads(pfile.read_text(encoding="utf-8"))
+        self.assertEqual(doc["projects"], [])
+
+    def test_manual_recreation_not_hidden_by_old_auto_clone_record(self):
+        # A dismissed runner still has an old auto-clone record, and the user
+        # manually recreated the same name in projects.json AFTER the deletion.
+        # Syncing must keep the newer manual entry visible (not hide it).
+        self.h.register_runner_heartbeat("node-c", online=False)
+        manual_repo = self.h.tmp / "manual-recreated"
+        _init_repo_with_commit(manual_repo)
+        pfile = self.h.tmp / "manual-and-auto-projects.json"
+        pfile.write_text(json.dumps({"projects": []}), encoding="utf-8")
+
+        r_c, _rh, cdir_c = self.h.make_runner("node-c", projects_path=pfile)
+        old_clone = cdir_c / "reborn"
+        _init_repo_with_commit(old_clone)
+        r_c._record_auto_project("reborn", str(old_clone), "https://github.com/test/reborn")
+
+        d1 = self.h.qstore.delete_project("reborn", repo_names=["reborn"], machines=["node-c"])
+        self.h.qstore.ack_project_deletion(d1["id"], "node-c", status="done", detail="dismissed")
+
+        # User manually adds the recreated repo to projects.json strictly AFTER deletion
+        pfile.write_text(json.dumps({
+            "projects": [{"name": "reborn", "path": str(manual_repo)}]
+        }), encoding="utf-8")
+        newer_mtime = self.h.now + 30.0
+        os.utime(pfile, (newer_mtime, newer_mtime))
+        r_c.reload_projects()
+        r_c.sync_projects()
+        self.assertIn("reborn", r_c.projects)
+        self.assertEqual(r_c.projects["reborn"]["path"], str(manual_repo))
+
+    def test_local_project_creation_offline_queue_succeeds_for_new_and_502_for_deleted(self):
+        # Record a deletion for "wasdeleted", then simulate an unreachable queue:
+        # creating a brand-new local project succeeds (no queue call needed),
+        # while recreating "wasdeleted" fails closed with 502.
+        local_dir = self.h.projects_root / "wasdeleted"
+        _init_repo_with_commit(local_dir)
+        self.h.cstore.add_project("wasdeleted", str(local_dir), None, "local", fleet_owned=True)
+        self.h.register_runner_heartbeat("node-c", online=False)
+        self.h.client.delete_project("wasdeleted", "wasdeleted")
+
+        # Point cockpit's queue_actions at an unreachable queue
+        orig_queue = self.h.state.queue_actions
+        try:
+            class _OfflineQueue:
+                def project_deletions(self):
+                    raise cockpit_server.QueueUnreachable("queue down")
+
+            self.h.state.queue_actions = _OfflineQueue()
+            # Brand-new project succeeds offline!
+            created = self.h.client.create_project("brandnewlocal", "")
+            self.assertEqual(created["name"], "brandnewlocal")
+            # Recreating a deleted project fails closed with 502!
+            with self.assertRaises(fleet_cockpit_client.CockpitError) as ctx:
+                self.h.client.create_project("wasdeleted", "")
+            self.assertEqual(ctx.exception.status, 502)
+        finally:
+            self.h.state.queue_actions = orig_queue
+
+    def test_dismissed_auto_clone_reused_with_different_url_never_binds_old_clone(self):
+        # Blocker 1 regression: if a dismissed offline runner still has an old
+        # auto-clone for URL A, re-registering the same name with URL B must
+        # NOT unhide and advertise the old clone.
+        self.h.register_runner_heartbeat("node-c", online=False)
+        r_c, rhome_c, cdir_c = self.h.make_runner("node-c")
+        clone_c = cdir_c / "reusedurl"
+        _init_repo_with_commit(clone_c)
+        r_c._record_auto_project("reusedurl", str(clone_c), "https://github.com/test/old-repo")
+        self.h.qstore.register_project("reusedurl", "https://github.com/test/old-repo")
+
+        del_doc = self.h.qstore.delete_project(
+            "reusedurl", repo_names=["reusedurl"], machines=["node-c"],
+        )
+        self.h.qstore.ack_project_deletion(del_doc["id"], "node-c", status="done", detail="dismissed")
+        r_c.sync_projects()
+        self.assertNotIn("reusedurl", r_c.projects)
+        self.assertTrue(clone_c.exists())
+
+        # Re-register the same project name with a DIFFERENT repository URL
+        self.h.now += 50.0
+        self.h.qstore.register_project("reusedurl", "https://github.com/test/different-repo")
+        r_c._last_sync = None
+        r_c.sync_projects()
+        self.assertNotIn("reusedurl", r_c.projects)
+        self.assertTrue(clone_c.exists(), "must never delete dismissed clone folder")
+
+        # Also test WITHOUT an intermediate sync between deletion and re-registration:
+        # offline node-b holds URL A, deleted & dismissed, then re-registered with
+        # URL B before node-b ever returns -> sync hides the old clone & persists it!
+        self.h.register_runner_heartbeat("node-b", online=False)
+        r_b, rhome_b, cdir_b = self.h.make_runner("node-b")
+        clone_b = cdir_b / "nointermed"
+        _init_repo_with_commit(clone_b)
+        r_b._record_auto_project("nointermed", str(clone_b), "https://github.com/test/url-a")
+        self.h.qstore.register_project("nointermed", "https://github.com/test/url-a")
+        d2 = self.h.qstore.delete_project(
+            "nointermed", repo_names=["nointermed"], machines=["node-b"],
+        )
+        for mname in list((d2.get("machines") or {}).keys()):
+            self.h.qstore.ack_project_deletion(d2["id"], mname, status="done", detail="dismissed")
+        self.h.now += 50.0
+        self.h.qstore.register_project("nointermed", "https://github.com/test/url-b")
+        # node-b returns AFTER re-registration (no intermediate sync!)
+        r_b.sync_projects()
+        self.assertNotIn("nointermed", r_b.projects)
+        self.assertTrue(clone_b.exists())
+        # Restarted node-b still hides the mismatched old clone!
+        r_b2 = _make_runner_instance(
+            rhome_b, cdir_b, self.h.queue_url, self.h.runner_tokens["node-b"],
+        )
+        r_b2.reload_projects()
+        r_b2.sync_projects()
+        self.assertNotIn("nointermed", r_b2.projects)
+
+    def test_preupgrade_same_path_local_recreation_kept_after_upgrade(self):
+        # Blocker 2 regression: on old code, a project was deleted & ACK'd,
+        # then recreated locally at the SAME path (so repo_paths.json has it
+        # without a timestamp, no deleted_projects.json exists yet, and
+        # projects.json mtime is newer than deletion.created). Upgrading must
+        # NOT prune the validly recreated live local project!
+        same_repo = self.h.tmp / "same-path-local"
+        _init_repo_with_commit(same_repo)
+        pfile = self.h.tmp / "preupgrade-recreated.json"
+        pfile.write_text(json.dumps({
+            "projects": [{"name": "localreborn", "path": str(same_repo)}]
+        }), encoding="utf-8")
+        d1 = self.h.qstore.delete_project(
+            "localreborn", repo_names=["localreborn"], machines=["node-b"],
+        )
+        self.h.qstore.ack_project_deletion(d1["id"], "node-b", status="done", detail="done")
+        # Recreated AFTER deletion -> projects.json mtime > del_created
+        newer = self.h.now + 60.0
+        os.utime(pfile, (newer, newer))
+        rhome_b = self.h.tmp / "runner_preupgrade_reborn"
+        cdir_b = rhome_b / "clones"
+        rhome_b.mkdir(parents=True, exist_ok=True)
+        cdir_b.mkdir(parents=True, exist_ok=True)
+        # Pre-upgrade repo_paths.json already lists same_repo, no deleted_projects.json
+        (rhome_b / "repo_paths.json").write_text(
+            json.dumps({"localreborn": [str(same_repo)]}), encoding="utf-8"
+        )
+        r_b = _make_runner_instance(
+            rhome_b, cdir_b, self.h.queue_url, self.h.runner_tokens["node-b"],
+            projects=runner_mod._load_projects(pfile),
+            projects_path=pfile,
+        )
+        r_b.reload_projects()
+        r_b.sync_projects()
+        self.assertIn("localreborn", r_b.projects)
+        doc = json.loads(pfile.read_text(encoding="utf-8"))
+        self.assertEqual([p["name"] for p in doc["projects"]], ["localreborn"])
+
+    def test_unrelated_projects_json_edit_does_not_resurrect_hidden_or_stale_project(self):
+        # Blocker 2 regression (both halves):
+        # (a) read-only projects.json hides ro-proj; later adding an unrelated
+        #     project to projects.json (changing mtime) must keep ro-proj hidden,
+        #     while pointing ro-proj to a new path unhides it.
+        # (b) already-ACK'd deletion on a runner that knew stale-proj before
+        #     deletion still prunes stale-proj even after an unrelated edit to
+        #     projects.json bumped its mtime past deletion.created.
+        ro_repo = self.h.tmp / "ro-proj2"
+        other_repo = self.h.tmp / "other-proj"
+        new_ro_repo = self.h.tmp / "ro-proj2-new"
+        _init_repo_with_commit(ro_repo)
+        _init_repo_with_commit(other_repo)
+        _init_repo_with_commit(new_ro_repo)
+        ro_dir = self.h.tmp / "ro-dir2"
+        ro_dir.mkdir()
+        ro_pfile = ro_dir / "projects.json"
+        ro_pfile.write_text(json.dumps({
+            "projects": [{"name": "ro-proj2", "path": str(ro_repo)}]
+        }), encoding="utf-8")
+        self.h.cstore.add_project("ro-proj2", str(ro_repo), None, "local", fleet_owned=False)
+        self.h.register_runner_heartbeat("node-c", online=True)
+        r_c, rhome_c, cdir_c = self.h.make_runner("node-c", projects_path=ro_pfile)
+        r_c.reload_projects()
+        self.assertIn("ro-proj2", r_c.projects)
+
+        os.chmod(ro_dir, 0o555)
+        try:
+            self.h.client.delete_project("ro-proj2", "ro-proj2")
+            r_c.sync_projects()
+            self.assertNotIn("ro-proj2", r_c.projects)
+        finally:
+            os.chmod(ro_dir, 0o755)
+
+        # Unrelated edit to projects.json (adds other-proj, leaves ro-proj2 untouched)
+        ro_pfile.write_text(json.dumps({
+            "projects": [
+                {"name": "ro-proj2", "path": str(ro_repo)},
+                {"name": "other-proj", "path": str(other_repo)},
+            ]
+        }), encoding="utf-8")
+        r_c.reload_projects()
+        self.assertNotIn("ro-proj2", r_c.projects)
+        self.assertIn("other-proj", r_c.projects)
+
+        # Updating ro-proj2 to a genuinely new path unhides it
+        ro_pfile.write_text(json.dumps({
+            "projects": [
+                {"name": "ro-proj2", "path": str(new_ro_repo)},
+                {"name": "other-proj", "path": str(other_repo)},
+            ]
+        }), encoding="utf-8")
+        r_c.reload_projects()
+        self.assertIn("ro-proj2", r_c.projects)
+
+        # (b) Pre-deletion known path in projects.json + unrelated edit after deletion
+        stale_repo = self.h.tmp / "stale-unrelated"
+        _init_repo_with_commit(stale_repo)
+        pfile_b = self.h.tmp / "node-b-unrelated.json"
+        pfile_b.write_text(json.dumps({
+            "projects": [{"name": "staleproj", "path": str(stale_repo)}]
+        }), encoding="utf-8")
+        self.h.register_runner_heartbeat("node-b", online=True)
+        r_b, rhome_b, cdir_b = self.h.make_runner("node-b", projects_path=pfile_b)
+        r_b.clock = lambda: self.h.now - 100.0
+        r_b._known_path_seen["staleproj"] = {str(stale_repo): self.h.now - 100.0}
+        r_b._save_deleted_state()
+
+        del_doc = self.h.qstore.delete_project(
+            "staleproj", repo_names=["staleproj"], machines=["node-b"],
+        )
+        self.h.qstore.ack_project_deletion(del_doc["id"], "node-b", status="done", detail="kept")
+
+        # Unrelated edit adds other-proj AFTER deletion timestamp
+        pfile_b.write_text(json.dumps({
+            "projects": [
+                {"name": "staleproj", "path": str(stale_repo)},
+                {"name": "other-proj", "path": str(other_repo)},
+            ]
+        }), encoding="utf-8")
+        newer = self.h.now + 100.0
+        os.utime(pfile_b, (newer, newer))
+        r_b.reload_projects()
+        r_b.sync_projects()
+        self.assertNotIn("staleproj", r_b.projects)
+        self.assertIn("other-proj", r_b.projects)
+        self.assertTrue(stale_repo.exists())
+
+    def test_pending_deletion_stripped_per_runner_and_local_recreate_checks_queue_without_file(self):
+        # Finding 4: pending deletion on node-c does NOT strip node-a (which is done)
+        self.h.qstore.register_project("perrun", "https://github.com/test/perrun")
+        del_doc = self.h.qstore.delete_project(
+            "perrun", repo_names=["perrun"], machines=["node-a", "node-c"],
+        )
+        self.h.qstore.ack_project_deletion(del_doc["id"], "node-a", status="done", detail="done")
+        self.h.qstore.lease_work("node-c", ["vibe"], projects={"perrun": ["work"], "sandbox": ["work"]})
+        self.h.qstore.lease_work("node-a", ["vibe"], projects={"perrun": ["work"], "sandbox": ["work"]})
+        runners = {r["runner"]: r for r in self.h.qstore.list_runners()}
+        self.assertNotIn("perrun", runners["node-c"]["projects"])
+        self.assertIn("perrun", runners["node-a"]["projects"])
+
+        # Finding 5: add_local_project checks queue even if pending_project_deletions.json
+        # does not exist (e.g. deletion predates upgrade)
+        pfile = cockpit_server._pending_local_deletions_path(self.h.state)
+        if pfile and os.path.exists(pfile):
+            os.unlink(pfile)
+        with self.assertRaises(fleet_cockpit_client.CockpitError) as ctx:
+            self.h.client.create_project("perrun", "")
+        self.assertEqual(ctx.exception.status, 409)
 
 
 if __name__ == "__main__":
