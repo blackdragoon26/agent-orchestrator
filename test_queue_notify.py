@@ -333,11 +333,12 @@ class QueueNotifyTest(unittest.TestCase):
         self.assertEqual(len(srv.requests), 0)
         self.assertEqual(json.loads(self.state_path.read_text())["sent"]["t1"], "running")
 
-        # Cycle 3: ready -> sends 1 notification.
+        # Cycle 3: ready -> sends 1 notification using the human short name.
         self._set_task_status("t1", "ready")
         self.assertTrue(queue_notify.run_cycle(self.home, srv.url, self.state_path, tries=tries, err=io.StringIO()))
         self.assertEqual(len(srv.requests), 1)
-        self.assertIn("t1 ready (proj)", srv.requests[-1]["body"])
+        self.assertIn("proj: work", srv.requests[-1]["body"])
+        self.assertIn("ready", srv.requests[-1]["body"])
 
         # Cycle 4: still ready -> no duplicate.
         self.assertTrue(queue_notify.run_cycle(self.home, srv.url, self.state_path, tries=tries, err=io.StringIO()))

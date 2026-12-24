@@ -200,7 +200,8 @@ def _fetch_export(queue_url, task_id, token, timeout=HTTP_TIMEOUT):
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise _RefuseError("invalid queue URL")
 
-    url = queue_url.strip().rstrip("/") + "/v1/tasks/%s/export" % task_id
+    url = (queue_url.strip().rstrip("/")
+           + "/v1/tasks/%s/export" % urllib.parse.quote(str(task_id), safe=""))
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _NoRedirect(),

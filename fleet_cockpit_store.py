@@ -597,21 +597,19 @@ class CockpitStore:
         raise UnknownConversation(conversation_id)
 
     def list_conversations(self, project=None):
-        """Conversations, newest first (``last_activity``/``id`` descending);
-        the pinned boss conversation always comes first. With ``project``
-        the list is that project's conversations plus the pinned one (so the
-        boss shows in every project view), still pinned first."""
+        """Conversations, newest first (``last_activity``/``id`` descending).
+        With ``project``, only that project's own conversations are returned:
+        the boss conversation is scoped to ``agent-orchestrator`` and never
+        spills into other projects' views."""
         with self._lock:
             doc = self._load(self.conversations_path, "conversations")
             convs = [dict(c) for c in doc["conversations"]]
             if project is not None:
-                pinned = next((c for c in convs if c.get("pinned")), None)
                 convs = [c for c in convs if c.get("project") == project]
-                if pinned is not None and pinned.get("project") != project:
-                    convs.append(dict(pinned))
             convs.sort(key=lambda c: (c.get("last_activity", 0), c.get("id", "")),
                        reverse=True)
-            # stable sort: keeps the newest-first order inside each group
+            # Inside its own project (or the unfiltered list), keep the boss
+            # conversation first while preserving newest-first order otherwise.
             convs.sort(key=lambda c: bool(c.get("pinned")), reverse=True)
             return convs
 
@@ -650,14 +648,37 @@ class CockpitStore:
         conversation the user pinned themselves is never stolen -- only a
         missing pinned entry is filled -- and with no project yet there is
         nothing to create in, so this stays a no-op without writing a file.
+        If an unused auto-created ``boss`` conversation sits in another
+        project while ``agent-orchestrator`` is registered, move it into
+        ``agent-orchestrator`` so it stays scoped there.
         """
         with self._lock:
-            if self.pinned_conversation() is not None:
-                return None
             projects = self.list_projects()
+            has_ao = any(p.get("name") == "agent-orchestrator" for p in projects)
+            existing = self.pinned_conversation()
+            if existing is not None:
+                if has_ao and existing.get("project") != "agent-orchestrator":
+                    doc = self._load(self.conversations_path, "conversations")
+                    for entry in doc["conversations"]:
+                        if entry.get("id") == existing.get("id"):
+                            entry["project"] = "agent-orchestrator"
+                            # Moving to a new repo directory invalidates the old
+                            # provider session; clearing model + minting a fresh
+                            # session id forces a clean summary rollover on the
+                            # next turn (without backfill_provider overwriting it).
+                            if int(entry.get("message_count") or 0) > 0:
+                                entry["model"] = ""
+                                entry["session_id"] = str(uuid4())
+                            self._save(self.conversations_path, doc)
+                            break
+                return None
             if not projects:
                 return None
-            return self.create_conversation(projects[0]["name"], str(uuid4()),
+            # Prefer agent-orchestrator when present so the admin boss chat
+            # lives in its own project rather than whichever project happens
+            # to be first in projects.json.
+            target = "agent-orchestrator" if has_ao else projects[0]["name"]
+            return self.create_conversation(target, str(uuid4()),
                                             pinned=True, title="boss", model=model,
                                             provider=provider)
 

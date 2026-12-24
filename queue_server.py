@@ -18,6 +18,7 @@ import re
 import socket
 import sys
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import queue_commits
@@ -674,7 +675,8 @@ def runner_health(handler, body, runner, groups):
 
 @route("GET", "/v1/tasks/{id}", r"/v1/tasks/([^/]+)", {"submit", "actions"})
 def get_task(handler, body, runner, groups):
-    handler._reply(200, handler.server.store.get_task(groups[0]))
+    ref = urllib.parse.unquote(groups[0])
+    handler._reply(200, handler.server.store.get_task(ref))
 
 
 @route("POST", "/v1/lease", r"/v1/lease", {"runner"})
@@ -856,7 +858,8 @@ def review(handler, body, runner, groups):
 @route("GET", "/v1/tasks/{id}/export", r"/v1/tasks/([^/]+)/export", {"submit"})
 def export_task(handler, body, runner, groups):
     try:
-        exported = handler.server.store.export(groups[0])
+        ref = urllib.parse.unquote(groups[0])
+        exported = handler.server.store.export(ref)
     except UnknownTask:
         handler._reply(404, {"error": "unknown task"})
         return
@@ -930,6 +933,7 @@ def actions(handler, body, runner, groups):
         if not isinstance(task_id, str):
             handler._reply(400, {"error": "task_id must be a string"})
             return
+        task_id = store.resolve_task_id(task_id)
         if action == "requeue":
             store.requeue(task_id)
         elif action == "rereview":

@@ -1551,7 +1551,8 @@ class TaskChip(NoSelectStatic):
         word = fleet_tui_model.state_word(status, s.get("id"), applied_ids)
         number = s.get("number")
         num = _clean(str(number)) if number is not None else ""
-        tid = _truncate_word(_clean(str(s.get("id") or "?")), id_w, self.ascii_only)
+        label = fleet_tui_model.task_display_name(s)
+        tid = _truncate_word(_clean(label), id_w, self.ascii_only)
         if status == "reviewing":
             actor = s.get("reviewer_runner") or "-"
         elif status == "queued" and s.get("waiting_reason"):
@@ -5775,15 +5776,16 @@ class ChatScreen(Screen):
                 task_id = str(task.get("id") or "")
                 if not task_id:
                     continue
+                name = fleet_tui_model.task_display_name(task)
                 waiting = str(task.get("waiting_reason") or "").strip()
                 if waiting and str(task.get("status") or "") == "queued":
-                    labels.append("%s %s" % (task_id, waiting))
+                    labels.append("%s %s" % (name, waiting))
                 else:
                     status = fleet_tui_model.state_word(
                         str(task.get("status") or "?"), task_id,
                         getattr(self.app, "_applied_ids", None),
                     )
-                    labels.append("%s %s" % (task_id, status))
+                    labels.append("%s %s" % (name, status))
             elif task:
                 labels.append(str(task))
         labels = labels[-5:]
@@ -9813,7 +9815,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             summary = summary or {}
             number = summary.get("number")
             num_w = max(num_w, len(str(number)) if number is not None else 0)
-            id_w = max(id_w, len(str(summary.get("id") or "")))
+            id_w = max(id_w, len(fleet_tui_model.task_display_name(summary)))
             status = str(summary.get("status") or "?")
             state_w = max(
                 state_w,

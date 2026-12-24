@@ -1266,10 +1266,12 @@ class HelperRollbackTest(unittest.TestCase):
                                 rollback=self.worker1_plan())
         self.assertEqual(run(), 1)
         restarts = [event[1] for event in self.kinds("restart")]
-        # the cockpit first (its own step), then this host's queue and runner,
-        # queue first, then the cockpit again on the good build
-        self.assertEqual(restarts[-3:], ["fleet-queue", "fleet-runner",
-                                        "fleet-cockpit"])
+        # the cockpit first (its own step), then this host's queue, runner and
+        # active companion services, queue first, then the cockpit again on the
+        # good build
+        self.assertEqual(restarts[-5:], ["fleet-queue", "fleet-runner",
+                                         "fleet-notify", "fleet-report",
+                                         "fleet-cockpit"])
         # nothing is dialled at the cockpit's own host, and vivobook still is
         rolled = [line for kind, line in self.kinds("run") if line.startswith("ssh")]
         self.assertFalse([line for line in rolled if "oracle-worker-1" in line])

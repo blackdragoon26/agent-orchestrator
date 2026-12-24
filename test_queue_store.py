@@ -1257,7 +1257,9 @@ class ShortTaskNameTest(unittest.TestCase):
         self.assertEqual(listed[0]["short_name"], "panel-wrap")
 
     def test_a_task_without_one_carries_an_empty_field(self):
-        self.assertEqual(self.store.get_task(self.submit())["short_name"], "")
+        # Omitting short_name now auto-derives a readable "<project>: <summary>" name.
+        derived = self.store.get_task(self.submit())["short_name"]
+        self.assertTrue(derived.startswith("sandbox:"), derived)
 
     def test_it_is_one_sanitized_capped_line(self):
         tid = self.submit(short_name="  panel \n wrap\t fix  ")
@@ -1265,9 +1267,9 @@ class ShortTaskNameTest(unittest.TestCase):
                          "panel wrap fix")
         capped = self.store.get_task(self.submit(short_name="x" * 500))
         self.assertEqual(len(capped["short_name"]), queue_store.SHORT_NAME_CHARS)
-        # whitespace is not a name
+        # whitespace falls back to a derived human name
         blank = self.store.get_task(self.submit(short_name="   \n  "))
-        self.assertEqual(blank["short_name"], "")
+        self.assertTrue(blank["short_name"].startswith("sandbox:"), blank["short_name"])
 
     def test_a_non_string_name_is_refused(self):
         for bad in (1, True, ["x"], {"a": 1}, 1.5):

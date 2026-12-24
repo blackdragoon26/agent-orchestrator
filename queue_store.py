@@ -255,6 +255,66 @@ def _validate_short_name(value):
     return text[:SHORT_NAME_CHARS].strip() or None
 
 
+_STRIP_PHASE_SUFFIX_RE = re.compile(r"\s+\((?:redo|review)(?:\s+\d+)?\)$", re.IGNORECASE)
+_SECRET_OR_URL_RE = re.compile(
+    r"\bBearer\s+\S+|\b(?:sk-|gh[pousr]_|ntfy[_.:-])[-_A-Za-z0-9:.]{6,}|"
+    r"https?://\S+|\b[0-9a-fA-F]{24,}\b|/(?:home|etc|var|tmp|root|mnt|usr)/\S*"
+)
+
+
+def _derive_short_name(project, task):
+    """Build a readable ``<project>: <what it does>`` label when no title was given.
+
+    Strips URLs, paths, quotes, slashes and token-shaped strings so auto-derived
+    names stay safe for phone alerts and ``fleet-admin`` references.
+    """
+    raw = str(task or "")
+    first = ""
+    for line in raw.splitlines():
+        cleaned = line.strip().lstrip("#*-•>` ").strip()
+        if cleaned:
+            first = cleaned
+            break
+    first = _SECRET_OR_URL_RE.sub("", first)
+    first = re.sub(r"[\"'`/\\;|$<>]", " ", first)
+    first = " ".join(first.split())
+    first = "".join(ch for ch in first if ch.isprintable()).strip()
+    # Keep up to the first sentence break if there is one early enough.
+    for sep in (". ", "; ", " -- "):
+        idx = first.find(sep)
+        if 8 <= idx <= 56:
+            first = first[:idx].strip()
+            break
+    if not first:
+        first = "task"
+    prefix = f"{project}: "
+    if first.casefold().startswith(prefix.casefold()):
+        candidate = first
+    else:
+        candidate = prefix + first
+    if len(candidate) > SHORT_NAME_CHARS:
+        cut = candidate[:SHORT_NAME_CHARS].rsplit(" ", 1)[0].strip()
+        candidate = cut if len(cut) >= len(prefix) + 4 else candidate[:SHORT_NAME_CHARS].strip()
+    return candidate or f"{project}: task"
+
+
+def _dedupe_short_name(db, short_name):
+    """Ensure ``short_name`` is unique among tasks; same name twice gets ``(2)``, ``(3)``..."""
+    rows = db.execute("SELECT short_name FROM tasks WHERE short_name IS NOT NULL").fetchall()
+    existing = {str(row[0]).casefold() for row in rows if row[0]}
+    if short_name.casefold() not in existing:
+        return short_name
+    n = 2
+    while True:
+        suffix = f" ({n})"
+        max_base = max(1, SHORT_NAME_CHARS - len(suffix))
+        base = short_name[:max_base].rstrip()
+        candidate = f"{base}{suffix}"
+        if candidate.casefold() not in existing:
+            return candidate
+        n += 1
+
+
 def _validate_name_list(value, field):
     if value is None:
         return None
@@ -653,11 +713,56 @@ def _attempt_dict(row):
     return attempt
 
 
-def _find_task(db, task_id, fields):
+def _resolve_task_id(db, ref, allow_partial=False):
+    """Resolve a task reference (exact id, exact short_name, or optional unique substring).
+
+    Writes (cancel, requeue, apply, rereview, set_priority) pass
+    ``allow_partial=False`` so a short substring can never act on the wrong task.
+    """
+    if not isinstance(ref, str) or not ref.strip():
+        raise UnknownTask(ref)
+    clean = " ".join(ref.split())
+    if _matches(_NAME, clean):
+        row = db.execute("SELECT id FROM tasks WHERE id = ?", (clean,)).fetchone()
+        if row is not None:
+            return str(row["id"])
+    # Strip trailing phase labels like "(redo)" or "(review)" so the user can
+    # copy/paste a live agent or task name directly.
+    stripped = _STRIP_PHASE_SUFFIX_RE.sub("", clean).strip()
+    targets = [clean.casefold()]
+    if stripped and stripped.casefold() != targets[0]:
+        targets.append(stripped.casefold())
+    rows = db.execute(
+        "SELECT id, short_name FROM tasks WHERE short_name IS NOT NULL "
+        "ORDER BY created DESC, id DESC"
+    ).fetchall()
+    for target in targets:
+        exact = [str(row["id"]) for row in rows
+                 if str(row["short_name"] or "").strip().casefold() == target]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1 and allow_partial:
+            return exact[0]
+    if allow_partial:
+        for target in targets:
+            if len(target) < 3:
+                continue
+            matches = [str(row["id"]) for row in rows
+                       if target in str(row["short_name"] or "").casefold()]
+            if len(matches) == 1:
+                return matches[0]
+    raise UnknownTask(ref)
+
+
+def _find_task(db, task_id, fields, allow_partial=False):
     if _matches(_NAME, task_id):
         task = db.execute(f"SELECT {fields} FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if task is not None:
             return task
+    resolved = _resolve_task_id(db, task_id, allow_partial=allow_partial)
+    task = db.execute(f"SELECT {fields} FROM tasks WHERE id = ?", (resolved,)).fetchone()
+    if task is not None:
+        return task
     raise UnknownTask(task_id)
 
 
@@ -1017,9 +1122,9 @@ class QueueStore:
             source_conversation, "source_conversation")
         ai = _validate_ai(ai)
         encoded_ai = None if ai is None else json.dumps(ai)
-        # The short human-readable name the submitting session gave the task:
-        # one sanitized line, capped, or nothing at all.
-        short_name = _validate_short_name(short_name)
+        # Every task gets a readable short name; omitted or blank titles are
+        # derived from the project and brief, and duplicates get numbered.
+        short_name = _validate_short_name(short_name) or _derive_short_name(project, task)
         enforce_known = (self._require_known_project if require_known_project is None
                          else bool(require_known_project))
 
@@ -1032,6 +1137,7 @@ class QueueStore:
                     "unknown project %s: not registered and served by no runner (fleet project add)"
                     % project
                 )
+            short_name = _dedupe_short_name(db, short_name)
             if task_id is None:
                 while True:
                     task_id = "t_" + secrets.token_hex(6)
@@ -1843,16 +1949,22 @@ class QueueStore:
                 )
             return [task_id for task_id, _ in affected]
 
+    def resolve_task_id(self, ref, allow_partial=False):
+        """Resolve a task ID or short name to its canonical task_id."""
+        with self._transaction(write=False) as db:
+            return _resolve_task_id(db, ref, allow_partial=allow_partial)
+
     def get_task(self, task_id):
         with self._transaction(write=False) as db:
             now = self._clock()
-            task = _task_dict(_find_task(db, task_id, _TASK_FIELDS))
+            task = _task_dict(_find_task(db, task_id, _TASK_FIELDS, allow_partial=True))
+            canonical_id = task["id"]
             task["waiting_reason"] = _waiting_reason(db, task, now)
             task["attempts"] = [
                 _attempt_dict(row) for row in db.execute(
                     # Insertion order breaks timestamp ties.
                     "SELECT * FROM attempts WHERE task_id = ? ORDER BY started, rowid",
-                    (task_id,),
+                    (canonical_id,),
                 )
             ]
             return task
@@ -1874,7 +1986,8 @@ class QueueStore:
         """The reviewed artifact of a ready task: its patch and the verdict
         that accepted it, bound together."""
         with self._transaction(write=False) as db:
-            task = _find_task(db, task_id, "project, base_sha, status")
+            task = _find_task(db, task_id, "id, project, base_sha, status")
+            canonical_id = task["id"]
             if task["status"] != "ready":
                 raise ValueError("task is not ready")
             review = None
@@ -1883,7 +1996,7 @@ class QueueStore:
                 SELECT id, provider, tree_id, digest, verdict, self_review FROM attempts
                 WHERE task_id = ? AND kind = 'review' ORDER BY started DESC, rowid DESC
                 """,
-                (task_id,),
+                (canonical_id,),
             ):
                 parsed = _parse_verdict(row["verdict"])
                 if parsed is not None and parsed.get("verdict") == "pass":
@@ -1900,7 +2013,7 @@ class QueueStore:
                 WHERE task_id = ? AND tree_id = ? AND digest = ?
                 ORDER BY rowid DESC LIMIT 1
                 """,
-                (task_id, row["tree_id"], row["digest"]),
+                (canonical_id, row["tree_id"], row["digest"]),
             ).fetchone()
             if patch is None:
                 raise ValueError("the reviewed patch is not stored")
@@ -2013,15 +2126,16 @@ class QueueStore:
 
     def cancel(self, task_id):
         with self._transaction() as db:
-            status = _find_task(db, task_id, "status")["status"]
+            row = _find_task(db, task_id, "id, status")
+            canonical_id, status = row["id"], row["status"]
             if status in ("running", "reviewing"):
-                db.execute("UPDATE tasks SET cancel_requested = 1 WHERE id = ?", (task_id,))
+                db.execute("UPDATE tasks SET cancel_requested = 1 WHERE id = ?", (canonical_id,))
             elif status != "cancelled":
                 # Nothing is running, so nothing can contradict the cancel:
                 # it is confirmed immediately.
                 db.execute(
                     "UPDATE tasks SET status = 'cancelled', cancel_confirmed = 1 WHERE id = ?",
-                    (task_id,),
+                    (canonical_id,),
                 )
 
     def mark_applied(self, task_id):
@@ -2034,7 +2148,8 @@ class QueueStore:
         ``rereview`` both refuse it).
         """
         with self._transaction() as db:
-            status = _find_task(db, task_id, "status")["status"]
+            row = _find_task(db, task_id, "id, status")
+            canonical_id, status = row["id"], row["status"]
             if status == "applied":
                 return
             if status != "ready":
@@ -2045,7 +2160,7 @@ class QueueStore:
                                  cancel_confirmed = 1
                 WHERE id = ?
                 """,
-                (task_id,),
+                (canonical_id,),
             )
 
     def requeue(self, task_id):
@@ -2059,7 +2174,8 @@ class QueueStore:
         is handed over, though all of them stay stored.
         """
         with self._transaction() as db:
-            status = _find_task(db, task_id, "status")["status"]
+            row = _find_task(db, task_id, "id, status")
+            canonical_id, status = row["id"], row["status"]
             if status not in ("escalated", "rejected", "cancelled"):
                 raise ValueError(f"cannot requeue a {status} task")
             db.execute(
@@ -2069,9 +2185,9 @@ class QueueStore:
                                  report = ''
                 WHERE id = ?
                 """,
-                (task_id,),
+                (canonical_id,),
             )
-            db.execute("DELETE FROM placement_failures WHERE task_id = ?", (task_id,))
+            db.execute("DELETE FROM placement_failures WHERE task_id = ?", (canonical_id,))
 
     def rereview(self, task_id):
         """Send a task back for REVIEW ONLY: the stored patch is reviewed again
@@ -2085,11 +2201,12 @@ class QueueStore:
         deleted and the patch bytes are never rewritten.
         """
         with self._transaction() as db:
-            status = _find_task(db, task_id, "status")["status"]
+            row = _find_task(db, task_id, "id, status")
+            canonical_id, status = row["id"], row["status"]
             if status not in ("escalated", "rejected", "ready"):
                 raise ValueError(f"cannot re-review a {status} task")
             stored = db.execute(
-                "SELECT 1 FROM patches WHERE task_id = ? LIMIT 1", (task_id,)
+                "SELECT 1 FROM patches WHERE task_id = ? LIMIT 1", (canonical_id,)
             ).fetchone()
             if stored is None:
                 raise ValueError("cannot re-review a task with no stored patch")
@@ -2099,12 +2216,12 @@ class QueueStore:
                                  last_feedback = '', cancel_requested = 0
                 WHERE id = ?
                 """,
-                (task_id,),
+                (canonical_id,),
             )
-            db.execute("DELETE FROM placement_failures WHERE task_id = ?", (task_id,))
+            db.execute("DELETE FROM placement_failures WHERE task_id = ?", (canonical_id,))
 
     def set_priority(self, task_id, priority):
         with self._transaction() as db:
-            _find_task(db, task_id, "id")
+            canonical_id = _find_task(db, task_id, "id")["id"]
             priority = _encode_priority(priority)
-            db.execute("UPDATE tasks SET priority = ? WHERE id = ?", (priority, task_id))
+            db.execute("UPDATE tasks SET priority = ? WHERE id = ?", (priority, canonical_id))

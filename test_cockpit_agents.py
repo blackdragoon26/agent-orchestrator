@@ -876,7 +876,7 @@ class ShortTaskNameAgentsTest(QueueAgentsTest):
         }
         worker, critic = self.agents()
         self.assertEqual(worker["short_name"], "panel-wrap")
-        self.assertEqual(critic["short_name"], "panel-wrap")
+        self.assertEqual(critic["short_name"], "panel-wrap (review)")
         # the real model is what the panel names, never the provider word
         self.assertEqual(worker["model"], "mistral-large-4-0")
         self.assertEqual(critic["model"], "claude-sonnet-4-6")

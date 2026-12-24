@@ -73,7 +73,11 @@ FORBIDDEN_REPOS = ("bpfilter", "hami", "myprod")
 AUTO_APPROVE_ACTIONS = frozenset({"apply", "push", "activate"})
 
 #: The fleet user services a restart may name.
-SERVICES = ("fleet-queue", "fleet-runner", "fleet-cockpit")
+SERVICES = ("fleet-queue", "fleet-runner", "fleet-cockpit",
+            "fleet-notify", "fleet-report")
+#: Companion user services on worker1 that execute code from ``~/fleet-run``
+#: alongside ``fleet-queue`` and must restart on every activation.
+COMPANION_SERVICES = ("fleet-notify", "fleet-report")
 
 #: Hosts a risky action may reach, in the operator's own naming.
 HOSTS = ("vivobook", "oracle-worker-1", "oracle-main-fleet")
@@ -214,6 +218,30 @@ _SHA = re.compile(r"[0-9a-f]{7,40}")
 #: sha, and never an option (the first character is never ``-``).
 _REV = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}")
 _TASK_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_TASK_REF_FORBIDDEN = frozenset("/\\;|&$`<>'\"")
+_TASK_PHASE_SUFFIX_RE = re.compile(r"\s+\((?:redo|review)(?:\s+\d+)?\)$", re.IGNORECASE)
+
+
+def _valid_task_ref(value):
+    text = str(value or "").strip()
+    if not text or len(text) > 96 or ".." in text or text.startswith("-"):
+        return False
+    if any(not ch.isprintable() or ch in _TASK_REF_FORBIDDEN for ch in text):
+        return False
+    return True
+
+
+def _matches_exact_task_ref(ref, detail):
+    """True when ``ref`` matches ``detail`` by exact id or exact short_name."""
+    clean = " ".join(str(ref or "").split())
+    canonical = str((detail or {}).get("id") or "")
+    if clean == canonical:
+        return True
+    short_name = " ".join(str((detail or {}).get("short_name") or "").split())
+    if not short_name:
+        return False
+    stripped = _TASK_PHASE_SUFFIX_RE.sub("", clean).strip()
+    return clean.casefold() == short_name.casefold() or stripped.casefold() == short_name.casefold()
 _REPO_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 
 
@@ -758,7 +786,7 @@ def check_action(action, detail=None, local_host="vivobook"):
                 return kind, detail
             if not task:
                 return kind, detail
-            if not _TASK_ID.fullmatch(task):
+            if not _valid_task_ref(task):
                 raise AdminError(400, "invalid task id")
         return kind, detail
     if verb == "apply":
@@ -905,7 +933,7 @@ def _check_apply(detail):
         # is nothing to prove ready, and a bare sha would apply an unreviewed
         # commit.
         raise AdminError(400, "apply needs a ready task id")
-    if not _TASK_ID.fullmatch(task):
+    if not _valid_task_ref(task):
         raise AdminError(400, "invalid task id")
     if sha and not _SHA.fullmatch(sha):
         raise AdminError(400, "invalid sha")
@@ -2164,13 +2192,14 @@ class AdminExecutor:
         queue; a queue failure there is a warning line, not a failed apply.
         """
         repo = self.repo_path(detail.get("repo") or "")
-        task = detail.get("task") or ""
-        if not task:
+        task_ref = detail.get("task") or ""
+        if not task_ref:
             raise AdminError(400, "apply needs a ready task id")
+        patch, base, canonical_id = self._reviewed_patch(task_ref, detail.get("sha") or "")
+        task = canonical_id or task_ref
         message = detail.get("message") or "chore: apply %s" % task
         check_text(message)
         check_attribution(message)
-        patch, base = self._reviewed_patch(task, detail.get("sha") or "")
         path = self._write_patch(patch)
         try:
             self._require(self._local(["git", "-C", repo, "apply", "--check",
@@ -2207,19 +2236,23 @@ class AdminExecutor:
         secret nor AI attribution would land with it.
         """
         detail = self.ops.task(task)
+        canonical_id = str(detail.get("id") or task)
+        if not _matches_exact_task_ref(task, detail):
+            raise AdminError(400, "task %r is a partial match; use the exact task name or id"
+                             % (task,))
         status = str(detail.get("status") or detail.get("state") or "")
         if status != "ready":
             raise AdminError(409, "task %s is %s, not ready to apply"
-                             % (task, status or "unknown"))
+                             % (canonical_id, status or "unknown"))
         base = str(detail.get("base_sha") or "")
         if sha and base and not base.startswith(sha):
             raise AdminDenied("refused: the task's reviewed base is %s, not %s"
                               % (base[:7], sha[:7]))
-        exported = self.ops.export(task)
+        exported = self.ops.export(canonical_id)
         patch = exported.get("patch") if isinstance(exported, dict) else None
         digest = str((exported or {}).get("digest") or "")
         if not isinstance(patch, (bytes, bytearray)) or not bytes(patch).strip():
-            raise AdminError(502, "task %s has no reviewed patch" % task)
+            raise AdminError(502, "task %s has no reviewed patch" % canonical_id)
         patch = bytes(patch)
         if digest and hashlib.sha256(patch).hexdigest() != digest:
             raise AdminDenied("refused: the exported patch does not match the "
@@ -2236,7 +2269,7 @@ class AdminExecutor:
                               "line(s)%s"
                               % (len(attributed),
                                  (": " + ", ".join(attributed[:5])) if attributed else ""))
-        return patch, base
+        return patch, base, canonical_id
 
     def _write_patch(self, patch):
         handle, path = tempfile.mkstemp(prefix="fleet-apply-", suffix=".patch")
@@ -3283,11 +3316,19 @@ def activation_steps(sha, home=None, local_host="vivobook"):
     steps.append(Step(4, "fleet-queue is active", host=queue_host,
                       argv=["systemctl", "--user", "is-active",
                             "fleet-queue.service"]))
+    steps.append(Step(4, "restart companion fleet services on worker1",
+                      host=queue_host,
+                      argv=["python3", "-c", _RESTART_COMPANION_SERVICES_SCRIPT,
+                            host_tree("oracle-worker-1")]))
     for host in ACTIVATION_HOSTS:
         steps.append(Step(5, "restart fleet-runner on %s" % host,
                           host=step_host(host),
                           argv=["systemctl", "--user", "restart",
                                 "fleet-runner.service"]))
+        steps.append(Step(5, "verify fleet services run %s on %s" % (tag, host),
+                          host=step_host(host),
+                          argv=["python3", "-c", _VERIFY_HOST_SERVICES_SCRIPT,
+                                sha, host_tree(host)]))
     steps.append(Step(6, "verify: /v1/machines answers 401 bare and 200 with a "
                          "chat token", ops_action="machines"))
     # From here on the cockpit this handler runs in is the thing being
@@ -3295,7 +3336,8 @@ def activation_steps(sha, home=None, local_host="vivobook"):
     steps.append(Step(6, "restart fleet-cockpit on %s" % local_host,
                       deferred={"do": "restart", "service": COCKPIT_SERVICE}))
     steps.append(Step(6, "fleet-cockpit is active",
-                      deferred={"do": "wait_active", "service": COCKPIT_SERVICE}))
+                      deferred={"do": "wait_active", "service": COCKPIT_SERVICE,
+                                "sha": sha, "tree": tree}))
     steps.append(Step(6, "verify /v1/machines after the restart",
                       deferred={"do": "machines"}))
     for runner in ACTIVATION_RUNNERS:
@@ -3305,6 +3347,180 @@ def activation_steps(sha, home=None, local_host="vivobook"):
     steps.append(Step(8, "verify: every runner back and healthy",
                       deferred={"do": "runners"}))
     return steps
+
+
+#: Restart every installed/active companion fleet user service (such as
+#: ``fleet-notify`` and ``fleet-report``) that runs code from ``fleet-run``.
+_RESTART_COMPANION_SERVICES_SCRIPT = r"""
+import os, subprocess, sys
+tree = os.path.realpath(os.path.expanduser(sys.argv[1]))
+skip = {'fleet-queue.service', 'fleet-runner.service', 'fleet-cockpit.service'}
+
+
+def systemctl(*args):
+    return subprocess.run(['systemctl', '--user'] + list(args),
+                          capture_output=True, text=True, timeout=60,
+                          stdin=subprocess.DEVNULL)
+
+
+def show_props(unit):
+    proc = systemctl('show', '-p', 'LoadState,ActiveState,Type,WorkingDirectory,ExecStart', unit)
+    props = {}
+    for line in (proc.stdout or '').splitlines():
+        if '=' in line:
+            key, val = line.split('=', 1)
+            props[key.strip()] = val.strip()
+    return props
+
+
+units = set()
+listed = systemctl('list-units', '--type=service', '--all', '--no-legend', '--no-pager', 'fleet-*.service')
+for line in (listed.stdout or '').splitlines():
+    parts = line.split()
+    for token in parts:
+        if token.endswith('.service') and token.startswith('fleet-'):
+            units.add(token)
+            break
+for known in ('fleet-notify.service', 'fleet-report.service'):
+    units.add(known)
+
+restarted = []
+for unit in sorted(units):
+    if unit in skip:
+        continue
+    props = show_props(unit)
+    if props.get('LoadState') != 'loaded':
+        continue
+    if props.get('Type') == 'oneshot':
+        continue
+    wd = props.get('WorkingDirectory', '')
+    cmd = props.get('ExecStart', '')
+    if 'fleet-run' not in wd and 'fleet-run' not in cmd and tree not in wd and tree not in cmd:
+        continue
+    if props.get('ActiveState') not in ('active', 'activating', 'reloading'):
+        enabled = systemctl('is-enabled', unit)
+        if enabled.returncode != 0:
+            continue
+    res = systemctl('restart', unit)
+    if res.returncode != 0:
+        raise SystemExit('restart %s failed: %s' % (unit, (res.stderr or res.stdout).strip()[:200]))
+    act = systemctl('is-active', unit)
+    if act.stdout.strip() not in ('active', 'activating', 'reloading'):
+        raise SystemExit('%s is not active after restart: %s' % (unit, act.stdout.strip()))
+    restarted.append(unit)
+print('  restarted companion services: %s' % (', '.join(restarted) or 'none'))
+"""
+
+
+#: Verify that ``tree`` is checked out at ``sha`` and every active fleet user
+#: service running from ``fleet-run`` on this host (other than
+#: ``fleet-cockpit.service``, which restarts in Phase 6) was started after the
+#: tree swap and is running healthy. Also restarts any remaining companion
+#: ``fleet-*.service`` on non-queue hosts before verifying.
+_VERIFY_HOST_SERVICES_SCRIPT = r"""
+import os, subprocess, sys, time
+sha = sys.argv[1].strip().lower()
+tree = os.path.realpath(os.path.expanduser(sys.argv[2]))
+head_proc = subprocess.run(['git', '-C', tree, 'rev-parse', 'HEAD'],
+                           capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
+actual = (head_proc.stdout or '').strip().lower()
+if head_proc.returncode != 0 or actual != sha:
+    raise SystemExit('tree %s is on %r, expected %s' % (tree, actual, sha[:7]))
+head_path_proc = subprocess.run(['git', '-C', tree, 'rev-parse', '--git-path', 'HEAD'],
+                                capture_output=True, text=True, timeout=30,
+                                stdin=subprocess.DEVNULL)
+head_rel = (head_path_proc.stdout or '').strip()
+head_file = head_rel if os.path.isabs(head_rel) else os.path.join(tree, head_rel or '.git/HEAD')
+try:
+    head_mtime = os.stat(head_file).st_mtime - 2.0
+except OSError as exc:
+    raise SystemExit('cannot stat git HEAD %s: %s' % (head_file, exc))
+
+
+def systemctl(*args):
+    return subprocess.run(['systemctl', '--user'] + list(args),
+                          capture_output=True, text=True, timeout=60,
+                          stdin=subprocess.DEVNULL)
+
+
+def show_props(unit):
+    proc = systemctl('show', '-p',
+                     'LoadState,ActiveState,Type,MainPID,ExecMainStartTimestampMonotonic,WorkingDirectory,ExecStart',
+                     unit)
+    props = {}
+    for line in (proc.stdout or '').splitlines():
+        if '=' in line:
+            key, val = line.split('=', 1)
+            props[key.strip()] = val.strip()
+    return props
+
+
+def start_epoch(props, pid):
+    try:
+        mono_usec = int(props.get('ExecMainStartTimestampMonotonic') or '0')
+    except ValueError:
+        mono_usec = 0
+    if mono_usec > 0:
+        mono_now = time.clock_gettime(time.CLOCK_MONOTONIC)
+        return time.time() - max(0.0, mono_now - (mono_usec / 1_000_000.0))
+    if pid > 0:
+        try:
+            return os.stat('/proc/%d' % pid).st_mtime
+        except OSError:
+            pass
+    return 0.0
+
+
+listed = systemctl('list-units', '--type=service', '--all', '--no-legend', '--no-pager', 'fleet-*.service')
+units = []
+for line in (listed.stdout or '').splitlines():
+    for token in line.split():
+        if token.endswith('.service') and token.startswith('fleet-'):
+            units.append(token)
+            break
+
+verified = []
+for unit in sorted(set(units)):
+    if unit == 'fleet-cockpit.service':
+        continue
+    props = show_props(unit)
+    if props.get('LoadState') != 'loaded' or props.get('Type') == 'oneshot':
+        continue
+    wd = props.get('WorkingDirectory', '')
+    cmd = props.get('ExecStart', '')
+    if 'fleet-run' not in wd and 'fleet-run' not in cmd and tree not in wd and tree not in cmd:
+        continue
+    is_active = props.get('ActiveState') in ('active', 'activating', 'reloading')
+    if not is_active:
+        enabled = systemctl('is-enabled', unit)
+        if unit in ('fleet-queue.service', 'fleet-runner.service') or enabled.returncode == 0:
+            raise SystemExit('%s is %s (expected active)' % (unit, props.get('ActiveState')))
+        continue
+    try:
+        pid = int(props.get('MainPID') or '0')
+    except ValueError:
+        pid = 0
+    started = start_epoch(props, pid)
+    if started < head_mtime and unit not in ('fleet-queue.service', 'fleet-runner.service'):
+        # Companion service on a non-queue host: restart it now and re-check.
+        res = systemctl('restart', unit)
+        if res.returncode != 0:
+            raise SystemExit('restart %s failed: %s' % (unit, (res.stderr or res.stdout).strip()[:200]))
+        props = show_props(unit)
+        try:
+            pid = int(props.get('MainPID') or '0')
+        except ValueError:
+            pid = 0
+        started = start_epoch(props, pid)
+    if props.get('ActiveState') not in ('active', 'activating', 'reloading') or pid <= 0:
+        raise SystemExit('%s is not running cleanly (state=%s pid=%s)' % (unit, props.get('ActiveState'), pid))
+    if started <= 0 or started < head_mtime:
+        raise SystemExit('%s (pid %d) started before swap to %s' % (unit, pid, sha[:7]))
+    verified.append('%s(pid=%d)' % (unit[:-8], pid))
+
+print('  verified %s: %s' % (sha[:7], ', '.join(verified) or 'no active services'))
+"""
 
 
 #: The remote-side backup: an online sqlite copy of ``queue.db`` plus a 0600
@@ -3486,6 +3702,55 @@ def wait_active(service, seconds=90):
             return proc.stdout.strip()
         time.sleep(POLL)
     raise SystemExit("%s did not come back active" % service)
+
+
+def verify_service_version(service, sha, tree):
+    '''Verify ``tree`` is on ``sha`` and ``service`` started after the swap.'''
+    unit = service if service.endswith(".service") else service + ".service"
+    real_tree = os.path.realpath(os.path.expanduser(str(tree)))
+    code, head = run(["git", "-C", real_tree, "rev-parse", "HEAD"])
+    if code != 0 or head.strip().lower() != str(sha).strip().lower():
+        raise SystemExit("%s tree is on %r, expected %s"
+                         % (unit, head.strip(), str(sha)[:7]))
+    hcode, hpath = run(["git", "-C", real_tree, "rev-parse", "--git-path", "HEAD"])
+    head_rel = hpath.strip() if hcode == 0 and hpath.strip() else ".git/HEAD"
+    head_file = head_rel if os.path.isabs(head_rel) else os.path.join(real_tree, head_rel)
+    try:
+        head_mtime = os.stat(head_file).st_mtime - 2.0
+    except OSError as exc:
+        raise SystemExit("%s cannot stat git HEAD %s: %s" % (unit, head_file, exc))
+    proc = systemctl("show", "-p",
+                     "ActiveState,MainPID,ExecMainStartTimestampMonotonic", unit)
+    props = {}
+    for line in (proc.stdout or "").splitlines():
+        if "=" in line:
+            key, val = line.split("=", 1)
+            props[key.strip()] = val.strip()
+    try:
+        pid = int(props.get("MainPID") or "0")
+    except ValueError:
+        pid = 0
+    try:
+        mono_usec = int(props.get("ExecMainStartTimestampMonotonic") or "0")
+    except ValueError:
+        mono_usec = 0
+    if mono_usec > 0:
+        mono_now = time.clock_gettime(time.CLOCK_MONOTONIC)
+        started = time.time() - max(0.0, mono_now - (mono_usec / 1_000_000.0))
+    elif pid > 0:
+        try:
+            started = os.stat("/proc/%d" % pid).st_mtime
+        except OSError:
+            started = 0.0
+    else:
+        started = 0.0
+    if props.get("ActiveState") not in ACTIVE or pid <= 0:
+        raise SystemExit("%s is not running cleanly (state=%s pid=%s)"
+                         % (unit, props.get("ActiveState"), pid))
+    if started <= 0 or started < head_mtime:
+        raise SystemExit("%s (pid %d) started before swap to %s"
+                         % (unit, pid, str(sha)[:7]))
+    log("verified %s pid=%d on %s" % (unit, pid, str(sha)[:7]))
 
 
 def pid_alive(pid):
@@ -3909,8 +4174,13 @@ def rollback(plan, reason):
         if str(host).startswith("oracle-worker-1"):
             # The queue restarts before the runners, exactly as an activation
             # does it: a runner that reconnects to a dead queue is no better
-            # off than a paused one.
+            # off than a paused one. Companion services follow if active.
             commands.insert(0, "systemctl --user restart fleet-queue.service")
+            for extra in ("fleet-notify.service", "fleet-report.service"):
+                commands.append(
+                    "(systemctl --user is-active -q %s || systemctl --user is-enabled -q %s) "
+                    "&& systemctl --user restart %s || true"
+                    % (extra, extra, extra))
         for command in commands:
             step_code, step_text = run(["ssh", target, command])
             if step_code != 0:
@@ -3925,6 +4195,15 @@ def rollback(plan, reason):
                 log("restarted %s here" % service)
             except SystemExit as error:
                 log("%s here failed: %s" % (service, error.code))
+        for extra in ("fleet-notify", "fleet-report"):
+            unit = extra + ".service"
+            if (systemctl("is-active", "-q", unit).returncode == 0
+                    or systemctl("is-enabled", "-q", unit).returncode == 0):
+                try:
+                    restart(extra)
+                    log("restarted %s here" % extra)
+                except SystemExit as error:
+                    log("%s here failed: %s" % (extra, error.code))
     try:
         restart("fleet-cockpit")
         log("fleet-cockpit: %s" % wait_active("fleet-cockpit"))
@@ -3995,8 +4274,12 @@ def run_step(step):
         restart(str(step.get("service") or ""))
         log("restarted %s" % step.get("service"))
     elif action == "wait_active":
-        log("%s: %s" % (step.get("service"),
-                        wait_active(str(step.get("service") or ""))))
+        service = str(step.get("service") or "")
+        log("%s: %s" % (service, wait_active(service)))
+        sha = str(step.get("sha") or "")
+        tree = str(step.get("tree") or "")
+        if sha and tree:
+            verify_service_version(service, sha, tree)
     elif action in HANDLERS:
         HANDLERS[action](step)
     else:

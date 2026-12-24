@@ -10,6 +10,7 @@ Usage::
 
 import argparse
 import base64
+import inspect
 import ipaddress
 import json
 import math
@@ -153,17 +154,40 @@ def _is_tailnet(host):
         return False
 
 
+_SECRET_RE = re.compile(
+    r"\bBearer\s+\S+|\b(?:sk-|gh[pousr]_|ntfy[_.:-])[-_A-Za-z0-9:.]{6,}|"
+    r"https?://\S+|\b[0-9a-fA-F]{24,}\b|/(?:home|etc|var|tmp|root|mnt|usr)/\S*"
+)
+
+
+def sanitize_label(value, max_len=80):
+    """Single-line printable human label for notifications (redacts tokens/URLs/paths)."""
+    cleaned = _SECRET_RE.sub("", str(value or ""))
+    text = " ".join(cleaned.split())
+    text = "".join(ch for ch in text if ch.isprintable()).strip()
+    return text[:max_len].strip()
+
+
 def read_tasks(home, timeout=DB_TIMEOUT):
-    """Read (id, project, status) for all tasks from home/queue.db read-only."""
+    """Read (id, project, status, short_name) for all tasks from home/queue.db read-only."""
     db_path = os.path.join(os.fspath(home), "queue.db")
     if not os.path.isfile(db_path):
         raise FileNotFoundError("queue.db not found")
     conn = sqlite3.connect(_read_only_uri(db_path), uri=True, timeout=timeout)
     try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "short_name" in cols:
+            rows = conn.execute(
+                "SELECT id, project, status, short_name FROM tasks ORDER BY id"
+            ).fetchall()
+            return [
+                (str(task_id), str(project), str(status), str(short_name or ""))
+                for task_id, project, status, short_name in rows
+            ]
         rows = conn.execute(
             "SELECT id, project, status FROM tasks ORDER BY id"
         ).fetchall()
-        return [(str(task_id), str(project), str(status)) for task_id, project, status in rows]
+        return [(str(task_id), str(project), str(status), "") for task_id, project, status in rows]
     finally:
         conn.close()
 
@@ -209,13 +233,24 @@ def save_state(path, sent):
         raise
 
 
-def build_notification(task_id, project, status):
-    """Build (body_bytes, headers_dict) for a task notification."""
+def build_notification(task_id, project, status, short_name=None):
+    """Build (body_bytes, headers_dict) for a task notification.
+
+    Shows the human short name when present (no weird IDs on the phone), and
+    falls back to the sanitized task_id for legacy tasks with no short name.
+    """
     safe_id = sanitize_field(task_id)
     safe_project = sanitize_field(project)
-    body = f"{safe_id} {status} ({safe_project})"
-    if status == "ready":
-        body = f"{body} - fleet apply {safe_id}"
+    label = sanitize_label(short_name) if short_name else ""
+    if label:
+        if label.casefold().startswith(f"{safe_project.casefold()}:"):
+            body = f"{label} — {status}"
+        else:
+            body = f"{label} ({safe_project}) — {status}"
+    else:
+        body = f"{safe_id} {status} ({safe_project})"
+        if status == "ready":
+            body = f"{body} - fleet apply {safe_id}"
     headers = {
         "Title": f"fleet {status}",
         "Tags": "white_check_mark" if status == "ready" else "warning",
@@ -249,9 +284,10 @@ def _split_login(url):
     return bare, "Basic " + base64.b64encode(pair.encode("utf-8")).decode("ascii")
 
 
-def send_notification(url, task_id, project, status, timeout=HTTP_TIMEOUT):
+def send_notification(url, task_id, project, status, timeout=HTTP_TIMEOUT,
+                      short_name=None):
     """POST one notification to URL. Returns (ok, status_or_error_class)."""
-    body, headers = build_notification(task_id, project, status)
+    body, headers = build_notification(task_id, project, status, short_name=short_name)
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _NoRedirectHandler(),
@@ -322,7 +358,7 @@ def run_cycle(
         return False
 
     if sent is None and not notify_existing:
-        sent = {task_id: status for task_id, _project, status in tasks}
+        sent = {row[0]: row[2] for row in tasks}
         tries.clear()
         try:
             save_state(state_path, sent)
@@ -338,11 +374,22 @@ def run_cycle(
     dirty = state_missing
     had_failure = False
 
-    current_ids = {task_id for task_id, _project, _status in tasks}
+    current_ids = {row[0] for row in tasks}
     for key in [k for k in tries if k[0] not in current_ids]:
         del tries[key]
 
-    for task_id, project, status in tasks:
+    try:
+        sig = inspect.signature(send_fn)
+        accepts_short_name = (
+            "short_name" in sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
+    except (TypeError, ValueError):
+        accepts_short_name = False
+
+    for row in tasks:
+        task_id, project, status = row[0], row[1], row[2]
+        short_name = row[3] if len(row) > 3 else ""
         prev = sent.get(task_id)
         if prev == status:
             _clear_tries(tries, task_id)
@@ -356,7 +403,10 @@ def run_cycle(
 
         _clear_tries(tries, task_id, keep_status=status)
         safe_id = sanitize_field(task_id)
-        ok, detail = send_fn(url, task_id, project, status)
+        if accepts_short_name:
+            ok, detail = send_fn(url, task_id, project, status, short_name=short_name)
+        else:
+            ok, detail = send_fn(url, task_id, project, status)
         if ok:
             _clear_tries(tries, task_id)
             sent[task_id] = status

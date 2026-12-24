@@ -77,7 +77,9 @@ READ_ONLY_PREAMBLE = (
     "think the design through with them. You cannot edit files, run commands, "
     "queue tasks or push anything, and nothing you propose is applied by you. "
     "Answer with the plan, the trade-offs and the questions worth settling "
-    "before any code is written."
+    "before any code is written. "
+    "Reply in plain words, at most 8 short lines: what happened, what it means, "
+    "and what you need from the user. No file links or function names unless asked."
 )
 #: Environment the planner never sees: the cockpit's admin and submit wiring
 #: (tokens, urls, spool paths) belong to the boss conversation only.
@@ -339,7 +341,7 @@ class _ClaudeStreamReader(threading.Thread):
             calls = []
             message = doc.get("message")
             content = message.get("content") if isinstance(message, dict) else None
-            tool_used = False
+            tool_entry = None
             if isinstance(content, list):
                 for block in content:
                     if not isinstance(block, dict):
@@ -348,9 +350,28 @@ class _ClaudeStreamReader(threading.Thread):
                             and isinstance(block.get("text"), str)):
                         self._pieces.append(block["text"])
                     elif block.get("type") == "tool_use":
-                        tool_used = True
+                        tool_entry = {"type": "effect", "role": "assistant"}
+                        name = block.get("name")
+                        if isinstance(name, str) and name.strip():
+                            tool_entry["tool"] = name.strip()
+                        inp = block.get("input")
+                        if isinstance(inp, dict):
+                            for key in ("command", "cmd"):
+                                if isinstance(inp.get(key), str) and inp[key].strip():
+                                    tool_entry["command"] = inp[key].strip()
+                                    break
+                            for key in ("description", "summary"):
+                                if isinstance(inp.get(key), str) and inp[key].strip():
+                                    tool_entry["summary"] = inp[key].strip()
+                                    break
+                            for key in ("file_path", "path", "pattern"):
+                                if isinstance(inp.get(key), str) and inp[key].strip():
+                                    tool_entry["path"] = inp[key].strip()
+                                    break
             self.steps += 1
-            calls.append((self.steps, tool_used))
+            entry = tool_entry if tool_entry is not None else {
+                "type": "message", "role": "assistant"}
+            calls.append((self.steps, entry))
             return calls
         if kind == "result":
             if isinstance(doc.get("subtype"), str):
@@ -389,13 +410,12 @@ class _ClaudeStreamReader(threading.Thread):
             calls = self._absorb(doc)
         if self.on_step is None:
             return
-        for step, tool in calls:
+        for step, entry in calls:
             # Outside the lock, and never after the turn it belongs to ended.
             if not self._live.is_set():
                 return
             try:
-                self.on_step(step, {"type": "effect" if tool else "message",
-                                    "role": "assistant"})
+                self.on_step(step, entry)
             except Exception:
                 pass
 

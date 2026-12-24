@@ -119,6 +119,61 @@ def is_tool_step(step_type):
     return any(marker in text for marker in TOOL_STEP_MARKERS)
 
 
+def _agy_step_entry(payload, tool):
+    """Build a TurnBoard-compatible streamed entry from one agy ``step_update``.
+
+    Extracts any tool name, shell command, summary, path or description the CLI
+    attached so the live chat strip and Agents box can show what the chat is
+    really doing (and on which machine) instead of bare ``thinking (step N)``.
+    """
+    entry = {"type": "effect" if tool else "message", "role": "assistant"}
+    if not isinstance(payload, dict):
+        return entry
+    step_type = payload.get("step_type")
+    if tool and isinstance(step_type, str) and step_type.strip():
+        entry["step_type"] = step_type.strip()
+    sources = [payload]
+    for nested_key in ("tool_call", "function_call", "action", "tool",
+                       "run_command", "command_status", "arguments", "args",
+                       "input", "params", "metadata"):
+        nested = payload.get(nested_key)
+        if isinstance(nested, dict):
+            sources.append(nested)
+            for inner_key in ("arguments", "args", "input", "params"):
+                inner = nested.get(inner_key)
+                if isinstance(inner, dict):
+                    sources.append(inner)
+    for src in sources:
+        if "tool" not in entry:
+            for key in ("tool_name", "tool", "name", "function"):
+                val = src.get(key)
+                if isinstance(val, str) and val.strip():
+                    entry["tool"] = val.strip()
+                    break
+        if "command" not in entry:
+            for key in ("command", "cmd", "command_line", "CommandLine"):
+                val = src.get(key)
+                if isinstance(val, str) and val.strip():
+                    entry["command"] = val.strip()
+                    break
+        if "summary" not in entry:
+            for key in ("tool_summary", "toolSummary", "summary", "description", "title"):
+                val = src.get(key)
+                if isinstance(val, str) and val.strip():
+                    entry["summary"] = val.strip()
+                    break
+        if "path" not in entry:
+            for key in ("path", "file_path", "Path", "target_file", "TargetFile"):
+                val = src.get(key)
+                if isinstance(val, str) and val.strip():
+                    entry["path"] = val.strip()
+                    break
+    if entry.get("command") or entry.get("tool") or entry.get("summary") or entry.get("path"):
+        if tool or entry.get("command") or entry.get("tool"):
+            entry["type"] = "effect"
+    return entry
+
+
 class AgySessions:
     """The cockpit session id -> agy conversation id map, in a 0600 JSON file.
 
@@ -209,6 +264,7 @@ class _AgyStreamReader(threading.Thread):
         self._live.set()
         self._preview = ""
         self._seen_steps = set()
+        self._step_details = {}
         self._pieces = []
 
     def _remember(self, line):
@@ -284,11 +340,22 @@ class _AgyStreamReader(threading.Thread):
                 self._pieces.append(text)
             index = payload.get("step_index")
             if (isinstance(index, int) and not isinstance(index, bool)
-                    and str(step_type or "").lower() not in NON_STEP_TYPES
-                    and index not in self._seen_steps):
-                self._seen_steps.add(index)
-                self.steps += 1
-                return [(self.steps, is_tool_step(step_type))]
+                    and str(step_type or "").lower() not in NON_STEP_TYPES):
+                tool = is_tool_step(step_type)
+                entry = _agy_step_entry(payload, tool)
+                sig = (entry.get("type"), entry.get("tool"),
+                       entry.get("command"), entry.get("summary"),
+                       entry.get("path"))
+                if index not in self._seen_steps:
+                    self._seen_steps.add(index)
+                    self._step_details[index] = sig
+                    self.steps += 1
+                    return [(self.steps, entry)]
+                if sig != self._step_details.get(index) and (
+                        entry.get("command") or entry.get("summary")
+                        or entry.get("tool") or entry.get("path")):
+                    self._step_details[index] = sig
+                    return [(self.steps, entry)]
             return []
         if event == "result":
             payload = doc.get("result")
@@ -318,13 +385,12 @@ class _AgyStreamReader(threading.Thread):
             calls = self._absorb(doc)
         if self.on_step is None:
             return
-        for step, tool in calls:
+        for step, entry in calls:
             # Outside the lock, and never after the turn it belongs to ended.
             if not self._live.is_set():
                 return
             try:
-                self.on_step(step, {"type": "effect" if tool else "message",
-                                    "role": "assistant"})
+                self.on_step(step, entry)
             except Exception:
                 pass
 

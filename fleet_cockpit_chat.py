@@ -31,6 +31,8 @@ Stdlib only.
 
 import json
 import os
+import re
+import shlex
 import socket
 import sys
 import threading
@@ -395,16 +397,190 @@ def _entry_text(entry, keys):
 def _tool_parts(entry):
     """(tool, detail) of one effect/callback entry: the tool that ran and what
     it ran on (a shell command, a path, a subagent's own prompt)."""
-    tool = _entry_text(entry, ("tool", "tool_name"))
-    detail = _entry_text(entry, ("command", "cmd", "name", "callback"))
+    tool = _entry_text(entry, ("tool", "tool_name", "step_type"))
+    detail = _entry_text(entry, ("command", "cmd", "summary", "path",
+                                 "name", "callback"))
     return tool, detail
 
 
-def _entry_parts(entry):
-    """(activity, subagent label) of one streamed entry, both sanitized."""
+_REMOTE_HOST_RE = re.compile(
+    r"\bfleet-admin\s+remote\b.*?--host(?:=|\s+)([A-Za-z0-9._-]+)"
+)
+_SSH_ARG_OPTS = frozenset({
+    "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L",
+    "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w",
+})
+_KNOWN_FLEET_HOSTS = {
+    "vivobook": "vivobook",
+    "worker1": "worker1",
+    "worker-1": "worker1",
+    "oracle-worker-1": "worker1",
+    "openclaw-server": "worker1",
+    "oracle-main": "oracle-main",
+    "oracle-main-fleet": "oracle-main",
+}
+
+
+def _parse_ssh_command(command):
+    """If ``command`` starts with ``ssh``, return ``(host, remote_cmd)``, else ``(None, command)``."""
+    text = " ".join(str(command or "").split())
+    if not text:
+        return None, ""
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        tokens = text.split()
+    if not tokens:
+        return None, text
+    head = os.path.basename(tokens[0])
+    if head != "ssh":
+        return None, text
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok in _SSH_ARG_OPTS:
+            idx += 2
+            continue
+        if tok.startswith("-") and len(tok) > 1:
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return None, text
+    dest = tokens[idx]
+    host = dest.rpartition("@")[2].strip().rstrip(":")
+    rest = " ".join(tokens[idx + 1:]).strip()
+    return (host or None), (rest or text)
+
+
+def detect_command_machine(command, default_machine=""):
+    """Infer which fleet machine a command actually runs on (e.g. ``ssh -t vivobook``)."""
+    text = str(command or "").strip()
+    if text:
+        match = _REMOTE_HOST_RE.search(text)
+        if match:
+            raw_host = match.group(1).strip().rstrip(":")
+            mapped = _KNOWN_FLEET_HOSTS.get(raw_host.lower())
+            if mapped:
+                return mapped
+            readable = readable_machine(raw_host)
+            if readable:
+                return readable
+        ssh_host, _rest = _parse_ssh_command(text)
+        if ssh_host:
+            mapped = _KNOWN_FLEET_HOSTS.get(ssh_host.lower())
+            if mapped:
+                return mapped
+            readable = readable_machine(ssh_host)
+            if readable:
+                return readable
+    return readable_machine(default_machine)
+
+
+def _strip_ssh_prefix(command):
+    """Return the remote command after ``ssh [opts] [user@]host`` when present."""
+    _host, rest = _parse_ssh_command(command)
+    return rest
+
+
+def _build_target_hint(command):
+    """Short project/target hint from a build command, or ''."""
+    for token in ("p4c", "bmv2", "behavioral-model", "bpfilter", "agent-orchestrator"):
+        if token in command.lower():
+            return token
+    match = re.search(r"--target\s+([A-Za-z0-9._-]+)", command)
+    if match:
+        return match.group(1)
+    return ""
+
+
+def describe_command_plain(command):
+    """Translate a shell command into plain human words (sanitized)."""
+    inner = _strip_ssh_prefix(command)
+    low = inner.lower()
+    # Check test runners BEFORE build commands so ``make test`` / ``make check``
+    # report "running tests" rather than "running build".
+    if any(tok in low for tok in ("pytest", "unittest", "ctest", "cargo test",
+                                   "go test", "make check", "make test")):
+        return "running tests"
+    if any(tok in low for tok in ("cmake --build", "ninja", "make ", "make\t",
+                                   "cargo build", "go build", "meson compile",
+                                   "npm run build", "mvn ", "gradle ")):
+        target = _build_target_hint(inner)
+        return sanitize_line(("building %s" % target) if target else "running build",
+                             ACTIVITY_CHARS)
+    if low == "make":
+        return "running build"
+    if "fleet-submit" in low:
+        return "queueing a task"
+    if "fleet-admin" in low:
+        if "activate" in low:
+            return "activating update"
+        if "push" in low:
+            return "pushing update"
+        if "apply" in low:
+            return "applying patch"
+        if "logs" in low:
+            return "reading logs"
+        return "checking fleet"
+    if re.search(r"\bgit\s+(status|diff|log|show)\b", low):
+        return "checking git"
+    if re.search(r"\bgit\s+(commit|push|fetch|pull|rebase|checkout)\b", low):
+        return "updating git"
+    if re.search(r"\b(grep|rg|find)\b", low):
+        return "searching files"
+    if re.search(r"\b(cat|head|tail|sed|less)\b", low):
+        return "reading files"
+    if re.search(r"\b(sleep|watch)\b", low):
+        return "waiting on command"
+    return sanitize_line("running %s" % inner, ACTIVITY_CHARS)
+
+
+def describe_activity_plain(entry, default_machine=""):
+    """(plain_words_activity, target_machine) for one streamed entry."""
+    machine = readable_machine(default_machine)
     if not isinstance(entry, dict):
-        return "thinking", None
-    return activity_of(entry), subagent_label(entry)
+        return "thinking", machine
+    if str(entry.get("type") or "") not in ("effect", "callback"):
+        return "thinking", machine
+    command = _entry_text(entry, ("command", "cmd"))
+    if command:
+        target = detect_command_machine(command, default_machine=machine)
+        return describe_command_plain(command), (target or machine)
+    summary = _entry_text(entry, ("summary", "description"))
+    if summary:
+        target = detect_command_machine(summary, default_machine=machine)
+        return sanitize_line(summary, ACTIVITY_CHARS), (target or machine)
+    tool = _entry_text(entry, ("tool", "tool_name", "step_type"))
+    path = _entry_text(entry, ("path", "file_path"))
+    low_tool = tool.lower()
+    base = os.path.basename(path.rstrip("/")) if path else ""
+    if any(k in low_tool for k in ("read", "view")):
+        text = ("reading %s" % base) if base else "reading files"
+        return sanitize_line(text, ACTIVITY_CHARS), machine
+    if any(k in low_tool for k in ("edit", "write", "replace")):
+        text = ("editing %s" % base) if base else "editing files"
+        return sanitize_line(text, ACTIVITY_CHARS), machine
+    if any(k in low_tool for k in ("grep", "glob", "search", "find")):
+        return "searching files", machine
+    if any(k in low_tool for k in ("command", "bash", "shell", "exec", "run")):
+        return "running command", machine
+    if base:
+        return sanitize_line("working on %s" % base, ACTIVITY_CHARS), machine
+    if tool:
+        return sanitize_line(tool.replace("_", " "), ACTIVITY_CHARS), machine
+    return "running tool", machine
+
+
+def _entry_parts(entry, default_machine=""):
+    """(activity, subagent label, plain_activity, target_machine) of one entry."""
+    if not isinstance(entry, dict):
+        return "thinking", None, "thinking", readable_machine(default_machine)
+    plain, machine = describe_activity_plain(entry, default_machine=default_machine)
+    return activity_of(entry), subagent_label(entry), plain, machine
 
 
 def _entry_snippet(entry):
@@ -556,13 +732,14 @@ def _turn_agent(entry):
         "provider": entry.get("provider"),
         "model": entry.get("model"),
         "effort": entry.get("effort"),
-        "machine": entry.get("machine"),
+        "machine": entry.get("activity_machine") or entry.get("machine"),
         "status": entry.get("status"),
         "activity": entry.get("activity"),
         "steps": entry.get("step"),
         "started_at": entry.get("started_at"),
         "finished_at": entry.get("finished_at"),
         "task_id": None,
+        "short_name": entry.get("short_name") or "",
     }
 
 
@@ -603,6 +780,17 @@ def turn_view(entry):
     phase = entry.get("phase")
     if phase:
         view["phase"] = str(phase)
+    activity = entry.get("activity_plain") or entry.get("activity")
+    if activity:
+        view["activity"] = str(activity)
+    machine = readable_machine(entry.get("activity_machine") or entry.get("machine"))
+    if machine:
+        view["machine"] = machine
+    since = entry.get("activity_since")
+    if since is None:
+        since = entry.get("started_at")
+    if since is not None:
+        view["activity_since"] = since
     return view
 
 
@@ -740,10 +928,12 @@ class TurnBoard:
     # -- writing ----------------------------------------------------------
 
     def start(self, conversation_id, phase="model", role=None, provider=None,
-              model=None, effort=None, machine=None):
+              model=None, effort=None, machine=None, short_name=None):
         """Mark a turn live at step 0, with the identity that runs it."""
         now = self._clock()
         key = str(conversation_id)
+        host = readable_machine(machine) or self.machine
+        name = " ".join(str(short_name or "").split())[:80]
         with self._lock:
             # A conversation that starts again is live again: a stale finished
             # entry for the same id must not shadow it.
@@ -758,7 +948,11 @@ class TurnBoard:
                 "effort": str(effort or ""),
                 # The board's own machine when the caller names none: the
                 # cockpit's host, normalized, never the kernel's host name.
-                "machine": readable_machine(machine) or self.machine,
+                "machine": host,
+                "activity_machine": host,
+                "activity_since": now,
+                "activity_plain": "thinking",
+                "short_name": name,
                 "status": "running",
                 "activity": "thinking",
                 "finished_at": None,
@@ -792,12 +986,14 @@ class TurnBoard:
         """
         key = str(conversation_id)
         now = self._clock()
-        activity, label = _entry_parts(entry)
         with self._lock:
             turn = self._turns.get(key)
             if turn is None:
                 return
-            self._note_locked(key, turn, entry, activity, label, now)
+            activity, label, plain, machine = _entry_parts(
+                entry, default_machine=turn.get("machine") or self.machine)
+            self._note_locked(key, turn, entry, activity, label, now,
+                              plain=plain, machine=machine)
             self._mirror_locked()
 
     def note_step(self, conversation_id, step, entry=None, phase=None):
@@ -809,13 +1005,15 @@ class TurnBoard:
         """
         key = str(conversation_id)
         now = self._clock()
-        activity, label = _entry_parts(entry)
         with self._lock:
             turn = self._turns.get(key)
             if turn is None:
                 return
+            activity, label, plain, machine = _entry_parts(
+                entry, default_machine=turn.get("machine") or self.machine)
             self._advance_locked(turn, step, phase, None, now)
-            self._note_locked(key, turn, entry, activity, label, now)
+            self._note_locked(key, turn, entry, activity, label, now,
+                              plain=plain, machine=machine)
             self._mirror_locked()
 
     def set_activity(self, conversation_id, activity):
@@ -829,7 +1027,10 @@ class TurnBoard:
             entry = self._turns.get(key)
             if entry is None:
                 return
+            if entry.get("activity_plain") != text:
+                entry["activity_since"] = now
             entry["activity"] = text
+            entry["activity_plain"] = text
             entry["updated"] = now
             self._mirror_locked()
 
@@ -944,9 +1145,10 @@ class TurnBoard:
             "provider": str(turn.get("provider") or ""),
             "model": str(turn.get("model") or ""),
             "effort": str(turn.get("effort") or ""),
-            "machine": str(turn.get("machine") or ""),
+            "machine": str(turn.get("activity_machine") or turn.get("machine") or ""),
             "status": "running",
             "activity": marker,
+            "short_name": label,
             "steps": 1,
             "started_at": now,
             "updated": now,
@@ -969,14 +1171,23 @@ class TurnBoard:
             if clean:
                 entry["activity"] = clean
 
-    def _note_locked(self, key, turn, entry, activity, label, now):
+    def _note_locked(self, key, turn, entry, activity, label, now,
+                     plain=None, machine=None):
         """The activity half of one step (caller holds the lock).
 
         The activity is already sanitized (``activity_of`` does that), and it
         is sanitized once more here: this is the field the HTTP answer and the
         mirror both read, so it is the one that must never carry a secret.
         """
-        turn["activity"] = sanitize_line(activity, ACTIVITY_CHARS) or "thinking"
+        clean_activity = sanitize_line(activity, ACTIVITY_CHARS) or "thinking"
+        clean_plain = sanitize_line(plain or clean_activity, ACTIVITY_CHARS) or "thinking"
+        clean_machine = readable_machine(machine) or str(turn.get("machine") or "")
+        if (clean_plain != turn.get("activity_plain")
+                or clean_machine != turn.get("activity_machine")):
+            turn["activity_since"] = now
+        turn["activity"] = clean_activity
+        turn["activity_plain"] = clean_plain
+        turn["activity_machine"] = clean_machine
         turn["updated"] = now
         if label:
             self._bump_subagent_locked(key, turn, label, turn["activity"], now)
@@ -1063,6 +1274,10 @@ class TurnBoard:
                 "model": str(entry.get("model") or ""),
                 "effort": str(entry.get("effort") or ""),
                 "machine": str(entry.get("machine") or ""),
+                "activity_machine": str(entry.get("activity_machine") or entry.get("machine") or ""),
+                "activity_since": _agent_time(entry.get("activity_since")) or float(started),
+                "activity_plain": str(entry.get("activity_plain") or entry.get("activity") or "thinking"),
+                "short_name": str(entry.get("short_name") or ""),
                 "status": "running",
                 "activity": str(entry.get("activity") or "thinking"),
                 "finished_at": None,
@@ -1294,12 +1509,19 @@ class ChatEngine:
         # whose settings name no role. The machine is the board's own (the
         # cockpit's ``--cockpit-host``, normalized), so every turn of this
         # server says the same readable name.
+        conv_title = " ".join(str(conversation.get("title") or "").split())
+        if not conv_title or conv_title.lower() == "new conversation":
+            conv_title = "boss" if is_boss else "chat"
+        proj_prefix = "%s: " % project["name"]
+        turn_name = (conv_title if conv_title.casefold().startswith(proj_prefix.casefold())
+                     else "%s%s" % (proj_prefix, conv_title))
         self.board.start(
             conversation_id,
             role="boss" if is_boss else "chat",
             provider=_identity_field(role, runner, "provider"),
             model=_identity_field(role, runner, "model"),
             effort=_identity_field(role, runner, "effort"),
+            short_name=turn_name,
         )
         failed = True
         reply = ""

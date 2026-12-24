@@ -3362,20 +3362,10 @@ class _FakeCockpit:
     def list_conversations(self, project=None):
         self._record("list_conversations", (project,))
         self._maybe_raise("list_conversations")
-        convs = [
+        return [
             dict(conv) for conv in self.conversations.values()
             if project is None or conv.get("project") == project
         ]
-        if project is not None:
-            # like the server: the pinned boss shows in every project view
-            pinned = next(
-                (dict(conv) for conv in self.conversations.values()
-                 if conv.get("pinned")),
-                None,
-            )
-            if pinned is not None and pinned.get("project") != project:
-                convs.append(pinned)
-        return convs
 
     def create_conversation(self, project, message=None, pinned=False, async_=False):
         """Create a conversation. ``async_`` is the server's 202 shape: the
@@ -4853,10 +4843,11 @@ class TestFleetTuiCockpit(unittest.TestCase):
                 self.assertIn("alpha", lines[0])
                 self.assertIn("newer chat", lines[1])
                 self.assertIn("older chat", lines[2])
-                # in a project view the boss is still on top
+                # in its own project view the boss is on top; in another project
+                # view it does not spill over
                 await pilot.press("escape")
                 await pilot.pause(0.05)
-                await pilot.press("p")  # cycle to a project filter
+                await app.set_project("alpha")
                 await pilot.pause(0.1)
                 await pilot.press("v")
                 self.assertTrue(
@@ -4867,12 +4858,24 @@ class TestFleetTuiCockpit(unittest.TestCase):
                 self.assertTrue(
                     await _until(
                         pilot,
-                        lambda: len(app.screen.query(fleet_tui.ConversationRow)) >= 1,
+                        lambda: len(app.screen.query(fleet_tui.ConversationRow)) == 1,
                     )
                 )
                 rows = list(app.screen.query(fleet_tui.ConversationRow))
-                first = _widget_plain(rows[0])
-                self.assertTrue(first.startswith("\u2605 boss"), first)
+                self.assertTrue(_widget_plain(rows[0]).startswith("\u2605 boss"))
+                await pilot.press("escape")
+                await pilot.pause(0.05)
+                await app.set_project("beta")
+                await pilot.pause(0.1)
+                await pilot.press("v")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: len(app.screen.query(fleet_tui.ConversationRow)) == 2,
+                    )
+                )
+                beta_lines = [_widget_plain(r) for r in app.screen.query(fleet_tui.ConversationRow)]
+                self.assertTrue(all("boss" not in line for line in beta_lines), beta_lines)
 
         asyncio.run(_run())
 

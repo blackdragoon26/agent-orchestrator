@@ -380,10 +380,10 @@ class StoreTest(unittest.TestCase):
         listed = store.list_conversations()
         self.assertEqual([c["id"] for c in listed],
                          [third["id"], second["id"], first["id"]])
-        # a project filter keeps the pinned one on top even when it belongs
-        # to another project
+        # a project filter shows only that project's own conversations: the
+        # boss chat belongs to its own project and does not spill into others
         listed = store.list_conversations("beta")
-        self.assertEqual([c["id"] for c in listed], [third["id"], second["id"]])
+        self.assertEqual([c["id"] for c in listed], [second["id"]])
         listed = store.list_conversations("alpha")
         self.assertEqual([c["id"] for c in listed],
                          [third["id"], first["id"]])
@@ -396,7 +396,7 @@ class StoreTest(unittest.TestCase):
         (self.home / "conversations.json").write_text(json.dumps(doc))
         listed = store.list_conversations("beta")
         self.assertEqual([c["id"] for c in listed],
-                         [third["id"], second["id"], "legacy00000"])
+                         [second["id"], "legacy00000"])
         self.assertEqual(store.pinned_conversation()["id"], third["id"])
         with self.assertRaises(UnknownConversation):
             store.pin_conversation("deadbeefdead")

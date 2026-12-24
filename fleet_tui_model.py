@@ -835,6 +835,18 @@ def _active_attempts(project_tasks, now):
         ai = task.get("ai") if isinstance(task.get("ai"), dict) else {}
         model = (_clean_field(attempt, ("model", "model_name"))
                  or _clean_field(ai.get(ai_role), ("model", "model_name")))
+        base_name = agent_short_name(task)
+        if base_name:
+            if kind == "review":
+                slot_name = "%s (review)" % base_name
+            elif int(task.get("revisions") or 0) >= 1:
+                revs = int(task.get("revisions") or 0)
+                slot_name = ("%s (redo)" % base_name if revs == 1
+                             else "%s (redo %d)" % (base_name, revs))
+            else:
+                slot_name = base_name
+        else:
+            slot_name = ""
         active.append({
             "runner": runner,
             "provider": provider,
@@ -845,7 +857,7 @@ def _active_attempts(project_tasks, now):
             "elapsed_s": _duration_s(attempt, now),
             "started": _number(attempt.get("started")) or 0.0,
             "model": model,
-            "short_name": agent_short_name(task),
+            "short_name": slot_name,
         })
     active.sort(key=lambda entry: entry["started"])
     return active
@@ -1288,21 +1300,57 @@ def turn_elapsed(turn, now=None):
     return elapsed if elapsed >= 0 else 0.0
 
 
-def thinking_line(turn=None, now=None, index=0, ascii_only=False):
-    """The alive thinking line: the step count, the spinner and the elapsed time.
+def format_since(ts):
+    """Local clock time ``HH:MM`` for an epoch timestamp, or '' when absent."""
+    value = _number(ts)
+    if value is None or value <= 0:
+        return ""
+    try:
+        return time.strftime("%H:%M", time.localtime(value))
+    except (OSError, OverflowError, ValueError):
+        return ""
 
-    ``thinking... (step 3) \u2839 12s`` while the boss works on a turn, and
-    ``thinking... \u2839 12s`` before the first step lands. The spinner advances with
-    ``index``, so a screen that repaints every tick really moves; the elapsed
-    time comes from the turn's own ``started_at``, so it keeps counting across a
-    repaint, a poll and a session rollover; the step count is the server's, so
-    it starts again from zero only when the server itself does.
+
+def thinking_line(turn=None, now=None, index=0, ascii_only=False):
+    """The alive status line while a chat turn is running.
+
+    When the server reports what the chat is really doing (``activity``,
+    ``machine``, ``activity_since``), shows the current command in plain words,
+    which machine it runs on, and since when:
+    ``building p4c on vivobook · since 19:10 (42m) ⠋``.
+    Falls back to ``thinking... (step 3) ⠹ 12s`` for older servers or turns
+    that carry only ``step`` and ``started_at``.
     """
     turn = turn if isinstance(turn, dict) else {}
     frame = spinner_frame(index, ascii_only)
     step = turn.get("step")
     if isinstance(step, bool) or not isinstance(step, int):
         step = 0
+    activity = _clean_field(turn, ("activity",))
+    machine = readable_machine(turn.get("machine"))
+    activity_since = _number(turn.get("activity_since"))
+    if activity or machine or activity_since is not None:
+        what = activity or "thinking"
+        head = "%s on %s" % (what, machine) if machine else what
+        since_ts = activity_since if activity_since is not None else _number(turn.get("started_at"))
+        since_clock = format_since(since_ts)
+        ref = _number(now)
+        if ref is None:
+            ref = time.time()
+        elapsed_s = None if since_ts is None else max(0.0, ref - since_ts)
+        elapsed = format_elapsed(elapsed_s)
+        sep = " - " if ascii_only else " \u00b7 "
+        meta = []
+        if since_clock:
+            meta.append("since %s" % since_clock)
+        if elapsed:
+            meta.append("(%s)" % elapsed if since_clock else elapsed)
+        if step > 0 and what == "thinking":
+            meta.append("step %d" % step)
+        tail = " ".join(meta)
+        if tail:
+            return "%s%s%s %s" % (head, sep, tail, frame)
+        return "%s %s" % (head, frame)
     line = "thinking..."
     if step > 0:
         line = "%s (step %d)" % (line, step)
@@ -2137,6 +2185,27 @@ def agent_job(agent):
 def agent_short_name(agent):
     """The short human-readable task name the boss gave the task, or ""."""
     return _clean_field(agent, ("short_name", "title"))
+
+
+def task_display_name(summary):
+    """Human-readable task label for lists and lines, keeping ``(redo)``/``(review)``."""
+    summary = summary if isinstance(summary, dict) else {}
+    explicit = _clean_field(summary, ("display_name",))
+    if explicit:
+        return explicit
+    base = agent_short_name(summary)
+    if not base:
+        return str(summary.get("id") or "?")
+    status = str(summary.get("status") or "").lower()
+    try:
+        revisions = int(summary.get("revisions") or 0)
+    except (TypeError, ValueError):
+        revisions = 0
+    if status == "reviewing":
+        return "%s (review)" % base
+    if status == "running" and revisions >= 1:
+        return "%s (redo)" % base if revisions == 1 else "%s (redo %d)" % (base, revisions)
+    return base
 
 
 def agent_elapsed(agent, now=None):

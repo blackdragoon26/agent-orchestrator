@@ -610,6 +610,18 @@ BRIEF_TESTS = ("The --acceptance command runs after the worker anyway, so ask in
                "BRIEF for one test file to be run at most, never the whole suite.")
 REPORT_TESTS = ("When you report a test run, paste the real last line of its output "
                 "(like \"FAILED (failures=7)\"), failures too, never your own count.")
+#: Plain-words reply rule applied to every chat (coding, planning, and boss).
+PLAIN_REPLY_RULE = (
+    "Reply in plain words, at most 8 short lines: what happened, what it means, "
+    "and what you need from the user. Refer to tasks by their short name "
+    "(never raw IDs), and omit file links or function names unless asked."
+)
+#: Guidance for keeping chats responsive while long builds run.
+LONG_JOB_RULE = (
+    "Long jobs: never sit waiting or block the chat on a long build -- queue "
+    "it with fleet-submit (wakes automatically when done) or run it in the "
+    "background (detached to a log file), report that it started, and stop immediately."
+)
 
 
 def build_preamble(project_name, repo, is_boss=False, repos=None):
@@ -642,8 +654,9 @@ def build_preamble(project_name, repo, is_boss=False, repos=None):
                  "(projects and tasks over HTTP).")
     lines.append("Queue the work with fleet-submit. When the user asks to create "
                  "or queue a task, call it on your very first tool call, exactly "
-                 "like this, and always pass a short human-readable --title (a "
-                 "few words, never the brief) so the fleet view can name it:")
+                 "like this, and always pass a short human-readable --title "
+                 "(a few words like \"bpfilter: fix number parsing\", never the "
+                 "brief) so the fleet view can name it:")
     lines.append("Add --arch amd64 (routes to vivobook), --machine <name> "
                  "(pins to one machine; waits while offline), or --report "
                  "(read-only/report task, finishes as done with no code "
@@ -659,10 +672,8 @@ def build_preamble(project_name, repo, is_boss=False, repos=None):
     lines.append("Put any \"check whether X is supported\" or \"find how Y works\" "
                  "instruction inside the BRIEF; the worker investigates it. "
                  + BRIEF_TESTS + " " + REPORT_TESTS)
-    lines.append("Long jobs: as soon as fleet-submit prints the task id, "
-                 "report that id to the user and stop immediately "
-                 "-- never sit waiting, sleeping or polling for a job to "
-                 "finish; you will be woken automatically when it finishes.")
+    lines.append(LONG_JOB_RULE)
+    lines.append(PLAIN_REPLY_RULE)
     return "\n".join(lines[:15 + len(repos or ())])
 
 
@@ -691,6 +702,7 @@ def build_plan_preamble(project_name, repo, repos=None):
         "Answer with the plan, the trade-offs and the questions worth settling "
         "before any code is written; the human decides what gets built and "
         "queues it.",
+        PLAIN_REPLY_RULE,
     ])
     return "\n".join(lines[:10 + len(repos or ())])
 
@@ -710,11 +722,10 @@ def _boss_preamble(project_name, repo, repos=None):
         "need a confirmation.",
         "Admin work goes through fleet-admin: status, runners, machines, logs "
         "(read-only, answered at once), and apply, push, restart, activate, "
-        "remote (risky).",
-        "A risky fleet-admin call shows the human a plain-words y/n card; tell "
-        "them what you asked for in one short sentence. It waits only briefly, "
-        "so if it says the card is still pending, ask again later with "
-        "fleet-admin wait --confirm-id ID. Never retry a cancelled action.",
+        "remote (risky; --task accepts a task name or ID).",
+        "A risky fleet-admin call shows a plain-words y/n card; tell the human "
+        "in one short sentence. If still pending, check with fleet-admin wait "
+        "--confirm-id ID. Never retry a cancelled action.",
         "apply, push and activate are auto-approved with no card in this "
         "conversation, for agent-orchestrator only; every other project and "
         "every restart/remote still waits for the human's y/n.",
@@ -732,16 +743,12 @@ def _boss_preamble(project_name, repo, repos=None):
         "finishes as done with no code changes and returns its report).",
         "<the brief: what to change, where, and how to check it>",
         "BRIEF",
-        "Queue the work with fleet-submit on your very first tool call and "
-        "always pass a short human-readable --title (a few words, never the "
-        "brief) so the fleet view can name the task; do not run git, grep, "
-        "cat, ls or curl, and do not read repository files before queueing.",
-        "Put any \"check whether X is supported\" instruction inside the BRIEF; "
-        "the worker investigates it. " + BRIEF_TESTS + " " + REPORT_TESTS,
-        "Long jobs: as soon as fleet-submit prints the task id, report that id "
-        "and stop immediately -- never sit waiting, sleeping or polling for a "
-        "long job to finish; the chat will be woken automatically when it "
-        "finishes.",
+        "Queue work with fleet-submit on your first tool call with a short "
+        "human-readable --title (like \"bpfilter: fix number parsing\"); do "
+        "not run git, grep, cat, ls or curl, and do not read repo files before "
+        "queueing. Put checks in the BRIEF. " + BRIEF_TESTS + " " + REPORT_TESTS,
+        LONG_JOB_RULE,
+        PLAIN_REPLY_RULE,
     ])
     return "\n".join(lines[:15 + len(repos or ())])
 
@@ -1320,6 +1327,12 @@ def conversation_tasks(state, conversation, limit=TASKS_SHOWN_MAX,
             doc = by_id[task_id]
             entry = {"id": task_id,
                      "status": str(doc.get("status") or "unknown")}
+            short_name = _task_short_name(doc)
+            if short_name:
+                entry["short_name"] = short_name
+            display_name = _task_display_name(doc)
+            if display_name and display_name != task_id:
+                entry["display_name"] = display_name
             waiting = doc.get("waiting_reason")
             if isinstance(waiting, str) and waiting.strip():
                 entry["waiting_reason"] = waiting.strip()
@@ -1330,10 +1343,14 @@ def conversation_tasks(state, conversation, limit=TASKS_SHOWN_MAX,
     for task_id in ids:
         status = "unknown"
         waiting = ""
+        short_name = ""
+        display_name = ""
         if queue is not None:
             try:
                 doc = queue.task(task_id)
                 status = str(doc.get("status") or "unknown")
+                short_name = _task_short_name(doc)
+                display_name = _task_display_name(doc)
                 if isinstance(doc.get("waiting_reason"), str):
                     waiting = doc["waiting_reason"].strip()
             except QueueRejected as error:
@@ -1343,6 +1360,10 @@ def conversation_tasks(state, conversation, limit=TASKS_SHOWN_MAX,
             except QueueUnreachable:
                 status = "unknown"
         entry = {"id": task_id, "status": status}
+        if short_name:
+            entry["short_name"] = short_name
+        if display_name and display_name != task_id:
+            entry["display_name"] = display_name
         if waiting:
             entry["waiting_reason"] = waiting
         out.append(entry)
@@ -1467,7 +1488,31 @@ def _task_short_name(task):
     return ""
 
 
-def _attempt_agent(task, attempt, role):
+def _task_display_name(task, attempt=None, role=None, ordinal=1):
+    """Human name of a task or attempt, keeping ``(redo)`` / ``(review)`` suffixes."""
+    task = task if isinstance(task, dict) else {}
+    base = _task_short_name(task)
+    if not base:
+        return ""
+    if role == "critic" or (isinstance(attempt, dict)
+                            and str(attempt.get("kind") or "") == "review"):
+        return "%s (review)" % base if ordinal <= 1 else "%s (review %d)" % (base, ordinal)
+    if role == "worker" or (isinstance(attempt, dict)
+                            and str(attempt.get("kind") or "") == "worker"):
+        if ordinal >= 2:
+            redo_num = ordinal - 1
+            return "%s (redo)" % base if redo_num == 1 else "%s (redo %d)" % (base, redo_num)
+        return base
+    status = str(task.get("status") or "").lower()
+    revisions = int(task.get("revisions") or 0)
+    if status == "reviewing":
+        return "%s (review)" % base
+    if status == "running" and revisions >= 1:
+        return "%s (redo)" % base if revisions == 1 else "%s (redo %d)" % (base, revisions)
+    return base
+
+
+def _attempt_agent(task, attempt, role, ordinal=1):
     """One worker/critic attempt as an agent entry (fields as agent_view)."""
     provider, model, effort = _ai_identity(task.get("ai"), role)
     return {
@@ -1485,7 +1530,7 @@ def _attempt_agent(task, attempt, role):
         "started_at": attempt.get("started"),
         "finished_at": attempt.get("ended"),
         "task_id": str(task.get("id") or ""),
-        "short_name": _task_short_name(task),
+        "short_name": _task_display_name(task, attempt=attempt, role=role, ordinal=ordinal),
     }
 
 
@@ -1519,9 +1564,21 @@ def _task_agent_entries(task):
             "task_id": task_id,
             "short_name": _task_short_name(task),
         })
+    worker_count = 0
+    review_count = 0
+    _NON_REVISION_STATUSES = frozenset({"ambiguous", "released", "placement_failed"})
     for attempt in attempts:
         role = "critic" if str(attempt.get("kind") or "") == "review" else "worker"
-        entries.append(_attempt_agent(task, attempt, role))
+        astat = str(attempt.get("status") or "").lower()
+        if role == "critic":
+            if astat not in _NON_REVISION_STATUSES:
+                review_count += 1
+            ordinal = max(1, review_count)
+        else:
+            if astat not in _NON_REVISION_STATUSES:
+                worker_count += 1
+            ordinal = max(1, worker_count)
+        entries.append(_attempt_agent(task, attempt, role, ordinal=ordinal))
     return entries
 
 
@@ -2584,14 +2641,14 @@ def one_line(text):
 def boss_auto_summary(auto, message, stopped=False):
     """One concise line about a finished auto turn: what the phone shows."""
     auto = auto if isinstance(auto, dict) else {}
-    task_id = str(auto.get("task_id") or "?")
+    label = str(auto.get("short_name") or auto.get("task_id") or "?")
     status = str(auto.get("status") or "?")
     if stopped:
         detail = "stopped"
     else:
         text = (message or {}).get("text") if isinstance(message, dict) else ""
         detail = chat_reply_headline(text) or "no reply"
-    return one_line("[auto] %s %s: %s" % (task_id, status, detail))[
+    return one_line("[auto] %s %s: %s" % (label, status, detail))[
         :BOSS_AUTO_SUMMARY_CHARS]
 
 
@@ -2639,7 +2696,8 @@ def activation_waiting(state):
     return False
 
 
-def start_boss_auto_turn(state, conversation, task_id, status, text):
+def start_boss_auto_turn(state, conversation, task_id, status, text,
+                         short_name=""):
     """Start one auto turn in the pinned boss conversation; True when it ran.
 
     It goes through the same 409-busy path a human's message takes, so a live
@@ -2657,9 +2715,11 @@ def start_boss_auto_turn(state, conversation, task_id, status, text):
     if activation_waiting(state):
         return False
     try:
-        start_async_turn(state, conversation_id, text,
-                         auto={"conversation": conversation_id,
-                               "task_id": str(task_id), "status": str(status)})
+        auto_doc = {"conversation": conversation_id,
+                    "task_id": str(task_id), "status": str(status)}
+        if short_name:
+            auto_doc["short_name"] = str(short_name)
+        start_async_turn(state, conversation_id, text, auto=auto_doc)
     except HttpError:
         # A busy conversation is the "skip this tick" answer, never an error.
         return False
@@ -3034,6 +3094,7 @@ class BossAutoWatcher:
 
     def _auto_prompt(self, conversation, task_id, status, task=None):
         """The message that wakes ``conversation`` for ``task_id``."""
+        label = _task_short_name(task) or task_id
         if status == "done":
             report = str((task or {}).get("report") or "").strip()
             if not report:
@@ -3043,27 +3104,29 @@ class BossAutoWatcher:
                         full = queue.task(task_id)
                         if isinstance(full, dict):
                             report = str(full.get("report") or "").strip()
+                            label = _task_short_name(full) or label
                     except Exception:
                         pass
             if len(report) > AUTO_REPORT_PROMPT_CHARS:
                 prefix = "[...truncated...]\n"
                 report = prefix + report[-(AUTO_REPORT_PROMPT_CHARS - len(prefix)):]
             if report:
-                return "[auto] %s is done (report):\n\n%s" % (task_id, report)
-            return "[auto] %s is done (report)." % task_id
+                return "[auto] %s is done (report):\n\n%s" % (label, report)
+            return "[auto] %s is done (report)." % label
         prompts = (BOSS_AUTO_PROMPTS if (conversation or {}).get("pinned")
                    else CHAT_AUTO_PROMPTS)
-        return prompts[status] % task_id
+        return prompts[status] % label
 
     def _start(self, conversation, task_id, status, task=None):
         """Start one auto turn; False when it did not start."""
         text = self._auto_prompt(conversation, task_id, status, task=task)
+        short_name = _task_short_name(task)
         dispatch = self._dispatch
         try:
             if dispatch is not None:
                 return bool(dispatch(conversation, task_id, status, text))
             return bool(start_boss_auto_turn(self.state, conversation, task_id,
-                                             status, text))
+                                             status, text, short_name=short_name))
         except Exception:
             return False
 
@@ -4352,13 +4415,20 @@ def start_async_turn(state, conversation_id, text, auto=None):
         # the 202 and the engine's own start would show the boss conversation
         # as a plain "chat" turn on no provider at all.
         answering = active_ai(state, conversation)
+        conv_title = " ".join(str(conversation.get("title") or "").split())
+        if not conv_title or conv_title.lower() == "new conversation":
+            conv_title = "boss" if conversation.get("pinned") else "chat"
+        proj_prefix = "%s: " % project["name"]
+        turn_name = (conv_title if conv_title.casefold().startswith(proj_prefix.casefold())
+                     else "%s%s" % (proj_prefix, conv_title))
         state.active_turns.start(
             conversation_id,
             role="boss" if conversation.get("pinned") else "chat",
             provider=answering.get("provider"),
             model=answering.get("model"),
             effort=answering.get("effort"),
-            machine=fleet_cockpit_chat.local_machine())
+            machine=fleet_cockpit_chat.local_machine(),
+            short_name=turn_name)
         signal = state.begin_stop_signal(conversation_id)
         thread = threading.Thread(target=_async_turn,
                                   args=(state, conversation_id, text, lock, signal, auto),

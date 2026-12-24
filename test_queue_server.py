@@ -1027,7 +1027,7 @@ class ShortTaskNameServerTest(ServerTest):
 
     def test_a_task_without_one_still_carries_the_field(self):
         self.submit()
-        self.assertEqual(self.task("x")["short_name"], "")
+        self.assertTrue(self.task("x")["short_name"].startswith("sandbox:"))
 
     def test_a_malformed_short_name_is_refused(self):
         for bad in (1, True, ["panel"], {"a": 1}):

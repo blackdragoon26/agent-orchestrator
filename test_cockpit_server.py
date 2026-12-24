@@ -1145,7 +1145,7 @@ class CockpitServerTest(unittest.TestCase):
         self.assertIn("short task name", preamble)
         self.assertIn("Do not run git, grep, cat, ls, ps or curl", preamble)
         self.assertIn("inside the BRIEF", preamble)
-        self.assertIn("report that id", preamble)
+        self.assertIn("stop immediately", preamble)
 
         status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id, token=s.chat,
                              body={"text": "second message"})
@@ -1178,9 +1178,8 @@ class CockpitServerTest(unittest.TestCase):
         status, doc = s.call("GET", "/v1/conversations?project=convproj", token=s.chat)
         convs = doc["conversations"]
         self.assertIn(conv_id, [c["id"] for c in convs])
-        # ... and first in every project view, even another project's
-        self.assertTrue(convs[0]["pinned"])
-        self.assertEqual(convs[0]["project"], "ghost")
+        # ... and does not spill into another project's view
+        self.assertEqual([c["id"] for c in convs], [conv_id])
         status, doc = s.call("GET", "/v1/conversations?project=ghost", token=s.chat)
         self.assertEqual([c["title"] for c in doc["conversations"]], ["boss"])
         self.assertTrue(doc["conversations"][0]["pinned"])
@@ -1216,8 +1215,10 @@ class CockpitServerTest(unittest.TestCase):
         for row in listed["conversations"]:
             self.assertIn("total_tokens", row)
             self.assertIsInstance(row["total_tokens"], int)
-        # the pinned boss never ran a turn: it reports a clean 0
-        boss = [row for row in listed["conversations"] if row["pinned"]]
+        # the pinned boss stays in its own project; listing all shows it with 0 tokens
+        status, all_listed = s.call("GET", "/v1/conversations", token=s.chat)
+        self.assertEqual(status, 200)
+        boss = [row for row in all_listed["conversations"] if row["pinned"]]
         self.assertTrue(boss)
         for row in boss:
             self.assertEqual(row["total_tokens"], 0)
@@ -1558,7 +1559,7 @@ class ChatTurnOverHTTPTest(unittest.TestCase):
         self.assertIn("Do not run git, grep, cat, ls, ps or curl", prompt)
         self.assertIn("the fleet workers do the reading and the coding", prompt)
         self.assertIn("inside the BRIEF", prompt)
-        self.assertIn("report that id to the user and stop", prompt)
+        self.assertIn("stop immediately", prompt)
         self.assertNotIn("Top-level:", prompt)
 
     def test_a_chunked_message_is_continued_without_a_synthetic_row(self):
@@ -3481,8 +3482,10 @@ class TestConversationTasksAndPin(unittest.TestCase):
         self.assertTrue(boss["pinned"])
         self.assertEqual(boss["project"], "ghost")  # first project in the sidebar
         self.assertEqual(boss["message_count"], 0)
-        # pinned first in a project view too
+        # scoped to its own project: other project views do not show it
         status, doc = s.call("GET", "/v1/conversations?project=seeded", token=s.chat)
+        self.assertEqual([c["title"] for c in doc["conversations"]], [])
+        status, doc = s.call("GET", "/v1/conversations?project=ghost", token=s.chat)
         self.assertEqual([c["title"] for c in doc["conversations"]], ["boss"])
 
     def test_create_with_pinned_true_unpins_the_boss(self):
