@@ -2225,3 +2225,36 @@ class QueueStore:
             canonical_id = _find_task(db, task_id, "id")["id"]
             priority = _encode_priority(priority)
             db.execute("UPDATE tasks SET priority = ? WHERE id = ?", (priority, canonical_id))
+
+    def update_queued_ai(self, project, ai):
+        """Merge ``ai`` role updates into waiting (``queued``) tasks for ``project``.
+
+        ``project`` must be a non-empty project name (never empty/None so a
+        missing project can never accidentally overwrite other projects). Only
+        the roles present in ``ai`` (e.g. ``worker`` and/or ``critic``) are
+        updated; untouched roles already stored on a task are preserved.
+        Running, reviewing, and finished tasks are never touched.
+        Returns the number of tasks updated.
+        """
+        if not isinstance(project, str) or not project.strip():
+            raise ValueError("project must be a non-empty string")
+        project = project.strip()
+        if not isinstance(ai, dict) or not ai:
+            raise ValueError("ai must be a non-empty object")
+        patch = _validate_ai(ai)
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT id, ai FROM tasks WHERE status = 'queued' AND project = ?",
+                (project,),
+            ).fetchall()
+            updated = 0
+            for row in rows:
+                existing = _parse_dict(row["ai"]) if row["ai"] else {}
+                merged = dict(existing) if isinstance(existing, dict) else {}
+                merged.update(patch)
+                db.execute(
+                    "UPDATE tasks SET ai = ? WHERE id = ? AND status = 'queued'",
+                    (json.dumps(merged), row["id"]),
+                )
+                updated += 1
+            return updated

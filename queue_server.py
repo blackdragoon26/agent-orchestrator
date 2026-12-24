@@ -906,6 +906,7 @@ _ACTION_SHAPES = {
     "cancel": {"action", "task_id"},
     "mark_applied": {"action", "task_id"},
     "set_priority": {"action", "task_id", "priority"},
+    "update_queued_ai": {"action", "project", "ai"},
 }
 
 
@@ -953,7 +954,7 @@ def actions(handler, body, runner, groups):
                 return
         else:
             store.cancel(task_id)
-    else:
+    elif action == "set_priority":
         task_id = body["task_id"]
         priority = body["priority"]
         if not isinstance(task_id, str):
@@ -963,6 +964,14 @@ def actions(handler, body, runner, groups):
             handler._reply(400, {"error": "priority must be an int"})
             return
         store.set_priority(task_id, priority)
+    elif action == "update_queued_ai":
+        project = body["project"]
+        if not isinstance(project, str) or not project.strip():
+            handler._reply(400, {"error": "project must be a non-empty string"})
+            return
+        updated = store.update_queued_ai(project=project.strip(), ai=body["ai"])
+        handler._reply(200, {"ok": True, "updated": updated})
+        return
     handler._reply(200, {"ok": True})
 
 

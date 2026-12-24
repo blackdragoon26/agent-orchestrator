@@ -614,7 +614,8 @@ REPORT_TESTS = ("When you report a test run, paste the real last line of its out
 PLAIN_REPLY_RULE = (
     "Reply in plain words, at most 8 short lines: what happened, what it means, "
     "and what you need from the user. Refer to tasks by their short name "
-    "(never raw IDs), and omit file links or function names unless asked."
+    "(never raw IDs), omit file links or function names unless asked, and "
+    "never say done on code you wrote yourself before another model reviewed it."
 )
 #: Guidance for keeping chats responsive while long builds run.
 LONG_JOB_RULE = (
@@ -1013,6 +1014,19 @@ class QueueActions:
         if not isinstance(doc, list):
             raise QueueRejected(0, "malformed answer from the queue")
         return [entry for entry in doc if isinstance(entry, dict)]
+
+    def update_queued_ai(self, project, ai):
+        """Switch waiting (``queued``) tasks in ``project`` to ``ai`` settings."""
+        _status, raw = self._request(
+            "POST", "/v1/actions",
+            {"action": "update_queued_ai", "project": project or "", "ai": ai},
+            self._actions_token,
+        )
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return 0
+        return int(doc.get("updated") or 0) if isinstance(doc, dict) else 0
 
     def export_task(self, task_id):
         """GET /v1/tasks/{id}/export with the submit token (its own role) -> the
@@ -3190,7 +3204,7 @@ class CockpitState:
                  admins=None, admin_executor=None, ai_home=None, runners=None,
                  fallback_role=None, vibe_home=None, quota_provider=None,
                  viewers=None, chat_notify=None, boss_auto=None,
-                 boss_daily_cap=BOSS_AUTO_DEFAULT_CAP):
+                 boss_daily_cap=BOSS_AUTO_DEFAULT_CAP, code_reviewer=None):
         self.store = store
         self.vibe = vibe
         self.projects_root = projects_root
@@ -3228,6 +3242,7 @@ class CockpitState:
         # server without wiring either one.
         self._chat_guard = threading.Lock()
         self.chat = chat
+        self.code_reviewer = code_reviewer
         self.chat_config = chat_config
         # Where ai_settings.json (and the optional ai_catalog.json overlay)
         # live, and how to build a runner per provider. With no factory for a
@@ -3366,7 +3381,8 @@ class CockpitState:
                     board=self.active_turns,
                     resolve=lambda project: self.role_for("boss", project),
                     runner_factory=self.runner_for,
-                    fallback=self.fallback_role)
+                    fallback=self.fallback_role,
+                    code_reviewer=self.code_reviewer)
             return self.chat
 
     # -- swappable AI -------------------------------------------------------
@@ -3445,6 +3461,72 @@ class CockpitState:
                                                         project=name)
         return {"catalog": catalog, "defaults": settings["defaults"],
                 "projects": settings["projects"], "effective": effective}
+
+    def queued_tasks_for_scope(self, scope="global", project=None, roles=None):
+        """Count waiting (``queued``) tasks affected by a settings change."""
+        if scope == "project" and not str(project or "").strip():
+            raise HttpError(400, "project is required when scope is project")
+        if self.queue_actions is None:
+            return {"count": 0, "projects": []}
+        try:
+            all_tasks = self.queue_actions.list_tasks()
+        except (QueueRejected, QueueUnreachable) as exc:
+            raise HttpError(502, "cannot read queue tasks: %s" % exc) from None
+        wanted_roles = [r for r in (roles or ("worker", "critic"))
+                        if r in ("worker", "critic")]
+        if not wanted_roles:
+            return {"count": 0, "projects": []}
+        settings = self.ai_settings()
+        overrides = settings.get("projects") or {}
+        matched_projects = set()
+        count = 0
+        target_project = str(project or "").strip()
+        for task in all_tasks:
+            if str(task.get("status") or "").lower() != "queued":
+                continue
+            proj = str(task.get("project") or "").strip()
+            if not proj:
+                continue
+            if scope == "project":
+                if proj == target_project:
+                    count += 1
+                    matched_projects.add(proj)
+            else:
+                proj_ov = overrides.get(proj) or {}
+                if any(not isinstance(proj_ov.get(r), dict) for r in wanted_roles):
+                    count += 1
+                    matched_projects.add(proj)
+        return {"count": count, "projects": sorted(matched_projects)}
+
+    def switch_queued_tasks(self, scope="global", project=None, roles=None):
+        """Update waiting (``queued``) tasks to match the current effective AI settings."""
+        if scope == "project" and not str(project or "").strip():
+            raise HttpError(400, "project is required when scope is project")
+        if self.queue_actions is None:
+            return {"ok": True, "updated": 0}
+        wanted_roles = [r for r in (roles or ("worker", "critic"))
+                        if r in ("worker", "critic")]
+        if not wanted_roles:
+            return {"ok": True, "updated": 0}
+        info = self.queued_tasks_for_scope(scope, project, roles=wanted_roles)
+        settings = self.ai_settings()
+        overrides = settings.get("projects") or {}
+        total = 0
+        for proj in info["projects"]:
+            if scope == "project":
+                proj_roles = wanted_roles
+            else:
+                proj_ov = overrides.get(proj) or {}
+                proj_roles = [r for r in wanted_roles
+                              if not isinstance(proj_ov.get(r), dict)]
+            if not proj_roles:
+                continue
+            ai_block = {r: self.role_for(r, proj) for r in proj_roles}
+            try:
+                total += self.queue_actions.update_queued_ai(proj, ai_block)
+            except (QueueRejected, QueueUnreachable) as exc:
+                raise HttpError(502, "failed to switch queued tasks: %s" % exc) from None
+        return {"ok": True, "updated": total}
 
     def update_ai_settings(self, body):
         """Apply one PUT /v1/settings/ai body and answer with the new view.
@@ -4566,6 +4648,44 @@ def put_ai_settings(handler, body, role, groups):
     CockpitState.update_ai_settings); answers with the new view, 400 on an
     unknown provider/model/role/effort."""
     handler._reply(200, handler.server.state.update_ai_settings(body))
+
+
+@route("GET", "/v1/settings/ai/queued", r"/v1/settings/ai/queued", {"chat", "actions"})
+def get_ai_settings_queued(handler, body, role, groups):
+    """Count waiting (``queued``) tasks affected by a settings change."""
+    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query)
+    scope = (qs.get("scope") or ["global"])[0]
+    project = (qs.get("project") or [None])[0]
+    raw_roles = (qs.get("roles") or [""])[0]
+    roles = [r.strip() for r in raw_roles.split(",") if r.strip()] or None
+    if scope not in ("global", "project"):
+        raise HttpError(400, "scope must be global or project")
+    if scope == "project" and not str(project or "").strip():
+        raise HttpError(400, "project is required when scope is project")
+    handler._reply(200, handler.server.state.queued_tasks_for_scope(
+        scope, project, roles=roles))
+
+
+@route("POST", "/v1/settings/ai/switch-queued", r"/v1/settings/ai/switch-queued", {"chat", "actions"})
+def post_ai_settings_switch_queued(handler, body, role, groups):
+    """Switch waiting (``queued``) tasks to the newly saved AI settings."""
+    error = require_keys(body, {"scope", "project", "roles"}, {"scope"})
+    if error:
+        raise HttpError(400, error)
+    scope = str(body.get("scope") or "")
+    if scope not in ("global", "project"):
+        raise HttpError(400, "scope must be global or project")
+    project = body.get("project")
+    if project is not None and not isinstance(project, str):
+        raise HttpError(400, "project must be a string")
+    if scope == "project" and not str(project or "").strip():
+        raise HttpError(400, "project is required when scope is project")
+    roles = body.get("roles")
+    if roles is not None and (not isinstance(roles, list)
+                              or not all(isinstance(r, str) for r in roles)):
+        raise HttpError(400, "roles must be a list of role names")
+    handler._reply(200, handler.server.state.switch_queued_tasks(
+        scope, project, roles=roles))
 
 
 @route("GET", "/v1/boss/auto", r"/v1/boss/auto", {"chat", "actions"})
@@ -5850,6 +5970,18 @@ def build_parser():
     return parser
 
 
+def make_code_reviewer(state, run_cmd=None):
+    """Build the live cross-model code reviewer closure wired into ChatEngine."""
+    def _review(repo, before_head, writer_role, project):
+        critic = state.role_for("critic", project)
+        return fleet_cockpit_chat.cross_model_review_diff(
+            repo=repo, before_baseline=before_head,
+            writer_role=writer_role, critic_role=critic,
+            run_cmd=run_cmd,
+        )
+    return _review
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -6137,6 +6269,8 @@ def main(argv=None):
                          # once its sockets are bound.
                          boss_daily_cap=args.boss_daily_cap)
     live_state["state"] = state
+    live_code_reviewer = make_code_reviewer(state)
+    state.code_reviewer = live_code_reviewer
     # Built from the state, so a turn resolves the boss role and picks its
     # runner per message (and falls back to Mistral when it must).
     state.chat = ChatEngine(store=store, vibe=vibe, turns_dir=turns_dir,
@@ -6146,7 +6280,8 @@ def main(argv=None):
                             board=active_turns, waits=confirm_waits,
                             resolve=lambda project: state.role_for("boss", project),
                             runner_factory=state.runner_for,
-                            fallback=state.fallback_role)
+                            fallback=state.fallback_role,
+                            code_reviewer=live_code_reviewer)
     admin_executor.ops = QueueAdminOps(state)
     # The activation drain's own two files: the live-turn board the detached
     # helper watches before it restarts this cockpit, and the note it leaves

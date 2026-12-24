@@ -29,11 +29,13 @@ server) still shows ``thinking... (step N)``.
 Stdlib only.
 """
 
+import hashlib
 import json
 import os
 import re
 import shlex
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -47,7 +49,7 @@ from fleet_cockpit_store import (atomic_write_bytes, counter, project_repos,
 from fleet_cockpit_vibe import (CHUNK_STOP_REASONS, ConfirmWaits,
                                 ProviderUnavailableError, cached_usage,
                                 looks_provider_unavailable, new_tokens)
-from redact import sanitize_line, sanitize_lines
+from redact import redact, sanitize_line, sanitize_lines
 
 # The one hidden per-message guard. The token half counts NEW tokens only
 # (output plus uncached input), so it is far above any useful message, and the
@@ -1329,6 +1331,272 @@ def multi_repos(project):
     return repos if len(repos) > 1 else None
 
 
+#: Maximum diff bytes sent to the cross-model reviewer for chat-written code.
+CHAT_REVIEW_DIFF_CHARS = 128000
+#: Wall-clock timeout (seconds) for an automated cross-model code review.
+CHAT_REVIEW_TIMEOUT = 120
+
+
+def _untracked_files(repo):
+    """Return sorted relative paths of untracked non-symlink files inside ``repo``."""
+    real_repo = os.path.realpath(repo)
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            capture_output=True, timeout=15, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if proc.returncode != 0:
+        return None, None
+    raw = proc.stdout or b""
+    untracked = []
+    idx = 0
+    parts = raw.split(b"\x00")
+    while idx < len(parts):
+        item = parts[idx]
+        idx += 1
+        if len(item) < 4:
+            continue
+        code = item[:2]
+        path_bytes = item[3:]
+        if code.startswith((b"R", b"C")) or code.endswith((b"R", b"C")):
+            # Renames/copies emit an extra NUL-terminated source path.
+            idx += 1
+        if code == b"??":
+            rel = path_bytes.decode("utf-8", "replace")
+            full = os.path.join(repo, rel)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            real_full = os.path.realpath(full)
+            if not (real_full == real_repo or real_full.startswith(real_repo + os.sep)):
+                continue
+            untracked.append(rel)
+    return raw, sorted(untracked)
+
+
+def repo_code_signature(repo):
+    """Snapshot a git repo's HEAD, pre-existing tracked baseline, and untracked file hashes."""
+    if not repo or not os.path.isdir(repo):
+        return None
+    try:
+        head_proc = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "HEAD"],
+            capture_output=True, text=True, errors="replace",
+            timeout=15, stdin=subprocess.DEVNULL,
+        )
+        if head_proc.returncode != 0:
+            return None
+        head = head_proc.stdout.strip()
+        diff_proc = subprocess.run(
+            ["git", "-C", repo, "diff", "HEAD"],
+            capture_output=True, timeout=15, stdin=subprocess.DEVNULL,
+        )
+        if diff_proc.returncode != 0:
+            return None
+        # Capture pre-existing dirty tracked state as a dangling commit object
+        # (never modifies working tree or stash list) so earlier uncommitted
+        # work is not reviewed as the chat's own edits.
+        stash_proc = subprocess.run(
+            ["git", "-C", repo, "stash", "create"],
+            capture_output=True, text=True, errors="replace",
+            timeout=15, stdin=subprocess.DEVNULL,
+        )
+        base_ref = (stash_proc.stdout.strip()
+                    if stash_proc.returncode == 0 and stash_proc.stdout.strip()
+                    else head)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    status_raw, untracked = _untracked_files(repo)
+    if status_raw is None:
+        return None
+    hasher = hashlib.sha256()
+    hasher.update(head.encode("utf-8", "replace"))
+    hasher.update(b"\x00")
+    hasher.update(status_raw)
+    hasher.update(b"\x00")
+    hasher.update(diff_proc.stdout or b"")
+    untracked_hashes = {}
+    for rel in untracked:
+        full = os.path.join(repo, rel)
+        try:
+            with open(full, "rb") as fh:
+                data = fh.read(262144)
+        except OSError:
+            return None
+        file_hash = hashlib.sha256(data).hexdigest()
+        untracked_hashes[rel] = file_hash
+        hasher.update(b"\x00U:")
+        hasher.update(rel.encode("utf-8", "replace"))
+        hasher.update(b"\x00")
+        hasher.update(data)
+    return {
+        "head": head,
+        "base_ref": base_ref,
+        "sig": hasher.hexdigest(),
+        "untracked_hashes": untracked_hashes,
+    }
+
+
+def repo_diff_for_review(repo, before_baseline, max_chars=CHAT_REVIEW_DIFF_CHARS):
+    """Collect redacted git diff + newly added/modified untracked files since ``before_baseline``.
+
+    ``before_baseline`` may be a dict from :func:`repo_code_signature` (using
+    its ``base_ref`` and ``untracked_hashes`` so pre-existing uncommitted work
+    is excluded) or a plain git commit SHA string.
+    Returns ``(diff_text, truncated, error)``. Never silently succeeds on git
+    failure or truncated diff.
+    """
+    if isinstance(before_baseline, dict):
+        ref = before_baseline.get("base_ref") or before_baseline.get("head") or "HEAD"
+        prior_untracked = dict(before_baseline.get("untracked_hashes") or {})
+    else:
+        ref = str(before_baseline or "HEAD")
+        prior_untracked = {}
+    parts = []
+    truncated = False
+    try:
+        diff_proc = subprocess.run(
+            ["git", "-C", repo, "diff", ref],
+            capture_output=True, text=True, errors="replace",
+            timeout=20, stdin=subprocess.DEVNULL,
+        )
+        if diff_proc.returncode != 0:
+            return "", False, "git diff failed"
+        if diff_proc.stdout.strip():
+            parts.append(diff_proc.stdout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "", False, "git diff error (%s)" % type(exc).__name__
+    status_raw, untracked = _untracked_files(repo)
+    if status_raw is None:
+        return "", False, "git status failed"
+    for rel in untracked:
+        full = os.path.join(repo, rel)
+        try:
+            with open(full, "rb") as fh:
+                raw_bytes = fh.read(max(262144, max_chars + 1))
+        except OSError:
+            return "", False, "unreadable new file %s" % rel
+        file_hash = hashlib.sha256(raw_bytes[:262144]).hexdigest()
+        if rel in prior_untracked and prior_untracked[rel] == file_hash:
+            # Pre-existing untracked file untouched by this chat turn.
+            continue
+        if len(raw_bytes) > max_chars:
+            truncated = True
+            raw_bytes = raw_bytes[:max_chars]
+        body = raw_bytes.decode("utf-8", "replace")
+        parts.append("=== NEW FILE: %s ===\n%s" % (rel, body))
+    combined = redact("\n".join(parts))
+    if len(combined) > max_chars:
+        truncated = True
+        combined = combined[:max_chars] + "\n[...diff truncated...]"
+    return combined, truncated, ""
+
+
+def _model_family(provider, model):
+    """Normalize model aliases across providers so ``antigravity/sonnet`` matches ``claude/sonnet``."""
+    mod = str(model or "").strip().lower()
+    for fam in ("opus", "sonnet", "haiku", "mistral", "deepseek", "gemini", "codex", "gpt"):
+        if fam in mod:
+            return fam
+    prov = str(provider or "").strip().lower()
+    if prov in ("agy", "antigravity"):
+        prov = "antigravity"
+    return "%s/%s" % (prov, mod) if mod else prov
+
+
+def pick_other_reviewer(writer_role, critic_role=None):
+    """Choose a strictly read-only, tool-free reviewer from a different model family."""
+    w_fam = _model_family((writer_role or {}).get("provider"),
+                          (writer_role or {}).get("model"))
+    candidates = []
+    if isinstance(critic_role, dict) and critic_role.get("provider"):
+        c_prov = str(critic_role.get("provider") or "").strip().lower()
+        c_model = str(critic_role.get("model") or "").strip()
+        if c_prov == "claude" and c_model:
+            candidates.append({"provider": "claude", "model": c_model})
+    candidates.append({"provider": "claude", "model": "sonnet"})
+    candidates.append({"provider": "claude", "model": "opus"})
+    for cand in candidates:
+        if _model_family(cand["provider"], cand["model"]) != w_fam:
+            return cand
+    return {"provider": "claude", "model": "opus"}
+
+
+def _parse_review_verdict(text):
+    """Strictly parse ``{"verdict": "pass"|"reject", "reason": "..."}`` from output.
+
+    Strips markdown code fences and uses ``raw_decode`` so braces inside
+    ``reason`` never break parsing. Never guesses ``pass`` from prose.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return "error", "reviewer returned empty output"
+    cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
+    decoder = json.JSONDecoder()
+    found = None
+    for idx, ch in enumerate(cleaned):
+        if ch != "{":
+            continue
+        try:
+            obj, _end = decoder.raw_decode(cleaned, idx)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and str(obj.get("verdict") or "").lower() in ("pass", "reject"):
+            found = obj
+    if found is not None:
+        return str(found["verdict"]).lower(), str(found.get("reason") or "").strip()
+    return "error", "reviewer did not return a valid verdict JSON"
+
+
+def cross_model_review_diff(repo, before_baseline, writer_role, critic_role=None,
+                            run_cmd=None, timeout=CHAT_REVIEW_TIMEOUT):
+    """Run another model (strictly tool-free, isolated cwd, no MCP) to review a chat's diff."""
+    reviewer = pick_other_reviewer(writer_role, critic_role)
+    label = "/".join(p for p in (reviewer.get("provider"), reviewer.get("model")) if p)
+    diff_text, truncated, diff_err = repo_diff_for_review(repo, before_baseline)
+    if diff_err:
+        return {"verdict": "error", "reason": diff_err, "reviewer": label}
+    if not diff_text.strip():
+        return {"verdict": "error", "reason": "changes could not be diffed for review",
+                "reviewer": label}
+    if truncated:
+        return {"verdict": "reject", "skip_fix": True,
+                "reason": "diff exceeded automatic review size limit; split or review in chunks",
+                "reviewer": label}
+    prompt = (
+        "Review this git diff written directly by a chat agent for bugs, "
+        "regressions, or security issues. Reply ONLY with a single JSON object: "
+        '{"verdict": "pass", "reason": ""} or '
+        '{"verdict": "reject", "reason": "<short concrete reason>"}.\n\n'
+        + diff_text
+    )
+    runner = run_cmd or subprocess.run
+    import tempfile as _tf
+    try:
+        with _tf.TemporaryDirectory(prefix="fleet-review-") as empty_dir:
+            argv = [
+                "claude", "-p",
+                "--model", reviewer.get("model") or "sonnet",
+                "--output-format", "text",
+                "--no-session-persistence",
+                "--tools", "",
+                "--strict-mcp-config",
+                "--mcp-config", '{"mcpServers":{}}',
+            ]
+            proc = runner(argv, input=prompt, capture_output=True, text=True,
+                          cwd=empty_dir, timeout=timeout)
+    except Exception as exc:
+        return {"verdict": "error", "reason": "reviewer unavailable (%s)" % type(exc).__name__,
+                "reviewer": label}
+    if getattr(proc, "returncode", 1) != 0:
+        err = sanitize_line(getattr(proc, "stderr", "") or getattr(proc, "stdout", ""), 160)
+        return {"verdict": "error", "reason": err or "reviewer exited non-zero",
+                "reviewer": label}
+    verdict, reason = _parse_review_verdict(getattr(proc, "stdout", ""))
+    return {"verdict": verdict, "reason": reason, "reviewer": label}
+
+
 class ChatEngine:
     """Runs one user message end to end on top of a VibeRunner.
 
@@ -1358,7 +1626,7 @@ class ChatEngine:
     def __init__(self, store, vibe, turns_dir, preamble=None, config=None,
                  board=None, clock=time.time, waits=None, resolve=None,
                  runner_factory=None, fallback=None, plan_preamble=None,
-                 sleep=None):
+                 sleep=None, code_reviewer=None):
         self.store = store
         self.vibe = vibe
         self.turns_dir = str(turns_dir)
@@ -1382,6 +1650,11 @@ class ChatEngine:
         # The backoff between two attempts at a provider that failed
         # transiently: injectable so a test never sleeps for real.
         self._sleep = time.sleep if sleep is None else sleep
+        # Optional cross-model reviewer for code edited directly by a chat.
+        self.code_reviewer = code_reviewer
+        # Per-conversation unreviewed baseline kept across turns until passed
+        # or reverted: {conversation_id: {repo_path: {"head": ..., "sig": ...}}}.
+        self._pending_reviews = {}
 
     # -- which provider answers this message -------------------------------
 
@@ -1525,6 +1798,28 @@ class ChatEngine:
         )
         failed = True
         reply = ""
+        tracked_repos = []
+        if self.code_reviewer is not None:
+            for entry in project_repos(project) or [{"path": repo}]:
+                rpath = entry.get("path") if isinstance(entry, dict) else None
+                if rpath and os.path.isdir(rpath) and rpath not in tracked_repos:
+                    tracked_repos.append(rpath)
+            if repo not in tracked_repos:
+                tracked_repos.insert(0, repo)
+        before_by_repo = {}
+        if self.code_reviewer is not None:
+            prior = self._pending_reviews.get(conversation_id) or {}
+            for rpath in tracked_repos:
+                if rpath in prior:
+                    before_by_repo[rpath] = prior[rpath]
+                else:
+                    snap = repo_code_signature(rpath)
+                    if snap is not None:
+                        before_by_repo[rpath] = snap
+            if before_by_repo:
+                # Save baseline BEFORE driving so a mid-edit crash/exception
+                # cannot lose track of unreviewed changes on the next turn.
+                self._pending_reviews[conversation_id] = dict(before_by_repo)
         try:
             # ``text`` travels separately from ``prompt``: a rollover rebuilds
             # one clean prompt from the raw message, so the preamble and the
@@ -1533,6 +1828,11 @@ class ChatEngine:
                               output_dir, started, create=first, is_boss=is_boss,
                               role=role, runner=runner, stop=stop)
             reply = run.reply
+            if self.code_reviewer is not None and before_by_repo:
+                reply, run = self._enforce_chat_code_review(
+                    conversation_id, conversation, project, repo, before_by_repo,
+                    output_dir, started, is_boss, role, runner, stop, reply, run,
+                )
             if run.rollovers and not reply.strip():
                 # A rollover whose fresh session answered nothing would leave
                 # its marker row as the transcript's last word: the message that
@@ -1580,6 +1880,155 @@ class ChatEngine:
                                   status="failed" if failed else "done")
         return TurnRun(message, run.session_ids, run.sessions_used,
                        run.iterations, run.rollovers)
+
+    @staticmethod
+    def _merge_runs(first_run, second_run):
+        """Merge session/token/iteration accounting across an initial run + fix round."""
+        merged_sessions = list(first_run.session_ids)
+        for sid in second_run.session_ids:
+            if sid not in merged_sessions:
+                merged_sessions.append(sid)
+        first_run.session_ids = merged_sessions
+        first_run.sessions_used = len(merged_sessions)
+        first_run.iterations += second_run.iterations
+        first_run.rollovers += second_run.rollovers
+        first_run.tokens += second_run.tokens
+        first_run.session_spend = second_run.session_spend
+        if second_run.usage:
+            first_run.usage = second_run.usage
+        if second_run.role:
+            first_run.role = second_run.role
+        first_run.stopped = bool(first_run.stopped or second_run.stopped)
+        return first_run
+
+    def _changed_repos(self, before_by_repo):
+        """Return ``[(repo_path, before_snap, error)]`` for repos that changed or failed."""
+        changed = []
+        for rpath, before_snap in before_by_repo.items():
+            after_snap = repo_code_signature(rpath)
+            if after_snap is None:
+                changed.append((rpath, before_snap, "could not verify git state"))
+            elif after_snap["sig"] != before_snap["sig"]:
+                changed.append((rpath, before_snap, ""))
+        return changed
+
+    def _enforce_chat_code_review(self, conversation_id, conversation, project,
+                                  repo, before_by_repo, output_dir, started,
+                                  is_boss, role, runner, stop, reply, run):
+        """Require another model to review code written directly by a chat.
+
+        Checks every repository of the project (and remembers any unreviewed
+        baseline across turns until it passes or is reverted). On rejection,
+        gives the chat one fix round and re-reviews the final tree. Never lets
+        the chat report done unless every modified repository passed review.
+        """
+        changed = self._changed_repos(before_by_repo)
+        if not changed:
+            self._pending_reviews.pop(conversation_id, None)
+            return reply, run
+        if run.stopped:
+            # Stopped mid-edit: remember baseline so the next turn cannot claim done.
+            self._pending_reviews[conversation_id] = {
+                rp: snap for rp, snap, _err in changed
+            }
+            notice = "Not done yet — code changes were not reviewed before the turn stopped."
+            self.store.append_message(conversation_id, "system", notice)
+            reply = (notice + "\n\n" + reply.strip()) if reply.strip() else notice
+            return reply, run
+
+        writer = run.role or role or {
+            "provider": getattr(runner, "provider", ""),
+            "model": getattr(runner, "model", ""),
+        }
+
+        def review_all(target_list):
+            results = []
+            for rpath, bsnap, err in target_list:
+                if err:
+                    results.append((rpath, bsnap, {
+                        "verdict": "error", "reason": err, "reviewer": "another model"
+                    }))
+                else:
+                    results.append((rpath, bsnap, self._run_review_once(
+                        conversation_id, rpath, bsnap, writer, project["name"]
+                    )))
+            return results
+
+        results = review_all(changed)
+        rejected = [item for item in results
+                    if item[2].get("verdict") == "reject" and not item[2].get("skip_fix")]
+        if rejected and not (stop and stop.is_set()):
+            reasons = "; ".join(
+                "%s (%s)" % (r.get("reason") or "changes need fixes",
+                             r.get("reviewer") or "another model")
+                for _rp, _bs, r in rejected
+            )
+            fix_prompt = (
+                "Code review rejected your changes: %s\n"
+                "Fix the issue(s) and re-check the tests." % reasons
+            )
+            fix_conv = self.store.get_conversation(conversation_id)
+            fix_dir = os.path.join(output_dir, "review-fix")
+            fix_run = self._drive(
+                fix_conv, project, repo, fix_prompt, fix_prompt, fix_dir,
+                started, create=False, is_boss=is_boss, role=role,
+                runner=runner, stop=stop,
+            )
+            if fix_run.reply.strip():
+                reply = fix_run.reply
+            run = self._merge_runs(run, fix_run)
+            changed_after = self._changed_repos(before_by_repo)
+            if not changed_after:
+                # Reverted all edits back to baseline -> nothing unreviewed left.
+                self._pending_reviews.pop(conversation_id, None)
+                return reply, run
+            if run.stopped:
+                self._pending_reviews[conversation_id] = {
+                    rp: snap for rp, snap, _err in changed_after
+                }
+                notice = "Not done yet — code changes still need review."
+                self.store.append_message(conversation_id, "system", notice)
+                reply = (notice + "\n\n" + reply.strip()) if reply.strip() else notice
+                return reply, run
+            results = review_all(changed_after)
+
+        unpassed = [item for item in results if str(item[2].get("verdict") or "").lower() != "pass"]
+        if not unpassed:
+            self._pending_reviews.pop(conversation_id, None)
+            reviewers = sorted({str(r.get("reviewer") or "another model") for _rp, _bs, r in results})
+            badge = "Reviewed by %s: passed." % ", ".join(reviewers)
+            reply = (reply.rstrip() + "\n\n" + badge) if reply.strip() else badge
+            return reply, run
+
+        # Keep the unreviewed baseline so a follow-up turn cannot claim done
+        # without first passing review on these changes.
+        self._pending_reviews[conversation_id] = {
+            rp: bsnap for rp, bsnap, _r in unpassed
+        }
+        details = "; ".join(
+            "%s: %s" % (r.get("reviewer") or "another model",
+                        r.get("reason") or "did not pass")
+            for _rp, _bs, r in unpassed
+        )
+        notice = "Not done yet — code review did not pass (%s)." % details
+        self.store.append_message(conversation_id, "system", notice)
+        reply = (notice + "\n\n" + reply.strip()) if reply.strip() else notice
+        return reply, run
+
+    def _run_review_once(self, conversation_id, repo, before_baseline, writer, project_name):
+        self.board.set_activity(conversation_id, "reviewing code changes")
+        try:
+            result = self.code_reviewer(
+                repo=repo, before_head=before_baseline,
+                writer_role=writer, project=project_name,
+            )
+            if isinstance(result, dict):
+                return result
+            return {"verdict": "error", "reason": "malformed review response",
+                    "reviewer": "another model"}
+        except Exception as exc:
+            return {"verdict": "error", "reason": type(exc).__name__,
+                    "reviewer": "another model"}
 
     # -- the loop ---------------------------------------------------------
 

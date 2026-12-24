@@ -2366,6 +2366,8 @@ class StartupTest(unittest.TestCase):
             # validated write, both behind the chat/actions token.
             ("GET", "/v1/settings/ai"),
             ("PUT", "/v1/settings/ai"),
+            ("GET", "/v1/settings/ai/queued"),
+            ("POST", "/v1/settings/ai/switch-queued"),
             # The autonomous boss watcher: the status the TUI badge reads, and
             # the quiet switch (actions role only), covered by
             # BossAutoHTTPTest.

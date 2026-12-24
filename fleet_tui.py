@@ -7703,6 +7703,8 @@ class SettingsScreen(Screen):
         Binding("enter", "save", "Save", show=False),
         Binding("t", "cycle_scope", "Scope", show=False),
         Binding("R", "reset_scope", "Reset", show=False),
+        Binding("y", "confirm_switch", "Switch queued", show=False),
+        Binding("n", "decline_switch", "Keep queued", show=False),
     ]
 
     def __init__(self, scope="global", **kwargs):
@@ -7725,6 +7727,7 @@ class SettingsScreen(Screen):
         # Set the moment the screen starts closing, so an answer that lands
         # after Esc paints nothing.
         self._gone = False
+        self._pending_switch = None
         self._status = ""
         self._error = ""
 
@@ -7851,14 +7854,88 @@ class SettingsScreen(Screen):
             # that landed is reported by the next visit, not by a dead widget.
             return
         self._apply_view(view)
-        self._status = ("project reset to the global defaults" if reset
-                        else SETTINGS_SAVED)
+        self._pending_switch = None
+        base_status = ("project reset to the global defaults" if reset
+                       else SETTINGS_SAVED)
+        # When worker or critic settings changed, check if waiting tasks exist
+        # in the queue and ask the user whether to switch them too.
+        changed_queue_roles = (
+            ["worker", "critic"] if reset
+            else [r for r in ("worker", "critic") if r in roles]
+        )
+        queued_count = 0
+        if changed_queue_roles and callable(
+                getattr(client, "queued_tasks_for_settings", None)):
+            try:
+                qinfo = await asyncio.to_thread(
+                    client.queued_tasks_for_settings, scope, project,
+                    changed_queue_roles,
+                )
+                queued_count = int((qinfo or {}).get("count") or 0)
+            except TypeError:
+                try:
+                    qinfo = await asyncio.to_thread(
+                        client.queued_tasks_for_settings, scope, project,
+                    )
+                    queued_count = int((qinfo or {}).get("count") or 0)
+                except Exception:
+                    queued_count = 0
+            except Exception:
+                queued_count = 0
+        if self._gone:
+            return
+        if queued_count > 0:
+            self._pending_switch = {
+                "scope": scope, "project": project,
+                "count": queued_count, "roles": changed_queue_roles,
+            }
+            self._status = (
+                "%s -- switch %d waiting task(s) in queue too? (y/n)"
+                % ("reset" if reset else "saved", queued_count)
+            )
+        else:
+            self._status = base_status
         self._repaint()
         # A saved role changes which model answers the chat, so the usage strip
         # of any open chat is repainted (and re-read) against the new one.
         notify = getattr(self.app, "boss_settings_changed", None)
         if callable(notify):
             notify()
+
+    async def _do_switch_queued(self, pending) -> None:
+        client = self._client()
+        if client is None or not callable(getattr(client, "switch_queued_tasks", None)):
+            self._pending_switch = None
+            self._repaint()
+            return
+        self._saving = True
+        self._status = "switching waiting tasks..."
+        self._repaint()
+        try:
+            try:
+                res = await asyncio.to_thread(
+                    client.switch_queued_tasks,
+                    pending["scope"], pending.get("project"),
+                    pending.get("roles"),
+                )
+            except TypeError:
+                res = await asyncio.to_thread(
+                    client.switch_queued_tasks,
+                    pending["scope"], pending.get("project"),
+                )
+            updated = int((res or {}).get("updated") or 0)
+        except Exception as exc:
+            self._saving = False
+            self._pending_switch = None
+            self._error = _clean(str(exc))
+            self._repaint()
+            return
+        self._saving = False
+        self._pending_switch = None
+        if self._gone:
+            return
+        self._status = "switched %d waiting task(s) to the new settings" % updated
+        self._repaint()
 
     # ------------------------------------------------------------------
     # The catalog (one source: the server's answer)
@@ -7979,6 +8056,7 @@ class SettingsScreen(Screen):
         triple[column] = values[(index + step) % len(values)]
         self._draft[role] = self._settle(role, triple)
         self._edited.add(role)
+        self._pending_switch = None
         self._status = ""
         self._repaint()
 
@@ -8008,7 +8086,22 @@ class SettingsScreen(Screen):
         if self._view is not None:
             self._draft = self._draft_for(self._scope)
         self._edited = set()
+        self._pending_switch = None
         self._status = ""
+        self._repaint()
+
+    def action_confirm_switch(self) -> None:
+        """``y``: switch waiting tasks in the queue to the newly saved settings."""
+        if self._saving or not self._pending_switch:
+            return
+        _spawn(self, self._do_switch_queued(dict(self._pending_switch)))
+
+    def action_decline_switch(self) -> None:
+        """``n``: keep waiting tasks in the queue on their original settings."""
+        if self._saving or not self._pending_switch:
+            return
+        self._pending_switch = None
+        self._status = "saved -- waiting tasks kept their old settings"
         self._repaint()
 
     def action_reset_scope(self) -> None:

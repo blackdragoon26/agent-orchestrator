@@ -374,6 +374,26 @@ class CockpitClient:
             body["project"] = str(project)
         return self._request("PUT", "/v1/settings/ai", body)
 
+    def queued_tasks_for_settings(self, scope="global", project=None, roles=None):
+        """GET /v1/settings/ai/queued -> {"count": int, "projects": [...]}."""
+        params = [("scope", str(scope))]
+        if project is not None:
+            params.append(("project", str(project)))
+        if roles:
+            params.append(("roles", ",".join(str(r) for r in roles)))
+        return self._request(
+            "GET", "/v1/settings/ai/queued?" + urllib.parse.urlencode(params)
+        )
+
+    def switch_queued_tasks(self, scope="global", project=None, roles=None):
+        """POST /v1/settings/ai/switch-queued -> {"ok": true, "updated": int}."""
+        body = {"scope": str(scope)}
+        if project is not None:
+            body["project"] = str(project)
+        if roles:
+            body["roles"] = [str(r) for r in roles]
+        return self._request("POST", "/v1/settings/ai/switch-queued", body)
+
     def resolve_confirm(self, conversation_id, confirm_id, decision):
         """POST /v1/conversations/{id}/confirm {"confirm_id", "decision"} ->
         {"ok": true, "status": "approved"|"cancelled", "confirm": None}.
