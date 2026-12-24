@@ -80,9 +80,10 @@ ALL_PROJECT = "all"
 ALL_PROJECT_LABEL = "all (project)"
 
 # Tasks that count as "finished" for the TUI's last-finished list:
-# applied/cancelled/dropped/rejected, and ready/done (never active states).
+# applied/cancelled/dropped/rejected, ready/done, and escalated, which waits
+# for a person (never active states).
 FINISHED_STATES = frozenset(
-    {"applied", "cancelled", "dropped", "rejected", "ready", "done"}
+    {"applied", "cancelled", "dropped", "rejected", "ready", "done", "escalated"}
 )
 
 COUNTED_STATUSES = (
@@ -255,8 +256,8 @@ def last_finished(summaries, limit=5):
     """The last ``limit`` finished task summaries, newest first.
 
     "Finished" means the status is in ``FINISHED_STATES`` (``applied``,
-    ``cancelled``, ``dropped``, ``rejected``, and ``ready``/``done`` which are
-    never active).  Newest first by the task's state age (``age_s``); tasks
+    ``cancelled``, ``dropped``, ``rejected``, ``escalated``, and
+    ``ready``/``done`` which are never active).  Newest first by the task's state age (``age_s``); tasks
     without an age sort last.
     """
     finished = [

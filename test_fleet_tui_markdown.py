@@ -77,8 +77,10 @@ def _expose_fleet_tui_venv(share=None):
 
     Returns the paths it added, so a run can report what it borrowed.
     """
+    # A package already in sys.modules (test_fleet_tui's stand-in included)
+    # is settled: a new path would not change it.
     missing = [name for name in ("rich", "textual")
-               if importlib.util.find_spec(name) is None]
+               if name not in sys.modules and importlib.util.find_spec(name) is None]
     if not missing:
         return []
     if share is None:
@@ -99,9 +101,10 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 EXPOSED_VENV_PATHS = _expose_fleet_tui_venv()
 
+# test_fleet_tui goes first: without Textual it puts stand-ins in place.
+import test_fleet_tui as base  # noqa: E402
 import fleet_tui  # noqa: E402
 import fleet_tui_model  # noqa: E402
-import test_fleet_tui as base  # noqa: E402
 
 HAVE_TEXTUAL = base.HAVE_TEXTUAL
 REQUIRE_TEXTUAL = base.REQUIRE_TEXTUAL

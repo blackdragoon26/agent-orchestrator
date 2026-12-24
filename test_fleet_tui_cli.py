@@ -22,7 +22,8 @@ class TestFleetTuiCli(unittest.TestCase):
     def test_tui_subcommand_invokes_fleet_tui_or_reports_missing_textual(self):
         fake_mod = mock.MagicMock()
         fake_mod.run_tui.return_value = 0
-        with mock.patch.dict(sys.modules, {"fleet_tui": fake_mod}):
+        with mock.patch.dict(sys.modules, {"fleet_tui": fake_mod,
+                                             "textual": mock.MagicMock()}):
             rc = fleet_queue_cli._cmd_tui(
                 fleet_queue_cli.build_parser().parse_args(["tui", "--project", "all", "--refresh", "2.0"]),
                 client=mock.MagicMock(),

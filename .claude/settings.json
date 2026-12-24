@@ -4,7 +4,6 @@
       "Read",
       "Edit",
       "Write",
-      "Bash(python3 fleet.py:*)",
       "Bash(python3 -m py_compile:*)",
       "Bash(python3 -m unittest:*)",
       "Bash(git status:*)",

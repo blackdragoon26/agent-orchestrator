@@ -573,8 +573,8 @@ class TestFleetTuiPilot(unittest.TestCase):
                 self.assertIn(long_task["id"], geometries)
                 label = geometries[long_task["id"]]["label"]
                 # long id -> the label is the 1-based number, never a cut id
-                # (visible list under filter "all": t-write, t-rev, t-ready, long)
-                self.assertEqual(label, "4")
+                # (filter "all", newest first: long, t-write, t-rev, t-ready)
+                self.assertEqual(label, "1")
                 self.assertNotIn("…", label)
                 point = canvas.arrow_point(long_task["id"])
                 self.assertIsNotNone(point)
@@ -587,7 +587,7 @@ class TestFleetTuiPilot(unittest.TestCase):
                 await pilot.pause(0.05)
                 detail = app.detail_text()
                 first_line = detail.splitlines()[0]
-                self.assertTrue(first_line.startswith("#4 "), repr(first_line))
+                self.assertTrue(first_line.startswith("#1 "), repr(first_line))
                 self.assertIn(long_task["id"][:20], first_line)
 
                 # 4. Click a task row -> opens side detail panel with verdict + timing
@@ -936,6 +936,60 @@ class TestFleetTuiLayout(unittest.TestCase):
                 self.assertEqual(len(app.query("#task-t-ready")), 0)
                 self.assertEqual(len(app.query("#task-t-esc")), 0)
                 self.assertEqual(len(app.query("#task-t-act")), 1)
+
+        asyncio.run(_run())
+
+    def test_a_task_that_gave_up_is_row_one_when_nothing_runs(self):
+        tasks = [_finished_task("t-old", "applied", age_s=500.0),
+                 _finished_task("t-gave-up", "escalated", age_s=50.0)]
+
+        async def _run():
+            client = _client_with([])
+            client._tasks = list(tasks)
+            app = fleet_tui.FleetTuiApp(
+                client=client, projects_file="/tmp/projects.json",
+                refresh=60.0, clock=lambda: 2000.0)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                self.assertEqual(app.state_filter, "running")
+                self.assertEqual([row.task_id for row in app.query(fleet_tui.TaskChip)],
+                                 ["t-gave-up", "t-old"])
+
+        asyncio.run(_run())
+
+    def test_recent_and_all_list_the_newest_first(self):
+        # The queue answers oldest first. t-run is on every tab, so its row is
+        # already mounted when the filter changes and has to move.
+        running = dict(_active_task(), id="t-run")
+        running["attempts"] = [dict(running["attempts"][0], started=1960.0, ended=None)]
+        waiting = {"id": "t-wait", "project": "agent-orchestrator",
+                   "status": "queued", "created": 1950.0, "attempts": []}
+        tasks = [_finished_task("t-old", "applied", age_s=500.0), waiting, running,
+                 _finished_task("t-gave-up", "escalated", age_s=10.0)]
+
+        async def _run():
+            client = _client_with([])
+            client._tasks = list(tasks)
+            app = fleet_tui.FleetTuiApp(
+                client=client, projects_file="/tmp/projects.json",
+                refresh=60.0, clock=lambda: 2000.0)
+
+            def rows():
+                return [row.task_id for row in app.query(fleet_tui.TaskChip)]
+
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                self.assertEqual(rows(), ["t-wait", "t-run"])
+                await pilot.press("f")
+                await pilot.pause(0.05)
+                self.assertEqual(app.state_filter, "recent")
+                self.assertEqual(rows(), ["t-gave-up", "t-run", "t-old"])
+                await pilot.press("f")
+                await pilot.pause(0.05)
+                self.assertEqual(rows(), ["t-gave-up", "t-run", "t-wait", "t-old"])
+                await pilot.press("f")
+                await pilot.pause(0.05)
+                self.assertEqual(rows(), ["t-wait", "t-run"])
 
         asyncio.run(_run())
 
@@ -7751,8 +7805,8 @@ class TestP2TuiBatch(unittest.TestCase):
                     check(
                         {
                             "running": ["t-write", "t-rev", "t-new"],
-                            "recent": ["t-write", "t-rev", "t-ready", "t-new"],
-                            "all": ["t-write", "t-rev", "t-ready", "t-new"],
+                            "recent": ["t-new", "t-write", "t-rev", "t-ready"],
+                            "all": ["t-new", "t-write", "t-rev", "t-ready"],
                         }
                     )
                 finally:

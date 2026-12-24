@@ -914,9 +914,9 @@ class FleetQueueCliProjectsTest(unittest.TestCase):
         launcher = ROOT / "bin" / "fleet"
         self.assertTrue(launcher.is_file(), "bin/fleet must exist")
 
-        # Assert all execute bits are set (independent of umask like 0775 vs 0755)
+        # Only the owner's bit: a checkout made under umask 077 has 0700.
         mode = stat.S_IMODE(os.stat(launcher).st_mode)
-        self.assertEqual(mode & 0o111, 0o111, "bin/fleet must be executable (mode %o)" % mode)
+        self.assertEqual(mode & 0o100, 0o100, "bin/fleet must be executable (mode %o)" % mode)
 
         # Verify git records mode 100755 for bin/fleet (using a temp git repo copy
         # so the test works both before and after bin/fleet is committed).
