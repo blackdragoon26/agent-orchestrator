@@ -1989,8 +1989,14 @@ class TestDeletedProjectSidebarAndRestartPersistence(unittest.TestCase):
         }), encoding="utf-8")
         self.h.register_runner_heartbeat("node-b", online=True)
         r_b, rhome_b, cdir_b = self.h.make_runner("node-b", projects_path=pfile_b)
-        r_b.clock = lambda: self.h.now - 100.0
-        r_b._known_path_seen["staleproj"] = {str(stale_repo): self.h.now - 100.0}
+        r_b._known_path_seen["staleproj"] = {
+            str(stale_repo): {
+                "ts": self.h.now - 100.0,
+                "fp": runner_mod._repo_fingerprint(str(stale_repo)),
+                "id": None,
+                "replaced": False,
+            }
+        }
         r_b._save_deleted_state()
 
         del_doc = self.h.qstore.delete_project(
@@ -2034,6 +2040,225 @@ class TestDeletedProjectSidebarAndRestartPersistence(unittest.TestCase):
         with self.assertRaises(fleet_cockpit_client.CockpitError) as ctx:
             self.h.client.create_project("perrun", "")
         self.assertEqual(ctx.exception.status, 409)
+
+    def test_offline_or_errored_runner_keeps_same_path_recreated_local_project(self):
+        # Claude review regression:
+        # 1. Local project created via add_local_project at projects_root/rebornlocal
+        #    and observed by runner (persisted _known_path_seen with pre-deletion ts).
+        # 2. Runner is offline when project is deleted and dismissed (del_id NOT in
+        #    _applied_deletion_ids).
+        # 3. add_local_project recreates rebornlocal at the EXACT SAME PATH
+        #    (projects_root/rebornlocal), both within <2s of deletion and >10s later.
+        # 4. Offline runner returns (and restarts) -> must KEEP the recreated live
+        #    project in projects.json and serve it, and retire del_id.
+        # 5. A later second deletion while offline WITHOUT recreation DOES prune it.
+        created = self.h.client.create_project("rebornlocal", "")
+        same_path = Path(created["repo"])
+        self.assertTrue(same_path.exists())
+
+        rhome = self.h.tmp / "rhome-samepath-offline"
+        cdir = self.h.tmp / "cdir-samepath-offline"
+        rhome.mkdir(parents=True, exist_ok=True)
+        cdir.mkdir(parents=True, exist_ok=True)
+        self.h.register_runner_heartbeat("node-b", online=True)
+        r_b = _make_runner_instance(
+            rhome, cdir, self.h.queue_url, self.h.runner_tokens["node-b"],
+            projects=runner_mod._load_projects(self.h.runner_projects_file),
+            projects_path=self.h.runner_projects_file,
+        )
+        # Pin seen timestamp strictly before deletion timestamp
+        abs_same = os.path.abspath(str(same_path))
+        r_b._known_path_seen["rebornlocal"][abs_same]["ts"] = self.h.now - 100.0
+        r_b._save_deleted_state()
+
+        # Runner goes offline; delete project and dismiss node-b
+        res = self.h.client.delete_project("rebornlocal", "rebornlocal")
+        del_id = res["deletion"]["id"]
+        for mname in list((res["deletion"].get("machines") or {}).keys()):
+            self.h.qstore.ack_project_deletion(del_id, mname, status="done", detail="dismissed")
+        self.assertFalse(same_path.exists())
+
+        # Recreate via add_local_project at the EXACT SAME PATH right away (within 0.5s!)
+        recreated = self.h.client.create_project("rebornlocal", "")
+        self.assertEqual(os.path.realpath(recreated["repo"]), os.path.realpath(str(same_path)))
+        # Set projects.json mtime just 0.5s after del_created (inside old +2s window!)
+        os.utime(self.h.runner_projects_file, (self.h.now + 0.5, self.h.now + 0.5))
+
+        # Runner restarts and comes back online
+        r_b2 = _make_runner_instance(
+            rhome, cdir, self.h.queue_url, self.h.runner_tokens["node-b"],
+            projects=runner_mod._load_projects(self.h.runner_projects_file),
+            projects_path=self.h.runner_projects_file,
+        )
+        r_b2._wall_clock = lambda: self.h.now + 1.0
+        r_b2.reload_projects()
+        r_b2.sync_projects()
+        self.assertIn("rebornlocal", r_b2.projects)
+        self.assertIn(del_id, r_b2._applied_deletion_ids)
+        doc = json.loads(self.h.runner_projects_file.read_text(encoding="utf-8"))
+        self.assertIn("rebornlocal", [p["name"] for p in doc["projects"]])
+
+        # A second deletion while runner is offline WITHOUT recreation DOES prune it
+        # (even if an unrelated edit bumps projects.json mtime).
+        self.h.now += 200.0
+        r_b2._known_path_seen["rebornlocal"][abs_same]["ts"] = self.h.now - 50.0
+        r_b2._save_deleted_state()
+        d2 = self.h.qstore.delete_project(
+            "rebornlocal", repo_names=["rebornlocal"], machines=["node-b"],
+        )
+        self.h.qstore.ack_project_deletion(d2["id"], "node-b", status="done", detail="dismissed")
+        other = self.h.tmp / "other-after-d2"
+        _init_repo_with_commit(other)
+        cockpit_server.append_runner_project(str(self.h.runner_projects_file), "otherafterd2", str(other))
+        os.utime(self.h.runner_projects_file, (self.h.now + 50.0, self.h.now + 50.0))
+
+        r_b3 = _make_runner_instance(
+            rhome, cdir, self.h.queue_url, self.h.runner_tokens["node-b"],
+            projects=runner_mod._load_projects(self.h.runner_projects_file),
+            projects_path=self.h.runner_projects_file,
+        )
+        r_b3.reload_projects()
+        r_b3.sync_projects()
+        self.assertNotIn("rebornlocal", r_b3.projects)
+        self.assertIn("otherafterd2", r_b3.projects)
+
+    def test_errored_deletion_then_dismiss_and_same_path_recreate_keeps_local_project(self):
+        # Runner online when deletion errors (del_id NOT in _applied_deletion_ids,
+        # _known_path_seen keeps pre-deletion record) -> dismissed -> recreated at
+        # exact same path -> runner reloads & syncs -> must KEEP recreated project.
+        created = self.h.client.create_project("errreborn", "")
+        same_path = Path(created["repo"])
+        abs_same = os.path.abspath(str(same_path))
+
+        self.h.register_runner_heartbeat("node-c", online=True)
+        r_c, rhome_c, cdir_c = self.h.make_runner("node-c", projects_path=self.h.runner_projects_file)
+        r_c.reload_projects()
+        r_c._known_path_seen["errreborn"][abs_same]["ts"] = self.h.now - 100.0
+        r_c._save_deleted_state()
+
+        # Force worktree cleanup error during _apply_project_deletions
+        orig_cleanup = r_c._cleanup_work_for_project
+        r_c._cleanup_work_for_project = lambda rname, paths: (0, ["simulated EPERM"])
+        try:
+            res = self.h.client.delete_project("errreborn", "errreborn")
+            del_id = res["deletion"]["id"]
+            r_c.sync_projects()
+        finally:
+            r_c._cleanup_work_for_project = orig_cleanup
+        self.assertNotIn(del_id, r_c._applied_deletion_ids)
+        self.assertIn("errreborn", r_c._known_path_seen)
+
+        # Operator dismisses errored deletion; intermediate reload runs while absent
+        for mname in list((res["deletion"].get("machines") or {}).keys()):
+            self.h.qstore.ack_project_deletion(del_id, mname, status="done", detail="dismissed")
+        r_c.reload_projects()
+
+        # Recreate at exact same path within 1 second of deletion
+        self.h.client.create_project("errreborn", "")
+        os.utime(self.h.runner_projects_file, (self.h.now + 0.5, self.h.now + 0.5))
+        r_c.reload_projects()
+        r_c._last_sync = None
+        r_c.sync_projects()
+        self.assertIn("errreborn", r_c.projects)
+        self.assertIn(del_id, r_c._applied_deletion_ids)
+        doc = json.loads(self.h.runner_projects_file.read_text(encoding="utf-8"))
+        self.assertIn("errreborn", [p["name"] for p in doc["projects"]])
+
+    def test_manual_same_path_recreate_without_instance_id_and_readonly_same_path_unhide(self):
+        # (a) Manual same-path recreation (rm -rf + git init, no instance_id) while
+        #     runner was offline and deletion dismissed -> fingerprint change keeps it.
+        # (b) Legacy float-only known_path_seen upgraded from old schema does NOT
+        #     falsely prune a newer projects.json entry.
+        # (c) Read-only projects.json hides ro-same; restoring permissions and
+        #     recreating the repo at the SAME path unhides it.
+        man_path = self.h.tmp / "manual-samepath"
+        _init_repo_with_commit(man_path)
+        pfile = self.h.tmp / "manual-samepath-projects.json"
+        pfile.write_text(json.dumps({
+            "projects": [{"name": "mansame", "path": str(man_path)}]
+        }), encoding="utf-8")
+        self.h.register_runner_heartbeat("node-b", online=True)
+        r_b, rhome_b, cdir_b = self.h.make_runner("node-b", projects_path=pfile)
+        r_b.reload_projects()
+        r_b._known_path_seen["mansame"][str(man_path)]["ts"] = self.h.now - 100.0
+        r_b._save_deleted_state()
+
+        d1 = self.h.qstore.delete_project("mansame", repo_names=["mansame"], machines=["node-b"])
+        self.h.qstore.ack_project_deletion(d1["id"], "node-b", status="done", detail="dismissed")
+
+        # Recreate repo manually at the exact same path (no instance_id!)
+        import shutil
+        shutil.rmtree(man_path)
+        _init_repo_with_commit(man_path, content="brand new repo\n")
+        pfile.write_text(json.dumps({
+            "projects": [{"name": "mansame", "path": str(man_path)}]
+        }), encoding="utf-8")
+        os.utime(pfile, (self.h.now + 30.0, self.h.now + 30.0))
+
+        r_b2 = _make_runner_instance(
+            rhome_b, cdir_b, self.h.queue_url, self.h.runner_tokens["node-b"],
+            projects=runner_mod._load_projects(pfile),
+            projects_path=pfile,
+        )
+        r_b2.reload_projects()
+        r_b2.sync_projects()
+        self.assertIn("mansame", r_b2.projects)
+
+        # (b) Legacy float-only deleted_projects.json schema upgrade
+        leg_path = self.h.tmp / "legacy-samepath"
+        _init_repo_with_commit(leg_path)
+        leg_pfile = self.h.tmp / "legacy-samepath-projects.json"
+        leg_pfile.write_text(json.dumps({
+            "projects": [{"name": "legsame", "path": str(leg_path)}]
+        }), encoding="utf-8")
+        os.utime(leg_pfile, (self.h.now + 60.0, self.h.now + 60.0))
+        d2 = self.h.qstore.delete_project("legsame", repo_names=["legsame"], machines=["node-c"])
+        self.h.qstore.ack_project_deletion(d2["id"], "node-c", status="done", detail="dismissed")
+        leg_home = self.h.tmp / "rhome-legacy-float"
+        leg_cdir = self.h.tmp / "cdir-legacy-float"
+        leg_home.mkdir()
+        leg_cdir.mkdir()
+        (leg_home / "deleted_projects.json").write_text(json.dumps({
+            "applied_ids": [],
+            "hidden_mtimes": {},
+            "hidden_paths": {},
+            "known_path_seen": {"legsame": {str(leg_path): self.h.now - 100.0}},
+        }), encoding="utf-8")
+        r_leg = _make_runner_instance(
+            leg_home, leg_cdir, self.h.queue_url, self.h.runner_tokens["node-c"],
+            projects=runner_mod._load_projects(leg_pfile),
+            projects_path=leg_pfile,
+        )
+        r_leg.reload_projects()
+        r_leg.sync_projects()
+        self.assertIn("legsame", r_leg.projects)
+
+        # (c) Read-only projects.json hides ro-same; same-path recreation unhides it
+        ro_dir = self.h.tmp / "ro-same-dir"
+        ro_dir.mkdir()
+        ro_repo = self.h.tmp / "ro-same-repo"
+        _init_repo_with_commit(ro_repo)
+        ro_pfile = ro_dir / "projects.json"
+        ro_pfile.write_text(json.dumps({
+            "projects": [{"name": "rosame", "path": str(ro_repo)}]
+        }), encoding="utf-8")
+        self.h.cstore.add_project("rosame", str(ro_repo), None, "local", fleet_owned=False)
+        self.h.register_runner_heartbeat("node-a", online=True)
+        r_ro, _rh, _cd = self.h.make_runner("node-a", projects_path=ro_pfile)
+        r_ro.reload_projects()
+        self.assertIn("rosame", r_ro.projects)
+        os.chmod(ro_dir, 0o555)
+        try:
+            self.h.client.delete_project("rosame", "rosame")
+            r_ro.sync_projects()
+            self.assertNotIn("rosame", r_ro.projects)
+        finally:
+            os.chmod(ro_dir, 0o755)
+        # Recreate repo at the SAME path -> unhides automatically!
+        shutil.rmtree(ro_repo)
+        _init_repo_with_commit(ro_repo, content="reborn\n")
+        r_ro.reload_projects()
+        self.assertIn("rosame", r_ro.projects)
 
 
 if __name__ == "__main__":

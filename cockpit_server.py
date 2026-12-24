@@ -816,7 +816,11 @@ def append_runner_project(path, name, repo):
         for entry in doc["projects"]:
             if isinstance(entry, dict) and entry.get("name") == name:
                 return False
-        doc["projects"].append({"name": name, "path": repo})
+        doc["projects"].append({
+            "name": name,
+            "path": repo,
+            "instance_id": uuid4().hex[:16],
+        })
         atomic_write_bytes(file_path, json.dumps(doc).encode("utf-8"))
         os.chmod(file_path, mode)
         return True

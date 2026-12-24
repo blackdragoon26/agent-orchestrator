@@ -272,6 +272,57 @@ def _is_unknown_keys_error(body):
             and body["error"] == "unknown keys")
 
 
+def _repo_fingerprint(path):
+    """Return a JSON-serializable identity token for a repository directory on
+    disk that stays stable across normal git operations (commits, checkouts,
+    fetches, worktrees, gc, config edits) but changes if the directory is
+    deleted and recreated (git init / git clone) at the same path. Returns
+    None when the path does not exist."""
+    if not path:
+        return None
+    try:
+        real = os.path.realpath(os.path.expanduser(str(path)))
+        rd = os.stat(real)
+        git_path = os.path.join(real, ".git")
+        if os.path.isdir(git_path):
+            gd = os.stat(git_path)
+            for rel in ("description", os.path.join("info", "exclude")):
+                anchor = os.path.join(git_path, rel)
+                try:
+                    st = os.stat(anchor)
+                    return [
+                        "git", int(rd.st_dev), int(rd.st_ino),
+                        int(gd.st_dev), int(gd.st_ino),
+                        int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns),
+                    ]
+                except OSError:
+                    continue
+            return [
+                "gitdir", int(rd.st_dev), int(rd.st_ino),
+                int(gd.st_dev), int(gd.st_ino),
+            ]
+        if os.path.isfile(git_path):
+            st = os.stat(git_path)
+            return [
+                "gitfile", int(rd.st_dev), int(rd.st_ino),
+                int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns),
+            ]
+        return ["dir", int(rd.st_dev), int(rd.st_ino)]
+    except OSError:
+        return None
+
+
+def _clean_fingerprint(raw):
+    if not isinstance(raw, list) or not raw or not isinstance(raw[0], str):
+        return None
+    out = [raw[0]]
+    for item in raw[1:]:
+        if isinstance(item, bool) or not isinstance(item, int):
+            return None
+        out.append(item)
+    return out
+
+
 def _normalize_projects(projects):
     """Normalize a projects mapping into {name: {path, roles, acceptance_prefix}}."""
     normalized = {}
@@ -293,6 +344,8 @@ def _normalize_projects(projects):
             }
             if isinstance(value.get("url"), str):
                 entry["url"] = value["url"]
+            if isinstance(value.get("instance_id"), str) and value["instance_id"]:
+                entry["instance_id"] = value["instance_id"]
             normalized[name] = entry
     return normalized
 
@@ -953,6 +1006,7 @@ class Runner:
         clone_dir = getattr(args, "clone_dir", None) or "~/fleet-projects"
         self.clone_dir = os.path.abspath(os.path.expanduser(str(clone_dir)))
         self.clock = clock or time.monotonic
+        self._wall_clock = time.time
         self.sleep = sleep or time.sleep
         self.clone_fn = clone_fn or _default_clone
         self.fetch_fn = fetch_fn or _default_fetch
@@ -1005,7 +1059,12 @@ class Runner:
             seen_map = self._known_path_seen.setdefault(kname, {})
             for kp in (kpaths or ()):
                 if kp not in seen_map:
-                    seen_map[kp] = None
+                    seen_map[kp] = {
+                        "ts": None,
+                        "fp": None,
+                        "id": None,
+                        "replaced": False,
+                    }
         self._remember_project_paths(self.projects)
         self._pending_deletions_hint = False
         self._last_deletions_sync = None
@@ -1126,8 +1185,17 @@ class Runner:
         raw_hpaths = doc.get("hidden_paths")
         if isinstance(raw_hpaths, dict):
             for name, val in raw_hpaths.items():
-                if isinstance(name, str) and name and isinstance(val, str) and val:
-                    hidden_paths[name] = val
+                if not isinstance(name, str) or not name:
+                    continue
+                if isinstance(val, str) and val:
+                    hidden_paths[name] = {"path": val, "fp": None, "id": None}
+                elif isinstance(val, dict) and isinstance(val.get("path"), str) and val["path"]:
+                    hid = val.get("id")
+                    hidden_paths[name] = {
+                        "path": val["path"],
+                        "fp": _clean_fingerprint(val.get("fp")),
+                        "id": hid if isinstance(hid, str) and hid else None,
+                    }
         path_seen = {}
         raw_seen = doc.get("known_path_seen")
         if isinstance(raw_seen, dict):
@@ -1135,13 +1203,28 @@ class Runner:
                 if not isinstance(name, str) or not name or not isinstance(pmap, dict):
                     continue
                 cleaned = {}
-                for p, ts in pmap.items():
+                for p, rec in pmap.items():
                     if not isinstance(p, str) or not p:
                         continue
-                    if ts is None:
-                        cleaned[p] = None
-                    elif isinstance(ts, (int, float)):
-                        cleaned[p] = float(ts)
+                    if rec is None:
+                        cleaned[p] = {"ts": None, "fp": None, "id": None, "replaced": False}
+                    elif isinstance(rec, (int, float)) and not isinstance(rec, bool):
+                        cleaned[p] = {"ts": float(rec), "fp": None, "id": None, "replaced": False}
+                    elif isinstance(rec, dict):
+                        rts = rec.get("ts")
+                        if rts is None:
+                            ts_val = None
+                        elif isinstance(rts, (int, float)) and not isinstance(rts, bool):
+                            ts_val = float(rts)
+                        else:
+                            ts_val = None
+                        rid = rec.get("id")
+                        cleaned[p] = {
+                            "ts": ts_val,
+                            "fp": _clean_fingerprint(rec.get("fp")),
+                            "id": rid if isinstance(rid, str) and rid else None,
+                            "replaced": bool(rec.get("replaced")),
+                        }
                 if cleaned:
                     path_seen[name] = cleaned
         return mtimes, applied_ids, hidden_paths, path_seen
@@ -1155,10 +1238,30 @@ class Runner:
                 for k, v in sorted(self._deleted_project_mtimes.items())
             },
             "hidden_paths": {
-                k: v for k, v in sorted(self._hidden_project_paths.items())
+                k: (
+                    {"path": v, "fp": None, "id": None}
+                    if isinstance(v, str)
+                    else {
+                        "path": v.get("path"),
+                        "fp": v.get("fp"),
+                        "id": v.get("id"),
+                    }
+                )
+                for k, v in sorted(self._hidden_project_paths.items())
+                if (isinstance(v, str) and v)
+                or (isinstance(v, dict) and isinstance(v.get("path"), str) and v.get("path"))
             },
             "known_path_seen": {
-                k: {p: ts for p, ts in sorted(pmap.items())}
+                k: {
+                    p: {
+                        "ts": rec.get("ts"),
+                        "fp": rec.get("fp"),
+                        "id": rec.get("id"),
+                        "replaced": bool(rec.get("replaced")),
+                    }
+                    for p, rec in sorted(pmap.items())
+                    if isinstance(rec, dict)
+                }
                 for k, pmap in sorted(self._known_path_seen.items())
                 if pmap
             },
@@ -1334,7 +1437,7 @@ class Runner:
     def _remember_project_paths(self, projects_map):
         changed = False
         seen_changed = False
-        now = float(time.time())
+        now = float(self._wall_clock())
         for name, info in (projects_map or {}).items():
             ppath = info.get("path") if isinstance(info, dict) else None
             if not isinstance(name, str) or not ppath:
@@ -1344,13 +1447,59 @@ class Runner:
             if abs_p not in existing:
                 existing.append(abs_p)
                 changed = True
+            cur_fp = _repo_fingerprint(abs_p)
+            cur_id = info.get("instance_id") if isinstance(info, dict) else None
+            if not isinstance(cur_id, str) or not cur_id:
+                cur_id = None
             seen_map = self._known_path_seen.setdefault(name, {})
-            if abs_p not in seen_map:
-                seen_map[abs_p] = now
+            rec = seen_map.get(abs_p)
+            if not isinstance(rec, dict):
+                seen_map[abs_p] = {
+                    "ts": now,
+                    "fp": cur_fp,
+                    "id": cur_id,
+                    "replaced": False,
+                }
                 seen_changed = True
+            else:
+                old_fp = rec.get("fp")
+                old_id = rec.get("id")
+                fp_changed = (
+                    old_fp is not None and cur_fp is not None and cur_fp != old_fp
+                )
+                id_changed = (cur_id is not None and cur_id != old_id)
+                if fp_changed or id_changed:
+                    seen_map[abs_p] = {
+                        "ts": now,
+                        "fp": cur_fp,
+                        "id": cur_id,
+                        "replaced": True,
+                    }
+                    seen_changed = True
+                elif old_fp is None and cur_fp is not None:
+                    # Backfill fingerprint for a pre-upgrade entry without
+                    # pretending an old path-only timestamp proves identity.
+                    rec["fp"] = cur_fp
+                    if cur_id is not None:
+                        rec["id"] = cur_id
+                    if rec.get("ts") is not None:
+                        rec["ts"] = None
+                    seen_changed = True
         if changed:
             self._save_known_repo_paths()
         if seen_changed:
+            self._save_deleted_state()
+
+    def _clear_replaced_flags(self):
+        changed = False
+        for pmap in self._known_path_seen.values():
+            if not isinstance(pmap, dict):
+                continue
+            for rec in pmap.values():
+                if isinstance(rec, dict) and rec.get("replaced"):
+                    rec["replaced"] = False
+                    changed = True
+        if changed:
             self._save_deleted_state()
 
     def _projects_file_mtime(self):
@@ -1388,12 +1537,26 @@ class Runner:
                     mtimes_changed = False
                     for dname, old_mtime in list(self._deleted_project_mtimes.items()):
                         if dname in loaded:
-                            hidden_path = self._hidden_project_paths.get(dname)
-                            if hidden_path is not None:
+                            hidden_rec = self._hidden_project_paths.get(dname)
+                            if hidden_rec is not None:
                                 cur_path = os.path.realpath(
                                     os.path.expanduser(str(loaded[dname]["path"]))
                                 )
-                                unhide = (cur_path != hidden_path)
+                                if isinstance(hidden_rec, dict):
+                                    old_path = hidden_rec.get("path")
+                                    old_fp = hidden_rec.get("fp")
+                                    old_id = hidden_rec.get("id")
+                                else:
+                                    old_path = hidden_rec
+                                    old_fp = None
+                                    old_id = None
+                                cur_fp = _repo_fingerprint(cur_path)
+                                cur_id = loaded[dname].get("instance_id")
+                                unhide = (
+                                    cur_path != old_path
+                                    or (old_fp is not None and cur_fp is not None and cur_fp != old_fp)
+                                    or (isinstance(cur_id, str) and cur_id and cur_id != old_id)
+                                )
                             else:
                                 unhide = mtime is not None and mtime != old_mtime
                         else:
@@ -1786,9 +1949,15 @@ class Runner:
                     if manual_write_err is not None or (was_manual and self.projects_path is None):
                         self._deleted_project_mtimes[rname] = cur_mtime
                         if isinstance(manual_info, dict) and manual_info.get("path"):
-                            self._hidden_project_paths[rname] = os.path.realpath(
+                            real_p = os.path.realpath(
                                 os.path.expanduser(str(manual_info["path"]))
                             )
+                            mid = manual_info.get("instance_id")
+                            self._hidden_project_paths[rname] = {
+                                "path": real_p,
+                                "fp": _repo_fingerprint(real_p),
+                                "id": mid if isinstance(mid, str) and mid else None,
+                            }
                     else:
                         self._deleted_project_mtimes.pop(rname, None)
                         self._hidden_project_paths.pop(rname, None)
@@ -1884,6 +2053,7 @@ class Runner:
         auto_hide_all = []
         auto_hide_seen = set()
         ids_to_mark = []
+        changed = False
         for item in (completed_deletions or ()):
             if not isinstance(item, dict):
                 continue
@@ -1913,32 +2083,76 @@ class Runner:
                     or file_mtime_sec is None
                     or file_mtime_sec <= del_created + 2.0
                 )
+                file_predates_deletion = (
+                    del_created > 0.0
+                    and file_mtime_sec is not None
+                    and file_mtime_sec < del_created - 2.0
+                )
                 for rname in stale:
-                    is_stale = file_is_old
-                    if not is_stale:
-                        entry_info = self._manual_projects.get(rname)
-                        entry_path = (
-                            entry_info.get("path") if isinstance(entry_info, dict) else None
-                        )
-                        abs_p = (
-                            os.path.abspath(os.path.expanduser(str(entry_path)))
-                            if entry_path else None
-                        )
-                        if abs_p and not os.path.exists(abs_p):
-                            is_stale = True
-                        elif abs_p:
-                            seen_map = self._known_path_seen.get(rname) or {}
-                            if abs_p in seen_map:
-                                seen_ts = seen_map[abs_p]
-                                if seen_ts is not None and seen_ts <= del_created + 2.0:
-                                    is_stale = True
+                    entry_info = self._manual_projects.get(rname)
+                    entry_path = (
+                        entry_info.get("path") if isinstance(entry_info, dict) else None
+                    )
+                    abs_p = (
+                        os.path.abspath(os.path.expanduser(str(entry_path)))
+                        if entry_path else None
+                    )
+                    cur_id = (
+                        entry_info.get("instance_id")
+                        if isinstance(entry_info, dict)
+                        and isinstance(entry_info.get("instance_id"), str)
+                        and entry_info.get("instance_id")
+                        else None
+                    )
+                    cur_fp = _repo_fingerprint(abs_p) if abs_p else None
+                    seen_map = self._known_path_seen.get(rname) or {}
+                    seen_rec = seen_map.get(abs_p) if abs_p else None
+                    was_replaced = False
+                    if isinstance(seen_rec, dict):
+                        old_fp = seen_rec.get("fp")
+                        old_id = seen_rec.get("id")
+                        if seen_rec.get("replaced"):
+                            was_replaced = True
+                        elif old_fp is not None and cur_fp is not None and cur_fp != old_fp:
+                            was_replaced = True
+                        elif cur_id is not None and cur_id != old_id:
+                            was_replaced = True
+                    if abs_p and not os.path.exists(abs_p):
+                        is_stale = True
+                    elif was_replaced and not file_predates_deletion:
+                        is_stale = False
+                    elif file_is_old:
+                        is_stale = True
+                    else:
+                        is_stale = False
+                        if isinstance(seen_rec, dict):
+                            old_fp = seen_rec.get("fp")
+                            old_id = seen_rec.get("id")
+                            seen_ts = seen_rec.get("ts")
+                            same_repo = (
+                                old_fp is not None
+                                and cur_fp is not None
+                                and cur_fp == old_fp
+                                and old_id == cur_id
+                            )
+                            if same_repo and seen_ts is not None and seen_ts <= del_created + 2.0:
+                                is_stale = True
                     if is_stale:
                         if rname not in stale_seen:
                             stale_seen.add(rname)
                             stale_all.append(rname)
                     else:
                         manual_kept.add(rname)
-                if not manual_kept:
+                        if abs_p and was_replaced:
+                            seen_map = self._known_path_seen.setdefault(rname, {})
+                            seen_map[abs_p] = {
+                                "ts": float(self._wall_clock()),
+                                "fp": cur_fp,
+                                "id": cur_id,
+                                "replaced": True,
+                            }
+                            changed = True
+                if not any(n in self._auto_projects for n in manual_kept):
                     ids_to_mark.append(del_id)
             auto_stale = [
                 n for n in target_names
@@ -1948,15 +2162,20 @@ class Runner:
                 if rname not in auto_hide_seen:
                     auto_hide_seen.add(rname)
                     auto_hide_all.append(rname)
-        changed = False
         if stale_all:
-            stale_paths = {}
+            stale_hidden = {}
             for rname in stale_all:
                 minfo = self._manual_projects.get(rname)
                 if isinstance(minfo, dict) and minfo.get("path"):
-                    stale_paths[rname] = os.path.realpath(
+                    real_p = os.path.realpath(
                         os.path.expanduser(str(minfo["path"]))
                     )
+                    mid = minfo.get("instance_id")
+                    stale_hidden[rname] = {
+                        "path": real_p,
+                        "fp": _repo_fingerprint(real_p),
+                        "id": mid if isinstance(mid, str) and mid else None,
+                    }
             removed_manual, write_err = self._remove_manual_projects(stale_all)
             cur_mtime = self._projects_file_mtime()
             for rname in stale_all:
@@ -1964,8 +2183,8 @@ class Runner:
                 self._known_path_seen.pop(rname, None)
                 if write_err is not None or (rname not in removed_manual and self.projects_path is None):
                     self._deleted_project_mtimes[rname] = cur_mtime
-                    if rname in stale_paths:
-                        self._hidden_project_paths[rname] = stale_paths[rname]
+                    if rname in stale_hidden:
+                        self._hidden_project_paths[rname] = stale_hidden[rname]
             changed = True
         if auto_hide_all:
             # A dismissed offline machine that later returns still has its old
@@ -2011,6 +2230,7 @@ class Runner:
                     completed, active_registered,
                     initial_file_mtime_sec=initial_mtime,
                 )
+            self._clear_replaced_flags()
         return True
 
     def _sync_projects_once(self):
@@ -2038,6 +2258,7 @@ class Runner:
                     body["deleted_projects"], active_registered,
                     initial_file_mtime_sec=initial_mtime,
                 )
+            self._clear_replaced_flags()
 
             for entry in body["projects"]:
                 if not isinstance(entry, dict):
@@ -3690,6 +3911,8 @@ def _parse_project_entry(entry, base_dir, source, warn=True):
     }
     if isinstance(entry.get("url"), str):
         info["url"] = entry["url"]
+    if isinstance(entry.get("instance_id"), str) and entry["instance_id"]:
+        info["instance_id"] = entry["instance_id"]
     return name, info
 
 
