@@ -320,6 +320,47 @@ class CockpitClient:
         return self._request("POST", path, body,
                              timeout=self._turn_timeout)
 
+    def enqueue_message(self, conversation_id, text, front=False, client_id=None):
+        """POST /v1/conversations/{id}/queue {"text", "front", "client_id"} ->
+        {"item": {...}, "queued_messages": [...], "started": bool, "turn": ...}.
+
+        Persists one queued follow-up on worker1 so it still runs even when
+        this TUI closes or the laptop sleeps, and only after the current job
+        is really finished. ``client_id`` makes timeout retries idempotent."""
+        path = ("/v1/conversations/"
+                + urllib.parse.quote(str(conversation_id), safe="") + "/queue")
+        body = {"text": str(text), "front": bool(front)}
+        if client_id:
+            body["client_id"] = str(client_id)
+        return self._request("POST", path, body, timeout=self._timeout)
+
+    def edit_queued_message(self, conversation_id, item_id, text=None,
+                            editing=None):
+        """PUT /v1/conversations/{id}/queue/{item_id} ->
+        {"item": {...}|None, "queued_messages": [...]}.
+
+        Updates text (empty removes the item) and/or sets/clears the edit-pause
+        lease so worker1 does not dispatch the message while it is open in the
+        input box."""
+        path = ("/v1/conversations/"
+                + urllib.parse.quote(str(conversation_id), safe="")
+                + "/queue/" + urllib.parse.quote(str(item_id), safe=""))
+        body = {}
+        if text is not None:
+            body["text"] = str(text)
+        if editing is not None:
+            body["editing"] = bool(editing)
+        return self._request("PUT", path, body, timeout=self._timeout)
+
+    def cancel_queued_message(self, conversation_id, item_id):
+        """POST /v1/conversations/{id}/queue/{item_id}/cancel ->
+        {"removed": {...}, "queued_messages": [...]}."""
+        path = ("/v1/conversations/"
+                + urllib.parse.quote(str(conversation_id), safe="")
+                + "/queue/" + urllib.parse.quote(str(item_id), safe="")
+                + "/cancel")
+        return self._request("POST", path, {}, timeout=self._timeout)
+
     def stop_turn(self, conversation_id):
         """POST /v1/conversations/{id}/stop -> {"stopped": bool, "turn": ...}.
 

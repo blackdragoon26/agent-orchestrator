@@ -1313,12 +1313,18 @@ class TurnRun:
     """What one finished user message produced: the stored assistant message,
     the session ids it used, and the session rollovers it made."""
 
-    def __init__(self, message, session_ids, sessions_used, iterations, rollovers):
+    def __init__(self, message, session_ids, sessions_used, iterations, rollovers,
+                 stop_kind="", review_failed=False, review_detail="",
+                 limit_reason=""):
         self.message = message
         self.session_ids = list(session_ids)
         self.sessions_used = int(sessions_used)
         self.iterations = int(iterations)
         self.rollovers = int(rollovers)
+        self.stop_kind = str(stop_kind or "")
+        self.review_failed = bool(review_failed)
+        self.review_detail = str(review_detail or "")
+        self.limit_reason = str(limit_reason or "")
 
 
 def multi_repos(project):
@@ -2251,7 +2257,8 @@ class ChatEngine:
     def __init__(self, store, vibe, turns_dir, preamble=None, config=None,
                  board=None, clock=time.time, waits=None, resolve=None,
                  runner_factory=None, fallback=None, plan_preamble=None,
-                 sleep=None, code_reviewer=None, review_store=None):
+                 sleep=None, code_reviewer=None, review_store=None,
+                 worker_waiting=None):
         self.store = store
         self.vibe = vibe
         self.turns_dir = str(turns_dir)
@@ -2272,6 +2279,10 @@ class ChatEngine:
         # human's y/n is the human thinking, so the hidden guard does not count
         # it (and neither does the runner's hard kill -- see confirm_budget).
         self.waits = waits if waits is not None else ConfirmWaits(clock=clock)
+        # Optional callback ``worker_waiting(conversation_id) -> bool``: True
+        # while this conversation has active worker tasks in flight on the
+        # queue. Waiting for a worker task must not count as being stuck.
+        self.worker_waiting = worker_waiting
         # The backoff between two attempts at a provider that failed
         # transiently: injectable so a test never sleeps for real.
         self._sleep = time.sleep if sleep is None else sleep
@@ -2511,7 +2522,11 @@ class ChatEngine:
                 self.board.finish(conversation_id,
                                   status="failed" if failed else "done")
         return TurnRun(message, run.session_ids, run.sessions_used,
-                       run.iterations, run.rollovers)
+                       run.iterations, run.rollovers,
+                       stop_kind=run.stop_kind,
+                       review_failed=run.review_failed,
+                       review_detail=run.review_detail,
+                       limit_reason=run.limit_reason)
 
     @staticmethod
     def _merge_runs(first_run, second_run):
@@ -2531,6 +2546,10 @@ class ChatEngine:
         if second_run.role:
             first_run.role = second_run.role
         first_run.stopped = bool(first_run.stopped or second_run.stopped)
+        if second_run.stop_kind:
+            first_run.stop_kind = second_run.stop_kind
+        if second_run.limit_reason:
+            first_run.limit_reason = second_run.limit_reason
         return first_run
 
     def _changed_repos(self, before_by_repo):
@@ -2613,6 +2632,9 @@ class ChatEngine:
             self._pending_reviews[conversation_id] = {
                 rp: snap for rp, snap, _err in changed
             }
+            if run.stop_kind != "user_stop":
+                run.review_failed = True
+                run.review_detail = "code changes were not reviewed before the turn stopped"
             notice = "Not done yet — code changes were not reviewed before the turn stopped."
             self.store.append_message(conversation_id, "system", notice)
             reply = (notice + "\n\n" + reply.strip()) if reply.strip() else notice
@@ -2684,6 +2706,9 @@ class ChatEngine:
                 self._pending_reviews[conversation_id] = {
                     rp: snap for rp, snap, _err in changed_after
                 }
+                if run.stop_kind != "user_stop":
+                    run.review_failed = True
+                    run.review_detail = "code changes still need review"
                 notice = "Not done yet — code changes still need review."
                 self.store.append_message(conversation_id, "system", notice)
                 reply = (notice + "\n\n" + reply.strip()) if reply.strip() else notice
@@ -2730,6 +2755,8 @@ class ChatEngine:
                             pass
             reviewers = sorted({str(r.get("reviewer") or "another model") for _rp, _bs, r, _ts in results})
             badge = "Reviewed by %s: passed." % ", ".join(reviewers)
+            run.review_failed = False
+            run.review_detail = ""
             reply = (reply.rstrip() + "\n\n" + badge) if reply.strip() else badge
             return reply, run
 
@@ -2743,6 +2770,10 @@ class ChatEngine:
                         r.get("reason") or "did not pass")
             for _rp, _bs, r, _ts in unpassed
         )
+        run.review_failed = True
+        run.review_detail = details
+        if run.stop_kind != "user_stop":
+            run.stop_kind = "review_failed"
         notice = "Not done yet — code review did not pass (%s)." % details
         self.store.append_message(conversation_id, "system", notice)
         reply = (notice + "\n\n" + reply.strip()) if reply.strip() else notice
@@ -2813,6 +2844,7 @@ class ChatEngine:
         iterations = 0
         empty_runs = 0
         rollovers = 0
+        worker_paused = 0.0
         # A rollover's fresh session id lives here until its first subprocess
         # run answers: only then does the store point at it, so a rollover
         # that fails leaves no permanent session swap and no marker row. (A
@@ -2860,12 +2892,14 @@ class ChatEngine:
                 return finish(pieces, usage, tokens, session_ids, stopped=True,
                               iterations=iterations, rollovers=rollovers,
                               session_spend=session_spend,
+                              stop_kind="user_stop",
                               note=STOPPED_NOTE % {"reason": "stopped by you"})
             if iterations >= cfg.max_iterations:
                 return finish(
                     pieces, usage, tokens, session_ids, stopped=True,
                     iterations=iterations, rollovers=rollovers,
                     session_spend=session_spend,
+                    stop_kind="limit", limit_reason="max_iterations",
                     note=self._guard_note(tokens, started, conversation_id,
                                           guard_tokens))
             # A session at or past the rollover threshold is replaced before
@@ -2900,7 +2934,8 @@ class ChatEngine:
 
             # Only the budget the message has left reaches the subprocess, so
             # a multi-chunk message cannot outspend the guard.
-            budget = self._budget(tokens, started, conversation_id, guard_tokens)
+            budget = self._budget(tokens, started, conversation_id, guard_tokens,
+                                  worker_paused=worker_paused)
             # The turn's own identity travels with the run: the admin wiring
             # must follow the conversation through a rollover, before the store
             # has been told about the fresh session.
@@ -2909,6 +2944,8 @@ class ChatEngine:
             # A stop request reaches the run that is waiting on a subprocess,
             # so ctrl+x ends the turn in seconds instead of at the next step.
             budget["stop"] = None if stop is None else stop.is_set
+            run_started = self._clock()
+            waiting_before = self._worker_waiting(conversation_id)
             try:
                 if create:
                     result = runner.create(
@@ -2954,6 +2991,7 @@ class ChatEngine:
                             pieces, usage, tokens, session_ids, stopped=True,
                             iterations=iterations, rollovers=rollovers,
                             session_spend=session_spend,
+                            stop_kind="user_stop",
                             note=STOPPED_NOTE % {"reason": "stopped by you"})
                     continue
                 # The resolved provider cannot serve this turn at all: keep the
@@ -2987,6 +3025,10 @@ class ChatEngine:
                                                answering=active_role)
                 continue
             create = False
+            if waiting_before or self._worker_waiting(conversation_id):
+                # Subtract time spent waiting on an active worker task from the
+                # runaway wall clock so post-wait steps never trip the guard.
+                worker_paused += max(0.0, self._clock() - run_started)
             # A run that streamed nothing may still have made steps (a
             # non-streaming tool-only chunk): the export counts those.
             iteration_steps = max(state["steps"], int(result.steps or 0))
@@ -3024,6 +3066,7 @@ class ChatEngine:
                 return finish(pieces, usage, tokens, session_ids, stopped=True,
                               iterations=iterations, rollovers=rollovers,
                               session_spend=session_spend,
+                              stop_kind="user_stop",
                               note=STOPPED_NOTE % {"reason": "stopped by you"})
             if not result.stopped:
                 return finish(pieces, usage, tokens, session_ids,
@@ -3048,22 +3091,30 @@ class ChatEngine:
                     pieces, usage, tokens, session_ids, stopped=True,
                     iterations=iterations, rollovers=rollovers,
                     session_spend=session_spend,
+                    stop_kind="limit", limit_reason="context_window",
                     note=STOPPED_NOTE % {"reason": "the conversation outgrew the "
                                                    "model's context window"})
-            trip = self._trip(tokens, started, conversation_id, guard_tokens)
+            trip = self._trip(tokens, started, conversation_id, guard_tokens,
+                              worker_paused=worker_paused)
             if trip is not None:
                 return finish(pieces, usage, tokens, session_ids,
                                     stopped=True, iterations=iterations,
                                     rollovers=rollovers,
-                                    session_spend=session_spend, note=trip)
+                                    session_spend=session_spend,
+                                    stop_kind="limit", limit_reason="guard",
+                                    note=trip)
             if result.stop_reason in CHUNK_STOP_REASONS:
                 if not progressed:
                     empty_runs += 1
-                    if empty_runs >= cfg.empty_continue_cap:
+                    empty_cap = (max(cfg.empty_continue_cap, 6)
+                                 if self._worker_waiting(conversation_id)
+                                 else cfg.empty_continue_cap)
+                    if empty_runs >= empty_cap:
                         return finish(
                             pieces, usage, tokens, session_ids, stopped=True,
                             iterations=iterations, rollovers=rollovers,
                             session_spend=session_spend,
+                            stop_kind="limit", limit_reason="no_progress",
                             note=NO_PROGRESS_NOTE % {"count": empty_runs})
                 else:
                     empty_runs = 0
@@ -3073,19 +3124,29 @@ class ChatEngine:
                 continue
             if result.stop_reason == "timeout":
                 # Our own hard kill. A run that was making progress may be
-                # continued; one that produced nothing is not retried.
+                # continued; while waiting on a worker task, allow a bounded
+                # retry window so a hung provider cannot loop forever.
                 if progressed:
+                    empty_runs = 0
                     prompt = CONTINUE_PROMPT
                     continue
+                if self._worker_waiting(conversation_id):
+                    empty_runs += 1
+                    if empty_runs < max(cfg.empty_continue_cap, 6):
+                        prompt = CONTINUE_PROMPT
+                        continue
                 return finish(pieces, usage, tokens, session_ids,
                                     stopped=True, iterations=iterations,
                                     rollovers=rollovers,
                                     session_spend=session_spend,
+                                    stop_kind="limit", limit_reason="timeout",
                                     note=STEP_TIMEOUT_NOTE)
             return finish(
                 pieces, usage, tokens, session_ids, stopped=True,
                 iterations=iterations, rollovers=rollovers,
                 session_spend=session_spend,
+                stop_kind="limit",
+                limit_reason=str(result.stop_reason or "stopped"),
                 note=STOPPED_NOTE % {"reason": result.stop_reason or "stopped"})
 
     # -- pieces of the loop -----------------------------------------------
@@ -3155,25 +3216,36 @@ class ChatEngine:
             parts.append(raw_text)
         return "\n\n".join(parts)
 
-    def _elapsed(self, started, conversation_id=None):
+    def _worker_waiting(self, conversation_id):
+        """True while ``conversation_id`` has active worker tasks on the queue."""
+        if not conversation_id or not callable(self.worker_waiting):
+            return False
+        try:
+            return bool(self.worker_waiting(conversation_id))
+        except Exception:
+            return False
+
+    def _elapsed(self, started, conversation_id=None, worker_paused=0.0):
         """Seconds this message has really been running.
 
-        A message waiting on the boss's plain-words y/n card is the human
-        thinking, not the agent working: that time is taken back out of the
-        clock the guard measures, so an hour-long confirmation can never eat
-        the message's budget or make it look like a runaway.
+        Time spent waiting on the boss's plain-words y/n card or on an active
+        worker task is taken back out of the clock the guard measures, so a
+        long confirmation or build can never eat the message's budget or make
+        it look like a runaway after the wait ends.
         """
-        paused = 0.0
+        paused = max(0.0, float(worker_paused or 0.0))
         if conversation_id is not None:
-            paused = self.waits.paused(conversation_id)
+            paused += self.waits.paused(conversation_id)
         return max(0.0, self._clock() - started - paused)
 
-    def _budget(self, tokens, started, conversation_id=None, guard_tokens=None):
+    def _budget(self, tokens, started, conversation_id=None, guard_tokens=None,
+                worker_paused=0.0):
         """The budget the next subprocess may still use: what is left of the
         hidden runaway guard in NEW tokens (uncached input + output) and seconds,
         and a hard per-run timeout that cannot outlive it."""
         cfg = self.config
-        elapsed = self._elapsed(started, conversation_id)
+        elapsed = self._elapsed(started, conversation_id,
+                                worker_paused=worker_paused)
         limit = cfg.guard_tokens() if guard_tokens is None else int(guard_tokens)
         remaining_tokens = max(1, int(limit) - int(tokens))
         remaining_seconds = max(1, int(round(cfg.runaway_seconds - elapsed)))
@@ -3191,21 +3263,34 @@ class ChatEngine:
                                  self.waits.waiting(key))
         return budget
 
-    def _trip(self, tokens, started, conversation_id=None, guard_tokens=None):
+    def _trip(self, tokens, started, conversation_id=None, guard_tokens=None,
+              worker_paused=0.0):
         """The plain-English note when the single hidden guard has tripped, or
         None while the message may still continue."""
         if tokens >= (self.config.guard_tokens() if guard_tokens is None
                       else int(guard_tokens)):
             return self._guard_note(tokens, started, conversation_id,
-                                    guard_tokens)
-        if self._elapsed(started, conversation_id) >= self.config.runaway_seconds:
+                                    guard_tokens, worker_paused=worker_paused)
+        elapsed = self._elapsed(started, conversation_id,
+                                worker_paused=worker_paused)
+        # Bound total wall clock (excluding human confirm waits) even when
+        # waiting on a worker task, so a hung turn can never run unboundedly.
+        confirm_paused = (self.waits.paused(conversation_id)
+                          if conversation_id is not None else 0.0)
+        raw_elapsed = max(0.0, self._clock() - started - confirm_paused)
+        hard_wall_limit = max(self.config.runaway_seconds, 14400.0)
+        if raw_elapsed >= hard_wall_limit:
             return self._guard_note(tokens, started, conversation_id,
-                                    guard_tokens)
+                                    guard_tokens, worker_paused=0.0)
+        if elapsed >= self.config.runaway_seconds:
+            return self._guard_note(tokens, started, conversation_id,
+                                    guard_tokens, worker_paused=worker_paused)
         return None
 
     def _guard_note(self, tokens, started, conversation_id=None,
-                    guard_tokens=None):
-        elapsed = self._elapsed(started, conversation_id)
+                    guard_tokens=None, worker_paused=0.0):
+        elapsed = self._elapsed(started, conversation_id,
+                                worker_paused=worker_paused)
         minutes = max(1, int(round(elapsed / 60.0)))
         limit = self.config.guard_tokens() if guard_tokens is None else guard_tokens
         return GUARD_NOTE % {"tokens": "{:,}".format(int(tokens)),
@@ -3214,7 +3299,9 @@ class ChatEngine:
 
     def _result(self, pieces, usage, tokens, session_ids, stopped=False,
                 iterations=1, rollovers=0, note=None, session_spend=0,
-                role=None, transcript_note=None, fallback=False):
+                role=None, transcript_note=None, fallback=False,
+                stop_kind="", review_failed=False, review_detail="",
+                limit_reason=""):
         reply = "\n\n".join(piece for piece in pieces if piece)
         if note:
             reply = (reply + "\n\n" + note) if reply else note
@@ -3223,7 +3310,10 @@ class ChatEngine:
                          session_ids=session_ids, iterations=iterations,
                          rollovers=rollovers, sessions_used=len(session_ids),
                          session_spend=session_spend, role=role,
-                         note=transcript_note, fallback=fallback)
+                         note=transcript_note, fallback=fallback,
+                         stop_kind=stop_kind, review_failed=review_failed,
+                         review_detail=review_detail,
+                         limit_reason=limit_reason)
 
 
 class _Progress:
@@ -3237,7 +3327,8 @@ class _Progress:
 
     def __init__(self, reply, stopped, usage, tokens, session_ids, iterations,
                  rollovers, sessions_used, session_spend=0, role=None, note=None,
-                 fallback=False):
+                 fallback=False, stop_kind="", review_failed=False,
+                 review_detail="", limit_reason=""):
         self.reply = reply
         self.stopped = stopped
         self.usage = usage
@@ -3252,3 +3343,7 @@ class _Progress:
         self.role = role
         self.note = note
         self.fallback = bool(fallback)
+        self.stop_kind = str(stop_kind or "")
+        self.review_failed = bool(review_failed)
+        self.review_detail = str(review_detail or "")
+        self.limit_reason = str(limit_reason or "")

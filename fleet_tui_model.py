@@ -1596,7 +1596,23 @@ def chat_queue_remove(queue, item_id):
     return queue.pop(index)
 
 
-def chat_queue_heading(queue, width=0, ascii_only=False):
+def chat_queue_wait_note(job_state):
+    """Short plain-words reason a server-side queue is waiting, or ``""``."""
+    if not isinstance(job_state, dict):
+        return ""
+    if job_state.get("stuck_paused"):
+        return "paused - step in"
+    reason = str(job_state.get("continue_reason") or "").strip().lower()
+    if job_state.get("needs_continue"):
+        if reason == "review_failed":
+            return "finishing review first"
+        return "continuing current job first"
+    if job_state.get("waiting_tasks"):
+        return "waiting for worker task"
+    return ""
+
+
+def chat_queue_heading(queue, width=0, ascii_only=False, note=""):
     """The panel's own line: that these are queued, how many, and the keys.
 
     An empty line means there is nothing to show, so the panel collapses
@@ -1609,6 +1625,9 @@ def chat_queue_heading(queue, width=0, ascii_only=False):
         line = "%s (1 message)" % QUEUED_LABEL
     else:
         line = "%s (%d messages, in order)" % (QUEUED_LABEL, count)
+    note_text = " ".join(str(note or "").split())
+    if note_text:
+        line = "%s - %s" % (line, note_text)
     width = _width(width)
     if width and len(line) + 2 + len(QUEUE_HINT) <= width:
         line = "%s  %s" % (line, QUEUE_HINT)

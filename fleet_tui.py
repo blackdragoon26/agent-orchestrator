@@ -78,9 +78,11 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from rich.text import Text
 
@@ -4972,6 +4974,19 @@ class ChatScreen(Screen):
         self._queue_edit_draft = ""
         self._queued_rows = []
         self._queue_panel_rows = {}
+        # Server-side message queue state (persisted on worker1): when the
+        # server reports ``queued_messages`` (or supports /queue), worker1 owns
+        # the queue and dispatch so queued messages keep flowing when the Mac
+        # is off and only run after the previous job really finishes.
+        self._server_queue = False
+        self._server_queue_unsupported = False
+        self._job_state = {}
+        # Renews worker1's edit-pause lease while a queued message stays open
+        # in the input editor so a >2 minute edit never gets sent unedited.
+        self._edit_lease_timer = None
+        self._edit_lease_interval = 45.0
+        self._server_edit_saving = False
+        self._flushing_pending = False
         # The unsent text of every chat, keyed by conversation id: owned by the
         # app (like the queues), so Esc or another chat never loses a draft and
         # coming back restores it -- with the box's height and its counter.
@@ -5114,6 +5129,11 @@ class ChatScreen(Screen):
         self._loading_label = None
         # The editor belonged to this screen: a message it had open is not
         # paused forever, and a line that is empty leaves no key behind.
+        unmount_edit_id = self._queue_edit_id
+        self._stop_edit_lease_timer()
+        if (self._server_queue and unmount_edit_id is not None
+                and self.conversation_id):
+            self._release_server_edit_best_effort(unmount_edit_id)
         for item in self._queue:
             if isinstance(item, dict):
                 item["editing"] = False
@@ -5155,18 +5175,60 @@ class ChatScreen(Screen):
                 return model
         return _clean(str(conversation.get("model") or ""))
 
-    def _busy(self):
-        """True while this conversation runs a turn (the header badge's word).
+    def _supports_server_queue(self) -> bool:
+        """True when this cockpit keeps queued messages on worker1."""
+        if self._server_queue_unsupported:
+            return False
+        if self._server_queue:
+            return True
+        try:
+            client = self.app.cockpit()
+        except Exception:
+            client = None
+        return client is not None and callable(getattr(client, "enqueue_message", None))
 
-        The screen's own send state and the turn it is following are both
-        authoritative here: a message the server just accepted makes the chat
-        busy before its first poll, and a turn the server still reports keeps
-        it busy after the send that started it finished.
+    def _job_waiting(self) -> bool:
+        """True while the current job is waiting on worker tasks or auto-continue.
+
+        When the job is ``stuck_paused``, the user is being asked to step in,
+        so typing a message sends immediately instead of queueing behind a
+        paused block.
         """
-        if self._sending or self._queue:
+        st = self._job_state if isinstance(self._job_state, dict) else {}
+        if st.get("stuck_paused"):
+            return False
+        return bool(st.get("waiting_tasks") or st.get("needs_continue"))
+
+    def _job_stuck_paused(self) -> bool:
+        st = self._job_state if isinstance(self._job_state, dict) else {}
+        return bool(st.get("stuck_paused"))
+
+    def _should_keep_polling(self) -> bool:
+        """True while the screen must keep polling worker1 for live progress."""
+        if self._turn_running() or self._agents_active():
+            return True
+        if self._supports_server_queue() and (bool(self._queue) or self._job_waiting()):
+            return True
+        return False
+
+    def _busy(self):
+        """True while this conversation runs a turn or has an unfinished job.
+
+        The screen's own send state, the live turn, active worker tasks /
+        auto-continue, and any non-paused queued messages all keep the chat
+        busy so a follow-up queues behind them instead of colliding. When a
+        job is ``stuck_paused`` and idle, the user stepping in sends at once.
+        """
+        if self._sending:
             return True
         turn = self._turn
-        return isinstance(turn, dict) and bool(turn.get("thinking", True))
+        if isinstance(turn, dict) and bool(turn.get("thinking", True)):
+            return True
+        if self._job_waiting():
+            return True
+        if self._queue and not self._job_stuck_paused():
+            return True
+        return False
 
     def _render_badge(self) -> None:
         """Paint ``working`` or ``idle`` in the header, calmly."""
@@ -6008,6 +6070,18 @@ class ChatScreen(Screen):
             if not self.is_mounted:
                 return
             self._clear_disconnected()
+            if self._local_pending_items():
+                await self._flush_pending_server_enqueues()
+                try:
+                    data = await asyncio.to_thread(
+                        client.get_conversation, self.conversation_id
+                    )
+                except Exception as exc:
+                    if _is_disconnect_error(exc):
+                        self._mark_disconnected()
+                        return
+            if not self.is_mounted:
+                return
             # Everything that happened while the cockpit was away is painted:
             # the whole answer, not a step line.
             await self._render_data(data or {})
@@ -6060,6 +6134,20 @@ class ChatScreen(Screen):
             self._fail_load(_clean(str(exc)))
             return
         self._end_loading()
+        if (isinstance(data, dict) and isinstance(data.get("queued_messages"), list)
+                and self._local_pending_items()):
+            # Messages buffered while offline survived in app-owned self._queue:
+            # push them to worker1 now and refresh before rendering.
+            self._server_queue = True
+            await self._flush_pending_server_enqueues()
+            try:
+                data = await asyncio.to_thread(
+                    client.get_conversation, self.conversation_id
+                )
+            except Exception as exc:
+                if _is_disconnect_error(exc):
+                    self._fail_disconnected_load()
+                    return
         await self._render_data(data)
         # A line that came back with this chat (messages queued before the
         # screen was closed) runs now that the transcript is in place: queued
@@ -6138,6 +6226,7 @@ class ChatScreen(Screen):
         self._confirm_signature = None
         self._confirm_id = None
         self._confirm_summary = ""
+        self._stop_confirm = None
         self._tasks_row = None
         self._tasks_line_text = ""
         try:
@@ -6176,9 +6265,8 @@ class ChatScreen(Screen):
         await self._apply_confirm(data.get("confirm"))
         # Who is working on this conversation, as the server sees it.
         await self._apply_agents(data.get("agents"))
-        # Follow-ups typed while the boss was busy are not on the server yet:
-        # the repaint above cleared the log, so their rows are put back from
-        # the queue itself, which no repaint ever touches.
+        # Follow-ups waiting on worker1 (or local queue for older servers).
+        self._apply_server_queue(data, repaint_log=False)
         self._paint_queue()
         turn = data.get("turn")
         live = isinstance(turn, dict) and turn.get("thinking", True)
@@ -6194,9 +6282,9 @@ class ChatScreen(Screen):
             if self._sending:
                 # The turn we were showing is gone and nothing replaced it.
                 self._finish_send()
-            if self._agents_active():
-                # The conversation answered, but a subagent or a linked worker
-                # may still be working: keep the panel true.
+            if self._should_keep_polling():
+                # Keep polling while agents, worker tasks, or worker1's
+                # message queue are still active.
                 self._start_polling()
             else:
                 self._stop_polling()
@@ -6491,7 +6579,10 @@ class ChatScreen(Screen):
         # The message is on its way: this chat has no draft left to restore.
         self._save_draft()
         if self._busy():
-            self._enqueue(text)
+            if self._supports_server_queue():
+                _spawn(self, self._enqueue_on_server(text))
+            else:
+                self._enqueue(text)
             return
         self._start_turn(text)
 
@@ -6534,6 +6625,372 @@ class ChatScreen(Screen):
         text = str(text or "")
         first = text.strip().splitlines()[0] if text.strip() else ""
         return "queued, runs next: You: %s" % _clean(first)
+
+    def _apply_server_queue(self, data, repaint_log=True) -> None:
+        """Sync the visible queue and job state from worker1's response."""
+        if not isinstance(data, dict):
+            return
+        prev_sig = (
+            [(it.get("id"), it.get("text"), bool(it.get("editing")))
+             for it in self._queue if isinstance(it, dict)],
+            fleet_tui_model.chat_queue_wait_note(self._job_state),
+        )
+        if isinstance(data.get("job_state"), dict):
+            self._job_state = dict(data["job_state"])
+        if not isinstance(data.get("queued_messages"), list):
+            if repaint_log:
+                new_note = fleet_tui_model.chat_queue_wait_note(self._job_state)
+                if new_note != prev_sig[1]:
+                    self._paint_queue_panel()
+            return
+        was_server_queue = self._server_queue
+        self._server_queue = True
+        self._server_queue_unsupported = False
+        # If the server was just upgraded while this chat was open (previously
+        # fell back to legacy integer-id _enqueue), promote those unsent local
+        # items to ``local_`` ids so they are preserved and flushed to worker1
+        # instead of being wiped by the server's empty list.
+        promoted_local = False
+        if not was_server_queue and self._queue:
+            existing_ids = {str(it.get("id") or "") for it in self._queue if isinstance(it, dict)}
+            for it in self._queue:
+                if not isinstance(it, dict):
+                    continue
+                raw_id = it.get("id")
+                if raw_id is not None and not str(raw_id).startswith(("local_", "mq_")):
+                    while True:
+                        self._queue_seq += 1
+                        new_id = "local_%d" % self._queue_seq
+                        if new_id not in existing_ids:
+                            existing_ids.add(new_id)
+                            break
+                    if self._queue_edit_id == raw_id:
+                        self._queue_edit_id = new_id
+                    it["id"] = new_id
+                    if not it.get("client_id"):
+                        it["client_id"] = "c_" + uuid4().hex
+                    promoted_local = True
+        server_items = []
+        for raw in data["queued_messages"]:
+            if not isinstance(raw, dict) or not raw.get("id"):
+                continue
+            item_id = raw.get("id")
+            server_items.append({
+                "id": item_id,
+                "text": str(raw.get("text") or ""),
+                "created_at": raw.get("created_at", 0.0),
+                "editing": bool(item_id == self._queue_edit_id or raw.get("editing")),
+            })
+        # Keep any locally buffered messages waiting for reconnect visible too
+        # (stored right inside app-owned self._queue so they survive leaving
+        # the chat and stay in sync with edits and cancellations).
+        for pending in self._local_pending_items():
+            server_items.append(pending)
+        self._queue[:] = server_items
+        if promoted_local and not self._disconnected:
+            _spawn(self, self._flush_pending_server_enqueues())
+        if (self._queue_edit_id is not None
+                and fleet_tui_model.chat_queue_find(self._queue, self._queue_edit_id) is None):
+            # The message we had open in the editor already went out on worker1.
+            self._stop_edit_lease_timer()
+            self._queue_edit_id = None
+            self._queue_edit_draft = ""
+            self._set_chat_status("that message already went out")
+        new_sig = (
+            [(it.get("id"), it.get("text"), bool(it.get("editing")))
+             for it in self._queue if isinstance(it, dict)],
+            fleet_tui_model.chat_queue_wait_note(self._job_state),
+        )
+        if repaint_log and new_sig != prev_sig:
+            self._paint_queue()
+        self._render_badge()
+
+    @staticmethod
+    def _call_enqueue(client, conversation_id, text, front=False, client_id=None):
+        """Invoke client.enqueue_message with optional idempotency client_id."""
+        if client_id:
+            try:
+                return client.enqueue_message(
+                    conversation_id, text, bool(front), client_id=client_id)
+            except TypeError:
+                pass
+        return client.enqueue_message(conversation_id, text, bool(front))
+
+    async def _enqueue_on_server(self, text, front=False) -> None:
+        """Persist a queued message on worker1, updating the queue strip."""
+        client = self.app.cockpit()
+        if client is None or not self.conversation_id:
+            self._enqueue(text, front=front)
+            return
+        client_id = "c_" + uuid4().hex
+        try:
+            result = await asyncio.to_thread(
+                self._call_enqueue, client, self.conversation_id, text,
+                bool(front), client_id
+            )
+        except CockpitError as exc:
+            status = int(getattr(exc, "status", 0) or 0)
+            if status in (404, 405):
+                # Older server without /queue: fall back cleanly to local queue.
+                self._server_queue = False
+                self._server_queue_unsupported = True
+                self._enqueue(text, front=front)
+                return
+            if _is_disconnect_error(exc):
+                self._buffer_server_enqueue(text, front=front, client_id=client_id)
+                return
+            self._set_chat_status("queue: %s" % _cockpit_error_message(exc), error=True)
+            self._keep_typed_text(text)
+            return
+        except Exception as exc:
+            if _is_disconnect_error(exc):
+                self._buffer_server_enqueue(text, front=front, client_id=client_id)
+                return
+            self._set_chat_status("queue: %s" % _clean(str(exc)), error=True)
+            self._keep_typed_text(text)
+            return
+        if not self.is_mounted:
+            return
+        result = result or {}
+        self._server_queue = True
+        self._apply_server_queue(result, repaint_log=True)
+        if result.get("started") and isinstance(result.get("turn"), dict):
+            self._attach_turn(result["turn"])
+            _spawn(self, self._load_transcript())
+            return
+        self._set_chat_status(fleet_tui_model.chat_queue_status(self._queue))
+        self._scroll_end()
+        if self._should_keep_polling():
+            self._start_polling()
+
+    def _local_pending_items(self):
+        """Offline-buffered messages held in app-owned ``self._queue``."""
+        return [item for item in self._queue
+                if isinstance(item, dict)
+                and str(item.get("id") or "").startswith("local_")]
+
+    def _buffer_server_enqueue(self, text, front=False, client_id=None) -> None:
+        """Hold a message in app-owned ``self._queue`` while worker1 is away."""
+        existing = {str(it.get("id") or "") for it in self._queue if isinstance(it, dict)}
+        while True:
+            self._queue_seq += 1
+            local_id = "local_%d" % self._queue_seq
+            if local_id not in existing:
+                break
+        item = fleet_tui_model.chat_queue_item(text, local_id)
+        item["front"] = bool(front)
+        item["client_id"] = str(client_id or ("c_" + uuid4().hex))
+        if front:
+            self._queue.insert(0, item)
+        else:
+            self._queue.append(item)
+        self._paint_queue()
+        self._mark_disconnected()
+        self._scroll_end()
+
+    async def _flush_pending_server_enqueues(self) -> None:
+        """Push offline-buffered ``local_`` items from app-owned ``self._queue``.
+
+        Each item stays in app-owned ``self._queue`` until its POST succeeds,
+        so a task cancellation (e.g. leaving the chat mid-flush) never drops
+        any unsent message.
+        """
+        if self._flushing_pending:
+            return
+        client = self.app.cockpit()
+        if (self._queue_edit_id is not None
+                and str(self._queue_edit_id).startswith("local_")):
+            return
+        pending = self._local_pending_items()
+        if client is None or not self.conversation_id or not pending:
+            return
+        self._flushing_pending = True
+        failed_items = []
+        last_error = ""
+        try:
+            for item in pending:
+                item_id = item.get("id")
+                if item_id == self._queue_edit_id:
+                    break
+                text = str(item.get("text") or "").strip()
+                if not text:
+                    self._queue[:] = [it for it in self._queue
+                                      if not (isinstance(it, dict) and it.get("id") == item_id)]
+                    continue
+                if not item.get("client_id"):
+                    item["client_id"] = "c_" + uuid4().hex
+                try:
+                    await asyncio.to_thread(
+                        self._call_enqueue,
+                        client,
+                        self.conversation_id,
+                        text,
+                        bool(item.get("front", False)),
+                        item["client_id"],
+                    )
+                except Exception as exc:
+                    if _is_disconnect_error(exc):
+                        break
+                    # Non-disconnect refusal (e.g. queue full, 5xx): either
+                    # restore into an empty input box or keep in self._queue.
+                    failed_items.append(item)
+                    last_error = (_cockpit_error_message(exc)
+                                  if isinstance(exc, CockpitError) else _clean(str(exc)))
+                    continue
+                # POST succeeded: remove only this delivered local_ item now.
+                self._queue[:] = [it for it in self._queue
+                                  if not (isinstance(it, dict) and it.get("id") == item_id)]
+            if failed_items:
+                if not self._queue_input_text().strip() and self._queue_edit_id is None:
+                    failed_ids = {it.get("id") for it in failed_items}
+                    self._queue[:] = [it for it in self._queue
+                                      if not (isinstance(it, dict) and it.get("id") in failed_ids)]
+                    self._keep_typed_text("\n".join(str(it.get("text") or "")
+                                                    for it in failed_items))
+                self._paint_queue()
+                self._set_chat_status(
+                    "could not queue message: %s" % (last_error or "server error"),
+                    error=True,
+                )
+        finally:
+            self._flushing_pending = False
+
+    def _start_edit_lease_timer(self) -> None:
+        """Renew worker1's edit-pause lease periodically while editing."""
+        self._stop_edit_lease_timer()
+        if not self._server_queue or self._queue_edit_id is None:
+            return
+        try:
+            delay = max(0.05, float(getattr(self, "_edit_lease_interval", 45.0) or 45.0))
+            self._edit_lease_timer = self.set_interval(delay, self._renew_edit_lease)
+        except Exception:
+            self._edit_lease_timer = None
+
+    def _stop_edit_lease_timer(self) -> None:
+        timer = self._edit_lease_timer
+        self._edit_lease_timer = None
+        if timer is None:
+            return
+        try:
+            timer.stop()
+        except Exception:
+            pass
+
+    def _renew_edit_lease(self) -> None:
+        if (not self.is_mounted or not self._server_queue
+                or self._queue_edit_id is None
+                or str(self._queue_edit_id).startswith("local_")):
+            self._stop_edit_lease_timer()
+            return
+        _spawn(self, self._server_edit_request(self._queue_edit_id, editing=True))
+
+    def _release_server_edit_best_effort(self, item_id) -> None:
+        """Clear worker1's edit pause lock on unmount (server also has a TTL)."""
+        try:
+            client = self.app.cockpit()
+        except Exception:
+            return
+        if client is None or not callable(getattr(client, "edit_queued_message", None)):
+            return
+        cid = self.conversation_id
+        threading.Thread(
+            target=lambda: self._safe_edit_call(client, cid, item_id, None, False),
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def _safe_edit_call(client, cid, item_id, text, editing):
+        try:
+            client.edit_queued_message(cid, item_id, text=text, editing=editing)
+        except Exception:
+            pass
+
+    async def _server_edit_request(self, item_id, text=None, editing=None,
+                                   success_status=None, close_editor=False) -> None:
+        client = self.app.cockpit()
+        if client is None or not self.conversation_id:
+            if close_editor:
+                self._server_edit_saving = False
+            return
+        try:
+            result = await asyncio.to_thread(
+                client.edit_queued_message, self.conversation_id, item_id,
+                text=text, editing=editing,
+            )
+        except CockpitError as exc:
+            status = int(getattr(exc, "status", 0) or 0)
+            if close_editor:
+                self._server_edit_saving = False
+            if status == 404:
+                if item_id == self._queue_edit_id:
+                    self._stop_edit_lease_timer()
+                    self._queue_edit_id = None
+                    self._queue_edit_draft = ""
+                fleet_tui_model.chat_queue_remove(self._queue, item_id)
+                self._paint_queue()
+                self._set_chat_status("that message already went out")
+                return
+            if _is_disconnect_error(exc):
+                self._mark_disconnected()
+                if close_editor:
+                    self._set_chat_status(
+                        "could not save edit (disconnected) - press enter to retry",
+                        error=True)
+                return
+            self._set_chat_status("queue: %s" % _cockpit_error_message(exc), error=True)
+            return
+        except Exception as exc:
+            if close_editor:
+                self._server_edit_saving = False
+            if _is_disconnect_error(exc):
+                self._mark_disconnected()
+                if close_editor:
+                    self._set_chat_status(
+                        "could not save edit (disconnected) - press enter to retry",
+                        error=True)
+                return
+            self._set_chat_status("queue: %s" % _clean(str(exc)), error=True)
+            return
+        if close_editor:
+            self._server_edit_saving = False
+        if not self.is_mounted:
+            return
+        if close_editor and item_id == self._queue_edit_id:
+            self._end_queue_edit()
+        if isinstance(result, dict):
+            self._apply_server_queue(result, repaint_log=True)
+        if success_status:
+            self._set_chat_status(success_status)
+        if self._should_keep_polling():
+            self._start_polling()
+
+    async def _server_cancel_request(self, item_id) -> None:
+        client = self.app.cockpit()
+        if client is None or not self.conversation_id:
+            return
+        try:
+            result = await asyncio.to_thread(
+                client.cancel_queued_message, self.conversation_id, item_id,
+            )
+        except CockpitError as exc:
+            status = int(getattr(exc, "status", 0) or 0)
+            if status == 404:
+                fleet_tui_model.chat_queue_remove(self._queue, item_id)
+                self._paint_queue()
+                self._set_chat_status("that message already went out")
+                return
+            self._set_chat_status("queue: %s" % _cockpit_error_message(exc), error=True)
+            return
+        except Exception as exc:
+            self._set_chat_status("queue: %s" % _clean(str(exc)), error=True)
+            return
+        if not self.is_mounted:
+            return
+        if isinstance(result, dict):
+            self._apply_server_queue(result, repaint_log=True)
+        self._set_chat_status("dropped a queued message")
+        if self._should_keep_polling():
+            self._start_polling()
 
     def _enqueue(self, text, front=False) -> None:
         """Keep a follow-up typed while busy, and say that it is queued."""
@@ -6592,8 +7049,9 @@ class ChatScreen(Screen):
         except Exception:
             pass
         try:
+            note = fleet_tui_model.chat_queue_wait_note(self._job_state)
             heading.update(Text(fleet_tui_model.chat_queue_heading(
-                self._queue, width, ascii_only)))
+                self._queue, width, ascii_only, note=note)))
         except Exception:
             pass
         wanted = {}
@@ -6633,11 +7091,15 @@ class ChatScreen(Screen):
     def _run_next_queued(self) -> None:
         """Run the oldest queued follow-up, now that nothing else is running.
 
-        One message per turn, in FIFO order: nothing is merged and nothing is
-        dispatched twice. A paused line (a message open in the editor) waits
-        for that edit to be saved or cancelled, so half-edited text is never
-        sent out from under the user.
+        When the cockpit runs the queue server-side on worker1, worker1 is the
+        sole dispatcher (so queued messages run even when this TUI is closed,
+        and never race the client). For legacy servers without /queue, the TUI
+        keeps dispatching FIFO locally.
         """
+        if self._server_queue:
+            if self._should_keep_polling():
+                self._start_polling()
+            return
         if self._sending or self._dispatch_paused():
             return
         item = fleet_tui_model.chat_queue_take(self._queue)
@@ -6750,6 +7212,9 @@ class ChatScreen(Screen):
         self._set_chat_status(
             "editing queued %d of %d: enter saves, ctrl+g cancels"
             % (max(1, position), len(self._queue)))
+        if self._server_queue and not str(item_id).startswith("local_"):
+            _spawn(self, self._server_edit_request(item_id, editing=True))
+            self._start_edit_lease_timer()
         try:
             self.query_one("#chat-input", ChatTextArea).focus()
         except Exception:
@@ -6757,6 +7222,7 @@ class ChatScreen(Screen):
 
     def _end_queue_edit(self) -> None:
         """Close the editor and hand the input back to the user's own draft."""
+        self._stop_edit_lease_timer()
         self._queue_edit_id = None
         draft = self._queue_edit_draft
         self._queue_edit_draft = ""
@@ -6766,7 +7232,9 @@ class ChatScreen(Screen):
         """Store the editor's text back into its queued slot.
 
         Enter in the editor (and ctrl+o again) saves; it never sends a second
-        message while a queued one is open.
+        message while a queued one is open. For a server-queued message, keep
+        the editor (and edit-pause lease) open until worker1 confirms the PUT
+        so a transient error or disconnect can never lose the edit.
         """
         item_id = self._queue_edit_id
         if item_id is None:
@@ -6775,10 +7243,28 @@ class ChatScreen(Screen):
         if fleet_tui_model.chat_queue_find(self._queue, item_id) is None:
             # It went out while it was open: nothing to save. Its text is what
             # the user typed, so it stays in the input rather than vanishing.
+            self._stop_edit_lease_timer()
             self._queue_edit_id = None
             self._queue_edit_draft = ""
             self._set_chat_status("that message already went out")
             self._resume_queue()
+            return
+        if self._server_queue and not str(item_id).startswith("local_"):
+            if self._server_edit_saving:
+                return
+            self._server_edit_saving = True
+            if not value:
+                self._set_chat_status("dropping queued message...")
+                _spawn(self, self._server_edit_request(
+                    item_id, text="",
+                    success_status="dropped an empty queued message",
+                    close_editor=True))
+            else:
+                self._set_chat_status("saving queued message...")
+                _spawn(self, self._server_edit_request(
+                    item_id, text=value, editing=False,
+                    success_status="saved the queued message",
+                    close_editor=True))
             return
         if not value:
             # An emptied slot is a cancel, not a blank message.
@@ -6790,6 +7276,8 @@ class ChatScreen(Screen):
         fleet_tui_model.chat_queue_save_edit(self._queue, item_id, value)
         self._end_queue_edit()
         self._set_chat_status("saved the queued message")
+        if self._server_queue and not self._disconnected and self._local_pending_items():
+            _spawn(self, self._flush_pending_server_enqueues())
         self._resume_queue()
 
     def _cancel_queued(self, item_id=None) -> None:
@@ -6809,6 +7297,8 @@ class ChatScreen(Screen):
             return
         if item_id == self._queue_edit_id:
             self._end_queue_edit()
+        if self._server_queue and not str(item_id).startswith("local_"):
+            _spawn(self, self._server_cancel_request(item_id))
         self._set_chat_status("dropped a queued message")
         self._resume_queue()
 
@@ -6829,9 +7319,16 @@ class ChatScreen(Screen):
     def action_cancel_queued(self) -> None:
         """ctrl+g: abandon the open edit, else drop the oldest waiting message."""
         if self._queue_edit_id is not None:
-            fleet_tui_model.chat_queue_cancel_edit(self._queue, self._queue_edit_id)
+            edit_id = self._queue_edit_id
+            fleet_tui_model.chat_queue_cancel_edit(self._queue, edit_id)
             self._end_queue_edit()
             self._set_chat_status("edit cancelled, still queued")
+            if self._server_queue and not str(edit_id).startswith("local_"):
+                _spawn(self, self._server_edit_request(
+                    edit_id, editing=False,
+                    success_status="edit cancelled, still queued"))
+            elif self._server_queue and not self._disconnected and self._local_pending_items():
+                _spawn(self, self._flush_pending_server_enqueues())
             self._resume_queue()
             return
         self._cancel_queued()
@@ -6894,7 +7391,10 @@ class ChatScreen(Screen):
                             pass
                     self._end_loading()
                     self._attach_turn(turn, thinking)
-                    self._enqueue(text, front=True)
+                    if self._supports_server_queue():
+                        _spawn(self, self._enqueue_on_server(text, front=True))
+                    else:
+                        self._enqueue(text, front=True)
                     self.app._set_status("cockpit: %s" % message)
                     return
                 if allow_retry:
@@ -7122,20 +7622,43 @@ class ChatScreen(Screen):
             # messages, finished turns, auto-boss replies, a pending confirm
             # card and the live agents -- not just the step line.
             self._clear_disconnected()
-            await self._render_data(data)
+            if self._local_pending_items():
+                await self._flush_pending_server_enqueues()
+                try:
+                    data = await asyncio.to_thread(
+                        client.get_conversation, self.conversation_id
+                    )
+                except Exception as exc:
+                    if _is_disconnect_error(exc):
+                        self._mark_disconnected()
+                        self._start_polling()
+                        return
+            if not self.is_mounted:
+                return
+            await self._render_data(data or {})
             if not self._sending:
                 self._resume_queue()
             return
         # A risky admin action parks the turn on the human's answer: the card
         # appears and clears here, while thinking... keeps counting.
         await self._apply_confirm(data.get("confirm"))
-        # The panel and the tasks line both follow the server's answer every
-        # poll, so a build started mid-turn appears immediately and finished
-        # tasks stop showing "writing" without waiting for the turn to end.
+        # The panel, tasks line, and server-side message queue all follow the
+        # server's answer every poll.
         await self._apply_agents(data.get("agents"))
         self._apply_tasks(data.get("tasks"))
+        self._apply_server_queue(data, repaint_log=True)
         turn = data.get("turn")
         if isinstance(turn, dict) and turn.get("thinking", True):
+            incoming_messages = data.get("messages")
+            expected = len(self._messages) + (1 if self._sending else 0)
+            if (self._server_queue
+                    and isinstance(incoming_messages, list)
+                    and len(incoming_messages) > expected):
+                # Worker1 finished a previous turn and already started a new
+                # turn (auto-continue, worker wake, or next queued message)
+                # between polls: repaint the transcript so nothing is missed.
+                await self._render_data(data)
+                return
             self._turn = dict(turn)
             self._turn_seen = True
             self._show_thinking(self._thinking_text(self._turn))
@@ -7165,10 +7688,15 @@ class ChatScreen(Screen):
             self._turn_painted = True
             _spawn(self, self._after_turn(data))
         else:
-            self._run_next_queued()
-        if self._agents_active():
-            # Agents of this conversation are still working (or fading out of
-            # the panel): keep polling so the panel stays honest.
+            incoming_messages = data.get("messages")
+            if (isinstance(incoming_messages, list)
+                    and len(incoming_messages) != len(self._messages)):
+                _spawn(self, self._after_turn(data))
+            else:
+                self._run_next_queued()
+        if self._should_keep_polling():
+            # Keep polling while agents, worker tasks, or worker1's message
+            # queue are still active.
             self._start_polling()
         else:
             self._stop_polling()
@@ -7353,9 +7881,12 @@ class ChatScreen(Screen):
         self._end_loading()
         self._clear_thinking()
         self._finish_send()
-        self._enqueue(text, front=True)
-        self._mark_disconnected()
-        self._scroll_end()
+        if self._supports_server_queue():
+            self._buffer_server_enqueue(text, front=True)
+        else:
+            self._enqueue(text, front=True)
+            self._mark_disconnected()
+            self._scroll_end()
 
     def _schedule_retry(self, text, thinking, user_row=None) -> None:
         def fire():

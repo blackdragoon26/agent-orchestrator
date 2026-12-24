@@ -1927,6 +1927,11 @@ def sync_conversation_tasks(state, conversation):
             updated = state.store.record_task(conv_id, task_id)
         except (ValueError, UnknownConversation, StoreError):
             pass
+        try:
+            if hasattr(state.store, "record_job_task"):
+                state.store.record_job_task(conv_id, task_id)
+        except (ValueError, UnknownConversation, StoreError):
+            pass
     return updated
 
 
@@ -3320,6 +3325,459 @@ def _auto_task_created(task):
     return float(created)
 
 
+# -- server-side message queue dispatcher ------------------------------------
+#
+# Queued messages live on worker1 (CockpitStore's message_queues.json), never
+# only in an open TUI on the operator's laptop. When a turn ends, the
+# dispatcher checks whether the current job is *really* finished before sending
+# the next queued message:
+#   - code review failed -> auto-continue to fix the review first;
+#   - active worker task in flight -> wait calmly (never count as stuck);
+#   - worker task finished and awaiting auto-wake -> let BossAutoWatcher wake
+#     the chat first (never fire the next queued message prematurely);
+#   - turn stopped at a limit -> auto-continue the old job first;
+#   - only once the job is truly finished -> pop and start the next queued
+#     message (unless its head is currently paused in an edit lease).
+
+IN_FLIGHT_TASK_STATUSES = frozenset({"queued", "running", "awaiting_review", "reviewing"})
+ACTIONABLE_TASK_STATUSES = frozenset(BOSS_AUTO_PROMPTS)
+MAX_AUTO_CONTINUES = 3
+QUEUE_DISPATCH_INTERVAL = 5.0
+WORKER_WAIT_CACHE_SECONDS = 5.0
+LIMIT_CONTINUE_PROMPT = (
+    "[auto] The previous turn stopped before finishing (%s). "
+    "Continue from where you left off and finish the current job."
+)
+REVIEW_CONTINUE_PROMPT = (
+    "[auto] Code review did not pass (%s). "
+    "Fix the remaining issues, verify the relevant tests, and finish the current job."
+)
+STUCK_PAUSED_NOTE = (
+    "Paused automatic retries after %d attempts (%s). "
+    "Queued messages are waiting until you step in."
+)
+
+
+def conversation_worker_task_state(state, conversation_id, docs=None,
+                                   tracked_only=False):
+    """Inspect worker tasks belonging to ``conversation_id``'s current job.
+
+    Returns ``{"in_flight": [tid, ...], "unhandled_actionable": [(tid, status), ...],
+    "queue_unreachable": bool}``. A task that no longer exists on the queue
+    (404) is treated as closed; a transient queue outage fails safe by setting
+    ``queue_unreachable=True`` so queued messages never fire prematurely.
+    """
+    result = {"in_flight": [], "unhandled_actionable": [], "queue_unreachable": False}
+    store = getattr(state, "store", None)
+    if store is None:
+        return result
+    try:
+        conversation = store.get_conversation(conversation_id)
+    except Exception:
+        return result
+    conversation = sync_conversation_tasks(state, conversation)
+    job_state = (store.get_job_state(conversation_id)
+                 if hasattr(store, "get_job_state") else {})
+    tracked = list(job_state.get("tracked_tasks") or [])
+    handled = dict(job_state.get("handled_task_states") or {})
+    candidate_ids = list(tracked)
+    if not tracked_only and not candidate_ids:
+        # Fallback for tasks submitted right before an upgrade: only when
+        # tracked_tasks is empty, check the most recent 3 tasks.
+        for tid in (conversation.get("tasks") or [])[-3:]:
+            if isinstance(tid, str) and tid and tid not in candidate_ids:
+                candidate_ids.append(tid)
+    if not candidate_ids:
+        return result
+    doc_map = {}
+    if isinstance(docs, list):
+        for entry in docs:
+            if isinstance(entry, dict) and entry.get("id"):
+                doc_map[str(entry["id"])] = entry
+    queue = getattr(state, "queue_actions", None)
+    tracked_set = set(tracked)
+    for tid in candidate_ids:
+        task_doc = doc_map.get(tid)
+        if task_doc is None:
+            if queue is None or not hasattr(queue, "task"):
+                continue
+            try:
+                task_doc = queue.task(tid)
+            except QueueRejected as exc:
+                if getattr(exc, "status", 0) == 404:
+                    continue
+                result["queue_unreachable"] = True
+                continue
+            except (QueueUnreachable, Exception):
+                result["queue_unreachable"] = True
+                continue
+        if not isinstance(task_doc, dict):
+            continue
+        status = str(task_doc.get("status") or "").strip().lower()
+        if status in IN_FLIGHT_TASK_STATUSES:
+            result["in_flight"].append(tid)
+            if tid in handled and hasattr(store, "update_job_state"):
+                # Task was requeued and is running again: clear prior handled
+                # state so its next completion is properly waited on.
+                new_handled = dict(handled)
+                new_handled.pop(tid, None)
+                handled = new_handled
+                try:
+                    store.update_job_state(conversation_id,
+                                           handled_task_states=new_handled)
+                except Exception:
+                    pass
+        elif tid in tracked_set and status in ACTIONABLE_TASK_STATUSES:
+            if handled.get(tid) != status:
+                result["unhandled_actionable"].append((tid, status))
+    return result
+
+
+def conversation_has_active_worker_tasks(state, conversation_id, use_cache=False):
+    """True while ``conversation_id`` has any current-job worker task in flight.
+
+    ``use_cache=True`` caches the queue probe for ``WORKER_WAIT_CACHE_SECONDS``
+    so hot runner poll loops never hammer the queue with HTTP calls.
+    """
+    cache = getattr(state, "_worker_wait_cache", None)
+    lock = getattr(state, "_worker_wait_lock", None)
+    cid = str(conversation_id or "")
+    if use_cache and isinstance(cache, dict) and lock is not None:
+        now = time.monotonic()
+        with lock:
+            entry = cache.get(cid)
+            if entry is not None and (now - entry[0]) < WORKER_WAIT_CACHE_SECONDS:
+                return bool(entry[1])
+    info = conversation_worker_task_state(state, cid, tracked_only=True)
+    active = bool(info["in_flight"])
+    if use_cache and isinstance(cache, dict) and lock is not None:
+        with lock:
+            cache[cid] = (time.monotonic(), active)
+    return active
+
+
+class MessageQueueDispatcher:
+    """Server-side FIFO dispatcher for queued messages and job continuation.
+
+    Lives on worker1 so queued messages keep flowing even when the operator's
+    Mac is off, and never sends the next queued message until the current job
+    is really finished.
+    """
+
+    def __init__(self, state, interval=0.0, max_auto_continues=MAX_AUTO_CONTINUES,
+                 auto_nudge_boss=False):
+        self.state = state
+        self.interval = max(0.0, float(interval or 0.0))
+        self.max_auto_continues = max(1, int(max_auto_continues or MAX_AUTO_CONTINUES))
+        self.auto_nudge_boss = bool(auto_nudge_boss)
+        self._lock = threading.RLock()
+        self._conv_locks = {}
+        self._stop = threading.Event()
+        self._thread = None
+
+    def _conv_lock(self, conversation_id):
+        key = str(conversation_id or "")
+        with self._lock:
+            lock = self._conv_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._conv_locks[key] = lock
+            return lock
+
+    def start(self):
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            if self.interval <= 0:
+                return False
+            self._stop.clear()
+            self.auto_nudge_boss = True
+            thread = threading.Thread(target=self._loop,
+                                      name="cockpit-queue-dispatch",
+                                      daemon=True)
+            self._thread = thread
+            thread.start()
+            return True
+
+    def stop(self, timeout=5.0):
+        with self._lock:
+            thread = self._thread
+            self._stop.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        with self._lock:
+            if self._thread is thread:
+                self._thread = None
+
+    def _loop(self):
+        # Run one pass shortly after startup so queued messages / pending
+        # continuations survive a cockpit restart without waiting a full tick.
+        if not self._stop.wait(0.2):
+            try:
+                self.tick()
+            except Exception:
+                pass
+        while not self._stop.wait(self.interval):
+            try:
+                self.tick()
+            except Exception:
+                pass
+
+    def job_status_view(self, conversation_id, docs=None):
+        """Public summary of whether this conversation's current job is busy."""
+        store = self.state.store
+        job = (store.get_job_state(conversation_id)
+               if hasattr(store, "get_job_state") else {})
+        task_state = conversation_worker_task_state(self.state, conversation_id,
+                                                    docs=docs)
+        waiting_tasks = list(task_state["in_flight"])
+        for tid, _st in task_state["unhandled_actionable"]:
+            if tid not in waiting_tasks:
+                waiting_tasks.append(tid)
+        turn_live = self.state.active_turns.get(conversation_id) is not None
+        confirm_live = self.state.confirms.pending(conversation_id) is not None
+        needs_continue = bool(job.get("needs_continue") or job.get("review_failed"))
+        continue_reason = ("review_failed" if job.get("review_failed")
+                           else str(job.get("continue_reason") or ""))
+        stuck_paused = bool(job.get("stuck_paused"))
+        stuck_reason = str(job.get("stuck_reason") or "")
+        waiting_on_work = bool(waiting_tasks or task_state["queue_unreachable"])
+        busy = bool(turn_live or confirm_live
+                    or (not stuck_paused and (waiting_on_work or needs_continue)))
+        return {
+            "waiting_tasks": waiting_tasks,
+            "needs_continue": needs_continue,
+            "continue_reason": continue_reason,
+            "stuck_paused": stuck_paused,
+            "stuck_reason": stuck_reason,
+            "busy": busy,
+        }
+
+    def tick(self):
+        """Scan every conversation with pending work and advance what is ready."""
+        store = self.state.store
+        if not hasattr(store, "conversations_with_pending_work"):
+            return []
+        acted = []
+        for cid in store.conversations_with_pending_work():
+            outcome = self.maybe_dispatch(cid)
+            if outcome in ("continued", "dispatched"):
+                acted.append((cid, outcome))
+        return acted
+
+    def _start_continue(self, conversation_id, prompt):
+        try:
+            start_async_turn(self.state, conversation_id, prompt,
+                             is_continue=True)
+            return True
+        except HttpError:
+            return False
+
+    def maybe_dispatch(self, conversation_id):
+        """Advance ``conversation_id`` if idle: continue unfinished job or pop next queued."""
+        nudge_boss = False
+        outcome = "idle"
+        with self._conv_lock(conversation_id):
+            store = self.state.store
+            try:
+                conversation = store.get_conversation(conversation_id)
+            except Exception:
+                return "idle"
+            if (callable(getattr(self.state, "is_deleting_project", None))
+                    and self.state.is_deleting_project(conversation.get("project"))):
+                return "busy"
+            if activation_waiting(self.state):
+                return "busy"
+            if self.state.active_turns.get(conversation_id) is not None:
+                return "busy"
+            if self.state.confirms.pending(conversation_id) is not None:
+                return "busy"
+
+            job = store.get_job_state(conversation_id)
+            if job.get("turn_in_progress"):
+                # The server crashed or restarted mid-turn (no live turn on the
+                # board, yet turn_in_progress remained True on disk). Convert it
+                # into a pending continuation so we finish the interrupted job
+                # first instead of firing the next queued message over it.
+                job = store.update_job_state(
+                    conversation_id,
+                    turn_in_progress=False,
+                    needs_continue=True,
+                    continue_reason=(job.get("continue_reason")
+                                     or ("review_failed" if job.get("review_failed") else "interrupted")),
+                    continue_detail=(job.get("continue_detail")
+                                     or "previous turn was interrupted by a server restart"),
+                )
+            task_state = conversation_worker_task_state(self.state, conversation_id)
+
+            # 1. Code review failed -> continue the old job to fix review first.
+            if job.get("review_failed"):
+                attempts = int(job.get("continue_attempts") or 0)
+                detail = str(job.get("review_detail") or job.get("continue_detail")
+                             or "review did not pass")
+                if attempts < self.max_auto_continues:
+                    store.update_job_state(
+                        conversation_id,
+                        needs_continue=False,
+                        review_failed=False,
+                        continue_attempts=attempts + 1,
+                    )
+                    if self._start_continue(conversation_id,
+                                            REVIEW_CONTINUE_PROMPT % detail):
+                        return "continued"
+                    # Could not start (race/drain): restore pending flag.
+                    store.update_job_state(
+                        conversation_id,
+                        needs_continue=True,
+                        review_failed=True,
+                        continue_attempts=attempts,
+                    )
+                    return "busy"
+                self._pause_stuck(conversation_id, attempts, detail)
+                return "paused"
+
+            # 2. Active worker tasks in flight (or queue unreachable): wait
+            #    calmly. Never count as stuck, never fire queued messages yet.
+            if task_state["in_flight"] or task_state["queue_unreachable"]:
+                return "waiting_tasks"
+
+            # 3. Worker tasks finished and waiting for BossAutoWatcher to wake
+            #    this conversation: do not jump ahead with the next queued msg.
+            #    Guard against deadlocks where BossAutoWatcher already saw the
+            #    transition (so it will never fire again), or is muted/at cap.
+            unhandled = list(task_state["unhandled_actionable"])
+            if unhandled:
+                watcher = getattr(self.state, "boss_auto", None)
+                watcher_doc = None
+                if watcher is not None and hasattr(watcher, "_doc"):
+                    try:
+                        watcher_doc = watcher._doc()
+                    except Exception:
+                        watcher_doc = None
+                seen_map = (watcher_doc.get("seen")
+                            if isinstance(watcher_doc, dict) else None) or {}
+                still_unhandled = []
+                for tid, st in unhandled:
+                    if seen_map.get(tid) == st:
+                        # Watcher already recorded this exact transition and
+                        # will not re-wake for it: mark handled to avoid deadlock.
+                        store.mark_job_task_handled(conversation_id, tid, st)
+                    else:
+                        still_unhandled.append((tid, st))
+                unhandled = still_unhandled
+
+            if unhandled:
+                watcher = getattr(self.state, "boss_auto", None)
+                blocked_reason = ""
+                if watcher is None:
+                    blocked_reason = "auto-boss watcher is unavailable"
+                elif not watcher.enabled() and not self.auto_nudge_boss:
+                    blocked_reason = "auto-boss watcher is not running; step in to handle finished task"
+                else:
+                    try:
+                        wdoc = watcher._doc()
+                    except Exception:
+                        wdoc = {}
+                    if wdoc.get("quiet"):
+                        blocked_reason = "auto-boss is muted; step in to handle finished task"
+                    elif (wdoc.get("day") == watcher._today()
+                          and int(wdoc.get("daily_count") or 0) >= watcher.daily_cap):
+                        blocked_reason = "auto-boss daily cap reached; step in to handle finished task"
+                if blocked_reason:
+                    has_queued = bool(store.queued_message_count(conversation_id))
+                    note = ("Queued messages are waiting (%s)." % blocked_reason
+                            if has_queued else "")
+                    self._pause_stuck(conversation_id, 0, blocked_reason, note=note)
+                    return "paused"
+                nudge_boss = bool(self.auto_nudge_boss)
+                outcome = "waiting_tasks"
+            elif job.get("needs_continue"):
+                # 4. Turn stopped at a limit -> continue the old job first.
+                attempts = int(job.get("continue_attempts") or 0)
+                detail = str(job.get("continue_detail") or job.get("continue_reason")
+                             or "limit reached")
+                if attempts < self.max_auto_continues:
+                    store.update_job_state(
+                        conversation_id,
+                        needs_continue=False,
+                        continue_attempts=attempts + 1,
+                    )
+                    if self._start_continue(conversation_id,
+                                            LIMIT_CONTINUE_PROMPT % detail):
+                        return "continued"
+                    store.update_job_state(
+                        conversation_id,
+                        needs_continue=True,
+                        continue_attempts=attempts,
+                    )
+                    return "busy"
+                self._pause_stuck(conversation_id, attempts, detail)
+                return "paused"
+            elif job.get("stuck_paused"):
+                return "paused"
+            else:
+                # 5. The old job is truly finished -> prune settled tracked_tasks
+                #    so idle conversations stop showing up on periodic ticks, then
+                #    peek head, start the turn, and remove head only after the
+                #    turn has really started (so no error or crash can drop it).
+                if job.get("tracked_tasks"):
+                    store.update_job_state(
+                        conversation_id,
+                        tracked_tasks=[],
+                        handled_task_states={},
+                    )
+                item = store.peek_next_queued_message(conversation_id)
+                if item is None:
+                    return "idle"
+                try:
+                    start_async_turn(self.state, conversation_id, item["text"])
+                except Exception:
+                    # Leave the item untouched at the front of the persisted queue.
+                    return "busy"
+                try:
+                    store.cancel_queued_message(conversation_id, item["id"])
+                except Exception:
+                    pass
+                return "dispatched"
+
+        if nudge_boss:
+            watcher = getattr(self.state, "boss_auto", None)
+            if watcher is not None:
+                try:
+                    watcher.tick()
+                except Exception:
+                    pass
+        return outcome
+
+    def _pause_stuck(self, conversation_id, attempts, detail, note=None):
+        store = self.state.store
+        job = store.get_job_state(conversation_id)
+        was_paused = bool(job.get("stuck_paused"))
+        store.update_job_state(
+            conversation_id,
+            needs_continue=False,
+            review_failed=False,
+            stuck_paused=True,
+            stuck_reason=str(detail or "stopped before finishing")[:400],
+        )
+        if not was_paused:
+            if note is None:
+                if store.queued_message_count(conversation_id):
+                    note = STUCK_PAUSED_NOTE % (
+                        max(1, int(attempts)),
+                        str(detail or "stopped before finishing"),
+                    )
+                else:
+                    note = ("Stopped automatic retries after %d attempts (%s)."
+                            % (max(1, int(attempts)),
+                               str(detail or "stopped before finishing")))
+            if note:
+                try:
+                    store.append_message(conversation_id, "system", note)
+                except Exception:
+                    pass
+
+
 # -- state -------------------------------------------------------------------
 
 
@@ -3438,6 +3896,9 @@ class CockpitState:
         self.boss_auto = (boss_auto if boss_auto is not None
                           else BossAutoWatcher(self, interval=0.0,
                                                daily_cap=boss_daily_cap))
+        self._worker_wait_lock = threading.Lock()
+        self._worker_wait_cache = {}
+        self.queue_dispatcher = MessageQueueDispatcher(self, interval=0.0)
         # The stop request of every conversation that runs a turn: a turn the
         # human stopped ends between steps, and its thread frees the lock.
         self._stops_guard = threading.Lock()
@@ -3516,7 +3977,9 @@ class CockpitState:
                     resolve=lambda project: self.role_for("boss", project),
                     runner_factory=self.runner_for,
                     fallback=self.fallback_role,
-                    code_reviewer=self.code_reviewer)
+                    code_reviewer=self.code_reviewer,
+                    worker_waiting=lambda cid: conversation_has_active_worker_tasks(
+                        self, cid, use_cache=True))
             return self.chat
 
     # -- swappable AI -------------------------------------------------------
@@ -5433,6 +5896,29 @@ def resolve_project_deletion_machine(state, deletion_id, machine, action="dismis
     return {"deletion": updated}
 
 
+def run_turn_full(state, conversation, text, stop=None, finish_board=True):
+    """Run one user message and return the full :class:`TurnRun`."""
+    store = state.store
+    run = state.chat_engine().run(conversation["id"], text, stop=stop,
+                                  finish_board=finish_board)
+    # Tasks a session submitted through fleet-submit during this turn are
+    # recorded on the conversation that created them (newest last). A message
+    # that rolled its session over may have submitted from either session.
+    for session_id in run.session_ids or [conversation.get("session_id")]:
+        for task_id in drain_submit_spool(state, session_id=session_id,
+                                          conversation_id=conversation["id"]):
+            try:
+                store.record_task(conversation["id"], task_id)
+            except (ValueError, UnknownConversation, StoreError):
+                pass
+            try:
+                if hasattr(store, "record_job_task"):
+                    store.record_job_task(conversation["id"], task_id)
+            except (ValueError, UnknownConversation, StoreError):
+                pass
+    return run
+
+
 def run_turn(state, conversation, text, stop=None, finish_board=True):
     """Run one user message for the conversation through the chat engine and
     store it (the exact text the caller sent; the preamble is never stored)
@@ -5452,20 +5938,113 @@ def run_turn(state, conversation, text, stop=None, finish_board=True):
     conversation leave the board. Every caller that has nothing left to write
     keeps the default, so its turn ends inside the engine exactly as before.
     """
-    store = state.store
-    run = state.chat_engine().run(conversation["id"], text, stop=stop,
-                                  finish_board=finish_board)
-    # Tasks a session submitted through fleet-submit during this turn are
-    # recorded on the conversation that created them (newest last). A message
-    # that rolled its session over may have submitted from either session.
-    for session_id in run.session_ids or [conversation.get("session_id")]:
-        for task_id in drain_submit_spool(state, session_id=session_id,
-                                          conversation_id=conversation["id"]):
-            try:
-                store.record_task(conversation["id"], task_id)
-            except (ValueError, UnknownConversation, StoreError):
-                pass
-    return run.message
+    return run_turn_full(state, conversation, text, stop=stop,
+                         finish_board=finish_board).message
+
+
+def _record_turn_job_outcome(state, conversation_id, run, failed, stopped,
+                             auto=None, failure_reason=""):
+    """Persist whether ``conversation_id``'s current job finished or must continue."""
+    store = getattr(state, "store", None)
+    if store is None or not hasattr(store, "update_job_state"):
+        return
+    try:
+        # Once BossAutoWatcher delivered an auto-wake turn for (task_id, status),
+        # that wake transition has been consumed by this conversation regardless
+        # of whether the turn succeeded, stopped, failed, hit a limit, or failed
+        # review -- from here on this turn's own job state governs continuation
+        # so the queue can never deadlock on an already-seen task transition.
+        if auto is not None:
+            tid = str((auto or {}).get("task_id") or "")
+            st = str((auto or {}).get("status") or "")
+            if tid and st and hasattr(store, "mark_job_task_handled"):
+                store.mark_job_task_handled(conversation_id, tid, st)
+        if failed:
+            # Pause the queue on a failed turn (e.g. provider outage) so the
+            # periodic dispatcher never burns through remaining queued messages
+            # one failed turn after another.
+            reason = str(failure_reason or "turn failed")[:400]
+            store.update_job_state(
+                conversation_id,
+                turn_in_progress=False,
+                needs_continue=False,
+                review_failed=False,
+                stuck_paused=True,
+                stuck_reason=reason,
+            )
+            return
+        review_failed = bool(getattr(run, "review_failed", False))
+        review_detail = str(getattr(run, "review_detail", "") or "")
+        stop_kind = str(getattr(run, "stop_kind", "") or "")
+        limit_reason = str(getattr(run, "limit_reason", "") or "")
+        if stopped or stop_kind == "user_stop":
+            # An explicit user stop (ctrl+x) always wins over review_failed or
+            # limit auto-continue: never restart a turn the user just stopped.
+            store.update_job_state(
+                conversation_id,
+                turn_in_progress=False,
+                needs_continue=False,
+                review_failed=False,
+                continue_reason="",
+                continue_detail="",
+                stuck_paused=False,
+                stuck_reason="",
+            )
+            return
+        if review_failed:
+            store.update_job_state(
+                conversation_id,
+                turn_in_progress=False,
+                needs_continue=True,
+                review_failed=True,
+                review_detail=review_detail or "code review did not pass",
+                continue_reason="review_failed",
+                continue_detail=review_detail or "code review did not pass",
+                stuck_paused=False,
+                stuck_reason="",
+            )
+            return
+        if stop_kind == "limit":
+            # Waiting for an active worker task must never count as stuck or
+            # trigger a redundant auto-continue loop: BossAutoWatcher will wake
+            # this conversation when the worker task finishes.
+            if conversation_has_active_worker_tasks(state, conversation_id):
+                store.update_job_state(
+                    conversation_id,
+                    turn_in_progress=False,
+                    needs_continue=False,
+                    review_failed=False,
+                    continue_attempts=0,
+                    stuck_paused=False,
+                    stuck_reason="",
+                )
+            else:
+                store.update_job_state(
+                    conversation_id,
+                    turn_in_progress=False,
+                    needs_continue=True,
+                    review_failed=False,
+                    continue_reason="limit",
+                    continue_detail=limit_reason or "stopped at limit",
+                    stuck_paused=False,
+                    stuck_reason="",
+                )
+            return
+        # Clean completion!
+        store.update_job_state(
+            conversation_id,
+            turn_in_progress=False,
+            needs_continue=False,
+            review_failed=False,
+            review_detail="",
+            continue_reason="",
+            continue_detail="",
+            continue_attempts=0,
+            stuck_paused=False,
+            stuck_reason="",
+        )
+    except Exception:
+        pass
 
 
 def _async_turn(state, conversation_id, text, lock, stop=None, auto=None):
@@ -5487,26 +6066,38 @@ def _async_turn(state, conversation_id, text, lock, stop=None, auto=None):
     (still ending at a fresh-session marker, ``session_tokens`` still 0), stops
     polling, and the reply the turn really produced is never shown.
     """
+    run = None
     message = None
     stopped = False
     status = None
+    failed = False
+    failure_reason = ""
     try:
         conversation = state.store.get_conversation(conversation_id)
-        message = run_turn(state, conversation, text, stop=stop,
-                           finish_board=False)
+        run = run_turn_full(state, conversation, text, stop=stop,
+                            finish_board=False)
+        message = run.message
         stopped = bool(stop is not None and stop.is_set())
     except (ProviderUnavailableError, VibeFailure, ChatError, HttpError) as error:
-        _store_turn_failure(state, conversation_id, error.message)
+        failure_reason = error.message
+        _store_turn_failure(state, conversation_id, failure_reason)
         status = "failed"
+        failed = True
     except StoreError:
-        _store_turn_failure(state, conversation_id, "internal error")
+        failure_reason = "internal error"
+        _store_turn_failure(state, conversation_id, failure_reason)
         status = "failed"
+        failed = True
     except Exception:
         sys.stderr.write("cockpit_server: asynchronous turn failed\n")
         sys.stderr.flush()
-        _store_turn_failure(state, conversation_id, "internal error")
+        failure_reason = "internal error"
+        _store_turn_failure(state, conversation_id, failure_reason)
         status = "failed"
+        failed = True
     finally:
+        _record_turn_job_outcome(state, conversation_id, run, failed, stopped,
+                                 auto=auto, failure_reason=failure_reason)
         state.active_turns.finish(conversation_id,
                                   status="stopped" if stopped else status)
         state.end_stop_signal(conversation_id)
@@ -5518,6 +6109,12 @@ def _async_turn(state, conversation_id, text, lock, stop=None, auto=None):
         finish_boss_auto_turn(state, auto, message, stopped=stopped)
     elif isinstance(message, dict) and not stopped:
         announce_chat_reply(state, conversation_id, message)
+    dispatcher = getattr(state, "queue_dispatcher", None)
+    if dispatcher is not None and not failed:
+        try:
+            dispatcher.maybe_dispatch(conversation_id)
+        except Exception:
+            pass
 
 
 def _store_turn_failure(state, conversation_id, reason):
@@ -5530,13 +6127,15 @@ def _store_turn_failure(state, conversation_id, reason):
         pass
 
 
-def start_async_turn(state, conversation_id, text, auto=None):
+def start_async_turn(state, conversation_id, text, auto=None, is_continue=False):
     """Start one user message in a background thread and answer 202 straight
     away, so a long multi-step turn never hits a client HTTP timeout.
 
     ``auto`` marks the boss watcher's own turn (``{"conversation", "task_id",
     "status"}``): it runs through exactly the same path, guardrails and cards,
-    and only its phone summary differs.
+    and only its phone summary differs. ``is_continue`` marks an automatic
+    continuation of an unfinished job (keeps tracked worker tasks and retry
+    counters instead of resetting them).
 
     Raises HttpError(409, "busy") — carrying the live ``turn`` — while the
     conversation already runs a turn, and the usual 404 for an unknown id."""
@@ -5566,6 +6165,22 @@ def start_async_turn(state, conversation_id, text, auto=None):
         repo = project.get("repo")
         if not repo or not os.path.isdir(repo):
             raise HttpError(409, "project repository is not available locally")
+        if auto is None and not is_continue and hasattr(state.store, "reset_job_state"):
+            try:
+                task_state = conversation_worker_task_state(
+                    state, conversation_id, tracked_only=True)
+                if task_state.get("queue_unreachable"):
+                    keep = list(state.store.get_job_state(conversation_id).get("tracked_tasks") or [])
+                else:
+                    keep = list(task_state["in_flight"])
+                state.store.reset_job_state(conversation_id, keep_tasks=keep)
+            except Exception:
+                pass
+        if hasattr(state.store, "update_job_state"):
+            try:
+                state.store.update_job_state(conversation_id, turn_in_progress=True)
+            except Exception:
+                pass
         # Mark the turn live before the thread starts: the 202 answer and the
         # very first poll must both see it, carrying the identity that will
         # answer it. Without the role and the triple here, every poll between
@@ -5595,6 +6210,11 @@ def start_async_turn(state, conversation_id, text, auto=None):
         # Nothing will run, so nothing may stay live on the board: a stuck
         # "thinking..." entry leaves the screen waiting on a turn that will
         # never answer.
+        if hasattr(state.store, "update_job_state"):
+            try:
+                state.store.update_job_state(conversation_id, turn_in_progress=False)
+            except Exception:
+                pass
         state.active_turns.finish(conversation_id)
         state.end_stop_signal(conversation_id)
         try:
@@ -5696,10 +6316,10 @@ def methods_for(path):
 
 def require_keys(body, allowed, required=()):
     """Return an error string if body has unknown/missing keys, else None."""
-    unknown = set(body) - allowed
+    unknown = set(body) - set(allowed)
     if unknown:
         return "unknown keys"
-    missing = required - set(body)
+    missing = set(required) - set(body)
     if missing:
         return "missing keys"
     return None
@@ -6132,6 +6752,15 @@ def get_conversation(handler, body, role, groups):
     # agents panel below.
     docs = conversation_task_docs(state, conversation)
     ai = active_ai(state, conversation)
+    queued_messages = (state.store.list_queued_messages(groups[0])
+                       if hasattr(state.store, "list_queued_messages") else [])
+    dispatcher = getattr(state, "queue_dispatcher", None)
+    job_state = (dispatcher.job_status_view(groups[0], docs=docs)
+                 if dispatcher is not None else {
+                     "waiting_tasks": [], "needs_continue": False,
+                     "continue_reason": "", "stuck_paused": False,
+                     "stuck_reason": "", "busy": bool(turn or confirm),
+                 })
     handler._reply(200, {"conversation": conversation_view(
                              conversation, default_model(state), ai),
                          "messages": messages,
@@ -6150,7 +6779,118 @@ def get_conversation(handler, body, role, groups):
                          "agents": conversation_agents(state, conversation,
                                                        docs=docs),
                          "turn": turn,
-                         "confirm": confirm})
+                         "confirm": confirm,
+                         "queued_messages": queued_messages,
+                         "job_state": job_state})
+
+
+@route("POST", "/v1/conversations/{id}/queue",
+       r"/v1/conversations/([^/]+)/queue", {"chat", "actions"})
+def post_queue_message(handler, body, role, groups):
+    """Append (or prepend) a queued message on worker1 for this conversation."""
+    error = require_keys(body, {"text", "front", "client_id"}, {"text"})
+    if error:
+        raise HttpError(400, error)
+    text = body["text"]
+    front = body.get("front", False)
+    client_id = body.get("client_id", "")
+    if not isinstance(text, str):
+        raise HttpError(400, "text must be a string")
+    if not isinstance(front, bool):
+        raise HttpError(400, "front must be a boolean")
+    if client_id is not None and not isinstance(client_id, str):
+        raise HttpError(400, "client_id must be a string")
+    if len(text) > MAX_MESSAGE_CHARS:
+        raise HttpError(400, "text is too long")
+    state = handler.server.state
+    cid = groups[0]
+    try:
+        conversation = state.store.get_conversation(cid)
+    except UnknownConversation:
+        raise HttpError(404, "unknown conversation")
+    if (callable(getattr(state, "is_deleting_project", None))
+            and state.is_deleting_project(conversation.get("project"))):
+        raise HttpError(409, "project is being deleted")
+    try:
+        item, queued = state.store.enqueue_message(
+            cid, text, front=front, client_id=str(client_id or ""))
+    except ValueError as exc:
+        raise HttpError(400, str(exc))
+    dispatcher = getattr(state, "queue_dispatcher", None)
+    started = False
+    if dispatcher is not None and not item.get("duplicate"):
+        outcome = dispatcher.maybe_dispatch(cid)
+        started = outcome == "dispatched"
+        if started:
+            queued = state.store.list_queued_messages(cid)
+    handler._reply(201, {
+        "item": item,
+        "queued_messages": queued,
+        "started": started,
+        "turn": state.active_turns.view(cid) if started else None,
+    })
+
+
+@route("PUT", "/v1/conversations/{id}/queue/{item_id}",
+       r"/v1/conversations/([^/]+)/queue/([^/]+)", {"chat", "actions"})
+def put_queue_message(handler, body, role, groups):
+    """Edit one queued message's text and/or pause its dispatch while editing."""
+    error = require_keys(body, {"text", "editing"})
+    if error:
+        raise HttpError(400, error)
+    if "text" not in body and "editing" not in body:
+        raise HttpError(400, "text or editing is required")
+    text = body.get("text")
+    editing = body.get("editing")
+    if text is not None:
+        if not isinstance(text, str):
+            raise HttpError(400, "text must be a string")
+        if len(text) > MAX_MESSAGE_CHARS:
+            raise HttpError(400, "text is too long")
+    if editing is not None and not isinstance(editing, bool):
+        raise HttpError(400, "editing must be a boolean")
+    state = handler.server.state
+    cid, item_id = groups[0], groups[1]
+    dispatcher = getattr(state, "queue_dispatcher", None)
+    conv_lock = (dispatcher._conv_lock(cid)
+                 if dispatcher is not None else threading.RLock())
+    with conv_lock:
+        try:
+            item, queued, found = state.store.edit_queued_message(
+                cid, item_id, text=text, editing=editing)
+        except UnknownConversation:
+            raise HttpError(404, "unknown conversation")
+        if not found:
+            raise HttpError(404, "queued message not found")
+        if dispatcher is not None and not (item and item.get("editing")):
+            if dispatcher.maybe_dispatch(cid) == "dispatched":
+                queued = state.store.list_queued_messages(cid)
+    handler._reply(200, {"item": item, "queued_messages": queued})
+
+
+@route("POST", "/v1/conversations/{id}/queue/{item_id}/cancel",
+       r"/v1/conversations/([^/]+)/queue/([^/]+)/cancel", {"chat", "actions"})
+def post_cancel_queue_message(handler, body, role, groups):
+    """Remove one queued message from worker1."""
+    error = require_keys(body, set())
+    if error:
+        raise HttpError(400, error)
+    state = handler.server.state
+    cid, item_id = groups[0], groups[1]
+    dispatcher = getattr(state, "queue_dispatcher", None)
+    conv_lock = (dispatcher._conv_lock(cid)
+                 if dispatcher is not None else threading.RLock())
+    with conv_lock:
+        try:
+            removed, queued = state.store.cancel_queued_message(cid, item_id)
+        except UnknownConversation:
+            raise HttpError(404, "unknown conversation")
+        if removed is None:
+            raise HttpError(404, "queued message not found")
+        if dispatcher is not None:
+            if dispatcher.maybe_dispatch(cid) == "dispatched":
+                queued = state.store.list_queued_messages(cid)
+    handler._reply(200, {"removed": removed, "queued_messages": queued})
 
 
 @route("GET", "/v1/conversations/{id}/agents/{agent}/log",
@@ -6687,14 +7427,25 @@ class CockpitHTTPServer(ThreadingHTTPServer):
         if watcher is not None and self.boss_watch_interval > 0:
             watcher.interval = self.boss_watch_interval
             watcher.start()
+        dispatcher = getattr(state, "queue_dispatcher", None)
+        if dispatcher is not None and self.boss_watch_interval > 0:
+            dispatcher.interval = min(QUEUE_DISPATCH_INTERVAL,
+                                      max(1.0, self.boss_watch_interval))
+            dispatcher.start()
 
     def server_close(self):
         super().server_close()
-        # The polling thread is this server's: closing the server stops it.
+        # The polling threads are this server's: closing the server stops them.
         watcher = getattr(getattr(self, "state", None), "boss_auto", None)
         if watcher is not None:
             try:
                 watcher.stop()
+            except Exception:
+                pass
+        dispatcher = getattr(getattr(self, "state", None), "queue_dispatcher", None)
+        if dispatcher is not None:
+            try:
+                dispatcher.stop()
             except Exception:
                 pass
 
@@ -7472,7 +8223,9 @@ def main(argv=None):
                             runner_factory=state.runner_for,
                             fallback=state.fallback_role,
                             code_reviewer=live_code_reviewer,
-                            review_store=code_review_store)
+                            review_store=code_review_store,
+                            worker_waiting=lambda cid: conversation_has_active_worker_tasks(
+                                state, cid, use_cache=True))
     admin_executor.ops = QueueAdminOps(state)
     admin_executor.configure_review(review_store=code_review_store,
                                     require_review=True,

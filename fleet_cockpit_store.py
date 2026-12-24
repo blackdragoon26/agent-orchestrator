@@ -30,6 +30,10 @@ TASK_IDS_MAX = 100
 # and the day it last warned about the daily cap. Written atomically by
 # write path only, and read back validated field by field.
 BOSS_AUTO_NAME = "boss-auto.json"
+MESSAGE_QUEUES_NAME = "message_queues.json"
+MAX_QUEUED_MESSAGES = 50
+EDIT_LEASE_SECONDS = 120.0
+MAX_TRACKED_JOB_TASKS = 50
 # How many task ids the watcher remembers: the oldest entries are forgotten
 # first, so the document cannot grow without bound on a long-lived server.
 BOSS_AUTO_SEEN_MAX = 2000
@@ -319,6 +323,7 @@ class CockpitStore:
         self.conversations_path = os.path.join(self.home, "conversations.json")
         self.conversations_dir = os.path.join(self.home, "conversations")
         self.boss_auto_path = os.path.join(self.home, BOSS_AUTO_NAME)
+        self.message_queues_path = os.path.join(self.home, MESSAGE_QUEUES_NAME)
         _secure_dir(self.home)
         _secure_dir(self.conversations_dir)
 
@@ -574,6 +579,8 @@ class CockpitStore:
                     pass
                 except OSError:
                     pass
+            if deleted_cids:
+                self._purge_queue_state(deleted_cids)
             return {"project": target, "deleted_conversations": deleted_cids}
 
     def get_project(self, name):
@@ -804,6 +811,7 @@ class CockpitStore:
                 os.unlink(self.transcript_path(conversation_id))
             except OSError:
                 pass
+            self._purge_queue_state([conversation_id])
 
     def append_message(self, conversation_id, role, text, stopped=False, usage=None):
         """Append one message to the transcript (fsync) and advance the
@@ -968,3 +976,422 @@ class CockpitStore:
                                        % (conversation_id, number))
                 messages.append(message)
             return messages
+
+    # -- server-side queued messages and per-conversation job state ---------
+
+    @staticmethod
+    def _default_job_state():
+        return {
+            "turn_in_progress": False,
+            "needs_continue": False,
+            "continue_reason": "",
+            "continue_detail": "",
+            "continue_attempts": 0,
+            "review_failed": False,
+            "review_detail": "",
+            "stuck_paused": False,
+            "stuck_reason": "",
+            "tracked_tasks": [],
+            "handled_task_states": {},
+            "recent_client_ids": [],
+        }
+
+    @classmethod
+    def _normalize_job_state(cls, raw):
+        doc = cls._default_job_state()
+        if not isinstance(raw, dict):
+            return doc
+        doc["turn_in_progress"] = bool(raw.get("turn_in_progress", False))
+        doc["needs_continue"] = bool(raw.get("needs_continue", False))
+        doc["continue_reason"] = str(raw.get("continue_reason") or "")[:64]
+        doc["continue_detail"] = str(raw.get("continue_detail") or "")[:400]
+        attempts = raw.get("continue_attempts", 0)
+        if isinstance(attempts, int) and not isinstance(attempts, bool) and attempts >= 0:
+            doc["continue_attempts"] = attempts
+        doc["review_failed"] = bool(raw.get("review_failed", False))
+        doc["review_detail"] = str(raw.get("review_detail") or "")[:400]
+        doc["stuck_paused"] = bool(raw.get("stuck_paused", False))
+        doc["stuck_reason"] = str(raw.get("stuck_reason") or "")[:400]
+        tasks = raw.get("tracked_tasks")
+        if isinstance(tasks, list):
+            seen = []
+            for tid in tasks:
+                if isinstance(tid, str) and TASK_ID.fullmatch(tid) and tid not in seen:
+                    seen.append(tid)
+            doc["tracked_tasks"] = seen[-MAX_TRACKED_JOB_TASKS:]
+        handled = raw.get("handled_task_states")
+        if isinstance(handled, dict):
+            cleaned = {}
+            for tid, st in handled.items():
+                if isinstance(tid, str) and TASK_ID.fullmatch(tid) and isinstance(st, str) and st:
+                    cleaned[tid] = st.strip().lower()[:32]
+            if len(cleaned) > MAX_TRACKED_JOB_TASKS * 2:
+                cleaned = dict(list(cleaned.items())[-(MAX_TRACKED_JOB_TASKS * 2):])
+            doc["handled_task_states"] = cleaned
+        cids = raw.get("recent_client_ids")
+        if isinstance(cids, list):
+            seen_cids = []
+            for cid in cids:
+                if isinstance(cid, str) and cid and len(cid) <= 64 and cid not in seen_cids:
+                    seen_cids.append(cid)
+            doc["recent_client_ids"] = seen_cids[-50:]
+        return doc
+
+    def _load_queue_doc(self):
+        try:
+            with open(self.message_queues_path, "r", encoding="utf-8") as handle:
+                raw = json.load(handle)
+        except FileNotFoundError:
+            return {"queues": {}, "job_state": {}}
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            raise CorruptState("%s is corrupt: %s" % (MESSAGE_QUEUES_NAME, error))
+        if not isinstance(raw, dict):
+            raise CorruptState("%s has no object" % MESSAGE_QUEUES_NAME)
+        queues = raw.get("queues")
+        job_state = raw.get("job_state")
+        if queues is None:
+            queues = {}
+        if job_state is None:
+            job_state = {}
+        if not isinstance(queues, dict) or not isinstance(job_state, dict):
+            raise CorruptState("%s has invalid shape" % MESSAGE_QUEUES_NAME)
+        return {"queues": queues, "job_state": job_state}
+
+    def _save_queue_doc(self, doc):
+        self._save(self.message_queues_path, doc)
+
+    def _purge_queue_state(self, conversation_ids):
+        if not conversation_ids:
+            return
+        try:
+            doc = self._load_queue_doc()
+        except CorruptState:
+            return
+        changed = False
+        for cid in conversation_ids:
+            key = str(cid or "")
+            if key in doc["queues"]:
+                doc["queues"].pop(key, None)
+                changed = True
+            if key in doc["job_state"]:
+                doc["job_state"].pop(key, None)
+                changed = True
+        if changed:
+            self._save_queue_doc(doc)
+
+    def _public_queue_item(self, item, now):
+        editing_until = item.get("editing_until") or 0.0
+        try:
+            editing = float(editing_until) > float(now)
+        except (TypeError, ValueError):
+            editing = False
+        return {
+            "id": str(item.get("id") or ""),
+            "text": str(item.get("text") or ""),
+            "created_at": float(item.get("created_at") or 0.0),
+            "editing": editing,
+        }
+
+    def _public_queue(self, items, now):
+        return [self._public_queue_item(item, now)
+                for item in (items or []) if isinstance(item, dict) and item.get("id")]
+
+    def list_queued_messages(self, conversation_id):
+        """Queued messages waiting for ``conversation_id``, oldest first."""
+        with self._lock:
+            doc = self._load_queue_doc()
+            now = self._clock()
+            items = doc["queues"].get(str(conversation_id)) or []
+            return self._public_queue(items, now)
+
+    def queued_message_count(self, conversation_id):
+        """How many messages are currently queued for ``conversation_id``."""
+        with self._lock:
+            doc = self._load_queue_doc()
+            items = doc["queues"].get(str(conversation_id)) or []
+            return sum(1 for item in items if isinstance(item, dict) and item.get("id"))
+
+    def enqueue_message(self, conversation_id, text, front=False, client_id=""):
+        """Persist one queued message for ``conversation_id`` on worker1.
+
+        If ``client_id`` is provided and matches an already-queued or recently
+        accepted item for this conversation, returns that existing state
+        idempotently without queueing or executing a duplicate.
+
+        Returns ``(item, queued_messages)``. Raises UnknownConversation when
+        the conversation does not exist, ValueError on blank text or full queue.
+        """
+        value = str(text or "").strip()
+        if not value:
+            raise ValueError("queued message cannot be empty")
+        cid_key = str(client_id or "").strip()[:64]
+        with self._lock:
+            self.get_conversation(conversation_id)
+            doc = self._load_queue_doc()
+            key = str(conversation_id)
+            items = list(doc["queues"].get(key) or [])
+            now = self._clock()
+            if cid_key:
+                for existing in items:
+                    if isinstance(existing, dict) and existing.get("client_id") == cid_key:
+                        return (self._public_queue_item(existing, now),
+                                self._public_queue(items, now))
+                job = self._normalize_job_state(doc["job_state"].get(key))
+                if cid_key in job["recent_client_ids"]:
+                    # Already accepted & dispatched before a client timeout retry.
+                    return ({"id": "", "text": value, "created_at": now,
+                             "editing": False, "duplicate": True},
+                            self._public_queue(items, now))
+            if len(items) >= MAX_QUEUED_MESSAGES:
+                raise ValueError("message queue is full (%d max)" % MAX_QUEUED_MESSAGES)
+            item = {
+                "id": "mq_" + secrets.token_hex(6),
+                "text": value,
+                "created_at": now,
+                "editing_until": 0.0,
+            }
+            if cid_key:
+                item["client_id"] = cid_key
+                job = self._normalize_job_state(doc["job_state"].get(key))
+                cids = list(job["recent_client_ids"])
+                cids.append(cid_key)
+                job["recent_client_ids"] = cids[-50:]
+                doc["job_state"][key] = job
+            if front:
+                items.insert(0, item)
+            else:
+                items.append(item)
+            doc["queues"][key] = items
+            self._save_queue_doc(doc)
+            return self._public_queue_item(item, now), self._public_queue(items, now)
+
+    def edit_queued_message(self, conversation_id, item_id, text=None,
+                            editing=None, lease_seconds=EDIT_LEASE_SECONDS):
+        """Edit a queued message's text and/or edit-pause lock.
+
+        Returns ``(item_or_None, queued_messages, found)``. ``found`` is False
+        when ``item_id`` is no longer queued (already dispatched or cancelled).
+        Saving empty text removes the item and returns ``(None, list, True)``.
+        """
+        with self._lock:
+            self.get_conversation(conversation_id)
+            doc = self._load_queue_doc()
+            key = str(conversation_id)
+            items = list(doc["queues"].get(key) or [])
+            now = self._clock()
+            idx = next((i for i, it in enumerate(items)
+                        if isinstance(it, dict) and str(it.get("id")) == str(item_id)), -1)
+            if idx < 0:
+                return None, self._public_queue(items, now), False
+            item = dict(items[idx])
+            if text is not None:
+                value = str(text).strip()
+                if not value:
+                    items.pop(idx)
+                    if items:
+                        doc["queues"][key] = items
+                    else:
+                        doc["queues"].pop(key, None)
+                    self._save_queue_doc(doc)
+                    return None, self._public_queue(items, now), True
+                item["text"] = value
+                item["editing_until"] = 0.0
+            if editing is not None:
+                if editing:
+                    lease = max(1.0, float(lease_seconds or EDIT_LEASE_SECONDS))
+                    item["editing_until"] = now + lease
+                else:
+                    item["editing_until"] = 0.0
+            items[idx] = item
+            doc["queues"][key] = items
+            self._save_queue_doc(doc)
+            return self._public_queue_item(item, now), self._public_queue(items, now), True
+
+    def cancel_queued_message(self, conversation_id, item_id):
+        """Remove one queued message by id; returns ``(removed_or_None, list)``."""
+        with self._lock:
+            self.get_conversation(conversation_id)
+            doc = self._load_queue_doc()
+            key = str(conversation_id)
+            items = list(doc["queues"].get(key) or [])
+            now = self._clock()
+            idx = next((i for i, it in enumerate(items)
+                        if isinstance(it, dict) and str(it.get("id")) == str(item_id)), -1)
+            if idx < 0:
+                return None, self._public_queue(items, now)
+            removed = items.pop(idx)
+            if items:
+                doc["queues"][key] = items
+            else:
+                doc["queues"].pop(key, None)
+            self._save_queue_doc(doc)
+            return self._public_queue_item(removed, now), self._public_queue(items, now)
+
+    def peek_next_queued_message(self, conversation_id):
+        """Return the oldest waiting message if head is not paused for edit, without removing it."""
+        with self._lock:
+            doc = self._load_queue_doc()
+            key = str(conversation_id)
+            items = list(doc["queues"].get(key) or [])
+            if not items:
+                return None
+            head = items[0]
+            if not isinstance(head, dict) or not head.get("id"):
+                return None
+            now = self._clock()
+            try:
+                editing_until = float(head.get("editing_until") or 0.0)
+            except (TypeError, ValueError):
+                editing_until = 0.0
+            if editing_until > now:
+                return None
+            return self._public_queue_item(head, now)
+
+    def pop_next_queued_message(self, conversation_id):
+        """Pop the oldest waiting message if its head is not paused for edit."""
+        with self._lock:
+            doc = self._load_queue_doc()
+            key = str(conversation_id)
+            items = list(doc["queues"].get(key) or [])
+            if not items:
+                return None
+            head = items[0]
+            if not isinstance(head, dict):
+                items.pop(0)
+                doc["queues"][key] = items
+                self._save_queue_doc(doc)
+                return None
+            now = self._clock()
+            try:
+                editing_until = float(head.get("editing_until") or 0.0)
+            except (TypeError, ValueError):
+                editing_until = 0.0
+            if editing_until > now:
+                # Strictly FIFO: a paused head pauses the whole line.
+                return None
+            popped = items.pop(0)
+            if items:
+                doc["queues"][key] = items
+            else:
+                doc["queues"].pop(key, None)
+            self._save_queue_doc(doc)
+            return self._public_queue_item(popped, now)
+
+    def requeue_front(self, conversation_id, item):
+        """Put a popped message back at the front (e.g. if dispatch raced)."""
+        if not isinstance(item, dict) or not str(item.get("text") or "").strip():
+            return
+        with self._lock:
+            doc = self._load_queue_doc()
+            key = str(conversation_id)
+            items = list(doc["queues"].get(key) or [])
+            restored = {
+                "id": str(item.get("id") or ("mq_" + secrets.token_hex(6))),
+                "text": str(item.get("text") or "").strip(),
+                "created_at": float(item.get("created_at") or self._clock()),
+                "editing_until": 0.0,
+            }
+            if not any(isinstance(it, dict) and it.get("id") == restored["id"] for it in items):
+                items.insert(0, restored)
+                doc["queues"][key] = items
+                self._save_queue_doc(doc)
+
+    def get_job_state(self, conversation_id):
+        """Return persisted job continuation / worker-wait state for ``cid``."""
+        with self._lock:
+            doc = self._load_queue_doc()
+            return self._normalize_job_state(doc["job_state"].get(str(conversation_id)))
+
+    def update_job_state(self, conversation_id, **fields):
+        """Merge ``fields`` into ``conversation_id``'s persisted job state."""
+        with self._lock:
+            doc = self._load_queue_doc()
+            key = str(conversation_id)
+            merged = self._normalize_job_state(doc["job_state"].get(key))
+            merged.update(fields)
+            normalized = self._normalize_job_state(merged)
+            doc["job_state"][key] = normalized
+            self._save_queue_doc(doc)
+            return dict(normalized)
+
+    def reset_job_state(self, conversation_id, keep_tasks=()):
+        """Reset job state when a fresh user job begins.
+
+        Preserves ``recent_client_ids`` (for enqueue idempotency) and any
+        still-in-flight ``keep_tasks`` (and their handled states) so stepping
+        in while a worker task is still running never loses track of it.
+        """
+        keep = [str(t) for t in (keep_tasks or ()) if isinstance(t, str) and TASK_ID.fullmatch(t)]
+        with self._lock:
+            doc = self._load_queue_doc()
+            key = str(conversation_id)
+            prev = self._normalize_job_state(doc["job_state"].get(key))
+            fresh = self._default_job_state()
+            fresh["recent_client_ids"] = list(prev["recent_client_ids"])
+            if keep:
+                kept_tasks = []
+                for tid in keep:
+                    if tid not in kept_tasks:
+                        kept_tasks.append(tid)
+                fresh["tracked_tasks"] = kept_tasks[-MAX_TRACKED_JOB_TASKS:]
+                fresh["handled_task_states"] = {
+                    tid: st for tid, st in prev["handled_task_states"].items()
+                    if tid in kept_tasks
+                }
+            doc["job_state"][key] = fresh
+            self._save_queue_doc(doc)
+            return dict(fresh)
+
+    def record_job_task(self, conversation_id, task_id):
+        """Track a worker task submitted during the current job."""
+        if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
+            return self.get_job_state(conversation_id)
+        with self._lock:
+            doc = self._load_queue_doc()
+            key = str(conversation_id)
+            state = self._normalize_job_state(doc["job_state"].get(key))
+            tasks = list(state["tracked_tasks"])
+            if task_id not in tasks:
+                tasks.append(task_id)
+            state["tracked_tasks"] = tasks[-MAX_TRACKED_JOB_TASKS:]
+            # Submitting a worker task is forward progress, never stuck.
+            state["continue_attempts"] = 0
+            state["stuck_paused"] = False
+            state["stuck_reason"] = ""
+            doc["job_state"][key] = state
+            self._save_queue_doc(doc)
+            return dict(state)
+
+    def mark_job_task_handled(self, conversation_id, task_id, status):
+        """Record that an auto-wake turn handled ``task_id`` in ``status``."""
+        if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id):
+            return self.get_job_state(conversation_id)
+        st = str(status or "").strip().lower()[:32]
+        if not st:
+            return self.get_job_state(conversation_id)
+        with self._lock:
+            doc = self._load_queue_doc()
+            key = str(conversation_id)
+            state = self._normalize_job_state(doc["job_state"].get(key))
+            handled = dict(state["handled_task_states"])
+            handled[task_id] = st
+            state["handled_task_states"] = handled
+            state["continue_attempts"] = 0
+            doc["job_state"][key] = state
+            self._save_queue_doc(doc)
+            return dict(state)
+
+    def conversations_with_pending_work(self):
+        """Conversation ids that have queued messages, pending continue, or tracked tasks."""
+        with self._lock:
+            doc = self._load_queue_doc()
+            cids = set()
+            for cid, items in doc["queues"].items():
+                if isinstance(items, list) and items:
+                    cids.add(str(cid))
+            for cid, raw in doc["job_state"].items():
+                st = self._normalize_job_state(raw)
+                if (st["turn_in_progress"] or st["needs_continue"]
+                        or st["review_failed"] or st["tracked_tasks"]):
+                    cids.add(str(cid))
+            return sorted(cids)

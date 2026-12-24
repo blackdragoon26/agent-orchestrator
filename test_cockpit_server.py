@@ -2351,6 +2351,9 @@ class StartupTest(unittest.TestCase):
             ("GET", "/v1/conversations"),
             ("POST", "/v1/conversations"),
             ("POST", "/v1/conversations/{id}/messages"),
+            ("POST", "/v1/conversations/{id}/queue"),
+            ("PUT", "/v1/conversations/{id}/queue/{item_id}"),
+            ("POST", "/v1/conversations/{id}/queue/{item_id}/cancel"),
             ("GET", "/v1/conversations/{id}"),
             # The live agents panel's log read: one agent of one conversation,
             # behind the same chat/actions token (covered by
