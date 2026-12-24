@@ -845,9 +845,9 @@ class FleetQueueCliProjectsTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual((repo2 / "README.md").read_text(encoding="utf-8"), "hello\n")
 
-    # -- 9. submit / submit-batch warn when base is on no remote branch -----
+    # -- 9. submit / submit-batch send the commits origin does not have ------
 
-    def test_9_submit_warns_base_on_no_remote_branch(self):
+    def test_9_submit_sends_the_commits_of_an_unpushed_base(self):
         bare = self.tmp / "origin.git"
         make_bare_repo_with_commit(bare, self.tmp, home=self.home)
         repo = self.tmp / "work-repo"
@@ -861,11 +861,11 @@ class FleetQueueCliProjectsTest(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Pushed base -> no warning on submit or submit-batch
+        # Pushed base -> nothing said, nothing sent
         self.queue.clear_requests()
         r = self._cli("submit", "--repo", str(repo), "--task", "pushed task", "--id", "p1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("is on no remote branch", r.stderr)
+        self.assertNotIn("base ", r.stderr)
         self.assertEqual(len(self.queue.posts("/v1/tasks")), 1)
 
         # Create an unpushed local commit
@@ -875,19 +875,18 @@ class FleetQueueCliProjectsTest(unittest.TestCase):
         unpushed_sha = git(repo, "rev-parse", "HEAD", home=self.home).decode("utf-8").strip()
         self.assertNotEqual(unpushed_sha, pushed_sha)
 
-        expected_warn = (
-            "warning: base %s is on no remote branch; runners fetch from origin and may not find it"
-            % unpushed_sha
-        )
+        expected_note = ("base %s is not pushed; its commits go to the queue with the task"
+                         % unpushed_sha[:10])
 
-        # submit warns to stderr and still submits
+        # submit says so on stderr and the task carries them
         self.queue.clear_requests()
         r = self._cli("submit", "--repo", str(repo), "--task", "unpushed task", "--id", "u1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(expected_warn, r.stderr.splitlines())
+        self.assertIn(expected_note, r.stderr.splitlines())
         self.assertEqual(len(self.queue.posts("/v1/tasks")), 1, "the submit is never blocked")
+        self.assertIn("commits_b64", self.queue.posts("/v1/tasks")[0][2])
 
-        # submit-batch warns once to stderr and still submits every task
+        # submit-batch says it once and every task carries them
         batch_file = self.tmp / "batch.jsonl"
         batch_file.write_text(
             json.dumps({"id": "ub1", "task": "batch one"}) + "\n"
@@ -897,16 +896,26 @@ class FleetQueueCliProjectsTest(unittest.TestCase):
         self.queue.clear_requests()
         r = self._cli("submit-batch", "--repo", str(repo), "--file", str(batch_file))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stderr.splitlines().count(expected_warn), 1)
+        self.assertEqual(r.stderr.splitlines().count(expected_note), 1)
         self.assertEqual(len(self.queue.posts("/v1/tasks")), 2, "submit-batch is never blocked")
+        for _, _, task in self.queue.posts("/v1/tasks"):
+            self.assertIn("commits_b64", task)
 
-        # Submitting with --base set to the pushed commit produces no warning
+        # Submitting with --base set to the pushed commit says and sends nothing
         self.queue.clear_requests()
         r = self._cli("submit", "--repo", str(repo), "--base", pushed_sha,
                       "--task", "explicit pushed base", "--id", "p2")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("is on no remote branch", r.stderr)
+        self.assertNotIn("base ", r.stderr)
         self.assertEqual(len(self.queue.posts("/v1/tasks")), 1)
+
+        # Without a known origin there is nothing to compare with: a warning only
+        git(repo, "remote", "remove", "origin", home=self.home)
+        self.queue.clear_requests()
+        r = self._cli("submit", "--repo", str(repo), "--task", "no origin", "--id", "n1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("runners may not find it", r.stderr)
+        self.assertNotIn("commits_b64", self.queue.posts("/v1/tasks")[0][2])
 
     # -- 10. bin/fleet executable POSIX sh launcher through symlink ---------
 

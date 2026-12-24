@@ -597,4 +597,6 @@ class AgyRunner:
         result = TurnResult(reply, stop_reason is not None, usage,
                             stop_reason=stop_reason, steps=steps)
         result.conversation_id = reader.conversation_id
+        # agy counts from the start of the conversation, not per run.
+        result.running_total = True
         return result

@@ -174,6 +174,7 @@ class StreamTest(AgyFixture):
         self.assertEqual(result.steps, 1)
         self.assertEqual(result.usage, {"input_tokens": 100, "output_tokens": 5,
                                         "total_tokens": 105})
+        self.assertTrue(result.running_total)
         # the user's own message is not a step; the answer is, with its phase
         self.assertEqual(seen, [(1, {"type": "message", "role": "assistant"})])
         # the conversation id was captured as this session's handle

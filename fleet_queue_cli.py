@@ -41,6 +41,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import queue_apply
+import queue_commits
 import queue_export
 import queue_watch
 from queue_client import QueueClient, QueueError, _load_projects, task_from_fleet
@@ -163,20 +164,24 @@ def _queue_task(line, repo, projects_file, base):
     return task
 
 
-def _warn_unpushed_base(repo, base_sha):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.pop("FLEET_QUEUE_TOKEN", None)
-    try:
-        proc = subprocess.run(
-            ["git", "-C", _expand(repo), "branch", "-r", "--contains", base_sha],
-            capture_output=True, stdin=subprocess.DEVNULL, env=env)
-    except OSError:
-        return
-    if proc.returncode == 0 and not proc.stdout.decode("utf-8", "replace").strip():
-        sys.stderr.write(
-            "warning: base %s is on no remote branch; runners fetch from origin and may not find it\n"
-            % base_sha
-        )
+def _add_unpushed_commits(repo, tasks):
+    """Send the commits of a base that is not on origin along with its tasks:
+    runners only fetch origin. Says so once per base, and only warns when it cannot."""
+    packs = {}
+    for task in tasks:
+        sha = task["base_sha"]
+        if sha not in packs:
+            packs[sha] = None
+            try:
+                packs[sha] = queue_commits.unpushed(_expand(repo), sha)
+                if packs[sha] is not None:
+                    sys.stderr.write("base %s is not pushed; its commits go to the queue "
+                                     "with the task\n" % sha[:10])
+            except queue_commits.PackError as error:
+                sys.stderr.write("warning: base %s is not on origin and runners may not "
+                                 "find it (%s)\n" % (sha, error))
+        if packs[sha] is not None:
+            task["commits_b64"] = packs[sha]
 
 
 _ARCH_ALIASES = {
@@ -228,7 +233,7 @@ def _cmd_submit(args, client, projects_file, settings):
                 clean_tags.append(tag)
         if clean_tags:
             task["require_tags"] = clean_tags
-    _warn_unpushed_base(args.repo, task["base_sha"])
+    _add_unpushed_commits(args.repo, [task])
     task_id = client.submit(task)
     print("submitted %s base=%s project=%s" % (task_id, task["base_sha"][:10], task["project"]))
     return 0
@@ -248,12 +253,7 @@ def _cmd_submit_batch(args, client, projects_file, settings):
                 raise ValueError("duplicate task id %r in batch (%s)" % (task_id, task_id))
             seen_ids.add(task_id)
         tasks.append(task)
-    warned = set()
-    for task in tasks:
-        sha = task["base_sha"]
-        if sha not in warned:
-            warned.add(sha)
-            _warn_unpushed_base(args.repo, sha)
+    _add_unpushed_commits(args.repo, tasks)
     ids = client.submit_batch(tasks)
     for task_id, task in zip(ids, tasks):
         print("queued %s: %s" % (task_id, task["task"][:60]))

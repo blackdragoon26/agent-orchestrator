@@ -137,6 +137,10 @@ PROVIDER_ERROR_TAIL_CHARS = 300
 SUMMARY_MESSAGES = 8
 SUMMARY_CHARS = 2000
 SUMMARY_MESSAGE_CHARS = 600
+#: ... and the human's own last messages go in whole, up to this much text: a
+#: list of jobs cut in the middle is work nobody does.
+OWN_MESSAGES = 5
+OWN_MESSAGES_BYTES = 30000
 CONTINUE_PROMPT = "continue"
 ACTIVE_TURNS_NAME = "active_turns.json"
 ROLLOVER_MARKER = ("started a fresh session - the earlier conversation was "
@@ -291,6 +295,30 @@ def build_summary(messages, max_messages=SUMMARY_MESSAGES, max_chars=SUMMARY_CHA
     if len(joined) > max_chars:
         joined = joined[-max_chars:]
     return joined
+
+
+def own_messages(messages, count=OWN_MESSAGES, max_bytes=OWN_MESSAGES_BYTES):
+    """The human's last ``count`` messages, oldest first and whole. The
+    cockpit's own ``[auto]`` rows are not theirs. Together they stay under
+    ``max_bytes`` (the whole prompt is one command argument, and Linux limits
+    those in bytes): the oldest ones go first, and only a newest one that is
+    over the limit by itself is cut, and says so."""
+    kept = []
+    for message in reversed(messages or []):
+        if not isinstance(message, dict) or message.get("role") not in ("user", "you"):
+            continue
+        text = str(message.get("text") or "").strip()
+        if not text or text.startswith("[auto]"):
+            continue
+        data = text.encode("utf-8", "replace")
+        if not kept and len(data) > max_bytes:
+            return [data[:max_bytes].decode("utf-8", "ignore")
+                    + "\n[cut here, the rest is in the whole conversation]"]
+        max_bytes -= len(data)
+        if len(kept) == count or max_bytes < 0:
+            break
+        kept.append(text)
+    return kept[::-1]
 
 
 def phase_of(entry):
@@ -1394,6 +1422,7 @@ class ChatEngine:
             # resumed session would keep: a new session carries the conversation
             # on from a summary instead.
             create = True
+            session_tokens = 0
             pending_session = str(uuid4())
             pending_reason = "switch"
             prompt = self._rollover_prompt(conversation_id, project, repo,
@@ -1553,6 +1582,10 @@ class ChatEngine:
             # on every tool turn of a long message, so charging it would end a
             # healthy message that had barely started.
             spent = new_tokens(result_usage)
+            if getattr(result, "running_total", False):
+                # This provider reports what the session used since it began,
+                # and that much is already on its account.
+                spent = max(0, spent - session_tokens - session_spend)
             tokens += spent
             session_spend += spent
             # The stored totals stay honest: the prompt/completion figures the
@@ -1695,6 +1728,15 @@ class ChatEngine:
         if summary:
             parts.append("Earlier in this conversation (summary carried over):\n"
                          + summary)
+        own = own_messages(history)
+        if own:
+            parts.append("The user's own last messages, in full, oldest first:")
+            parts.extend(own)
+        if history:
+            parts.append("The whole conversation is in %s (one JSON row per message). "
+                         "Look there before you ask about something said earlier. "
+                         "The user's new message follows."
+                         % self.store.transcript_path(conversation_id))
         if raw_text:
             parts.append(raw_text)
         return "\n\n".join(parts)

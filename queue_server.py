@@ -20,6 +20,7 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import queue_commits
 from queue_store import ProjectConflict, QueueStore, StaleAttempt, UnknownTask
 
 MAX_BODY = 8 * 1024 * 1024
@@ -567,7 +568,7 @@ def create_task(handler, body, runner, groups):
                                 "work_limit", "id", "priority",
                                 "writer", "require_arch", "require_tags",
                                 "require_machine", "mode", "source_conversation",
-                                "ai", "short_name", "title"},
+                                "ai", "short_name", "title", "commits_b64"},
                          {"project", "base_sha", "task"})
     if error:
         handler._reply(400, {"error": error})
@@ -609,6 +610,9 @@ def create_task(handler, body, runner, groups):
         ai=body.get("ai"),
         # The short human-readable name the submitting session gave the task.
         short_name=short_name,
+        # The part of base_sha no remote has (400 when it is not a pack).
+        commits=(None if body.get("commits_b64") is None
+                 else queue_commits.decode(body["commits_b64"])),
     )
     handler._reply(200 if existed else 201, {"id": new_id})
 
@@ -735,6 +739,10 @@ def lease(handler, body, runner, groups):
         if "patch" in lease_dict:
             lease_dict = dict(lease_dict)
             lease_dict["patch_b64"] = base64.b64encode(lease_dict.pop("patch")).decode("ascii")
+        if "commits" in lease_dict:
+            lease_dict = dict(lease_dict)
+            lease_dict["commits_b64"] = base64.b64encode(
+                lease_dict.pop("commits")).decode("ascii")
         handler._reply(200, lease_dict)
 
 

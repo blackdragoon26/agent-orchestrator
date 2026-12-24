@@ -270,7 +270,8 @@ deploy-side state, not a repo file:
 It reads the task brief from `--task-file` (`-` is stdin), resolves `NAME`
 against the cockpit's own `projects.json`, computes `base_sha` with
 `git -C <repo> rev-parse HEAD`, and POSTs
-`{"project", "base_sha", "task", "paths", "acceptance"}` to the queue's
+`{"project", "base_sha", "task", "paths", "acceptance"}` (plus `commits_b64`
+when the base is not on origin, see `docs/shared-queue.md`) to the queue's
 `/v1/tasks` submit path with the **submit token the server already holds**
 (the token file named by `$FLEET_QUEUE_SUBMIT_TOKEN_FILE`; the token itself
 never enters the vibe environment, argv or a log). It prints **only the new
@@ -580,7 +581,8 @@ the per-step time-limit note.
 
 Session rollover: when the current session has spent `--rollover-tokens`, or
 vibe answers a `context_too_long` error, the engine writes a bounded summary of
-the conversation into a **new** session (fresh uuid, `session_generation` +1,
+the conversation, the user's own last five messages in full and the path of the
+whole transcript into a **new** session (fresh uuid, `session_generation` +1,
 `session_tokens` reset, `total_tokens` kept), records a `role="system"` marker
 ("started a fresh session - the earlier conversation was summarized and carried
 over") and answers the pending message seamlessly.

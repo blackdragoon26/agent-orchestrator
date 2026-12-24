@@ -33,6 +33,7 @@ ROOT = Path(os.getcwd())
 sys.path.insert(0, str(ROOT))
 
 import cockpit_server
+import queue_commits
 import fleet_ai_config
 from fleet_cockpit_pending import PendingStore, is_pending_id
 from fleet_cockpit_store import CockpitStore, CorruptState, UnknownProject
@@ -2054,10 +2055,11 @@ class MultiRepoProjectTest(unittest.TestCase):
         self.assertEqual(forked_remotes["origin"], FORK_PREFIX + "extra")
         self.assertEqual(forked_remotes["upstream"], forked_url)
 
-    def test_fork_only_branch_works_for_worker_tasks_and_unpushed_is_refused(self):
+    def test_fork_only_branch_and_unpushed_commits_work_for_worker_tasks(self):
         """A branch that exists only on the operator's fork is fetched into the
         cockpit clone, accepted by fleet-submit --base, and reachable on the
-        fork URL registered for workers; an unpushed local commit is refused."""
+        fork URL registered for workers; an unpushed local commit travels with
+        the task."""
         s = self.srv
         # Push a PR branch that exists ONLY on the fork bare repo for p4c.
         fork_bare = s.forks_dir / "p4c"
@@ -2094,6 +2096,7 @@ class MultiRepoProjectTest(unittest.TestCase):
             "FLEET_QUEUE_URL": self.fake_queue.url,
             "FLEET_QUEUE_SUBMIT_TOKEN_FILE": str(s.queue_token_file),
             "FLEET_COCKPIT_PROJECTS": str(s.home / "projects.json"),
+            "FLEET_AI_MODULE": os.path.dirname(os.path.abspath(cockpit_server.__file__)),
         })
         proc = subprocess.run(
             [sys.executable, str(script), "--repo", "prproj",
@@ -2105,21 +2108,42 @@ class MultiRepoProjectTest(unittest.TestCase):
         task_body = json.loads(self.fake_queue.calls()[-1]["body"])
         self.assertEqual(task_body["base_sha"], pr_sha)
 
-        # An unpushed local commit is NOT on origin -> fleet-submit refuses
-        # clearly before queueing.
+        self.assertNotIn("commits_b64", task_body)  # origin has it already
+
+        # An unpushed local commit is NOT on origin -> it goes along.
         git(repo_path, "checkout", "-q", "-b", "local-only")
         (repo_path / "README.md").write_text("local only\n")
         git(repo_path, "add", "README.md")
         git(repo_path, "commit", "-qm", "unpushed commit")
-        proc_bad = subprocess.run(
-            [sys.executable, str(script), "--repo", "prproj",
-             "--task-file", str(brief), "--paths", "README.md",
-             "--acceptance", "true"],
-            capture_output=True, text=True, env=env, timeout=30,
-        )
-        self.assertEqual(proc_bad.returncode, 2)
-        self.assertIn("not on origin", proc_bad.stderr)
-        self.assertIn("push the branch to your fork first", proc_bad.stderr)
+        local_sha = git(repo_path, "rev-parse", "HEAD").decode().strip()
+
+        def submit():
+            return subprocess.run(
+                [sys.executable, str(script), "--repo", "prproj",
+                 "--task-file", str(brief), "--paths", "README.md",
+                 "--acceptance", "true"],
+                capture_output=True, text=True, env=env, timeout=30)
+
+        proc = submit()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        task_body = json.loads(self.fake_queue.calls()[-1]["body"])
+        self.assertEqual(task_body["base_sha"], local_sha)
+        # a worker's clone of the fork can check the commit out with it
+        clone = Path(self._tmp.name) / "worker-clone"
+        git(Path(self._tmp.name), "clone", "-q", str(fork_bare), str(clone))
+        queue_commits.unpack(clone, local_sha, task_body["commits_b64"])
+        self.assertEqual(git(clone, "show", local_sha + ":README.md"), b"local only\n")
+
+        # Too much to send: refused before anything is queued.
+        (repo_path / "big.bin").write_bytes(os.urandom(queue_commits.MAX_PACK + 1))
+        git(repo_path, "add", "big.bin")
+        git(repo_path, "commit", "-qm", "big")
+        calls = len(self.fake_queue.calls())
+        proc = submit()
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not on origin", proc.stderr)
+        self.assertIn("the limit is 4 MB", proc.stderr)
+        self.assertEqual(len(self.fake_queue.calls()), calls)
 
 
 class LegacyProjectRecordTest(unittest.TestCase):
