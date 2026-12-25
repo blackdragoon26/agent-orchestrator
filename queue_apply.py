@@ -12,7 +12,7 @@ Exit codes:
     1  failed and undone (or git commit failed; changes stay staged)
     2  refused before touching the repository (or CLI usage error)
     3  undo could not prove a clean working tree / unchanged HEAD
-    4  applied and tests passed, but a post-apply hook failed (changes kept)
+    4  applied, recorded as applied, but a post-apply hook failed (changes kept)
 """
 
 import argparse
@@ -967,7 +967,16 @@ def apply(
             token=token,
         )
 
-    # 12. Run matching after_apply hooks in order.
+    # 12. The work landed (committed above, or staged when --commit was not
+    # given): record it in the applied ledger and close the task in the queue
+    # *before* running any after_apply hook.  The patch is in the repository
+    # either way, so a hook that fails afterwards must not leave the queue
+    # re-offering work that is already applied.  Both calls are best-effort
+    # and never raise, never undo.
+    record_applied(task_id, repo_path)
+    _notify_applied(queue_url, task_id, token, timeout=http_timeout)
+
+    # 13. Run matching after_apply hooks in order.
     hook_env = _git_env(preserve_identity=True)
     hook_env.pop("FLEET_QUEUE_TOKEN", None)
     for hook in hooks:
@@ -993,15 +1002,14 @@ def apply(
                 "after_apply hook failed (exit %s): %s" % (hrc, hook["run"]),
                 token=token,
             )
+            _err(
+                err,
+                "task %s is applied and recorded (changes kept); fix the hook failure"
+                % task_id,
+                token=token,
+            )
             return 4
 
-    # The apply succeeded (rc 0, including the --onto-head path above): record
-    # it in the applied ledger so the TUI can label the task "done" even after
-    # it is cancelled in the queue.  Best-effort, never raises.
-    record_applied(task_id, repo_path)
-    # ... and close the task in the queue itself. Also best-effort: the patch
-    # is in the repository whether the queue hears about it or not.
-    _notify_applied(queue_url, task_id, token, timeout=http_timeout)
     return 0
 
 

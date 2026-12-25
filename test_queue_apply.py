@@ -1065,6 +1065,103 @@ class QueueApplyTest(unittest.TestCase):
         self.assertEqual(self.queue.posts[-1]["body"],
                          {"action": "mark_applied", "task_id": "task-1"})
 
+    # 17. A failing after_apply hook must not hide that the work already landed:
+    #     the commit stays on disk, the applied ledger entry and the queue's
+    #     mark_applied are written before the hooks run (so the queue never
+    #     re-offers applied work), and the command still reports the hook
+    #     failure with exit code 4.
+    def test_17_failing_after_apply_hook_still_records_applied(self):
+        ledger = self.tmp / "hookfail-ledger" / "applied.json"
+        order_ok = self.tmp / "hook_saw_applied_record"
+        order_bad = self.tmp / "hook_ran_before_applied_record"
+        hook_run = (
+            "if [ -f %s ]; then touch %s; else touch %s; fi; echo hook-boom >&2; exit 9"
+            % (shlex.quote(str(ledger)), shlex.quote(str(order_ok)), shlex.quote(str(order_bad)))
+        )
+
+        with _env({queue_apply.APPLIED_LEDGER_ENV: str(ledger)}):
+            repo_ok = self._clone_repo("hookfail-committed")
+            proj_ok = self._write_projects(
+                [
+                    {
+                        "name": "sandbox",
+                        "path": str(repo_ok),
+                        "test": "true",
+                        "after_apply": [{"if_changed": ["README.md"], "run": hook_run}],
+                    }
+                ],
+                path=self.tmp / "hookfail_committed_proj.json",
+            )
+            rc, _, err = self._run_apply(
+                repo=str(repo_ok),
+                projects=str(proj_ok),
+                commit=True,
+                message="apply task-1",
+            )
+            # The hook failure is still reported, with its own exit code.
+            self.assertEqual(rc, 4, err)
+            self.assertIn("after_apply hook failed (exit 9)", err)
+            self.assertIn("hook-boom", err)
+
+            # The commit landed and the tree is clean at the new HEAD.
+            new_head = _git(repo_ok, "rev-parse", "HEAD").stdout.decode().strip()
+            self.assertNotEqual(new_head, self.base_sha)
+            self._assert_clean_at(repo_ok, new_head)
+            self.assertEqual(
+                _git(repo_ok, "log", "-1", "--format=%P", "HEAD").stdout.decode().strip(),
+                self.base_sha,
+            )
+
+            # A landed commit is recorded as applied, before the hook ran.
+            self.assertTrue(ledger.exists(), "landed commit must be recorded as applied")
+            entry = json.loads(ledger.read_text(encoding="utf-8"))["applied"]["task-1"]
+            self.assertEqual(entry["task_id"], "task-1")
+            self.assertEqual(entry["rc"], 0)
+            self.assertEqual(entry["repo"], os.path.abspath(str(repo_ok)))
+            self.assertTrue(order_ok.exists(), "record must exist before after_apply runs")
+            self.assertFalse(order_bad.exists())
+
+            # ... and the queue was told, so the task is no longer offered as ready.
+            posts = [p for p in self.queue.posts if p["path"] == "/v1/actions"]
+            self.assertEqual(len(posts), 1)
+            self.assertEqual(posts[0]["auth"], "Bearer " + self.token)
+            self.assertEqual(
+                posts[0]["body"], {"action": "mark_applied", "task_id": "task-1"}
+            )
+
+            # Same without --commit: the staged patch landed in the work tree
+            # and index, so the record and the notification happen as well.
+            self.queue.posts.clear()
+            order_ok.unlink()
+            repo_staged = self._clone_repo("hookfail-staged")
+            proj_staged = self._write_projects(
+                [
+                    {
+                        "name": "sandbox",
+                        "path": str(repo_staged),
+                        "test": "true",
+                        "after_apply": [{"if_changed": ["README.md"], "run": hook_run}],
+                    }
+                ],
+                path=self.tmp / "hookfail_staged_proj.json",
+            )
+            rc, _, err = self._run_apply(repo=str(repo_staged), projects=str(proj_staged))
+            self.assertEqual(rc, 4, err)
+            self.assertIn("after_apply hook failed (exit 9)", err)
+            staged = _git(
+                repo_staged, "diff", "--cached", "--name-only", "HEAD"
+            ).stdout.decode().splitlines()
+            self.assertEqual(sorted(staged), ["README.md", "old.txt", "sub/new.bin"])
+            self.assertEqual(
+                json.loads(ledger.read_text(encoding="utf-8"))["applied"]["task-1"]["repo"],
+                os.path.abspath(str(repo_staged)),
+            )
+            posts = [p for p in self.queue.posts if p["path"] == "/v1/actions"]
+            self.assertEqual(len(posts), 1)
+            self.assertEqual(
+                posts[0]["body"], {"action": "mark_applied", "task_id": "task-1"}
+            )
+
 
 class _env:
     """Temporarily set environment variables (restored on exit)."""
