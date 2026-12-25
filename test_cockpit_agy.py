@@ -77,6 +77,12 @@ if mode == "tool":
         "step_type": "agent_response", "text_delta": "done"}})
 if mode == "slow":
     time.sleep(float(os.environ.get("FAKE_AGY_SLEEP", "2")))
+if mode == "badbytes":
+    # Binary or Latin-1 bytes in stdout/stderr must not kill the turn.
+    sys.stdout.buffer.write(b"\x81\x8d\n")
+    sys.stdout.buffer.flush()
+    sys.stderr.buffer.write(b"binary \x81\x8d output\n")
+    sys.stderr.buffer.flush()
 emit({"event": "result", "result": {
     "conversation_id": conversation, "status": status,
     "response": "" if mode == "empty" else "ok\n", "num_turns": 1,
@@ -190,6 +196,12 @@ class StreamTest(AgyFixture):
             on_step=lambda step, entry: seen.append((step, entry["type"])))
         self.assertEqual(result.steps, 3)
         self.assertEqual(seen, [(1, "message"), (2, "effect"), (3, "message")])
+
+    def test_invalid_utf8_bytes_are_replaced(self):
+        result = self.runner(env={"FAKE_AGY_MODE": "badbytes"}).create(
+            "sess-1", str(self.workdir), "go", str(self.output))
+        self.assertEqual(result.reply, "ok\n")
+        self.assertFalse(result.stopped)
 
     def test_resume_continues_the_same_conversation(self):
         runner = self.runner()

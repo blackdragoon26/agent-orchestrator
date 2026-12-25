@@ -85,6 +85,12 @@ if mode == "error-result":
     sys.exit(0)
 if mode == "slow":
     time.sleep(float(os.environ.get("FAKE_CLAUDE_SLEEP", "5")))
+if mode == "badbytes":
+    # Binary or Latin-1 bytes in stdout/stderr must not kill the turn.
+    sys.stdout.buffer.write(b"\x81\x8d\n")
+    sys.stdout.buffer.flush()
+    sys.stderr.buffer.write(b"binary \x81\x8d output\n")
+    sys.stderr.buffer.flush()
 
 session = os.environ.get("FAKE_CLAUDE_SESSION") or "0f0f-0000"
 if "--session-id" in argv:
@@ -271,6 +277,12 @@ class ReadOnlyTest(ClaudeFixture):
 
 
 class SessionTest(ClaudeFixture):
+    def test_invalid_utf8_bytes_are_replaced(self):
+        result = self.runner(env={"FAKE_CLAUDE_MODE": "badbytes"}).create(
+            "sess-1", str(self.workdir), "go", str(self.output))
+        self.assertEqual(result.reply, "ok: go")
+        self.assertFalse(result.stopped)
+
     def test_a_create_run_records_the_session_and_the_file_is_private(self):
         result = self.runner().create("sess-1", str(self.workdir), "first",
                                       str(self.output))
