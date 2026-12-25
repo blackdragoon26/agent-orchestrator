@@ -1600,6 +1600,8 @@ def chat_queue_wait_note(job_state):
     """Short plain-words reason a server-side queue is waiting, or ``""``."""
     if not isinstance(job_state, dict):
         return ""
+    if job_state.get("updating"):
+        return "fleet is updating"
     if job_state.get("stuck_paused"):
         return "paused - step in"
     reason = str(job_state.get("continue_reason") or "").strip().lower()

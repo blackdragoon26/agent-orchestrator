@@ -71,6 +71,7 @@ Public API:
 """
 
 import asyncio
+import contextlib
 import io
 import json
 import logging
@@ -2641,6 +2642,29 @@ def _cockpit_error_message(exc):
 _TRANSIENT_STATUSES = frozenset({0, 502, 503, 504})
 
 
+def _is_updating_error(exc):
+    """True when ``exc`` says a fleet update/activation is draining turns."""
+    if exc is None:
+        return False
+    payload = getattr(exc, "payload", None)
+    if callable(payload):
+        try:
+            if bool(payload("updating")):
+                return True
+        except Exception:
+            pass
+    status = getattr(exc, "status", None)
+    try:
+        code = int(status) if status is not None and not isinstance(status, bool) else 0
+    except (TypeError, ValueError):
+        code = 0
+    if code == 503:
+        text = str(getattr(exc, "message", "") or exc).lower()
+        if "fleet update in progress" in text or "fleet is updating" in text:
+            return True
+    return False
+
+
 def _is_disconnect_error(exc):
     """True when ``exc`` means the cockpit/queue is away, not that we erred.
 
@@ -4872,6 +4896,10 @@ class ChatScreen(Screen):
         # retries until the cockpit answers, then repaints the whole
         # conversation so nothing that happened during the outage is lost.
         self._disconnected = False
+        self._updating = False
+        self._updating_from_error = False
+        self._updating_error_at = 0.0
+        self._updating_retry_delay = 5.0
         self._reconnect_delay = self.RECONNECT_INTERVAL
         self._reconnect_timer = None
         # One reconnect fetch in flight at a time, like ``_polling``.
@@ -4973,6 +5001,7 @@ class ChatScreen(Screen):
         self._queue_edit_id = None
         self._queue_edit_draft = ""
         self._queued_rows = []
+        self._queued_row_texts = []
         self._queue_panel_rows = {}
         # Server-side message queue state (persisted on worker1): when the
         # server reports ``queued_messages`` (or supports /queue), worker1 owns
@@ -5051,6 +5080,9 @@ class ChatScreen(Screen):
         await self._apply_agents([])
         # A line that came back with this chat (messages queued before the
         # screen was closed) is painted before the transcript lands.
+        if bool(getattr(self.app, "_cockpit_updating", False)):
+            self._updating = True
+            self._set_chat_status("fleet is updating")
         self._paint_queue()
         # What was typed here before (and never sent) comes back exactly as it
         # was left, which the box's own change handler turns into the right
@@ -5205,6 +5237,8 @@ class ChatScreen(Screen):
 
     def _should_keep_polling(self) -> bool:
         """True while the screen must keep polling worker1 for live progress."""
+        if self._updating:
+            return True
         if self._turn_running() or self._agents_active():
             return True
         if self._supports_server_queue() and (bool(self._queue) or self._job_waiting()):
@@ -5214,11 +5248,14 @@ class ChatScreen(Screen):
     def _busy(self):
         """True while this conversation runs a turn or has an unfinished job.
 
-        The screen's own send state, the live turn, active worker tasks /
-        auto-continue, and any non-paused queued messages all keep the chat
-        busy so a follow-up queues behind them instead of colliding. When a
-        job is ``stuck_paused`` and idle, the user stepping in sends at once.
+        The screen's own send state, the live turn, an active fleet update,
+        active worker tasks / auto-continue, and any non-paused queued
+        messages all keep the chat busy so a follow-up queues behind them
+        instead of colliding. When a job is ``stuck_paused`` and idle, the
+        user stepping in sends at once.
         """
+        if self._updating:
+            return True
         if self._sending:
             return True
         turn = self._turn
@@ -5932,13 +5969,46 @@ class ChatScreen(Screen):
     # A cockpit that went away, and the reconnect that follows it
     # ------------------------------------------------------------------
 
+    def _batch_update(self):
+        """Pause Textual repaints across a multi-widget update when supported."""
+        app = getattr(self, "app", None)
+        batch = getattr(app, "batch_update", None)
+        if callable(batch):
+            return batch()
+        return contextlib.nullcontext()
+
+    def _is_updating_context(self) -> bool:
+        """True while either this screen or the app knows fleet is updating."""
+        try:
+            app_updating = bool(getattr(self.app, "_cockpit_updating", False))
+        except Exception:
+            app_updating = False
+        return bool(self._updating or app_updating)
+
+    def note_cockpit_updating(self, updating) -> None:
+        """The dashboard learned whether a fleet update is in progress."""
+        if updating:
+            self._mark_updating(from_error=False)
+            return
+        if not self._updating:
+            return
+        if not self.conversation_id or not self.is_mounted:
+            self._clear_updating()
+            if self.is_mounted and not self._sending:
+                self._resume_queue()
+            return
+        if self._polling or self._reconnecting:
+            return
+        _spawn(self, self._reconnect_once())
+
     def note_cockpit_disconnected(self) -> None:
         """The dashboard saw the cockpit go away: say so here too.
 
         Called by ``FleetTuiApp`` on the refresh cycle that found the cockpit
         unreachable, so an *idle* chat (no turn to poll) still shows
-        ``disconnected`` and starts retrying instead of looking healthy until
-        the user happens to send something.
+        ``disconnected`` (or ``fleet is updating`` during an update) and starts
+        retrying instead of looking healthy until the user happens to send
+        something.
         """
         if not self.conversation_id:
             return
@@ -5958,13 +6028,87 @@ class ChatScreen(Screen):
             return
         _spawn(self, self._reconnect_once())
 
+    def _mark_updating(self, from_error=False) -> None:
+        """Show ``fleet is updating``, stay completely still, and poll gently."""
+        already = self._updating and self._chat_status_text == "fleet is updating"
+        self._updating = True
+        if from_error:
+            self._updating_from_error = True
+            self._updating_error_at = time.monotonic()
+        else:
+            self._updating_from_error = False
+        if not already:
+            self._set_chat_status("fleet is updating")
+            self._show_updating_row()
+        self._paint_queue_panel()
+        self._render_badge()
+        if self._should_keep_polling():
+            self._start_polling()
+
+    def _clear_updating(self) -> None:
+        """The fleet update finished: clear the calm update notice."""
+        was = self._updating
+        self._updating = False
+        self._updating_from_error = False
+        self._updating_error_at = 0.0
+        if was and self._chat_status_text == "fleet is updating":
+            self._set_chat_status("")
+        if was:
+            self._paint_queue_panel()
+            self._render_badge()
+
+    def _sync_updating_from_data(self, data, reconnected=False) -> bool:
+        """Apply the server's ``updating`` state from a conversation payload."""
+        has_flag = False
+        server_updating = False
+        if isinstance(data, dict):
+            if "updating" in data:
+                has_flag = True
+                server_updating = bool(data.get("updating"))
+            job_state = data.get("job_state")
+            if isinstance(job_state, dict) and "updating" in job_state:
+                has_flag = True
+                server_updating = bool(server_updating or job_state.get("updating"))
+        if server_updating:
+            self._mark_updating(from_error=False)
+            return True
+        if has_flag:
+            self._clear_updating()
+            return False
+        if self._updating:
+            try:
+                app_updating = bool(getattr(self.app, "_cockpit_updating", False))
+            except Exception:
+                app_updating = False
+            if app_updating:
+                return True
+            if reconnected or not self._updating_from_error:
+                self._clear_updating()
+                return False
+            if (time.monotonic() - float(self._updating_error_at or 0.0)
+                    >= float(self._updating_retry_delay or 0.0)):
+                self._clear_updating()
+                return False
+            return True
+        return False
+
     def _mark_disconnected(self) -> None:
-        """Say ``disconnected`` and keep retrying; never touch what is shown.
+        """Say ``disconnected`` (or ``fleet is updating``) and keep retrying.
 
         The transcript, the pending card and whatever the user typed stay
         exactly as they are -- a restart of the cockpit is no reason to lose a
         draft or a reply -- and one timer retries until the cockpit answers.
         """
+        if self._is_updating_context():
+            self._updating = True
+            self._disconnected = True
+            if self._chat_status_text != "fleet is updating":
+                self._set_chat_status("fleet is updating")
+            self._show_updating_row()
+            self._paint_queue_panel()
+            self._render_badge()
+            self._start_reconnect()
+            return
         already = self._disconnected and "disconnected" in self._chat_status_text
         self._disconnected = True
         if not already:
@@ -5979,6 +6123,20 @@ class ChatScreen(Screen):
         self._stop_reconnect()
         if was and "disconnected" in self._chat_status_text:
             self._set_chat_status("")
+
+    def _show_updating_row(self) -> None:
+        """One calm transcript row when opening a chat during an update."""
+        if self._transcript_loaded or self._messages:
+            return
+        if self._disconnected_row is not None:
+            try:
+                self._disconnected_row.update(Text("fleet is updating", style="yellow"))
+            except Exception:
+                pass
+            return
+        self._disconnected_row = self._append_row(
+            "fleet is updating", "yellow",
+            classes="chat-msg chat-offline")
 
     def _show_disconnected_row(self) -> None:
         """One yellow transcript row saying the cockpit is away.
@@ -6069,7 +6227,10 @@ class ChatScreen(Screen):
                 return
             if not self.is_mounted:
                 return
+            was_disconnected = self._disconnected
             self._clear_disconnected()
+            still_updating = self._sync_updating_from_data(
+                data, reconnected=was_disconnected)
             if self._local_pending_items():
                 await self._flush_pending_server_enqueues()
                 try:
@@ -6080,12 +6241,17 @@ class ChatScreen(Screen):
                     if _is_disconnect_error(exc):
                         self._mark_disconnected()
                         return
+                still_updating = self._sync_updating_from_data(
+                    data, reconnected=was_disconnected)
             if not self.is_mounted:
                 return
-            # Everything that happened while the cockpit was away is painted:
-            # the whole answer, not a step line.
+            # Everything that happened while the cockpit was away is painted
+            # smoothly (in place when messages did not change, batched when
+            # they did) so the log never flashes black.
             await self._render_data(data or {})
-            if not self._sending:
+            if still_updating:
+                self._start_polling()
+            elif not self._sending:
                 self._resume_queue()
         finally:
             # The flag is held through the repaint, so a second attempt can
@@ -6198,103 +6364,184 @@ class ChatScreen(Screen):
         async with self._render_lock:
             await self._paint_data(data)
 
+    @staticmethod
+    def _messages_signature(messages):
+        """Comparable fingerprint of the transcript rows for in-place updates."""
+        out = []
+        for m in messages or ():
+            if not isinstance(m, dict):
+                continue
+            out.append((str(m.get("role") or ""), str(m.get("text") or ""),
+                        str(m.get("ts") or "")))
+        return out
+
     async def _paint_data(self, data) -> None:
-        """Clear the log and paint one whole conversation answer, then attach
-        to its live turn (if the server is still working on it)."""
-        # The live line is part of what is being repainted: forget it (and its
-        # clock) first, so no tick rewrites the row that is going away. The
-        # turn attached at the bottom of this method paints it again.
-        self._thinking_row = None
-        self._stop_spinner()
+        """Paint one whole conversation answer without flashing black.
+
+        When the transcript messages are unchanged, update metadata, tasks,
+        confirm card, agents, queue and live turn in place without tearing down
+        ``#chat-log``. When a full rebuild is needed, batch the DOM update so
+        Textual never composites an intermediate blank frame.
+        """
+        data = data or {}
+        messages = [dict(m) for m in (data.get("messages") or [])
+                    if isinstance(m, dict)]
         # This answer came from a cockpit that is answering: whatever the
-        # screens said about it being away is over, and the offline row (if
-        # one was painted before the first load landed) goes with the log.
+        # screens said about it being away is over.
+        was_disconnected = self._disconnected
         self._clear_disconnected()
-        self._disconnected_row = None
-        self._transcript_loaded = True
-        # The waiting line lives in the same log, so the repaint below takes its
-        # widget with the rest: the screen forgets it here, before any row of
-        # the new transcript is mounted.
-        self._loading_row = None
-        # The pending card lives in the same log, so the repaint below takes its
-        # widget with the rest. Forgetting only the widget would leave the
-        # signature saying it is mounted: the server's own answer, applied at
-        # the end of this method, would then skip re-mounting and a pending card
-        # would vanish from a chat that still waits on it. Dropping the whole
-        # state means the card is painted again from that same answer.
-        self._confirm_card = None
-        self._confirm_signature = None
-        self._confirm_id = None
-        self._confirm_summary = ""
-        self._stop_confirm = None
-        self._tasks_row = None
-        self._tasks_line_text = ""
+        self._sync_updating_from_data(data, reconnected=was_disconnected)
         try:
             log = self.query_one("#chat-log")
         except Exception:
             log = None
-        if log is not None:
-            # One row that is already on its way out must not stop the rest of
-            # the log from being cleared: a half-cleared log would stack a
-            # second copy of the transcript under the first.
-            for child in list(log.children):
+
+        can_update_in_place = False
+        if (log is not None and self._transcript_loaded
+                and not self._awaiting_send and bool(messages)
+                and self._messages_signature(messages)
+                    == self._messages_signature(self._messages)):
+            try:
+                children = list(log.children)
+                msg_count = sum(1 for c in children if isinstance(c, ChatMessage))
+                has_empty = any(
+                    getattr(c, "has_class", lambda _x: False)("chat-empty")
+                    for c in children
+                )
+                can_update_in_place = (msg_count == len(messages) and not has_empty)
+            except Exception:
+                can_update_in_place = False
+
+        if can_update_in_place:
+            if self._disconnected_row is not None:
                 try:
-                    await _remove_widget(child)
+                    await _remove_widget(self._disconnected_row)
                 except Exception:
                     pass
-        data = data or {}
-        messages = data.get("messages") or []
-        self._messages = [dict(m) for m in messages if isinstance(m, dict)]
-        # The server's own usage object answers the strip; an older server
-        # sends none and the strip falls back to what is on this host.
-        self._usage_data = self._payload_usage(data)
-        conversation = dict(data.get("conversation") or {})
-        if conversation:
-            self.conversation = conversation
-            if not self.conversation_id:
-                self.conversation_id = str(conversation.get("id") or "")
-            self._render_header()
-        # Painted whether or not the answer carried a record: a turn's usage is
-        # in ``data["usage"]`` alone on the send path.
-        self._render_usage()
-        for message in messages:
-            self._append_message(message)
-        self._apply_tasks(data.get("tasks") or [])
-        # The boss's pending plain-words card comes from the server too, so it
-        # survives leaving this screen and coming back.
-        await self._apply_confirm(data.get("confirm"))
-        # Who is working on this conversation, as the server sees it.
-        await self._apply_agents(data.get("agents"))
-        # Follow-ups waiting on worker1 (or local queue for older servers).
-        self._apply_server_queue(data, repaint_log=False)
-        self._paint_queue()
-        turn = data.get("turn")
-        live = isinstance(turn, dict) and turn.get("thinking", True)
-        if live:
-            # Leaving the screen and coming back must not hide the turn: the
-            # server is the source of truth for it.
-            self._attach_turn(turn)
-        else:
-            # The server reports no live turn: the one this screen was
-            # following is over, exactly as a poll without a turn means it.
-            self._turn = None
-            self._turn_painted = True
-            if self._sending:
-                # The turn we were showing is gone and nothing replaced it.
-                self._finish_send()
-            if self._should_keep_polling():
-                # Keep polling while agents, worker tasks, or worker1's
-                # message queue are still active.
-                self._start_polling()
+                self._disconnected_row = None
+            if self._loading_row is not None:
+                try:
+                    await _remove_widget(self._loading_row)
+                except Exception:
+                    pass
+                self._loading_row = None
+            self._messages = messages
+            self._usage_data = self._payload_usage(data)
+            conversation = dict(data.get("conversation") or {})
+            if conversation:
+                self.conversation = conversation
+                if not self.conversation_id:
+                    self.conversation_id = str(conversation.get("id") or "")
+                self._render_header()
+            self._render_usage()
+            self._apply_tasks(data.get("tasks") or [])
+            await self._apply_confirm(data.get("confirm"))
+            await self._apply_agents(data.get("agents"))
+            self._apply_server_queue(data, repaint_log=True)
+            if not self._server_queue:
+                self._paint_queue()
+            turn = data.get("turn")
+            live = isinstance(turn, dict) and turn.get("thinking", True)
+            if live:
+                self._attach_turn(turn)
             else:
-                self._stop_polling()
-        if not self._messages and not live and self._confirm_card is None:
-            # A genuinely empty conversation is said out loud: the fetch
-            # landed and there is nothing to show, which is a fact, not a
-            # blank pane. Its own class keeps it out of the message rows.
-            self._append_row("no messages yet - type below to start", "dim",
-                             classes="chat-empty")
-        self._scroll_end()
+                self._turn = None
+                self._turn_painted = True
+                self._clear_thinking()
+                if self._sending:
+                    self._finish_send()
+                if self._should_keep_polling():
+                    self._start_polling()
+                else:
+                    self._stop_polling()
+            return
+
+        with self._batch_update():
+            # The live line is part of what is being repainted: forget it (and
+            # its clock) first, so no tick rewrites the row that is going away.
+            # The turn attached at the bottom of this method paints it again.
+            self._thinking_row = None
+            self._stop_spinner()
+            self._disconnected_row = None
+            self._transcript_loaded = True
+            self._loading_row = None
+            self._confirm_card = None
+            self._confirm_signature = None
+            self._confirm_id = None
+            self._confirm_summary = ""
+            self._stop_confirm = None
+            self._tasks_row = None
+            self._tasks_line_text = ""
+            self._queued_rows = []
+            self._queued_row_texts = []
+            if log is not None:
+                removed_batch = False
+                remover = getattr(log, "remove_children", None)
+                if callable(remover):
+                    try:
+                        res = remover()
+                        if res is not None:
+                            await res
+                        removed_batch = True
+                    except Exception:
+                        removed_batch = False
+                if not removed_batch:
+                    for child in list(log.children):
+                        try:
+                            await _remove_widget(child)
+                        except Exception:
+                            pass
+            self._messages = messages
+            # The server's own usage object answers the strip; an older server
+            # sends none and the strip falls back to what is on this host.
+            self._usage_data = self._payload_usage(data)
+            conversation = dict(data.get("conversation") or {})
+            if conversation:
+                self.conversation = conversation
+                if not self.conversation_id:
+                    self.conversation_id = str(conversation.get("id") or "")
+                self._render_header()
+            # Painted whether or not the answer carried a record: a turn's
+            # usage is in ``data["usage"]`` alone on the send path.
+            self._render_usage()
+            for message in messages:
+                self._append_message(message)
+            self._apply_tasks(data.get("tasks") or [])
+            # The boss's pending plain-words card comes from the server too, so
+            # it survives leaving this screen and coming back.
+            await self._apply_confirm(data.get("confirm"))
+            # Who is working on this conversation, as the server sees it.
+            await self._apply_agents(data.get("agents"))
+            # Follow-ups waiting on worker1 (or local queue for older servers).
+            self._apply_server_queue(data, repaint_log=False)
+            self._paint_queue()
+            turn = data.get("turn")
+            live = isinstance(turn, dict) and turn.get("thinking", True)
+            if live:
+                # Leaving the screen and coming back must not hide the turn:
+                # the server is the source of truth for it.
+                self._attach_turn(turn)
+            else:
+                # The server reports no live turn: the one this screen was
+                # following is over, exactly as a poll without a turn means it.
+                self._turn = None
+                self._turn_painted = True
+                if self._sending:
+                    # The turn we were showing is gone and nothing replaced it.
+                    self._finish_send()
+                if self._should_keep_polling():
+                    # Keep polling while agents, worker tasks, an active update
+                    # or worker1's message queue are still active.
+                    self._start_polling()
+                else:
+                    self._stop_polling()
+            if not self._messages and not live and self._confirm_card is None:
+                # A genuinely empty conversation is said out loud: the fetch
+                # landed and there is nothing to show, which is a fact, not a
+                # blank pane. Its own class keeps it out of the message rows.
+                self._append_row("no messages yet - type below to start", "dim",
+                                 classes="chat-empty")
+            self._scroll_end()
 
     # ------------------------------------------------------------------
     # The boss's plain-words confirm card
@@ -6753,12 +7000,14 @@ class ChatScreen(Screen):
             return
         result = result or {}
         self._server_queue = True
+        still_updating = self._sync_updating_from_data(result)
         self._apply_server_queue(result, repaint_log=True)
         if result.get("started") and isinstance(result.get("turn"), dict):
             self._attach_turn(result["turn"])
             _spawn(self, self._load_transcript())
             return
-        self._set_chat_status(fleet_tui_model.chat_queue_status(self._queue))
+        if not still_updating:
+            self._set_chat_status(fleet_tui_model.chat_queue_status(self._queue))
         self._scroll_end()
         if self._should_keep_polling():
             self._start_polling()
@@ -7000,13 +7249,15 @@ class ChatScreen(Screen):
         else:
             fleet_tui_model.chat_queue_add(self._queue, text, self._queue_seq)
         self._paint_queue()
-        self._set_chat_status(fleet_tui_model.chat_queue_status(self._queue))
+        if not self._updating:
+            self._set_chat_status(fleet_tui_model.chat_queue_status(self._queue))
         self._render_badge()
         self._scroll_end()
 
     def _clear_queued_rows(self) -> None:
         rows = self._queued_rows
         self._queued_rows = []
+        self._queued_row_texts = []
         for row in rows:
             try:
                 row.remove()
@@ -7017,13 +7268,21 @@ class ChatScreen(Screen):
         """Re-paint the queued follow-ups, in the log and in the strip.
 
         The rows live in ``self._queue``, not in the widgets, so a poll, a
-        repaint, a live update or a rollover can never lose them.
+        repaint, a live update or a rollover can never lose them. Unchanged
+        queued rows are left in place so polling never flickers.
         """
-        self._clear_queued_rows()
-        for item in self._queue:
-            self._queued_rows.append(
-                self._append_row(self._queued_text(item), "dim"))
-        self._paint_queue_panel()
+        desired = [self._queued_text(item) for item in self._queue]
+        if (len(desired) == len(self._queued_rows)
+                and self._queued_row_texts == desired
+                and all(getattr(row, "is_mounted", True) for row in self._queued_rows)):
+            self._paint_queue_panel()
+            return
+        with self._batch_update():
+            self._clear_queued_rows()
+            self._queued_row_texts = list(desired)
+            for text in desired:
+                self._queued_rows.append(self._append_row(text, "dim"))
+            self._paint_queue_panel()
 
     def _paint_queue_panel(self) -> None:
         """Paint the ``queued`` strip: one editable row per waiting message.
@@ -7049,7 +7308,8 @@ class ChatScreen(Screen):
         except Exception:
             pass
         try:
-            note = fleet_tui_model.chat_queue_wait_note(self._job_state)
+            note = ("fleet is updating" if self._updating
+                    else fleet_tui_model.chat_queue_wait_note(self._job_state))
             heading.update(Text(fleet_tui_model.chat_queue_heading(
                 self._queue, width, ascii_only, note=note)))
         except Exception:
@@ -7094,8 +7354,13 @@ class ChatScreen(Screen):
         When the cockpit runs the queue server-side on worker1, worker1 is the
         sole dispatcher (so queued messages run even when this TUI is closed,
         and never race the client). For legacy servers without /queue, the TUI
-        keeps dispatching FIFO locally.
+        keeps dispatching FIFO locally. Never sends while the fleet is updating
+        or the cockpit is disconnected.
         """
+        if self._updating or self._disconnected:
+            if self._should_keep_polling():
+                self._start_polling()
+            return
         if self._server_queue:
             if self._should_keep_polling():
                 self._start_polling()
@@ -7366,6 +7631,11 @@ class ChatScreen(Screen):
             except (TypeError, ValueError):
                 status = 0
             message = _cockpit_error_message(exc)
+            if _is_updating_error(exc):
+                # Fleet is installing an update: stay still, say
+                # ``fleet is updating``, and queue the message to run once after.
+                self._abandon_send_for_update(text, user_row=user_row)
+                return
             if _is_disconnect_error(exc):
                 # The cockpit restarted while this message was on its way: the
                 # message is never dropped -- it goes to the front of this
@@ -7618,10 +7888,10 @@ class ChatScreen(Screen):
         data = data or {}
         if self._disconnected:
             # The cockpit answered again: nothing that happened during the
-            # restart may be missed, so the whole transcript is repainted --
-            # messages, finished turns, auto-boss replies, a pending confirm
-            # card and the live agents -- not just the step line.
+            # restart may be missed, so the transcript reconciles cleanly
+            # (in place when unchanged, batched when new rows arrived).
             self._clear_disconnected()
+            still_updating = self._sync_updating_from_data(data, reconnected=True)
             if self._local_pending_items():
                 await self._flush_pending_server_enqueues()
                 try:
@@ -7633,11 +7903,30 @@ class ChatScreen(Screen):
                         self._mark_disconnected()
                         self._start_polling()
                         return
+                still_updating = self._sync_updating_from_data(data, reconnected=True)
             if not self.is_mounted:
                 return
             await self._render_data(data or {})
-            if not self._sending:
+            if still_updating:
+                self._start_polling()
+            elif not self._sending:
                 self._resume_queue()
+            return
+        was_updating = self._updating
+        still_updating = self._sync_updating_from_data(data, reconnected=False)
+        if was_updating and not still_updating and self._local_pending_items():
+            await self._flush_pending_server_enqueues()
+            try:
+                data = await asyncio.to_thread(
+                    client.get_conversation, self.conversation_id
+                )
+            except Exception as exc:
+                if _is_disconnect_error(exc):
+                    self._mark_disconnected()
+                    self._start_polling()
+                    return
+            still_updating = self._sync_updating_from_data(data, reconnected=False)
+        if not self.is_mounted:
             return
         # A risky admin action parks the turn on the human's answer: the card
         # appears and clears here, while thinking... keeps counting.
@@ -7658,6 +7947,9 @@ class ChatScreen(Screen):
                 # turn (auto-continue, worker wake, or next queued message)
                 # between polls: repaint the transcript so nothing is missed.
                 await self._render_data(data)
+                return
+            if not self._sending:
+                self._attach_turn(turn)
                 return
             self._turn = dict(turn)
             self._turn_seen = True
@@ -7864,6 +8156,27 @@ class ChatScreen(Screen):
             self.query_one("#chat-input", ChatTextArea).text = text
         except Exception:
             pass
+
+    def _abandon_send_for_update(self, text, user_row=None) -> None:
+        """Keep a message blocked by a fleet update; it runs once after.
+
+        Unlike an unexpected disconnect, never shows ``disconnected`` and never
+        wipes the log: shows ``fleet is updating`` and queues the message once.
+        """
+        if user_row is not None:
+            try:
+                user_row.remove()
+            except Exception:
+                pass
+        self._end_loading()
+        self._clear_thinking()
+        self._finish_send()
+        self._mark_updating(from_error=True)
+        if self._supports_server_queue():
+            _spawn(self, self._enqueue_on_server(text, front=True))
+        else:
+            self._enqueue(text, front=True)
+            self._scroll_end()
 
     def _abandon_send_for_disconnect(self, text, user_row=None) -> None:
         """Keep a message the disconnect interrupted; it runs after reconnect.
@@ -9420,6 +9733,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # screen, says ``disconnected``, and retries on its own timer until the
         # cockpit answers again (then it clears and every open chat reloads).
         self._cockpit_disconnected = False
+        self._cockpit_updating = False
         # How often a one-shot retry is armed while disconnected, so a restart
         # is followed within a second or two even when ``refresh_interval`` is
         # long.  Tests set it small for a deterministic run.
@@ -10161,16 +10475,35 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
     # A cockpit (or queue) that went away: ``disconnected`` and the reconnect
     # ------------------------------------------------------------------
 
+    def _set_cockpit_updating(self, updating) -> None:
+        """Track whether a fleet update is actively draining or restarting."""
+        updating = bool(updating)
+        if updating == self._cockpit_updating:
+            return
+        self._cockpit_updating = updating
+        for screen in self._chat_screens():
+            handler = getattr(screen, "note_cockpit_updating", None)
+            if not callable(handler):
+                continue
+            try:
+                handler(updating)
+            except Exception:
+                logger.debug("chat updating notify failed", exc_info=True)
+        self._render_summary()
+        self._render_status()
+        self._render_footer()
+
     def _set_cockpit_disconnected(self, disconnected) -> None:
         """Record the cockpit's reachability and follow the transition.
 
-        True -> the last good data stays on screen, ``disconnected`` is
-        painted on the status line and the summary, a retry is armed at
-        ``_reconnect_delay`` pace, and every open chat is told so an idle one
-        shows it too. False after a True -> the state clears, the cycle that
-        just answered has already refreshed projects / boss-auto / tasks /
-        runners, and the open chats are told to reload their transcripts so
-        nothing that happened during the restart is lost.
+        True -> the last good data stays on screen, ``disconnected`` (or
+        ``fleet is updating`` during an activation) is painted on the status
+        line and the summary, a retry is armed at ``_reconnect_delay`` pace,
+        and every open chat is told so an idle one shows it too. False after a
+        True -> the state clears, the cycle that just answered has already
+        refreshed projects / boss-auto / tasks / runners, and the open chats
+        are told to reload their transcripts so nothing that happened during
+        the restart is lost.
         """
         disconnected = bool(disconnected)
         if disconnected == self._cockpit_disconnected:
@@ -10184,8 +10517,17 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             self._arm_reconnect()
         else:
             self._disarm_reconnect()
-            self._set_status("cockpit reconnected")
+            if not self._cockpit_updating:
+                self._set_status("cockpit reconnected")
         for screen in self._chat_screens():
+            if self._cockpit_updating:
+                handler = getattr(screen, "note_cockpit_updating", None)
+                if callable(handler):
+                    try:
+                        handler(True)
+                    except Exception:
+                        logger.debug("chat updating notify failed", exc_info=True)
+                continue
             handler = getattr(
                 screen,
                 "note_cockpit_disconnected" if disconnected
@@ -10254,7 +10596,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 ascii_only=self.ascii_only)
         else:
             line = self._status_text
-        if self._cockpit_disconnected:
+        if self._cockpit_updating:
+            sep = "|" if self.ascii_only else "·"
+            note = "fleet is updating"
+            line = ("%s %s %s" % (note, sep, line)) if line else note
+        elif self._cockpit_disconnected:
             # The outage is the news while it lasts: whatever else the line
             # says, it also says ``disconnected`` (the dashboard keeps its
             # last good data instead of blanking). The note goes first, so a
@@ -10417,8 +10763,12 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             # boss badge is read here too: it is the cockpit's own status, so
             # a broken queue client never blanks it.
             boss_auto = self._fetch_boss_auto(probe)
+            updating = (bool(boss_auto.get("updating"))
+                        if isinstance(boss_auto, dict) and "updating" in boss_auto
+                        else None)
             return {"errors": errors, "cache_ok": True,
                     "boss_auto": boss_auto,
+                    "updating": updating,
                     "disconnected": "disconnect" in probe}
         # The cockpit's own project records carry the repository list that
         # keeps a multi-repo project on one sidebar line; they are folded into
@@ -10493,6 +10843,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             self._cache_dir(), tasks, runners, projects, now,
             deletions=effective_deletions,
         )
+        boss_auto = self._fetch_boss_auto(probe)
+        updating = (bool(boss_auto.get("updating"))
+                    if isinstance(boss_auto, dict) and "updating" in boss_auto
+                    else None)
         return {
             "tasks": tasks,
             "runners": runners,
@@ -10504,7 +10858,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "errors": [],
             "cache_ok": cache_ok,
             "applied_ids": applied_ids,
-            "boss_auto": self._fetch_boss_auto(probe),
+            "boss_auto": boss_auto,
+            "updating": updating,
             "project_deletions": project_deletions,
             "disconnected": "disconnect" in probe,
         }
@@ -10601,6 +10956,15 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._end_loading()
         boss_auto = payload.get("boss_auto")
         disconnected = bool(payload.get("disconnected"))
+        updating_flag = payload.get("updating")
+        if updating_flag is True:
+            new_updating = True
+        elif updating_flag is False and not disconnected:
+            new_updating = False
+        elif disconnected:
+            new_updating = self._cockpit_updating
+        else:
+            new_updating = False
         if (boss_auto is not None or "boss_auto" in payload) and not (
             boss_auto is None and disconnected
         ):
@@ -10611,6 +10975,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         deletions = payload.get("project_deletions")
         if deletions is not None:
             self._project_deletions = list(deletions)
+        self._set_cockpit_updating(new_updating)
         # A transient failure (the cockpit or the queue is away: a restart)
         # is not the same news as a broken call. It sets the dashboard's
         # ``disconnected`` state -- the last good data stays on screen, the
@@ -10624,7 +10989,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             # Keep the last good data and the old timestamp; only the age
             # goes stale.
             self._updated_stale = True
-            self._set_status("refresh error: " + "; ".join(errors))
+            if self._cockpit_updating and disconnected:
+                self._set_status("")
+            else:
+                self._set_status("refresh error: " + "; ".join(errors))
             self._render_summary()
             self._render_boss_auto()
             self._render_footer()
@@ -11213,7 +11581,9 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         text = "%s shared %s %d online %s %d writing %s %d reviewing" % (
             self._queue_label(), sep, online, sep, writing, sep, reviewing,
         )
-        if self._cockpit_disconnected:
+        if self._cockpit_updating:
+            text += " %s updating" % sep
+        elif self._cockpit_disconnected:
             # The outage is said in the top line too: the counts beside it are
             # the last good ones, and the human has to know that. It comes
             # before the escalation count, so a narrow line drops the latter

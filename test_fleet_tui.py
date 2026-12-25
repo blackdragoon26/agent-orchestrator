@@ -12188,5 +12188,321 @@ class TestFleetTuiCockpitRestart(unittest.TestCase):
         asyncio.run(_run())
 
 
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiUpdateRestart(unittest.TestCase):
+    """Other chats with queued messages stay still during an update.
+
+    During an activation drain and cockpit restart, other chats must say
+    ``fleet is updating`` (never ``disconnected - reconnecting``), must never
+    tear down/flash ``#chat-log`` black while messages are unchanged, and must
+    deliver each queued message once after the update finishes.
+    """
+
+    NOW = 2500.0
+
+    def _app(self, cockpit, client=None, refresh=60.0):
+        app = fleet_tui.FleetTuiApp(
+            client=client or _FakeClient(),
+            projects_file="/tmp/projects.json",
+            refresh=refresh,
+            clock=lambda: self.NOW,
+            cockpit_client=cockpit,
+        )
+        app._reconnect_delay = 0.03
+        return app
+
+    def _screen(self, conv, **kwargs):
+        kwargs.setdefault("vibe_home", "/tmp")
+        screen = fleet_tui.ChatScreen(conversation=conv, **kwargs)
+        screen._poll_delay = 0.02
+        screen._reconnect_delay = 0.02
+        return screen
+
+    def test_queued_chat_says_fleet_is_updating_stays_still_and_sends_once(self):
+        class _UpdatingQueueCockpit(_FakeCockpit):
+            def __init__(self, now):
+                super().__init__(now=now)
+                self.updating = False
+                self.server_queues = {}
+                self.dispatched = []
+                self._seen_cids = set()
+
+            def boss_auto_status(self):
+                doc = dict(super().boss_auto_status() or {})
+                doc["updating"] = self.updating
+                return doc
+
+            def get_conversation(self, cid):
+                doc = super().get_conversation(cid)
+                doc["updating"] = self.updating
+                doc["queued_messages"] = list(self.server_queues.get(cid) or [])
+                doc["job_state"] = {
+                    "waiting_tasks": [],
+                    "needs_continue": False,
+                    "continue_reason": "",
+                    "stuck_paused": False,
+                    "stuck_reason": "",
+                    "updating": self.updating,
+                    "busy": False,
+                }
+                return doc
+
+            def enqueue_message(self, cid, text, front=False, client_id=""):
+                self._record("enqueue_message", (cid, text, front, client_id))
+                if self.offline:
+                    raise fleet_tui.CockpitError(0, "connection refused")
+                if client_id and client_id in self._seen_cids:
+                    return {
+                        "item": {"id": "mq_dup", "text": text, "duplicate": True},
+                        "queued_messages": list(self.server_queues.get(cid) or []),
+                        "started": False,
+                        "turn": None,
+                        "updating": self.updating,
+                    }
+                if client_id:
+                    self._seen_cids.add(client_id)
+                q = self.server_queues.setdefault(cid, [])
+                item = {"id": "mq_%d" % (len(q) + 1), "text": text, "created_at": self.now}
+                if front:
+                    q.insert(0, item)
+                else:
+                    q.append(item)
+                return {
+                    "item": item,
+                    "queued_messages": list(q),
+                    "started": False,
+                    "turn": None,
+                    "updating": self.updating,
+                }
+
+            def finish_update_and_dispatch(self, cid):
+                self.offline = False
+                self.updating = False
+                q = self.server_queues.get(cid) or []
+                if q:
+                    item = q.pop(0)
+                    self.dispatched.append(item["text"])
+                    self.messages[cid].append({"role": "you", "text": item["text"], "ts": self.now + 5})
+                    self.messages[cid].append({"role": "assistant", "text": "done: %s" % item["text"], "ts": self.now + 6})
+
+        async def _run():
+            cockpit = _UpdatingQueueCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c_other", "alpha", "other chat", 30.0)
+            cockpit.add_conversation(conv, messages=[
+                {"role": "you", "text": "first prompt", "ts": self.NOW - 10},
+                {"role": "assistant", "text": "first answer", "ts": self.NOW - 5},
+            ])
+            cockpit.server_queues["c_other"] = [
+                {"id": "mq_1", "text": "queued follow-up", "created_at": self.NOW - 1}
+            ]
+            app = self._app(cockpit)
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.pause(0.05)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("first answer" in line for line in _chat_lines(app))))
+                # Snapshot the exact mounted ChatMessage widget objects so we
+                # verify they are NOT torn down (no black flash) across drain
+                # and restart.
+                msg_widgets_before = list(screen.query_one("#chat-log").query(fleet_tui.ChatMessage))
+                self.assertEqual(len(msg_widgets_before), 2)
+
+                # 1. Activation drain begins.
+                cockpit.updating = True
+                self.assertTrue(await _until(
+                    pilot, lambda: screen._chat_status_text == "fleet is updating"))
+                self.assertNotIn("disconnected", screen._chat_status_text)
+                self.assertEqual(
+                    list(screen.query_one("#chat-log").query(fleet_tui.ChatMessage)),
+                    msg_widgets_before,
+                )
+
+                # 2. Cockpit restarts (briefly offline): stays on "fleet is
+                #    updating", never flashes "disconnected - reconnecting".
+                cockpit.offline = True
+                await pilot.pause(0.1)
+                self.assertEqual(screen._chat_status_text, "fleet is updating")
+                self.assertNotIn("disconnected", screen._chat_status_text)
+                self.assertEqual(
+                    list(screen.query_one("#chat-log").query(fleet_tui.ChatMessage)),
+                    msg_widgets_before,
+                )
+
+                # 3. Cockpit returns after update; worker1 dispatches queued
+                #    message once and reply lands.
+                cockpit.finish_update_and_dispatch("c_other")
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("done: queued follow-up" in line for line in _chat_lines(app))))
+                self.assertNotIn("fleet is updating", screen._chat_status_text)
+                self.assertNotIn("disconnected", screen._chat_status_text)
+                self.assertEqual(cockpit.dispatched, ["queued follow-up"])
+                # The TUI never re-sent the already server-queued item.
+                self.assertEqual(cockpit.calls_of("send_message"), [])
+                self.assertEqual(cockpit.calls_of("enqueue_message"), [])
+
+        asyncio.run(_run())
+
+    def test_send_hitting_draining_503_says_fleet_is_updating_and_sends_once(self):
+        class _DrainingLegacyCockpit(_FakeCockpit):
+            def __init__(self, now):
+                super().__init__(now=now)
+                self.updating = False
+
+            def get_conversation(self, cid):
+                doc = super().get_conversation(cid)
+                doc["updating"] = self.updating
+                return doc
+
+            def send_message(self, cid, text, async_=False):
+                if self.updating:
+                    self._record("send_message", (cid, text, bool(async_)))
+                    raise fleet_tui.CockpitError(
+                        503,
+                        "fleet update in progress — restarting once live chats finish; try again in a moment",
+                        doc={"error": "fleet update in progress", "updating": True},
+                    )
+                return super().send_message(cid, text, async_=async_)
+
+        async def _run():
+            cockpit = _DrainingLegacyCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c_drain", "alpha", "drain chat", 30.0)
+            cockpit.add_conversation(conv, messages=[
+                {"role": "you", "text": "hello", "ts": self.NOW - 10},
+                {"role": "assistant", "text": "hi", "ts": self.NOW - 5},
+            ])
+            app = self._app(cockpit)
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.pause(0.05)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot, lambda: any("hi" in line for line in _chat_lines(app))))
+                msg_widgets_before = list(screen.query_one("#chat-log").query(fleet_tui.ChatMessage))
+
+                # Drain starts right as the user hits Enter (before a poll saw it).
+                cockpit.updating = True
+                await pilot.press(*list("after update"))
+                await pilot.press("enter")
+                self.assertTrue(await _until(
+                    pilot, lambda: screen._chat_status_text == "fleet is updating"))
+                # Stays completely still across several poll ticks: no
+                # "disconnected - reconnecting", no retry storm, no log wipe.
+                await pilot.pause(0.15)
+                self.assertEqual(screen._chat_status_text, "fleet is updating")
+                self.assertNotIn("disconnected", screen._chat_status_text)
+                self.assertEqual(len(cockpit.calls_of("send_message")), 1)
+                self.assertEqual(
+                    list(screen.query_one("#chat-log").query(fleet_tui.ChatMessage)),
+                    msg_widgets_before,
+                )
+
+                # Update finishes: queued message sends exactly once.
+                cockpit.updating = False
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("pong: after update" in line for line in _chat_lines(app))))
+                self.assertEqual(len(cockpit.calls_of("send_message")), 2)
+                self.assertEqual(screen._queue, [])
+                self.assertNotIn("fleet is updating", screen._chat_status_text)
+                self.assertNotIn("disconnected", screen._chat_status_text)
+
+        asyncio.run(_run())
+
+    def test_dashboard_queue_restart_while_cockpit_updating_stays_calm(self):
+        class _FlakyQueueClient(_FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.offline = False
+
+            def status(self):
+                if self.offline:
+                    raise fleet_tui.CockpitError(0, "connection refused")
+                return super().status()
+
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c_dash", "alpha", "dash chat", 30.0)
+            cockpit.add_conversation(conv, messages=[
+                {"role": "you", "text": "hi", "ts": self.NOW - 10},
+                {"role": "assistant", "text": "hey", "ts": self.NOW - 5},
+            ])
+            cockpit.boss_auto = {
+                "quiet": False, "daily_count": 0, "daily_cap": 10, "updating": True,
+            }
+            qclient = _FlakyQueueClient()
+            app = self._app(cockpit, client=qclient)
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.pause(0.05)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot, lambda: any("hey" in line for line in _chat_lines(app))))
+                # fleet-queue restarts while fleet-cockpit is draining
+                qclient.offline = True
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertTrue(app._cockpit_updating)
+                self.assertIn("fleet is updating", app._status_line())
+                self.assertNotIn("disconnected", app._status_line())
+                self.assertEqual(screen._chat_status_text, "fleet is updating")
+                self.assertNotIn("disconnected", screen._chat_status_text)
+
+                # Now fleet-cockpit restarts too: stays "fleet is updating".
+                cockpit.offline = True
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertIn("fleet is updating", app._status_line())
+                self.assertEqual(screen._chat_status_text, "fleet is updating")
+
+                # Both come back with updating=False: clears cleanly.
+                qclient.offline = False
+                cockpit.offline = False
+                cockpit.boss_auto = {
+                    "quiet": False, "daily_count": 0, "daily_cap": 10, "updating": False,
+                }
+                self.assertTrue(await _until(
+                    pilot, lambda: not app._cockpit_updating and not app._cockpit_disconnected))
+                self.assertNotIn("fleet is updating", app._status_line())
+                self.assertNotIn("disconnected", app._status_line())
+
+        asyncio.run(_run())
+
+    def test_chat_without_conversation_id_clears_updating_when_update_ends(self):
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            cockpit.boss_auto = {
+                "quiet": False, "daily_count": 0, "daily_cap": 10, "updating": True,
+            }
+            app = self._app(cockpit)
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.pause(0.05)
+                await app._rebuild()
+                self.assertTrue(app._cockpit_updating)
+                self.assertIn(" · updating", app._summary_text())
+                screen = fleet_tui.ChatScreen(conversation={}, vibe_home="/tmp")
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot, lambda: app.screen is screen and screen._updating))
+                self.assertTrue(screen._busy())
+                # Even if an update notification arrives after mount, it shows
+                # "fleet is updating" and clears cleanly when the update ends.
+                screen.note_cockpit_updating(True)
+                self.assertEqual(screen._chat_status_text, "fleet is updating")
+
+                cockpit.boss_auto = {
+                    "quiet": False, "daily_count": 0, "daily_cap": 10, "updating": False,
+                }
+                await app._rebuild()
+                self.assertTrue(await _until(
+                    pilot, lambda: not app._cockpit_updating and not screen._updating))
+                self.assertNotIn("fleet is updating", screen._chat_status_text)
+                self.assertFalse(screen._busy())
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()

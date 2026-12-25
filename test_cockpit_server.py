@@ -5707,13 +5707,14 @@ class BossAutoHTTPTest(unittest.TestCase):
         status, doc = self.srv.call("GET", "/v1/boss/auto", token=self.srv.chat)
         self.assertEqual(status, 200, doc)
         self.assertEqual(set(doc), {"enabled", "quiet", "daily_count", "daily_cap",
-                                    "day", "in_flight", "last_summary"})
+                                    "day", "in_flight", "last_summary", "updating"})
         self.assertFalse(doc["enabled"])       # --boss-watch-interval 0
         self.assertFalse(doc["quiet"])
         self.assertEqual(doc["daily_count"], 0)
         self.assertEqual(doc["daily_cap"], 10)
         self.assertFalse(doc["in_flight"])
         self.assertEqual(doc["last_summary"], "")
+        self.assertFalse(doc["updating"])
 
     def test_quiet_is_written_by_the_actions_role_and_persists(self):
         s = self.srv

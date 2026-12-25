@@ -1485,5 +1485,87 @@ class ActivationNoticesTest(unittest.TestCase):
         self.assertEqual(self.notes(boss["id"]), [])
 
 
+class TestFleetUpdatingSignals(unittest.TestCase):
+    """Server signals ``updating`` during activation drain and dispatches once after."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        projects = root / "projects"
+        (projects / "alpha").mkdir(parents=True)
+        self.store = CockpitStore(str(root / "cockpit"))
+        self.store.add_project("alpha", str(projects / "alpha"), None, "local")
+        self.chat = self.store.create_conversation("alpha", "sid-chat",
+                                                   title="other chat")
+        self.state = cockpit_server.CockpitState(
+            store=self.store, vibe=None, projects_root=str(projects),
+            turns_dir=str(root / "turns"), active_turns=TurnBoard(),
+            confirms=ConfirmBoard())
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_fleet_updating_follows_drain_and_in_flight_marker_only(self):
+        self.assertFalse(cockpit_server.fleet_updating(self.state))
+        self.state.set_activation_draining(True, sha=SHA)
+        self.assertTrue(cockpit_server.fleet_updating(self.state))
+        self.state.set_activation_draining(False)
+        self.assertFalse(cockpit_server.fleet_updating(self.state))
+
+        marker = {"state": "in-flight", "updated": time.time()}
+        self.state.admin_executor = SimpleNamespace(
+            activation_marker=lambda: dict(marker))
+        self.assertTrue(cockpit_server.fleet_updating(self.state))
+        marker["state"] = "waiting"
+        self.assertFalse(cockpit_server.fleet_updating(self.state))
+        marker["state"] = "applied"
+        self.assertFalse(cockpit_server.fleet_updating(self.state))
+
+    def test_draining_503_carries_updating_payload(self):
+        self.state.set_activation_draining(True, sha=SHA)
+        with self.assertRaises(cockpit_server.HttpError) as caught:
+            cockpit_server.start_async_turn(self.state, self.chat["id"], "hello")
+        self.assertEqual(caught.exception.status, 503)
+        self.assertTrue(caught.exception.payload.get("updating"))
+
+    def test_job_status_view_reports_updating_and_dispatches_queued_once_after(self):
+        cid = self.chat["id"]
+        self.state.set_activation_draining(True, sha=SHA)
+        view = self.state.queue_dispatcher.job_status_view(cid)
+        self.assertTrue(view["updating"])
+
+        # Enqueue while updating: held back during drain.
+        self.store.enqueue_message(cid, "run after update", client_id="c_u1")
+        started = []
+        orig_start = cockpit_server.start_async_turn
+
+        def fake_start(state, conv_id, text, auto=None, is_continue=False):
+            started.append((conv_id, text))
+            state.active_turns.start(conv_id, role="chat", provider="vibe", model="m")
+
+        cockpit_server.start_async_turn = fake_start
+        try:
+            self.assertEqual(self.state.queue_dispatcher.maybe_dispatch(cid), "busy")
+            self.assertEqual(started, [])
+            self.assertEqual(len(self.store.list_queued_messages(cid)), 1)
+
+            # Update finishes (drain off): queued message dispatches exactly once.
+            self.state.set_activation_draining(False)
+            self.assertFalse(self.state.queue_dispatcher.job_status_view(cid)["updating"])
+            self.assertEqual(self.state.queue_dispatcher.maybe_dispatch(cid), "dispatched")
+            self.assertEqual(started, [(cid, "run after update")])
+            self.assertEqual(self.store.list_queued_messages(cid), [])
+            # Duplicate client_id after dispatch never re-enqueues or re-sends.
+            item, queued = self.store.enqueue_message(
+                cid, "run after update", client_id="c_u1")
+            self.assertTrue(item.get("duplicate"))
+            self.assertEqual(queued, [])
+            self.state.active_turns.finish(cid)
+            self.assertEqual(self.state.queue_dispatcher.maybe_dispatch(cid), "idle")
+            self.assertEqual(len(started), 1)
+        finally:
+            cockpit_server.start_async_turn = orig_start
+
+
 if __name__ == "__main__":
     unittest.main()

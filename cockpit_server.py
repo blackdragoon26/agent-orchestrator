@@ -2803,6 +2803,37 @@ def boss_auto_summary(auto, message, stopped=False):
         :BOSS_AUTO_SUMMARY_CHARS]
 
 
+def fleet_updating(state):
+    """True while a fleet update is actively draining or swapping trees.
+
+    Unlike :func:`activation_waiting`, a merely ``waiting`` marker (a pre-flight
+    that stood down because a runner was busy, with nothing swapping and no
+    restart scheduled) or an unapproved confirm card does *not* count as an
+    active update.
+    """
+    draining = getattr(state, "activation_draining", None)
+    try:
+        if draining is not None and draining():
+            return True
+    except Exception:
+        return True
+    executor = getattr(state, "admin_executor", None)
+    marker = None
+    if executor is not None:
+        try:
+            marker = executor.activation_marker()
+        except Exception:
+            return True
+    if isinstance(marker, dict) and str(marker.get("state") or "") == "in-flight":
+        try:
+            updated = float(marker.get("updated") or 0.0)
+        except (TypeError, ValueError):
+            updated = 0.0
+        if not updated or time.time() - updated <= ACTIVATION_STALE_AFTER:
+            return True
+    return False
+
+
 def activation_waiting(state):
     """True while an activation is waiting for its moment.
 
@@ -3550,6 +3581,7 @@ class MessageQueueDispatcher:
             "continue_reason": continue_reason,
             "stuck_paused": stuck_paused,
             "stuck_reason": stuck_reason,
+            "updating": fleet_updating(self.state),
             "busy": busy,
         }
 
@@ -6151,7 +6183,8 @@ def start_async_turn(state, conversation_id, text, auto=None, is_continue=False)
             waiting = None
         if waiting is not None and not waiting.get("pinned"):
             state.note_activation_waiter(conversation_id)
-            raise HttpError(503, ACTIVATION_DRAINING_MESSAGE)
+            raise HttpError(503, ACTIVATION_DRAINING_MESSAGE,
+                            payload={"updating": True})
     lock = state.conversation_lock(conversation_id)
     if not lock.acquire(blocking=False):
         raise HttpError(409, "busy",
@@ -6385,8 +6418,11 @@ def post_ai_settings_switch_queued(handler, body, role, groups):
 
 @route("GET", "/v1/boss/auto", r"/v1/boss/auto", {"chat", "actions"})
 def get_boss_auto(handler, body, role, groups):
-    """The autonomous boss watcher's status: the TUI badge's six figures."""
-    handler._reply(200, handler.server.state.boss_auto.status())
+    """The autonomous boss watcher's status: the TUI badge's figures plus
+    whether a fleet update is currently in progress."""
+    doc = dict(handler.server.state.boss_auto.status() or {})
+    doc["updating"] = fleet_updating(handler.server.state)
+    handler._reply(200, doc)
 
 
 @route("PUT", "/v1/boss/auto", r"/v1/boss/auto", {"actions"})
@@ -6754,12 +6790,14 @@ def get_conversation(handler, body, role, groups):
     ai = active_ai(state, conversation)
     queued_messages = (state.store.list_queued_messages(groups[0])
                        if hasattr(state.store, "list_queued_messages") else [])
+    updating = fleet_updating(state)
     dispatcher = getattr(state, "queue_dispatcher", None)
     job_state = (dispatcher.job_status_view(groups[0], docs=docs)
                  if dispatcher is not None else {
                      "waiting_tasks": [], "needs_continue": False,
                      "continue_reason": "", "stuck_paused": False,
-                     "stuck_reason": "", "busy": bool(turn or confirm),
+                     "stuck_reason": "", "updating": updating,
+                     "busy": bool(turn or confirm),
                  })
     handler._reply(200, {"conversation": conversation_view(
                              conversation, default_model(state), ai),
@@ -6781,7 +6819,8 @@ def get_conversation(handler, body, role, groups):
                          "turn": turn,
                          "confirm": confirm,
                          "queued_messages": queued_messages,
-                         "job_state": job_state})
+                         "job_state": job_state,
+                         "updating": updating})
 
 
 @route("POST", "/v1/conversations/{id}/queue",
@@ -6828,6 +6867,7 @@ def post_queue_message(handler, body, role, groups):
         "queued_messages": queued,
         "started": started,
         "turn": state.active_turns.view(cid) if started else None,
+        "updating": fleet_updating(state),
     })
 
 
@@ -6865,7 +6905,8 @@ def put_queue_message(handler, body, role, groups):
         if dispatcher is not None and not (item and item.get("editing")):
             if dispatcher.maybe_dispatch(cid) == "dispatched":
                 queued = state.store.list_queued_messages(cid)
-    handler._reply(200, {"item": item, "queued_messages": queued})
+    handler._reply(200, {"item": item, "queued_messages": queued,
+                         "updating": fleet_updating(state)})
 
 
 @route("POST", "/v1/conversations/{id}/queue/{item_id}/cancel",
@@ -6890,7 +6931,8 @@ def post_cancel_queue_message(handler, body, role, groups):
         if dispatcher is not None:
             if dispatcher.maybe_dispatch(cid) == "dispatched":
                 queued = state.store.list_queued_messages(cid)
-    handler._reply(200, {"removed": removed, "queued_messages": queued})
+    handler._reply(200, {"removed": removed, "queued_messages": queued,
+                         "updating": fleet_updating(state)})
 
 
 @route("GET", "/v1/conversations/{id}/agents/{agent}/log",
