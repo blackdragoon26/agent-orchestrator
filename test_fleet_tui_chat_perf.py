@@ -185,6 +185,12 @@ class TestFleetTuiChatPerformance(unittest.TestCase):
                         ))
                         await pilot.pause(0)
                         log = screen.query_one("#chat-log")
+                        self.assertTrue(await base._until(
+                            pilot,
+                            lambda: log.max_scroll_y > 0
+                            and log.scroll_y >= log.max_scroll_y - 2.0,
+                            timeout=5.0,
+                        ))
                         mounted = list(log.query(fleet_tui.ChatMessage))
                         self.assertEqual(len(mounted), 50)
                         self.assertEqual(screen._loaded_offset, 250)
@@ -246,6 +252,12 @@ class TestFleetTuiChatPerformance(unittest.TestCase):
                 ))
                 await pilot.pause(0)
                 log = screen.query_one("#chat-log")
+                self.assertTrue(await base._until(
+                    pilot,
+                    lambda: log.max_scroll_y > 0
+                    and log.scroll_y >= log.max_scroll_y - 2.0,
+                    timeout=5.0,
+                ))
                 before = list(log.query(fleet_tui.ChatMessage))
                 self.assertEqual(len(before), 50)
 
@@ -355,14 +367,23 @@ class TestFleetTuiChatPerformance(unittest.TestCase):
                 ))
                 await pilot.pause(0)
                 log = screen.query_one("#chat-log")
-                self.assertGreater(log.max_scroll_y, 30)
+                self.assertTrue(await base._until(
+                    pilot,
+                    lambda: log.max_scroll_y > 30
+                    and log.scroll_y >= log.max_scroll_y - 2.0,
+                    timeout=5.0,
+                ))
 
-                # User scrolls up to read near the middle (away from bottom and top).
+                # 0. Even if a deferred _scroll_end is still queued for the next
+                # refresh, scrolling up immediately must cancel it instead of
+                # getting yanked back to the bottom on the next paint.
                 read_y = max(10.0, log.max_scroll_y / 3.0)
+                screen._scroll_end(force=True)
                 log.scroll_to(y=read_y, animate=False, immediate=True)
-                await pilot.pause(0)
+                await pilot.pause(0.05)
                 self.assertFalse(screen._follow_bottom)
                 pinned_y = log.scroll_y
+                self.assertAlmostEqual(pinned_y, read_y, delta=1.0)
 
                 # 1. Attaching a live turn + ticking must not pull to bottom.
                 screen._attach_turn({"thinking": True, "step": 1, "started_at": 1995.0})

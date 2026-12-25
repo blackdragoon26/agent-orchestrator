@@ -5123,6 +5123,7 @@ class ChatScreen(Screen):
         self._loading_older = False
         self._follow_bottom = True
         self._suppress_scroll_watch = False
+        self._scroll_end_gen = 0
         self._optimistic_user_row = None
         self._optimistic_user_text = ""
         self._retired_rows = []
@@ -6108,6 +6109,8 @@ class ChatScreen(Screen):
         if self._suppress_scroll_watch or not self._transcript_loaded:
             return
         self._follow_bottom = self._is_at_bottom()
+        if not self._follow_bottom:
+            self._scroll_end_gen += 1
         if (new_value < old_value
                 and new_value <= self.SCROLL_LOAD_THRESHOLD
                 and self._has_older_messages
@@ -6122,11 +6125,19 @@ class ChatScreen(Screen):
                 or not self.is_mounted):
             return False
         self._follow_bottom = False
+        self._scroll_end_gen += 1
         _spawn(self, self._load_older_messages())
         return True
 
     def _scroll_end(self, force: bool = False) -> None:
-        """Scroll ``#chat-log`` to the bottom unless the user scrolled up."""
+        """Scroll ``#chat-log`` to the bottom unless the user scrolled up.
+
+        Textual's ``scroll_end(animate=False)`` schedules an unguarded
+        ``call_after_refresh`` callback that would yank the user back to the
+        bottom if they scrolled up before that refresh ran.  Instead, guard
+        both the immediate scroll and the post-refresh adjustment behind
+        ``_follow_bottom`` and a monotonic generation counter.
+        """
         try:
             log = self.query_one("#chat-log")
         except Exception:
@@ -6135,14 +6146,30 @@ class ChatScreen(Screen):
             return
         if force:
             self._follow_bottom = True
-        prev = self._suppress_scroll_watch
-        self._suppress_scroll_watch = True
-        try:
-            log.scroll_end(animate=False)
-        except Exception:
-            pass
-        finally:
-            self._suppress_scroll_watch = prev
+        self._scroll_end_gen += 1
+        gen = self._scroll_end_gen
+
+        def _apply_scroll_end() -> None:
+            if gen != self._scroll_end_gen or not self._follow_bottom:
+                return
+            prev = self._suppress_scroll_watch
+            self._suppress_scroll_watch = True
+            try:
+                log.scroll_end(animate=False, immediate=True)
+            except TypeError:
+                try:
+                    log.scroll_end(animate=False)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            finally:
+                self._suppress_scroll_watch = prev
+
+        _apply_scroll_end()
+        caller = getattr(log, "call_after_refresh", None)
+        if callable(caller):
+            caller(_apply_scroll_end)
 
     # ------------------------------------------------------------------
     # The live agents panel
@@ -6687,6 +6714,7 @@ class ChatScreen(Screen):
                             target_y = max(0.0, old_scroll_y + delta)
                             log.scroll_to(y=target_y, animate=False, immediate=True)
                             self._follow_bottom = False
+                            self._scroll_end_gen += 1
                         except Exception:
                             pass
                         finally:
@@ -6704,6 +6732,7 @@ class ChatScreen(Screen):
                 finally:
                     self._suppress_scroll_watch = False
                     self._follow_bottom = False
+                    self._scroll_end_gen += 1
         finally:
             self._loading_older = False
 
