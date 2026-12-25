@@ -3,13 +3,16 @@ transcripts, atomic writes, file modes and corrupt-state handling. Everything
 runs in temp dirs; no network.
 Run from the repo root: python3 -m unittest -q test_cockpit_store
 """
+import errno
 import json
 import os
 import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import fleet_cockpit_store
 from fleet_cockpit_store import (
     BOSS_AUTO_SEEN_MAX,
     CorruptState,
@@ -400,6 +403,108 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(store.pinned_conversation()["id"], third["id"])
         with self.assertRaises(UnknownConversation):
             store.pin_conversation("deadbeefdead")
+
+
+class TranscriptShortWriteTest(unittest.TestCase):
+    """A transcript line that never finished being written must not make the
+    whole conversation unreadable: append_message either lands every byte or
+    leaves nothing behind, and a fragment a crash left at the end of the file
+    never hides the messages written before it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.store = CockpitStore(self.tmp / "home")
+        self.home = Path(self.store.home)
+        self.store.add_project("alpha", str(self.tmp / "repo"), None, "local")
+        self.conversation = self.store.create_conversation("alpha", "sid-1")
+        self.cid = self.conversation["id"]
+        self.path = Path(self.store.transcript_path(self.cid))
+
+    def short_writer(self, failure=None):
+        """An ``os.write`` that commits at most half of every request.
+
+        That is what a write looks like when the disk fills up, when
+        RLIMIT_FSIZE is hit or when the kernel takes a partial write. With
+        ``failure`` the committed half is kept and the error is raised on top of
+        it, which is the case that used to leave a partial line behind.
+        """
+        real_write = os.write
+
+        def write(fd, data):
+            payload = bytes(data)
+            committed = payload[:max(1, len(payload) // 2)]
+            real_write(fd, committed)
+            if failure is not None:
+                raise failure
+            return len(committed)
+
+        return write
+
+    def texts(self):
+        return [message["text"] for message in self.store.read_messages(self.cid)]
+
+    def assert_every_line_is_a_record(self):
+        raw = self.path.read_bytes()
+        self.assertTrue(raw.endswith(b"\n"), "the transcript is not newline-terminated")
+        for line in raw.splitlines():
+            self.assertIsInstance(json.loads(line), dict)
+
+    def test_every_byte_reaches_the_disk_through_a_short_write(self):
+        with mock.patch.object(fleet_cockpit_store.os, "write", self.short_writer()):
+            self.store.append_message(self.cid, "user", "half of me at a time")
+        self.assert_every_line_is_a_record()
+        self.assertEqual(self.texts(), ["half of me at a time"])
+
+    def test_a_failed_write_leaves_no_partial_line_behind(self):
+        self.store.append_message(self.cid, "user", "first")
+        before = self.path.read_bytes()
+        count = self.store.get_conversation(self.cid)["message_count"]
+        with mock.patch.object(
+                fleet_cockpit_store.os, "write",
+                self.short_writer(OSError(errno.ENOSPC, "No space left on device"))):
+            with self.assertRaises(OSError):
+                self.store.append_message(self.cid, "assistant", "second, which will not fit")
+        # the file is exactly what it was: the half-written line was cut away
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.store.get_conversation(self.cid)["message_count"], count)
+        # and the conversation is still readable and still writable
+        self.assertEqual(self.texts(), ["first"])
+        self.store.append_message(self.cid, "assistant", "second")
+        self.assert_every_line_is_a_record()
+        self.assertEqual(self.texts(), ["first", "second"])
+
+    def test_a_line_cut_short_by_a_crash_keeps_the_earlier_history(self):
+        self.store.append_message(self.cid, "user", "one")
+        self.store.append_message(self.cid, "assistant", "two")
+        with open(self.path, "ab") as handle:
+            handle.write(b'{"role": "user", "text": "cut in the mid')
+        self.assertEqual(self.texts(), ["one", "two"])
+        # the next append starts its own line instead of gluing onto the fragment
+        self.store.append_message(self.cid, "user", "three")
+        self.assert_every_line_is_a_record()
+        self.assertEqual(self.texts(), ["one", "two", "three"])
+
+    def test_a_complete_record_that_lost_its_newline_is_kept(self):
+        self.store.append_message(self.cid, "user", "one")
+        record = json.dumps({"role": "assistant", "text": "two", "ts": 5.0,
+                             "stopped": False, "usage": None}).encode("utf-8")
+        with open(self.path, "ab") as handle:
+            handle.write(record)                      # the newline never landed
+        self.assertEqual(self.texts(), ["one", "two"])
+        self.store.append_message(self.cid, "user", "three")
+        self.assert_every_line_is_a_record()
+        self.assertEqual(self.texts(), ["one", "two", "three"])
+
+    def test_a_terminated_corrupt_line_still_raises(self):
+        """Only a line the end of the file cuts short is tolerated: a whole
+        line that is not a message is still the corrupt state it always was."""
+        self.store.append_message(self.cid, "user", "one")
+        with open(self.path, "ab") as handle:
+            handle.write(b"garbage\n")
+        with self.assertRaises(CorruptState):
+            self.store.read_messages(self.cid)
 
 
 class SessionAccountingTest(unittest.TestCase):

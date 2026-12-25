@@ -5,11 +5,13 @@ Threat model: everything under --home is private to the machine's cockpit
 user. The home and conversations directories are 0700 and every file 0600,
 so no other local account can read a transcript. Index writes are atomic
 (tmp file + fsync + os.replace) so a crash never leaves a half-written
-projects.json/conversations.json, transcript appends are fsync'd, and
-corrupt JSON raises CorruptState instead of being silently emptied.
+projects.json/conversations.json, transcript appends write every byte of one
+line (or roll back to where they started) before they are fsync'd, and corrupt
+JSON raises CorruptState instead of being silently emptied.
 Stdlib only.
 """
 
+import errno
 import json
 import os
 import re
@@ -303,6 +305,66 @@ def atomic_write_bytes(path, data):
         raise
     os.chmod(path, 0o600)
     _fsync_dir(os.path.dirname(path) or ".")
+
+
+def _write_all(fd, data):
+    """Write every byte of data, looping over whatever a short write commits.
+
+    ``os.write`` is allowed to take fewer bytes than it was given (a full disk,
+    RLIMIT_FSIZE, a signal); one call is not a write. Raising on nothing written
+    keeps a hopeless write from spinning.
+    """
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, "short write: no bytes accepted")
+        view = view[written:]
+
+
+def _last_line_start(fd, size, chunk=8192):
+    """The offset where the file's last, unterminated line begins.
+
+    Equals ``size`` when the file is empty or ends with a newline, so a caller
+    can tell whether a fragment is sitting at the end of the file.
+    """
+    position = size
+    while position > 0:
+        step = min(chunk, position)
+        position -= step
+        os.lseek(fd, position, os.SEEK_SET)
+        found = os.read(fd, step).rfind(b"\n")
+        if found >= 0:
+            return position + found + 1
+    return 0
+
+
+def _decode_message(raw):
+    """The message one transcript line holds, or None when it holds none."""
+    try:
+        message = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if (not isinstance(message, dict) or message.get("role") not in ROLES
+            or not isinstance(message.get("text"), str)):
+        return None
+    return message
+
+
+def _parse_message(conversation_id, number, raw):
+    """One *terminated* transcript line, or CorruptState when it is not a
+    message: a whole line that is not what this store wrote is real corruption,
+    never a short write."""
+    try:
+        message = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise CorruptState("transcript %s line %d is not JSON: %s"
+                           % (conversation_id, number, error))
+    if (not isinstance(message, dict) or message.get("role") not in ROLES
+            or not isinstance(message.get("text"), str)):
+        raise CorruptState("transcript %s line %d has a bad shape"
+                           % (conversation_id, number))
+    return message
 
 
 def _secure_dir(path):
@@ -813,6 +875,42 @@ class CockpitStore:
                 pass
             self._purge_queue_state([conversation_id])
 
+    def _append_line(self, path, line):
+        """Append one newline-terminated line to a transcript, durably.
+
+        The end of the file is recorded before anything is written, so a write
+        that stops halfway -- a full disk, RLIMIT_FSIZE, a short write -- is cut
+        back to where it started instead of leaving a partial line that would
+        swallow every later message and make the whole conversation unreadable.
+        A fragment a previous crash left behind is dropped first (a complete
+        record that only lost its newline is kept, its newline restored), so the
+        file stays strictly newline-delimited.
+        """
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            end = os.lseek(fd, 0, os.SEEK_END)
+            tail = _last_line_start(fd, end)
+            data = line
+            if tail < end:
+                os.lseek(fd, tail, os.SEEK_SET)
+                if _decode_message(os.read(fd, end - tail)) is None:
+                    os.ftruncate(fd, tail)
+                    end = tail
+                else:
+                    data = b"\n" + line
+            try:
+                _write_all(fd, data)
+                os.fsync(fd)
+            except BaseException:
+                try:
+                    os.ftruncate(fd, end)
+                    os.fsync(fd)
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(fd)
+
     def append_message(self, conversation_id, role, text, stopped=False, usage=None):
         """Append one message to the transcript (fsync) and advance the
         conversation's message_count/last_activity (and title when this is
@@ -838,12 +936,7 @@ class CockpitStore:
                        "stopped": bool(stopped), "usage": usage}
             line = json.dumps(message).encode("utf-8") + b"\n"
             path = self.transcript_path(conversation_id)
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            try:
-                os.write(fd, line)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            self._append_line(path, line)
             os.chmod(path, 0o600)
             entry["message_count"] = int(entry.get("message_count", 0)) + 1
             entry["last_activity"] = now
@@ -949,32 +1042,37 @@ class CockpitStore:
 
 
     def read_messages(self, conversation_id):
-        """The full transcript, oldest first. A corrupt line raises
-        CorruptState rather than being skipped."""
+        """The full transcript, oldest first.
+
+        A whole line that is not a message raises CorruptState rather than being
+        skipped. The *last* line is the one exception: a write cut short by a
+        crash, a full disk or RLIMIT_FSIZE leaves bytes with no newline after
+        them, and those must never make the messages written before them
+        unreadable -- a complete record that only lost its newline is returned,
+        anything else is ignored (and the next append_message starts a fresh
+        line rather than gluing onto it; see :meth:`_append_line`).
+        """
         with self._lock:
             self.get_conversation(conversation_id)
             path = self.transcript_path(conversation_id)
             try:
-                with open(path, "r", encoding="utf-8") as handle:
+                with open(path, "rb") as handle:
                     raw = handle.read()
             except FileNotFoundError:
                 return []
-            except (OSError, UnicodeDecodeError) as error:
+            except OSError as error:
                 raise CorruptState("transcript %s is unreadable: %s" % (conversation_id, error))
+            lines = raw.split(b"\n")
+            tail = lines.pop()
             messages = []
-            for number, line in enumerate(raw.splitlines(), 1):
+            for number, line in enumerate(lines, 1):
                 if not line.strip():
                     continue
-                try:
-                    message = json.loads(line)
-                except ValueError as error:
-                    raise CorruptState("transcript %s line %d is not JSON: %s"
-                                       % (conversation_id, number, error))
-                if (not isinstance(message, dict) or message.get("role") not in ROLES
-                        or not isinstance(message.get("text"), str)):
-                    raise CorruptState("transcript %s line %d has a bad shape"
-                                       % (conversation_id, number))
-                messages.append(message)
+                messages.append(_parse_message(conversation_id, number, line))
+            if tail.strip():
+                message = _decode_message(tail)
+                if message is not None:
+                    messages.append(message)
             return messages
 
     # -- server-side queued messages and per-conversation job state ---------
