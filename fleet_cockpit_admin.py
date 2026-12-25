@@ -2845,7 +2845,24 @@ class AdminExecutor:
         return patch, base, canonical_id
 
     @staticmethod
-    def _extract_task_reviewers(task_detail):
+    def _verdict_word(raw_verdict):
+        """Normalize a review attempt's verdict (dict, JSON string, or string)."""
+        if isinstance(raw_verdict, dict):
+            return str(raw_verdict.get("verdict") or "").strip().lower()
+        if isinstance(raw_verdict, str):
+            text = raw_verdict.strip()
+            if text.startswith("{"):
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    return str(parsed.get("verdict") or "").strip().lower()
+            return text.lower()
+        return ""
+
+    @classmethod
+    def _extract_task_reviewers(cls, task_detail):
         """Extract ``(reviewer_label, [writer_labels...])`` strictly from actual
         worker and passing review attempts on a ready task, keeping EVERY
         worker attempt's model so an earlier writer can never approve a retry."""
@@ -2863,7 +2880,7 @@ class AdminExecutor:
                 if kind == "worker" and lbl:
                     if lbl not in writers:
                         writers.append(lbl)
-                elif kind == "review" and str(att.get("verdict") or "").lower() == "pass" and lbl:
+                elif kind == "review" and cls._verdict_word(att.get("verdict")) == "pass" and lbl:
                     reviewer = lbl
         return reviewer, writers
 

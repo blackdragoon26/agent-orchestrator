@@ -3815,5 +3815,55 @@ class TestInstalledHelper(unittest.TestCase):
         self.assertIn("not running inside the boss conversation", proc.stderr)
 
 
+class ExtractTaskReviewersTest(unittest.TestCase):
+    """_extract_task_reviewers handles dict, JSON-string, and plain verdicts."""
+
+    def test_dict_verdict_extracts_passing_reviewer_and_all_writers(self):
+        detail = {
+            "attempts": [
+                {"kind": "worker", "provider": "vibe",
+                 "model": "deepseek-v4-1-flash-1017", "verdict": None},
+                {"kind": "review", "provider": "claude", "model": "opus",
+                 "verdict": {"verdict": "reject", "reason": "fix edge case"}},
+                {"kind": "worker", "provider": "antigravity",
+                 "model": "Gemini Neon (High)", "verdict": None},
+                {"kind": "review", "provider": "claude", "model": "opus",
+                 "verdict": {"verdict": "pass", "reason": ""}},
+            ]
+        }
+        reviewer, writers = admin.AdminExecutor._extract_task_reviewers(detail)
+        self.assertEqual(reviewer, "claude/opus")
+        self.assertEqual(writers, [
+            "vibe/deepseek-v4-1-flash-1017",
+            "antigravity/Gemini Neon (High)",
+        ])
+
+    def test_json_string_and_plain_string_verdicts(self):
+        for verdict in ('{"verdict": "pass", "reason": ""}', "pass", "PASS"):
+            detail = {
+                "attempts": [
+                    {"kind": "worker", "provider": "vibe", "model": "m1"},
+                    {"kind": "review", "provider": "claude", "model": "sonnet",
+                     "verdict": verdict},
+                ]
+            }
+            reviewer, writers = admin.AdminExecutor._extract_task_reviewers(detail)
+            self.assertEqual(reviewer, "claude/sonnet", verdict)
+            self.assertEqual(writers, ["vibe/m1"], verdict)
+
+    def test_non_pass_verdicts_are_not_accepted(self):
+        for verdict in ({"verdict": "reject", "reason": "no"},
+                        '{"verdict": "reject"}', "reject", None, "", {}):
+            detail = {
+                "attempts": [
+                    {"kind": "worker", "provider": "vibe", "model": "m1"},
+                    {"kind": "review", "provider": "claude", "model": "sonnet",
+                     "verdict": verdict},
+                ]
+            }
+            reviewer, _ = admin.AdminExecutor._extract_task_reviewers(detail)
+            self.assertEqual(reviewer, "", verdict)
+
+
 if __name__ == "__main__":
     unittest.main()
