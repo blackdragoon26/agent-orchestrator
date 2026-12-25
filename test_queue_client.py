@@ -278,6 +278,42 @@ class QueueClientTest(unittest.TestCase):
             if name.lower() != "authorization":
                 self.assertNotIn(self.SUB, str(value))
 
+    # -- benches ------------------------------------------------------------
+
+    def test_benches_reads_the_queues_active_benches(self):
+        state = {"status": 200, "body": {"benches": {"claude": 1234.5}}}
+
+        class Benched(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body = json.dumps(state["body"]).encode()
+                self.send_response(state["status"])
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        stub = ThreadingHTTPServer(("127.0.0.1", 0), Benched)
+        threading.Thread(target=stub.serve_forever, daemon=True).start()
+        self.addCleanup(stub.server_close)
+        self.addCleanup(stub.shutdown)
+        client = QueueClient("http://127.0.0.1:%d" % stub.server_port,
+                             str(self.token_file))
+        self.assertEqual(client.benches(), {"claude": 1234.5})
+        # an older queue server has no such route: no bench is claimed
+        state.update(status=404, body={"error": "not found"})
+        self.assertEqual(client.benches(), {})
+        # a server that answers without the key says nothing either way
+        state.update(status=200, body={"ok": True})
+        self.assertEqual(client.benches(), {})
+        # any other answer is still an error, never a silent "nothing benched"
+        state.update(status=500, body={"error": "boom"})
+        with self.assertRaises(QueueError) as cm:
+            client.benches()
+        self.assertEqual(cm.exception.status, 500)
+
     # -- transport rules ----------------------------------------------------
 
     def test_redirect_is_never_followed(self):

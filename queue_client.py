@@ -259,6 +259,24 @@ class QueueClient:
             raise QueueError(0, self._clean("malformed answer from GET /v1/runners"))
         return doc
 
+    def benches(self):
+        """GET /v1/benches -> ``{provider: bench_until}`` (float epoch seconds).
+
+        An older queue server has no such route and answers 404; one that omits
+        the key says nothing either way. Both read as "no bench known" instead
+        of failing the caller's refresh.
+        """
+        try:
+            doc = self._request("GET", "/v1/benches")
+        except QueueError as error:
+            if error.status == 404:
+                return {}
+            raise
+        if not isinstance(doc, dict):
+            raise QueueError(0, self._clean("malformed answer from GET /v1/benches"))
+        benches = doc.get("benches")
+        return dict(benches) if isinstance(benches, dict) else {}
+
 
 def _load_projects(projects_file):
     """The runner's --projects format: {"projects": [{"name", "path"}]}.

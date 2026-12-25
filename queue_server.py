@@ -717,6 +717,12 @@ def list_runners(handler, body, runner, groups):
     handler._reply(200, handler.server.store.list_runners())
 
 
+@route("GET", "/v1/benches", r"/v1/benches", {"submit", "actions", "runner"})
+def list_benches(handler, body, runner, groups):
+    """The provider rate-limit benches still in force, as ``{provider: until}``."""
+    handler._reply(200, {"benches": handler.server.store.active_benches()})
+
+
 @route("POST", "/v1/runners/health", r"/v1/runners/health", {"runner"})
 def runner_health(handler, body, runner, groups):
     error = require_keys(

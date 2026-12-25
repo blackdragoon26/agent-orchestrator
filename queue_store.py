@@ -2499,6 +2499,24 @@ class QueueStore:
         with self._transaction(write=False) as db:
             return _benched(db, provider, self._clock())
 
+    def active_benches(self):
+        """``{provider: bench_until}`` for every bench still in the future.
+
+        ``bench_until`` is a float epoch second, exactly as the runner reported
+        it. A bench whose reset time has passed is not listed: it is over, even
+        though its row stays behind as history.
+        """
+        with self._transaction(write=False) as db:
+            now = self._clock()
+            rows = db.execute(
+                """
+                SELECT provider, bench_until FROM provider_benches
+                WHERE bench_until > ? ORDER BY provider
+                """,
+                (now,),
+            ).fetchall()
+            return {row["provider"]: row["bench_until"] for row in rows}
+
     def pause_runner(self, runner):
         _validate_name(runner, "runner")
         with self._transaction() as db:

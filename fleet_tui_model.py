@@ -1510,6 +1510,31 @@ def boss_auto_cap_line(doc):
     return "%s (%d/%d)" % (BOSS_AUTO_CAP_NOTICE, count, cap)
 
 
+def provider_bench_line(benches, now=None):
+    """``claude is out until 19:30``, or "" while no provider is benched.
+
+    ``benches`` is the queue's ``{provider: bench_until}`` (epoch seconds).
+    Only benches that are still in force at ``now`` (``time.time()`` when not
+    given) are named, so the line clears itself on the first refresh after a
+    reset time passes instead of waiting for the queue to forget the row. The
+    reset time is shown in local time, the clock the human reads.
+    """
+    if not isinstance(benches, dict):
+        return ""
+    if now is None:
+        now = time.time()
+    parts = []
+    for provider in sorted(benches):
+        until = benches[provider]
+        if isinstance(until, bool) or not isinstance(until, (int, float)):
+            continue
+        if not until > now:
+            continue
+        parts.append("%s is out until %s" % (
+            provider, time.strftime("%H:%M", time.localtime(until))))
+    return ", ".join(parts)
+
+
 # ---------------------------------------------------------------------------
 # The chat's queue: messages typed while a turn is already running
 # ---------------------------------------------------------------------------

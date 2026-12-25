@@ -662,6 +662,36 @@ class CancelConfirmServerTest(ServerTest):
         self.assertEqual(self.srv.call("GET", "/v1/runners")[0], 401)
 
 
+class BenchesServerTest(ServerTest):
+    """GET /v1/benches: the provider rate-limit benches still in force."""
+
+    def benches(self, token=None):
+        code, body = self.srv.call("GET", "/v1/benches", self.ACT if token is None else token)
+        self.assertEqual(code, 200)
+        return body["benches"]
+
+    def test_benches_are_readable_by_every_role_and_expire(self):
+        self.assertEqual(self.benches(), {})
+        self.submit()
+        _, w = self.srv.call("POST", "/v1/lease", self.VM, {"providers": ["codex"]})
+        until = time.time() + 600
+        code, _ = self.srv.call("POST", f"/v1/attempts/{w['attempt_id']}/limit",
+                                self.VM, {"until": until})
+        self.assertEqual(code, 200)
+        # submit, actions and runner tokens all read the same bench
+        self.assertEqual(self.benches(), {"codex": until})
+        self.assertEqual(self.benches(self.SUB), {"codex": until})
+        self.assertEqual(self.benches(self.VM), {"codex": until})
+        self.assertEqual(self.srv.call("GET", "/v1/benches")[0], 401)
+        # a bench whose reset time already passed is not listed
+        self.submit(task_id="y")
+        _, past = self.srv.call("POST", "/v1/lease", self.VM, {"providers": ["vibe"]})
+        code, _ = self.srv.call("POST", f"/v1/attempts/{past['attempt_id']}/limit",
+                                self.VM, {"until": time.time() - 60})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.benches(), {"codex": until})
+
+
 class RunnerHealthTest(ServerTest):
     """POST /v1/runners/health accepts and stores the optional machine-load keys."""
 

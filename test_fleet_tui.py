@@ -12466,6 +12466,140 @@ class TestFleetTuiBossDailyCap(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiProviderBench(unittest.TestCase):
+    """A provider benched by the queue, painted on ``#status`` in plain words.
+
+    The bench text has to reach the *mounted* widget on the refresh that brings
+    it in, stay exactly as it was (no repaint, no flicker) while it is
+    unchanged, and leave by itself on the first refresh after its reset time
+    passes -- even when the server still lists the bench.
+    """
+
+    NOW = 2000.0
+
+    class _BenchClient(_FakeClient):
+        """The queue client with the benches call, programmable per test."""
+
+        def __init__(self, now=2000.0):
+            super().__init__(now=now)
+            self.benches_doc = {}
+            self.bench_error = None
+
+        def benches(self):
+            if self.bench_error is not None:
+                raise self.bench_error
+            return dict(self.benches_doc)
+
+    def _app(self, cockpit, client=None):
+        return fleet_tui.FleetTuiApp(
+            client=client if client is not None else self._BenchClient(now=self.NOW),
+            projects_file="/tmp/projects.json",
+            refresh=60.0,
+            clock=lambda: self.NOW,
+            cockpit_client=cockpit,
+        )
+
+    def _cockpit(self):
+        cockpit = _FakeCockpit(now=self.NOW)
+        cockpit.add_conversation(
+            _cockpit_conversation("c1", "alpha", "chat one", 30.0), messages=[])
+        return cockpit
+
+    @staticmethod
+    def _status(app):
+        return _widget_plain(app.query_one("#status"))
+
+    def test_a_benched_provider_is_named_and_leaves_when_the_reset_passes(self):
+        async def _run():
+            client = self._BenchClient(now=self.NOW)
+            app = self._app(self._cockpit(), client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertEqual(app._provider_benches, {})
+                self.assertNotIn("is out until", self._status(app))
+
+                # the queue benches claude: the line says so, in plain words
+                client.benches_doc = {"claude": time.time() + 1800}
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertEqual(app._provider_benches, client.benches_doc)
+                line = fleet_tui_model.provider_bench_line(client.benches_doc)
+                self.assertTrue(line.startswith("claude is out until "), line)
+                self.assertIn(line, self._status(app))
+
+                # unchanged benches: the very same painted line, no repaint
+                painted = self._status(app)
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertEqual(self._status(app), painted)
+                self.assertEqual(app._provider_bench_rendered, line)
+
+                # the reset time passes while the server still lists the bench
+                client.benches_doc = {"claude": time.time() - 1}
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertEqual(app._provider_benches, client.benches_doc)
+                self.assertNotIn("is out until", self._status(app))
+                self.assertEqual(app._provider_bench_rendered, "")
+
+        asyncio.run(_run())
+
+    def test_the_bench_sits_beside_the_daily_cap_notice(self):
+        async def _run():
+            cockpit = self._cockpit()
+            cockpit.boss_auto = {"quiet": False, "daily_count": 200,
+                                 "daily_cap": 200, "updating": False}
+            client = self._BenchClient(now=self.NOW)
+            client.benches_doc = {"claude": time.time() + 1800}
+            app = self._app(cockpit, client)
+            async with app.run_test(size=(160, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                await pilot.pause(0.05)
+                status = self._status(app)
+                self.assertIn("claude is out until ", status)
+                self.assertIn("auto-wake paused: daily limit reached (200/200)",
+                              status)
+                # the bench is what explains the idle queue: it leads the line
+                self.assertTrue(status.startswith("claude is out until "), status)
+
+        asyncio.run(_run())
+
+    def test_a_client_without_benches_and_a_failing_call_never_break_the_refresh(self):
+        async def _run():
+            # an older client (no benches call at all) simply has no bench news
+            app = self._app(self._cockpit(), _FakeClient())
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertEqual(app._provider_benches, {})
+                self.assertNotIn("is out until", self._status(app))
+
+            client = self._BenchClient(now=self.NOW)
+            until = time.time() + 1800
+            client.benches_doc = {"claude": until}
+            app = self._app(self._cockpit(), client)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertIn("claude is out until ", self._status(app))
+                # a failed benches call (a hiccup, not a disconnect) keeps the
+                # last known bench and never fails the dashboard's refresh
+                client.bench_error = RuntimeError("benches hiccup")
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertEqual(app._provider_benches, {"claude": until})
+                self.assertIn("claude is out until ", self._status(app))
+                self.assertNotIn("refresh error", self._status(app))
+
+        asyncio.run(_run())
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TestFleetTuiUpdateRestart(unittest.TestCase):
     """Other chats with queued messages stay still during an update.
 

@@ -244,6 +244,27 @@ class QueueStoreTest(unittest.TestCase):
         self.assertEqual(c["provider"], "codex")
         self.assertEqual(self.s.get_task("x")["status"], "running")  # limits never escalate
 
+    def test_active_benches_lists_only_the_benches_still_in_force(self):
+        self.assertEqual(self.s.active_benches(), {})
+        self.submit(task_id="x")
+        a = self.s.lease_work("vivobook", ["codex"])
+        self.assertEqual(a["provider"], "codex")
+        codex_until = self.clock.t + 100
+        self.s.report_limit(a["attempt_id"], "vivobook", until=codex_until)
+        b = self.s.lease_work("worker1", ["claude"])
+        self.assertEqual(b["provider"], "claude")
+        claude_until = self.clock.t + 3600
+        self.s.report_limit(b["attempt_id"], "worker1", until=claude_until)
+        self.assertEqual(self.s.active_benches(),
+                         {"claude": claude_until, "codex": codex_until})
+        # the earliest reset passes: that bench is over, the other still runs
+        self.clock.t = codex_until + 1
+        self.assertEqual(self.s.active_benches(), {"claude": claude_until})
+        # and once every reset time has passed, nothing is benched
+        self.clock.t = claude_until + 1
+        self.assertEqual(self.s.active_benches(), {})
+        self.assertFalse(self.s.benched("claude"))
+
     # ---- placement failures ----
     def test_placement_failure_skips_runner_and_is_not_counted(self):
         self.submit(task_id="x")

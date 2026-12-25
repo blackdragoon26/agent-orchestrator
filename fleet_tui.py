@@ -10790,6 +10790,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # text last painted so an unchanged badge is not repainted.
         self._boss_auto = None
         self._boss_auto_rendered = None
+        # The queue's provider rate-limit benches (`{provider: bench_until}`,
+        # epoch seconds) and the bench text last painted into `#status`: a
+        # benched provider is the news ("claude is out until 19:30"), and the
+        # repaint only happens when that text actually changes -- including
+        # when a bench's reset time passes and it leaves the line by itself.
+        self._provider_benches = {}
+        self._provider_bench_rendered = ""
         # The two-press pending (c/r/e on a task, P/U on a machine):
         # {"kind": "task"|"machine", "key", "task_id"/"runner", "action",
         # "pending", "summary", "armed_at"} or None. Armed by a prepare
@@ -11542,6 +11549,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             # first and in plain words -- the badge's ``200/200`` alone asks the
             # human to remember what the second number was.
             line = ("%s %s %s" % (cap_line, sep, line)) if line else cap_line
+        bench_line = fleet_tui_model.provider_bench_line(self._provider_benches)
+        if bench_line:
+            # A benched provider explains at a glance why no work is starting
+            # ("claude is out until 19:30"), and it clears itself once the
+            # reset time passes: the line is rebuilt from the benches on every
+            # paint, never kept as stale text.
+            line = ("%s %s %s" % (bench_line, sep, line)) if line else bench_line
         if self._cockpit_updating:
             note = "fleet is updating"
             line = ("%s %s %s" % (note, sep, line)) if line else note
@@ -11565,6 +11579,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         except Exception:
             width = 0
         status.update(Text(_truncate(self._status_line(), width, self.ascii_only)))
+        # What this paint said about the benches, so the next refresh only
+        # repaints when the bench text itself changes (it does when a reset
+        # time passes, even though the fetched figures did not move).
+        self._provider_bench_rendered = fleet_tui_model.provider_bench_line(
+            self._provider_benches)
 
     # ------------------------------------------------------------------
     # The autonomous boss watcher's badge and quiet switch
@@ -11715,6 +11734,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             return {"errors": errors, "cache_ok": True,
                     "boss_auto": boss_auto,
                     "updating": updating,
+                    "benches": self._fetch_benches(probe),
                     "disconnected": "disconnect" in probe}
         # The cockpit's own project records carry the repository list that
         # keeps a multi-repo project on one sidebar line; they are folded into
@@ -11807,8 +11827,32 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             "boss_auto": boss_auto,
             "updating": updating,
             "project_deletions": project_deletions,
+            "benches": self._fetch_benches(probe),
             "disconnected": "disconnect" in probe,
         }
+
+    def _fetch_benches(self, probe=None):
+        """The queue's active provider benches, best effort (never raises).
+
+        ``{provider: bench_until}`` when the queue answers, ``None`` when it
+        could not be asked at all -- no client, a client without the call (an
+        older server, a test double), or a failed call. The UI then keeps the
+        last known benches, so the line never invents a bench and never drops
+        one just because a refresh hiccuped. A transient failure is recorded in
+        ``probe`` (see ``_fetch_cockpit_projects``).
+        """
+        client = self.client
+        benches = getattr(client, "benches", None)
+        if not callable(benches):
+            return None
+        try:
+            value = benches()
+        except Exception as exc:
+            if isinstance(probe, dict) and "disconnect" not in probe:
+                if _is_disconnect_error(exc):
+                    probe["disconnect"] = exc
+            return None
+        return dict(value) if isinstance(value, dict) else None
 
     def _fetch_cockpit_projects(self, probe=None):
         """The cockpit's project records, best effort (never raises).
@@ -11924,6 +11968,19 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 # it at once -- the 199->200 turn that spends the cap, and the
                 # daily reset back to 0 that clears the notice.
                 self._boss_auto = new_boss_auto
+                self._render_status()
+        benches = payload.get("benches")
+        if isinstance(benches, dict):
+            # Only a real answer (a dict) replaces what we know; a failed or
+            # unsupported call carries None and keeps the last known benches
+            # with the rest of the last good data. The status line names
+            # whichever are still in force at paint time, so the repaint is
+            # driven by that text -- a bench that was already there is not
+            # repainted, and one whose reset time has just passed leaves the
+            # line on this very refresh.
+            self._provider_benches = dict(benches)
+            if (fleet_tui_model.provider_bench_line(self._provider_benches)
+                    != self._provider_bench_rendered):
                 self._render_status()
         deletions = payload.get("project_deletions")
         if deletions is not None:
