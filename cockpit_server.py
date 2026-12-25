@@ -3005,11 +3005,13 @@ def maybe_retry_waiting_activation(state, async_run=True):
     runner is online, healthy and idle the very same sha -- with the followup it
     saved -- is activated.
 
-    A marker older than ``ACTIVATION_STALE_AFTER`` is forgotten instead: the
-    thing that wrote it is gone and nothing is waiting for it any more. A drain
-    or swap in progress, and a retry already running (one flag per state), both
-    stand this pass down. ``async_run`` puts the activation on a daemon thread
-    so a tick never blocks on it; tests run it inline.
+    A marker older than ``ACTIVATION_STALE_AFTER`` is dropped instead: the
+    thing that wrote it is gone and nothing is waiting for it any more. It is
+    dropped as ``abandoned`` while it still remembers the commit that ran
+    before this sha's first swap, so the retry after it keeps its rollback.
+    A drain or swap in progress, and a retry already running (one flag per
+    state), both stand this pass down. ``async_run`` puts the activation on a
+    daemon thread so a tick never blocks on it; tests run it inline.
     """
     executor = getattr(state, "admin_executor", None)
     ops = getattr(executor, "ops", None)
@@ -3029,8 +3031,17 @@ def maybe_retry_waiting_activation(state, async_run=True):
     except (TypeError, ValueError):
         updated = 0.0
     if updated and time.time() - updated > ACTIVATION_STALE_AFTER:
+        # Nothing is waiting for this marker any more, but a marker that
+        # remembers the commit which ran before this sha's first swap is kept
+        # as ``abandoned`` instead of being forgotten: the tree may already be
+        # on the target, and a later activation of the very same sha would then
+        # have no rollback at all. An ``abandoned`` marker refuses nothing and
+        # holds no drain back, so the commit stays retryable.
         try:
-            executor.forget_activation()
+            if str(marker.get("prev_sha") or marker.get("rollback_sha") or ""):
+                executor.record_activation(sha, "abandoned")
+            else:
+                executor.forget_activation()
         except Exception:
             pass
         return False
@@ -7715,16 +7726,17 @@ def admin_run(handler, body, role, groups):
         raise HttpError(502, "admin actions are not configured")
     try:
         # The server's --cockpit-host, as the executor took it: the admin rules
-        # that name a host (restart) follow the machine the cockpit runs on.
+        # that name a host (restart) follow the machine the cockpit runs on, and
+        # so does the card's own sentence.
+        local_host = getattr(state.admin_executor, "local_host", "vivobook")
         kind, detail = check_action(
-            action, body.get("detail"),
-            local_host=getattr(state.admin_executor, "local_host", "vivobook"))
+            action, body.get("detail"), local_host=local_host)
         if kind == "safe":
             output = state.admin_executor.run_safe(action, detail)
             handler._reply(200, {"ok": True, "status": "done",
                                  "output": output})
             return
-        summary = plain_summary(action, detail)
+        summary = plain_summary(action, detail, local_host=local_host)
         if kind == "risky" and is_auto_approved(
                 action, detail, conversation=conversation,
                 ops=getattr(state.admin_executor, "ops", None)):

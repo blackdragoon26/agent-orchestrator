@@ -4777,6 +4777,58 @@ class CockpitHostMachineTest(unittest.TestCase):
             self.assertEqual(agent["machine"], "worker1")
 
 
+class AdminCardHostTest(unittest.TestCase):
+    """A restart card names the machine this cockpit runs on.
+
+    ``--cockpit-host`` is the whole answer: the card a human approves must say
+    where the service really runs, never a hardcoded ``vivobook``. This goes
+    through ``/v1/admin/run`` and reads the card back over HTTP.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.srv = Cockpit(tmp / "hostcard",
+                          extra_args=("--admin-dry-run", "--cockpit-host",
+                                      "oracle-worker-1"))
+        cls.srv.wait_listening()
+        cls.project = "hostcard"
+        status, doc = cls.srv.call("POST", "/v1/projects", token=cls.srv.chat,
+                                   body={"name": cls.project, "url": None})
+        assert status == 201, doc
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls._tmp.cleanup()
+
+    def test_the_restart_card_names_the_configured_cockpit_host(self):
+        s = self.srv
+        s.set_stub_mode("admin")
+        # A pinned boss conversation; its first turn mints its admin token.
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": self.project,
+                                   "message": "hello boss", "pinned": True})
+        self.assertEqual(status, 201, doc)
+        self.assertTrue(doc["conversation"]["pinned"])
+        token = s.stub_calls()[-1]["admin"]["FLEET_ADMIN_TOKEN"]
+        status, doc = s.call("POST", "/v1/admin/run", token=token,
+                             body={"action": "restart",
+                                   "detail": {"service": "fleet-cockpit"}})
+        self.assertEqual(status, 202, doc)
+        self.assertEqual(doc["status"], "pending")
+        self.assertEqual(doc["confirm"]["summary"],
+                         "Restart fleet-cockpit on oracle-worker-1")
+        status, card = s.call("GET", "/v1/admin/pending/" + doc["confirm"]["id"],
+                              token=token)
+        self.assertEqual(status, 200, card)
+        self.assertEqual(card["status"], "pending")
+        self.assertEqual(card["summary"],
+                         "Restart fleet-cockpit on oracle-worker-1")
+        self.assertNotIn("vivobook", card["summary"])
+
+
 class TestPreambleArchLine(unittest.TestCase):
     """Both headers say how to pin an amd64 task, and stay inside their cap."""
 

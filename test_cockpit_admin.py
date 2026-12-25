@@ -178,6 +178,17 @@ class FakeRunner:
 
     def __call__(self, argv, timeout=None):
         self.calls.append(list(argv))
+        # A short sha is resolved to its whole commit id the way git answers,
+        # so a test may activate with the seven characters an operator types.
+        if "rev-parse" in argv:
+            lines = []
+            for arg in argv:
+                if str(arg).endswith("^{commit}"):
+                    lines.append(SHA)
+                elif str(arg).endswith("^{tree}"):
+                    lines.append(TREE)
+            if lines:
+                return admin.CommandResult(0, "\n".join(lines) + "\n")
         if self.results:
             return self.results.pop(0)
         return self.default
@@ -830,6 +841,19 @@ class TestPlainWords(unittest.TestCase):
     def test_a_safe_action_has_no_card(self):
         with self.assertRaises(admin.AdminError):
             admin.plain_summary("status", {})
+
+    def test_a_restart_card_names_the_machine_the_cockpit_runs_on(self):
+        # ``--cockpit-host`` decides it: a cockpit on worker-1 must never hand
+        # the human a card that says vivobook.
+        self.assertEqual(
+            admin.plain_summary("restart", {"service": "fleet-cockpit"},
+                                local_host="oracle-worker-1"),
+            "Restart fleet-cockpit on oracle-worker-1")
+        # unset keeps the machine every install starts on
+        self.assertEqual(
+            admin.plain_summary("restart", {"service": "fleet-queue"},
+                                local_host=""),
+            "Restart fleet-queue on vivobook")
 
 
 class TestConfirmBoard(unittest.TestCase):
@@ -1799,6 +1823,40 @@ class TestApplyExecution(unittest.TestCase):
             self.assertEqual(handle.read(), "one\ntwo\n")
         # the task was checked for readiness before anything was written
         self.assertEqual(ops.calls[:2], [("task", "t-ready"), ("export", "t-ready")])
+
+    def test_a_repository_with_staged_changes_is_refused_before_the_patch(self):
+        # ``git apply --index`` would stage onto the index and the signed-off
+        # commit would carry -- and the review record would bless -- files no
+        # reviewer ever saw.
+        fixture = ReadyTask(self)
+        with open(os.path.join(fixture.repo, "stray.txt"), "w",
+                  encoding="utf-8") as handle:
+            handle.write("not part of any reviewed patch\n")
+        git(["add", "stray.txt"], fixture.repo)
+        worker = admin.AdminExecutor(ops=fixture.ops(), repo_root=fixture.root,
+                                     home="/home/op")
+        written = []
+        worker._write_patch = lambda patch: written.append(patch) or ""
+        commands = []
+        local = worker._local
+
+        def spy(argv, timeout=None):
+            commands.append(" ".join(argv))
+            return local(argv, timeout)
+
+        worker._local = spy
+        with self.assertRaises(admin.AdminDenied) as caught:
+            worker.run_risky("apply", {"task": "t-ready"})
+        self.assertIn("staged change", caught.exception.message)
+        self.assertIn("stray.txt", caught.exception.message)
+        # refused before the patch file existed and before git touched the
+        # index: nothing applied, nothing committed
+        self.assertEqual(written, [])
+        self.assertEqual([line for line in commands
+                          if " apply " in line or line.endswith("apply")], [])
+        self.assertEqual(fixture.head(), fixture.base)
+        with open(fixture.path, "r", encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "one\n")
 
     def test_a_task_that_is_not_ready_is_refused_before_the_repository(self):
         fixture = ReadyTask(self)
@@ -3162,6 +3220,44 @@ class TestActivation(unittest.TestCase):
             self.assertNotIn("sudo", lowered)
             self.assertNotIn("rm -rf", lowered)
             self.assertNotIn("fleet@oracle-worker-1", lowered)
+
+    def test_a_short_sha_is_resolved_before_the_marker_and_the_helper(self):
+        run, spawn = FakeRunner(), FakeSpawn()
+        worker = executor(run=run, spawn=spawn)
+        out = worker.run_risky("activate", {"sha": SHA[:7]})
+        self.assertIn("handed to a detached helper", out)
+        # the marker names the whole commit, so the duplicate check after the
+        # restart -- and the one a whole-sha card makes -- agree on it
+        marker = worker.activation_marker()
+        self.assertEqual((marker["sha"], marker["short"]), (SHA, SHA[:7]))
+        # resolved once, up front, and every swap names the whole commit
+        self.assertEqual(
+            [line for line in run.argv() if "%s^{commit}" % SHA[:7] in line],
+            ["git -C %s rev-parse --verify --quiet %s^{commit}"
+             % (worker.repo_path(admin.PUSH_REPO), SHA[:7])])
+        self.assertIn("--detach %s" % SHA, " ".join(run.argv()))
+        # the short form stays where it belongs: the backup names
+        self.assertIn("fleet-run.pre-%s" % SHA[:7], " ".join(run.argv()))
+
+    def test_a_short_sha_the_repository_cannot_resolve_is_refused_early(self):
+        # Nothing is recorded and nothing runs: an unresolvable short form is
+        # refused before a runner is paused or a marker is written.
+        spawn = FakeSpawn()
+
+        class Unresolvable(FakeRunner):
+            def __call__(self, argv, timeout=None):
+                if "rev-parse" in argv:
+                    self.calls.append(list(argv))
+                    return admin.CommandResult(128, "", "unknown revision")
+                return super().__call__(argv, timeout)
+
+        worker = executor(run=Unresolvable(), spawn=spawn)
+        with self.assertRaises(admin.AdminError) as caught:
+            worker.run_risky("activate", {"sha": SHA[:7]})
+        self.assertEqual(caught.exception.status, 400)
+        self.assertIn(SHA[:7], caught.exception.message)
+        self.assertEqual(worker.activation_marker(), {})
+        self.assertEqual(spawn.scripts, [])
 
 
 class TestActivationGuard(unittest.TestCase):

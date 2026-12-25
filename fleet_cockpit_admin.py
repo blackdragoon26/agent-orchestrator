@@ -1353,8 +1353,12 @@ def _check_remote(detail):
     _check_login(detail.get("user") or "", host)
 
 
-def plain_summary(action, detail=None):
-    """One plain-words sentence a non-engineer can approve or refuse."""
+def plain_summary(action, detail=None, local_host=None):
+    """One plain-words sentence a non-engineer can approve or refuse.
+
+    ``local_host`` is the machine the cockpit runs on (``--cockpit-host``): a
+    restart card names *that* host, never a hardcoded one.
+    """
     detail = detail or {}
     verb = str(action or "").strip()
     if verb == "apply":
@@ -1366,7 +1370,8 @@ def plain_summary(action, detail=None):
         return ("Push %s commits to main via worker-1 after the privacy scan"
                 % PUSH_REPO)
     if verb == "restart":
-        return ("Restart %s on vivobook" % (detail.get("service") or "a service"))
+        return ("Restart %s on %s" % (detail.get("service") or "a service",
+                                      _check_local_host(local_host)))
     if verb == "activate":
         sha = str(detail.get("sha") or "")
         return ("Activate %s across %s (pause, backups, queue first, runners, "
@@ -2153,6 +2158,9 @@ class AdminExecutor:
         # restarted all read the same marker.
         self._activation_lock = threading.Lock()
         self._activation_marker = {}
+        #: The watcher that lifts this cockpit's drain if the detached helper
+        #: abandons the activation; see :meth:`start_drain_watch`.
+        self._drain_watch = None
         self.activation_state_dir = os.path.join(self.home, ACTIVATION_STATE_DIR)
         self.activation_state_path = os.path.join(self.activation_state_dir,
                                                   ACTIVATION_STATE_FILE)
@@ -2233,13 +2241,98 @@ class AdminExecutor:
                 break
             if time.monotonic() >= deadline:
                 self.ops.set_activation_draining(False)
-                self.forget_activation()
+                # Nothing was swapped by *this* attempt, but an earlier one of
+                # the same commit may have swapped already: the marker is kept
+                # (as ``abandoned``) so its ``prev_sha`` survives and the next
+                # retry still has a real commit to roll back to.
+                self._abandon_or_forget(sha)
                 raise AdminError(409, _busy_words(busy))
             time.sleep(self.drain_poll)
         if waited:
             lines.append("== 0: waited %d live chat(s) to finish first: %s"
                          % (len(waited), ", ".join(waited)))
         return waited
+
+    def _abandon_or_forget(self, sha):
+        """End this attempt without losing what the retry needs.
+
+        A marker that remembers the commit which ran before this sha's first
+        swap is kept -- as ``abandoned``, so the very same sha may be tried
+        again -- instead of being forgotten, which would erase ``prev_sha`` and
+        leave a later retry with no rollback commit at all. With nothing
+        recorded there is nothing to keep, and forgetting it is exactly right.
+        """
+        if self._carried_prev_sha(sha):
+            self.record_activation(sha, "abandoned")
+        else:
+            self.forget_activation()
+
+    def start_drain_watch(self, sha):
+        """Let the chats back in when the detached helper gives this up.
+
+        The helper waits for the very last live turn before it restarts the
+        cockpit; when that wait runs out it restarts nothing and records the
+        activation as ``abandoned`` in the marker. This process is then still
+        the running one -- the one holding the drain on -- so this watcher is
+        what ends the drain: without it the cockpit would keep refusing turns
+        (503, "the fleet is updating") for good. Only a marker naming this very
+        ``sha`` lifts it, so another activation's marker changes nothing here.
+        """
+        self._stop_drain_watch()
+        stop = threading.Event()
+        sha = str(sha or "")
+        started = time.time()
+        # The helper starts after DEFERRED_DELAY, waits at most
+        # ``helper_drain_timeout`` and only then writes its marker: nothing
+        # needs watching for much longer than that.
+        deadline = (time.monotonic() + float(DEFERRED_DELAY)
+                    + float(self.helper_drain_timeout) + 60.0)
+        self._drain_watch = (stop, sha)
+
+        def watch():
+            while not stop.wait(max(0.01, float(self.drain_poll or 0.0))):
+                marker = self.activation_marker()
+                try:
+                    updated = float(marker.get("updated") or 0.0)
+                except (TypeError, ValueError):
+                    updated = 0.0
+                # Only a marker written after this activation handed over can
+                # be its helper's: an older one belongs to an attempt that is
+                # already over and must not lift a drain this one turned on.
+                if (str(marker.get("state") or "") == "abandoned"
+                        and same_sha(str(marker.get("sha") or ""), sha)
+                        and updated >= started):
+                    self.ops.set_activation_draining(False)
+                    return
+                if time.monotonic() >= deadline:
+                    return
+
+        thread = threading.Thread(target=watch, name="fleet-drain-watch",
+                                  daemon=True)
+        thread.start()
+        return thread
+
+    def _stop_drain_watch(self):
+        """Forget the previous watcher, so only the newest one is listening."""
+        watch = getattr(self, "_drain_watch", None)
+        if watch is not None:
+            stop, _sha = watch
+            self._drain_watch = None
+            stop.set()
+
+    def _activation_marker_plan(self, sha, prev_sha):
+        """What the helper needs to record an abandoned activation by itself.
+
+        Handed over independently of the rollback plan: a tree that is already
+        on the target commit has nothing to roll back to, and the marker must
+        still be written -- otherwise the cockpit stays in draining mode and
+        the same commit is refused as "already applied" for good.
+        """
+        return {
+            "sha": str(sha or ""),
+            "prev_sha": str(prev_sha or ""),
+            "state_path": self.activation_state_path,
+        }
 
     # -- commands ---------------------------------------------------------
 
@@ -2374,8 +2467,21 @@ class AdminExecutor:
         with self._activation_lock:
             return dict(self._activation_marker)
 
+    def _carried_prev_sha(self, sha):
+        """The commit that ran before this very sha's first swap, or "".
+
+        Read from the marker of the *same* commit only: an earlier attempt
+        (abandoned, waiting, or rolled back) remembers the commit the fleet ran
+        before anything was swapped, and a later attempt must never forget it --
+        its tree head is then already the target itself, which is no rollback.
+        """
+        marker = self.activation_marker()
+        if not same_sha(str(marker.get("sha") or ""), sha):
+            return ""
+        return str(marker.get("prev_sha") or marker.get("rollback_sha") or "")
+
     def record_activation(self, sha, state, waiting_for=None, followup=None,
-                          updated=None):
+                          updated=None, prev_sha=None):
         """Record one activation as ``in-flight``, ``waiting`` or ``applied``.
 
         The marker is a guard, never a reason to fail: a home directory that
@@ -2387,10 +2493,18 @@ class AdminExecutor:
         restarted cockpit owes the boss (``followup``). ``updated`` keeps the
         original clock when only those two are refreshed, so a retry that keeps
         finding the runner busy still goes stale instead of living forever.
+
+        ``prev_sha`` is the commit that ran before this sha's *first* swap. It
+        is carried forward from the marker whenever the caller does not name it,
+        so every transition of the same sha -- in-flight, waiting, applied,
+        abandoned, a failed or timed-out retry -- still remembers it.
         """
         marker = {"sha": str(sha or ""), "short": short_sha(sha),
                   "state": str(state),
                   "updated": time.time() if updated is None else float(updated)}
+        previous = str(prev_sha or "") or self._carried_prev_sha(sha)
+        if previous:
+            marker["prev_sha"] = previous
         if str(state) == "waiting":
             names = []
             for name in waiting_for or ():
@@ -2442,7 +2556,9 @@ class AdminExecutor:
         was stopped by the pre-flight (a runner was still busy) before a single
         tree was swapped, so the very same sha may be retried -- that retry
         rewrites the marker, and the whole point of recording it was to let the
-        human (or the auto boss) try again once the runner is free.
+        human (or the auto boss) try again once the runner is free. ``abandoned``
+        is the same case for the helper's own drain: the cockpit was never
+        restarted, so the commit waiting to be activated is still retryable.
         """
         marker = self.activation_marker()
         recorded = str(marker.get("sha") or "")
@@ -2454,7 +2570,7 @@ class AdminExecutor:
             raise AdminError(409, "activation of %s was already applied: every "
                                   "tree is at %s, so there is nothing to do"
                              % (name, name))
-        if state == "waiting":
+        if state in ("waiting", "abandoned"):
             return
         if state == "in-flight":
             updated = float(marker.get("updated") or 0.0)
@@ -2799,8 +2915,12 @@ class AdminExecutor:
     def _apply(self, detail):
         """Apply a ready task's reviewed patch, then commit it signed off.
 
-        Once the commit is verified, the task is closed as ``applied`` in the
-        queue; a queue failure there is a warning line, not a failed apply.
+        A repository whose index already has something staged is refused
+        before the patch is even written: ``git apply --index`` would commit
+        those unrelated staged files together with the reviewed patch, and the
+        review would then claim to bless them. Once the commit is verified, the
+        task is closed as ``applied`` in the queue; a queue failure there is a
+        warning line, not a failed apply.
         """
         repo = self.repo_path(detail.get("repo") or "")
         task_ref = detail.get("task") or ""
@@ -2836,6 +2956,18 @@ class AdminExecutor:
                             % (task, reviewer_lbl, wlbl)
                         )
             parent_sha, _ = self._resolve_commit_and_tree(repo, "HEAD")
+        # The index must be clean first: ``git apply --index`` stages onto
+        # whatever is already there, so a pre-staged file would ride along
+        # into the signed-off commit and be recorded as reviewed. Refused
+        # before the patch file is written, so nothing at all is touched. A
+        # dry run applies nothing, so it asks git nothing.
+        staged = [] if self.dry_run else self._staged_changes(repo)
+        if staged:
+            raise AdminDenied(
+                "refused: %s already has %d staged change(s) (%s); commit or "
+                "unstage them first so the reviewed patch is the only thing "
+                "in the index" % (os.path.basename(os.path.realpath(repo)),
+                                  len(staged), ", ".join(staged[:5])))
         path = self._write_patch(patch)
         try:
             self._require(self._local(["git", "-C", repo, "apply", "--check",
@@ -2962,6 +3094,18 @@ class AdminExecutor:
                 elif kind == "review" and cls._verdict_word(att.get("verdict")) == "pass" and lbl:
                     reviewer = lbl
         return reviewer, writers
+
+    def _staged_changes(self, repo):
+        """The paths ``repo``'s index already has staged, in order.
+
+        An empty list means a clean index: the reviewed patch would be the only
+        thing ``git apply --index`` stages, and so the only thing the
+        signed-off commit records.
+        """
+        out = self._require(self._local([
+            "git", "-C", repo, "diff", "--cached", "--name-only"]),
+            "git diff --cached")
+        return [line.strip() for line in (out or "").splitlines() if line.strip()]
 
     def _write_patch(self, patch):
         handle, path = tempfile.mkstemp(prefix="fleet-apply-", suffix=".patch")
@@ -3689,7 +3833,10 @@ class AdminExecutor:
         A live chat is never cut off by an activation: before Phase 1 the
         drain is switched on and every live chat but this boss turn is waited
         for in place (see ``_drain_live_turns``); a wait that runs out changes
-        nothing at all and names the chats that are still busy.
+        nothing at all and names the chats that are still busy. The detached
+        helper's own wait is watched here (see ``start_drain_watch``): if it
+        runs out too, the activation is recorded as *abandoned* and this
+        cockpit stops draining instead of staying in draining mode for good.
         """
         sha = str(detail["sha"] or "").strip().lower()
         # Refuse activating any commit whose exact git tree has not passed a
@@ -3719,8 +3866,13 @@ class AdminExecutor:
         # can never leave one behind.
         followup = str(detail.get("followup") or "").strip()
         # One commit is activated once: a duplicate card, a repeated poll or the
-        # next cockpit refuses here, before a runner is even paused.
+        # next cockpit refuses here, before a runner is even paused. The check
+        # itself answers a short form and a whole id alike.
         self._refuse_duplicate_activation(sha)
+        # The whole commit id, resolved once: the marker, the deferred plan and
+        # the health checks all name it, and a seven-character name is not what
+        # the restarted cockpit verifies its trees and services against.
+        sha = self._full_activation_sha(sha)
         self.record_activation(sha, "in-flight")
         lines = []
         if isinstance(review_receipt, dict) and review_receipt.get("reviewer"):
@@ -3739,10 +3891,21 @@ class AdminExecutor:
         # anything is swapped. A timeout raises before that ``try``: nothing
         # was changed, so there is nothing to roll back.
         waited = self._drain_live_turns(sha, lines)
-        # The commit the vivobook tree runs now, read before Phase 3 swaps it:
-        # if the cockpit it is swapped to never comes back healthy, the
-        # detached helper puts every tree back on this one.
-        prev_sha = self._tree_head(os.path.join(self.home, "fleet-run"))
+        # The commit the cockpit tree runs before Phase 3 swaps it: if the
+        # cockpit it is swapped to never comes back healthy, the detached
+        # helper puts every tree back on this one. An earlier attempt of this
+        # very sha may already have swapped (an abandoned activation, say), so
+        # the commit the marker remembers wins over a tree head that is then
+        # already the target itself -- which is no rollback at all.
+        prev_sha = (self._carried_prev_sha(sha)
+                    or self._tree_head(os.path.join(self.home, "fleet-run")))
+        if same_sha(prev_sha, sha):
+            prev_sha = ""
+        if prev_sha:
+            # Persist it before a single tree is swapped: every later marker of
+            # this sha -- waiting, applied, abandoned, a retry that times out --
+            # then still knows the commit the fleet ran before the first swap.
+            self.record_activation(sha, "in-flight", prev_sha=prev_sha)
         try:
             for step in activation_steps(sha, self.home, self.local_host):
                 if step.deferred:
@@ -3806,7 +3969,10 @@ class AdminExecutor:
                                        waiting_for=blocking_runners(error),
                                        followup=followup)
             else:
-                self.forget_activation()
+                # Nothing was swapped by this attempt. A marker that remembers
+                # the commit this sha's *first* swap replaced is kept, so a
+                # retry still has something to roll back to.
+                self._abandon_or_forget(sha)
             state = "nothing was swapped"
             if paused:
                 note, stuck = self._resume_after_failure(paused)
@@ -3824,9 +3990,19 @@ class AdminExecutor:
             # Everyone who was busy here, plus everyone the drain refused while
             # it was on: the restarted cockpit owes each of them a short note.
             waiting = _dedupe_ids(waited + list(self.ops.activation_waiters() or []))
+            steps = self._deferred_payload(tail, waiting, sha, followup)
+            if any(step.get("do") == "wait_idle" for step in steps):
+                # The helper may run out of wait before it restarts anything:
+                # it then records the activation as abandoned, and this cockpit
+                # -- still the running one -- lifts its own drain.
+                self.start_drain_watch(sha)
             line = self._defer("activate", deferred_script(
-                self._deferred_payload(tail, waiting, sha, followup),
-                rollback=self._rollback_plan(sha, prev_sha)), "the cockpit restart")
+                steps,
+                rollback=self._rollback_plan(sha, prev_sha),
+                # The marker travels on its own: an empty rollback plan (a tree
+                # already on the target) must still leave an abandoned marker.
+                activation=self._activation_marker_plan(sha, prev_sha)),
+                "the cockpit restart")
         except Exception as caught:
             raise self._halfway(sha, _as_admin_error(caught)) from caught
         lines.append("== 6..8: cockpit restart, machines check, resumes and the "
@@ -3946,6 +4122,36 @@ class AdminExecutor:
         if not result.ok or not _SHA.fullmatch(text):
             return ""
         return text
+
+    def _full_activation_sha(self, sha):
+        """The whole 40-character commit id ``sha`` names.
+
+        A short sha is expanded here, before the activation marker records it
+        and before the deferred plan and its health checks name it: the marker
+        has to answer a whole-sha duplicate after the restart, and
+        ``verify_service_version`` compares the tree against the whole id. A
+        dry run resolves nothing (nothing will run), so it keeps what it was
+        given.
+        """
+        sha = str(sha or "").strip().lower()
+        if _FULL_SHA.fullmatch(sha) or self.dry_run:
+            return sha
+        repo = self.repo_path(PUSH_REPO)
+        argv = ["git", "-C", repo, "rev-parse", "--verify", "--quiet",
+                "%s^{commit}" % sha]
+        for attempt in (0, 1):
+            result = self._local(argv)
+            text = (result.text() or "").strip().lower()
+            if result.ok and _FULL_SHA.fullmatch(text):
+                return text
+            if attempt == 0:
+                # The commit may only exist on origin so far: fetch, then ask
+                # once more before refusing.
+                self._local(["git", "-C", repo, "fetch", "-q", "--prune",
+                             "origin"])
+        raise AdminError(400, "cannot resolve %s to a commit in %s; activation "
+                              "needs a commit that repository knows"
+                         % (short_sha(sha), os.path.basename(os.path.realpath(repo))))
 
     def _rollback_plan(self, sha, prev_sha):
         """What the helper needs to put every tree back if the cockpit dies.
@@ -4345,7 +4551,7 @@ if integrity != 'ok':
 """
 
 
-def deferred_script(steps, delay=DEFERRED_DELAY, rollback=None):
+def deferred_script(steps, delay=DEFERRED_DELAY, rollback=None, activation=None):
     """A standalone python program for the detached helper.
 
     ``steps`` is data only -- a service name, a url, a runner name, a path to a
@@ -4358,10 +4564,17 @@ def deferred_script(steps, delay=DEFERRED_DELAY, rollback=None):
     marker and notice paths, and the two *paths* of the phone alert's url and
     token files (never their contents). It travels only when there is a real
     commit to go back to.
+
+    ``activation`` is what the helper needs to record an *abandoned* wait --
+    the marker path, the commit and the commit that ran before it -- and it
+    travels even when there is no rollback plan at all: a tree already on the
+    target must still be marked abandoned, or the cockpit stays draining.
     """
     payload = {"delay": float(delay), "steps": list(steps or [])}
     if rollback:
         payload["rollback"] = dict(rollback)
+    if activation:
+        payload["activation"] = dict(activation)
     # ``payload`` is JSON text; the helper's own ``json.loads`` decodes it. It is
     # substituted as a *python string literal* holding that text, so a step value
     # that is a boolean, a null, a quote or a newline stays inside the literal
@@ -4389,6 +4602,12 @@ rollback plan is carried out before anybody is resumed: the vivobook tree goes
 back to the commit that ran before, each remote tree and its services follow,
 the marker stops claiming the failed commit is applied, the boss conversation
 is told and one phone alert is sent.
+
+If that wait for a live turn runs out instead, nothing is restarted and the
+activation is recorded as abandoned -- with the commit that ran before it, and
+from the payload's own ``activation`` data, never from the rollback plan alone
+-- so the cockpit that is still running leaves draining mode and the very same
+commit may be retried.
 '''
 import base64
 import json
@@ -4806,11 +5025,74 @@ def record_rollback(plan, reason):
     marker = {"sha": failed, "short": failed[:7], "state": "rolled-back",
               "rollback_sha": previous, "reason": reason[:200],
               "updated": time.time()}
-    temp = ""
+    if not write_marker(path, marker, prefix=".activation-rollback-"):
+        log("could not record the rollback")
+
+
+def marker_prev_sha(path, sha):
+    '''The commit an existing marker of this very sha says ran before it.
+
+    The payload carries it, but a payload from an older server may not: the
+    marker on disk is then the only place that still knows what to roll back
+    to, and a retry must not lose it.
+    '''
     try:
-        handle, temp = tempfile.mkstemp(prefix=".activation-rollback-",
-                                       dir=os.path.dirname(path) or ".")
-        with os.fdopen(handle, "w", encoding="utf-8") as opened:
+        with open(path, 'r', encoding='utf-8') as handle:
+            marker = json.load(handle)
+    except (OSError, ValueError):
+        return ''
+    if not isinstance(marker, dict):
+        return ''
+    recorded = str(marker.get('sha') or '').strip().lower()
+    wanted = str(sha or '').strip().lower()
+    if not recorded or not wanted or not (recorded.startswith(wanted)
+                                          or wanted.startswith(recorded)):
+        return ''
+    return str(marker.get('prev_sha') or marker.get('rollback_sha') or '')
+
+
+def record_abandoned(activation, reason):
+    '''Mark this activation abandoned: no tree swapped, no cockpit restarted.
+
+    The cockpit that is still running reads this marker and lets the chats back
+    in -- it would otherwise stay in draining mode for good -- and the very same
+    commit may be retried. The marker path, the commit and the commit it would
+    roll back to come from the payload's own ``activation`` data, so an empty
+    rollback plan (a tree already on the target) still leaves a usable marker;
+    older payloads without that section fall back to the rollback plan, then to
+    whatever the marker on disk already remembers.
+    '''
+    activation = activation if isinstance(activation, dict) else {}
+    plan = PAYLOAD.get('rollback')
+    plan = plan if isinstance(plan, dict) else {}
+    path = str(activation.get('state_path') or plan.get('activation_state_path') or '')
+    sha = str(activation.get('sha') or plan.get('activation_sha') or '')
+    if not path or not sha:
+        log('no marker path or commit to record the abandoned activation')
+        return
+    previous = str(activation.get('prev_sha') or '')
+    if not previous and str(plan.get('activation_sha') or '') == sha:
+        previous = str(plan.get('rollback_sha') or '')
+    if not previous:
+        previous = marker_prev_sha(path, sha)
+    marker = {"sha": sha, "short": sha[:7], "state": "abandoned",
+              "reason": reason[:200], "updated": time.time()}
+    if previous:
+        marker["prev_sha"] = previous
+        marker["rollback_sha"] = previous
+    if write_marker(path, marker, prefix='.activation-abandoned-'):
+        log('recorded %s as abandoned, the cockpit is not restarted' % sha[:7])
+    else:
+        log('could not record the abandoned activation')
+
+
+def write_marker(path, marker, prefix='.activation-'):
+    '''Write one activation marker, 0600 and atomically; answers whether it landed.'''
+    temp = ''
+    try:
+        handle, temp = tempfile.mkstemp(prefix=prefix,
+                                        dir=os.path.dirname(path) or '.')
+        with os.fdopen(handle, 'w', encoding='utf-8') as opened:
             json.dump(marker, opened, sort_keys=True)
         os.chmod(temp, 0o600)
         os.replace(temp, path)
@@ -4821,7 +5103,9 @@ def record_rollback(plan, reason):
                 os.unlink(temp)
             except OSError:
                 pass
-        log("could not record the rollback: %s" % error)
+        log('could not write the marker %s: %s' % (path, error))
+        return False
+    return True
 
 
 def alert(plan, message):
@@ -5062,7 +5346,9 @@ def main():
     its ``wait_active`` or the machines api after it failed -- the trees are
     rolled back to the commit that ran before, and only then are the runners
     resumed, so they resume against the good build. A ``wait_idle`` that runs
-    out is not that case: nothing was restarted, so nothing is rolled back.
+    out is not that case: nothing was restarted, so nothing is rolled back --
+    the activation is recorded as abandoned instead, which is what lets the
+    cockpit that is still running stop draining and the commit be retried.
     '''
     time.sleep(float(PAYLOAD.get("delay") or 0.0))
     before, resumes, after = [], [], []
@@ -5099,13 +5385,23 @@ def main():
                     % (action, error.code))
                 if action in HEALTH_STEPS:
                     unhealthy.append("%s: %s" % (action, error.code))
-                stand_down = stand_down or action == "wait_idle"
+                if action == "wait_idle":
+                    # The cockpit was never restarted: say so, so the cockpit
+                    # that is still running lifts its own drain and the very
+                    # same commit may be retried instead of being refused.
+                    record_abandoned(PAYLOAD.get("activation") or {},
+                                     str(error.code or ""))
+                    stand_down = True
             except Exception as error:      # a broken step is not a dead helper
                 failures.append("%s: %s" % (action, error))
                 log("step %s failed: %s -- continuing to the resumes"
                     % (action, error))
                 if action in HEALTH_STEPS:
                     unhealthy.append("%s: %s" % (action, error))
+                if action == "wait_idle":
+                    record_abandoned(PAYLOAD.get("activation") or {},
+                                     str(error))
+                    stand_down = True
     finally:
         if restart_attempted and unhealthy:
             # The build that was swapped in did not come back: put every tree

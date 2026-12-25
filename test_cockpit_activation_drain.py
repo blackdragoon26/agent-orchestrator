@@ -37,6 +37,8 @@ SHORT = SHA[:7]
 #: one a failed health check has to put back.
 PREV = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b"
 PREV_SHORT = PREV[:7]
+#: The tree ``SHA`` names, whenever a fake runner is asked to resolve it.
+TREE = "9f9e9d9c9b9a99887766554433221100ffeeddcc"
 CHAT = "conv-chat-0001"
 OTHER = "conv-chat-0002"
 BOSS = "conv-boss-0000"
@@ -71,6 +73,18 @@ class FakeRunner:
 
     def __call__(self, argv, timeout=None):
         self.calls.append(list(argv))
+        # A short sha is resolved once, up front, exactly as git would answer:
+        # the activation must record and verify the whole commit id.
+        if "rev-parse" in argv:
+            lines = []
+            for arg in argv:
+                arg = str(arg)
+                if arg.endswith("^{commit}"):
+                    lines.append(SHA)
+                elif arg.endswith("^{tree}"):
+                    lines.append(TREE)
+            if lines:
+                return admin.CommandResult(0, "\n".join(lines) + "\n")
         return admin.CommandResult(0, "ok")
 
     def argv(self):
@@ -1023,10 +1037,11 @@ class HelperRollbackTest(unittest.TestCase):
         return steps
 
     def program(self, rollback=None, wait_active_fails=False, machines_status=401,
-                idle=None):
+                idle=None, activation=None):
         script = admin.deferred_script(
             self.steps(idle), delay=0,
-            rollback=self.plan() if rollback is None else rollback)
+            rollback=self.plan() if rollback is None else rollback,
+            activation=activation)
         namespace = {"__name__": "fleet_deferred_helper"}
         exec(compile(script, "deferred", "exec"), namespace)
         namespace["RESUME_BACKOFF"] = 0.0
@@ -1179,10 +1194,42 @@ class HelperRollbackTest(unittest.TestCase):
         self.assertEqual(self.kinds("restart"), [])
         self.assertFalse([event for event in self.events
                           if event[0] == "run"])
-        self.assertFalse(os.path.exists(self.marker))
         self.assertFalse(os.path.exists(self.notices))
         self.assertIn("the cockpit is not restarted", out.getvalue())
+        # The activation is not left claiming it is applied: it is recorded as
+        # abandoned, remembering the commit it would go back to, so the cockpit
+        # that is still running stops draining and the commit may be retried.
+        marker = self.marker_doc()
+        self.assertEqual((marker["sha"], marker["state"]), (SHA, "abandoned"))
+        self.assertEqual(marker["prev_sha"], PREV)
+        self.assertEqual(stat.S_IMODE(os.stat(self.marker).st_mode), 0o600)
         # ... and the fleet is still never left paused
+        self.assertEqual(self.kinds("resume"),
+                         [("resume", runner) for runner in self.RUNNERS])
+
+    def test_a_drain_that_runs_out_records_it_with_no_rollback_plan(self):
+        # The trees are already on the target, so there is nothing to roll
+        # back to: the abandoned marker travels on its own activation data and
+        # is still written -- otherwise the cockpit would drain for good.
+        now = time.time()
+        with open(self.board, "w", encoding="utf-8") as handle:
+            json.dump({"turns": {CHAT: {"thinking": True, "started_at": now,
+                                        "updated": now, "pid": os.getpid()}}},
+                      handle)
+        idle = {"do": "wait_idle", "active_turns_path": self.board,
+                "cockpit_pid": os.getpid(), "timeout": 0.05, "poll": 0.01,
+                "notices_path": self.notices, "sha": SHORT,
+                "waiting_conversations": [CHAT]}
+        run, out = self.program(idle=idle, rollback={},
+                                activation={"sha": SHA, "prev_sha": PREV,
+                                            "state_path": self.marker})
+        self.assertEqual(run(), 1)
+        self.assertEqual(self.kinds("restart"), [])
+        marker = self.marker_doc()
+        self.assertEqual((marker["sha"], marker["state"]), (SHA, "abandoned"))
+        self.assertEqual(marker["prev_sha"], PREV)
+        self.assertEqual(stat.S_IMODE(os.stat(self.marker).st_mode), 0o600)
+        self.assertFalse(os.path.exists(self.notices))
         self.assertEqual(self.kinds("resume"),
                          [("resume", runner) for runner in self.RUNNERS])
 
@@ -1729,6 +1776,195 @@ class WaitingActivationTest(unittest.TestCase):
         self.assertTrue(cockpit_server.maybe_retry_waiting_activation(
             self.state, async_run=False))
         self.assertEqual(len(spawn.scripts), 1)
+
+
+class AbandonedActivationTest(unittest.TestCase):
+    """A helper whose wait for a live chat runs out abandons the activation.
+
+    The cockpit is then not restarted while the trees are already swapped, so
+    the marker is the only way out: it says ``abandoned`` and keeps the commit
+    that ran before the *first* swap. The cockpit that is still running -- the
+    one ``_activate`` armed the drain watch on -- stops draining, and the very
+    same commit may be tried again with a rollback plan that still names that
+    original commit rather than the target itself.
+    """
+
+    def setUp(self):
+        self.home = temp_home()
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.board = os.path.join(self.home, admin.ACTIVATION_STATE_DIR,
+                                  "active_turns.json")
+        self.notices = os.path.join(self.home, "activation_notices.json")
+
+    # -- helpers -----------------------------------------------------------
+
+    def marker_path(self):
+        return os.path.join(self.home, admin.ACTIVATION_STATE_DIR,
+                            admin.ACTIVATION_STATE_FILE)
+
+    def marker(self):
+        with open(self.marker_path(), encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def executor(self, ops, run=None, spawn=None):
+        worker = admin.AdminExecutor(
+            ops=ops, run=run if run is not None else FakeRunner(),
+            spawn=spawn if spawn is not None else FakeSpawn(),
+            home=self.home, repo_root="/repos")
+        worker.drain_poll = 0.01
+        worker.drain_timeout = 5.0
+        worker.helper_drain_timeout = 0.05
+        worker.configure_drain(active_turns_path=self.board,
+                               notices_path=self.notices,
+                               cockpit_pid=os.getpid())
+        return worker
+
+    def busy_board(self, conversation_id=CHAT):
+        """The board the helper reads: that chat is still answering, right now."""
+        os.makedirs(os.path.dirname(self.board), exist_ok=True)
+        now = time.time()
+        with open(self.board, "w", encoding="utf-8") as handle:
+            json.dump({"turns": {conversation_id: {
+                "thinking": True, "started_at": now, "updated": now,
+                "pid": os.getpid()}}}, handle)
+
+    def run_helper(self, script):
+        """Run the generated helper for real; the outside world is stubbed."""
+        namespace = {"__name__": "fleet_deferred_helper"}
+        exec(compile(script, "deferred", "exec"), namespace)
+        namespace["RESUME_BACKOFF"] = 0.0
+        namespace["POLL"] = 0.0
+        namespace["systemctl"] = lambda *args: admin.CommandResult(0, "active")
+        namespace["run"] = lambda argv, timeout=120: (0, "")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = namespace["main"]()
+        return code, out.getvalue()
+
+    def wait_for_drain(self, ops, draining=False, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if ops.draining is draining:
+                return True
+            time.sleep(0.01)
+        return False
+
+    # -- the tests ---------------------------------------------------------
+
+    def test_a_wait_that_runs_out_lifts_the_drain_and_allows_the_retry(self):
+        # The tree is already on the target, so the rollback plan is empty: the
+        # abandoned marker has to travel on its own activation data.
+        ops, spawn = DrainOps(), FakeSpawn()
+        worker = self.executor(ops, TreeRunner(head=SHA), spawn)
+        worker.run_risky("activate", {"sha": SHA})
+        payload = helper_payload(spawn.scripts[0])
+        self.assertNotIn("rollback", payload)
+        self.assertEqual(payload["activation"]["sha"], SHA)
+        self.assertTrue(ops.draining)
+        # ``_activate`` armed the watcher itself: no test starts one.
+        self.assertIsNotNone(worker._drain_watch)
+        # The boss turn the activation answered outlasts the helper's wait.
+        self.busy_board()
+        code, out = self.run_helper(spawn.scripts[0])
+        self.assertEqual(code, 1)
+        self.assertIn("the cockpit is not restarted", out)
+        marker = self.marker()
+        self.assertEqual((marker["sha"], marker["state"]), (SHA, "abandoned"))
+        self.assertEqual(stat.S_IMODE(os.stat(self.marker_path()).st_mode), 0o600)
+        # The cockpit that is still running stops draining mode by itself.
+        self.assertTrue(self.wait_for_drain(ops))
+        # ... and the very same commit is not refused as "already applied".
+        os.unlink(self.board)
+        out = worker.run_risky("activate", {"sha": SHA})
+        self.assertIn("handed to a detached helper", out)
+        self.assertEqual(len(spawn.scripts), 2)
+
+    def test_a_timed_out_retry_still_rolls_back_to_the_original_commit(self):
+        # First attempt: swapped to the target, then abandoned by the helper.
+        ops, spawn = DrainOps(), FakeSpawn()
+        worker = self.executor(ops, TreeRunner(), spawn)   # the tree is on PREV
+        worker.run_risky("activate", {"sha": SHA})
+        self.busy_board()
+        self.run_helper(spawn.scripts[0])
+        marker = self.marker()
+        self.assertEqual((marker["state"], marker["prev_sha"]),
+                         ("abandoned", PREV))
+        self.assertTrue(self.wait_for_drain(ops))
+        os.unlink(self.board)
+        # The fleet-run tree is on the target now: its head is no rollback.
+        target = TreeRunner(head=SHA)
+
+        # A retry that finds a runner busy: nothing swapped, only waiting --
+        # and it still remembers the commit the first swap replaced.
+        busy = self.executor(BusyPreflightOps(), target, spawn)
+        with self.assertRaises(admin.AdminError) as caught:
+            busy.run_risky("activate", {"sha": SHA})
+        self.assertEqual(caught.exception.status, 409)
+        marker = self.marker()
+        self.assertEqual((marker["state"], marker["prev_sha"]),
+                         ("waiting", PREV))
+
+        # A retry whose own in-process drain runs out: same answer, same memory.
+        drained = self.executor(DrainOps([[boss_turn(), turn(CHAT)]]),
+                                target, spawn)
+        drained.drain_timeout = 0.05
+        with self.assertRaises(admin.AdminError) as caught:
+            drained.run_risky("activate", {"sha": SHA})
+        self.assertEqual(caught.exception.status, 409)
+        marker = self.marker()
+        self.assertEqual((marker["state"], marker["prev_sha"]),
+                         ("abandoned", PREV))
+
+        # The next retry succeeds and hands the helper a real rollback plan:
+        # the commit that ran before the first swap, never the target itself.
+        out = self.executor(DrainOps(), target, spawn).run_risky(
+            "activate", {"sha": SHA})
+        self.assertIn("handed to a detached helper", out)
+        plan = helper_payload(spawn.scripts[-1])["rollback"]
+        self.assertEqual(plan["activation_sha"], SHA)
+        self.assertEqual(plan["rollback_sha"], PREV)
+
+    def test_a_stale_waiting_marker_keeps_the_commit_to_roll_back_to(self):
+        # First attempt: swapped to the target, then abandoned by the helper.
+        ops, spawn = DrainOps(), FakeSpawn()
+        worker = self.executor(ops, TreeRunner(), spawn)   # the tree is on PREV
+        worker.run_risky("activate", {"sha": SHA})
+        self.busy_board()
+        self.run_helper(spawn.scripts[0])
+        self.assertEqual(self.marker()["state"], "abandoned")
+        self.assertTrue(self.wait_for_drain(ops))
+        os.unlink(self.board)
+        target = TreeRunner(head=SHA)
+
+        # The retry finds a runner busy: nothing swapped, only waiting -- and
+        # it still remembers the commit the first swap replaced.
+        busy = self.executor(BusyPreflightOps(), target, spawn)
+        with self.assertRaises(admin.AdminError) as caught:
+            busy.run_risky("activate", {"sha": SHA})
+        self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(self.marker()["state"], "waiting")
+
+        # That runner stays busy past the stale window, and the tick that drops
+        # the marker must not drop the commit with it: the tree is already on
+        # the target, so forgetting it would leave no rollback at all.
+        busy.record_activation(SHA, "waiting", waiting_for=["worker1"],
+                               updated=time.time()
+                               - cockpit_server.ACTIVATION_STALE_AFTER - 5)
+        self.assertEqual(self.marker()["prev_sha"], PREV)
+        self.assertFalse(cockpit_server.maybe_retry_waiting_activation(
+            SimpleNamespace(admin_executor=busy), async_run=False))
+        marker = self.marker()
+        self.assertEqual((marker["state"], marker["prev_sha"]),
+                         ("abandoned", PREV))
+        self.assertEqual(len(spawn.scripts), 1)
+
+        # The retry after it still hands the helper the original rollback plan.
+        out = self.executor(DrainOps(), target, spawn).run_risky(
+            "activate", {"sha": SHA})
+        self.assertIn("handed to a detached helper", out)
+        plan = helper_payload(spawn.scripts[-1])["rollback"]
+        self.assertEqual(plan["activation_sha"], SHA)
+        self.assertEqual(plan["rollback_sha"], PREV)
 
 
 if __name__ == "__main__":
