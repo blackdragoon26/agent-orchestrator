@@ -6288,7 +6288,7 @@ class TestWorker1UnitTemplates(unittest.TestCase):
         for flag in ("--cockpit-host oracle-worker-1", "--turn-timeout 3600",
                      "--notify-url-file %h/.fleet-notify/ntfy.url",
                      "--host <WORKER1_TAILSCALE_IP>", "--port 8788",
-                     "--boss-daily-cap 30", "--fork-owner blackdragoon26"):
+                     "--boss-daily-cap 200", "--fork-owner blackdragoon26"):
             self.assertIn(flag, start, unit)
         # the boss's day is the operator's own day, not the host's UTC one
         self.assertIn("TZ=Asia/Kolkata",
