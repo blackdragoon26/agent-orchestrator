@@ -220,6 +220,28 @@ STATE_COLORS = {
 }
 DEFAULT_COLOR = "#e2e8f0"
 
+# Selection colours for the list rows.  The theme's ``$accent`` (``#ffa62b`` in
+# ``textual-dark``) is far too light for a selected row: default text, ``dim``
+# token counts and every status colour land at ~1.2:1-1.6:1 contrast on it.  A
+# dark navy keeps the whole palette readable (>4.5:1) and still stands out from
+# ``$surface``/``$boost``.
+SELECTION_BG = "#1e3a5f"
+SELECTION_BG_ACTIVE = "#264a78"  # hovered/focused selected row: lighter, still dark
+SELECTION_TEXT = "#ffffff"
+ROW_TEXT = "#e2e8f0"
+
+# Status colours lifted for a *selected* ``TaskChip``: the muted slate used for
+# finished tasks is ~2.4:1 on ``SELECTION_BG`` and the reds ~4.2:1, both too
+# weak to read.  These clear 6:1 while keeping the colour's meaning.
+SELECTED_STATE_COLORS = {
+    "cancelled": "#e2e8f0",
+    "applied": "#e2e8f0",
+    "dropped": "#e2e8f0",
+    "done": "#e2e8f0",
+    "escalated": "#fca5a5",
+    "rejected": "#fca5a5",
+}
+
 # Only a live task (writing/reviewing) draws an arrow between machine boxes.
 LIVE_STATUSES = frozenset({"running", "reviewing"})
 
@@ -1378,6 +1400,9 @@ class ProjectRow(NoSelectStatic):
             text.stylize("bold #facc15", max(0, len(text) - 2), len(text))
         if active:
             text.stylize("bold", 0, len(text))
+        # The exact Text this row painted, kept so a caller can inspect the
+        # cells (the badge colour included) instead of the widget's visual.
+        self._row_text = text
         try:
             self.update(text)
         except Exception:
@@ -1534,14 +1559,55 @@ class TaskChip(NoSelectStatic):
         if self.task_id is None:
             self.task_id = self.summary.get("id")
         status = str(self.summary.get("status") or "?")
-        color = STATE_COLORS.get(status, DEFAULT_COLOR)
-        text = Text(self._render_line(width, num_w, id_w, state_w, route_w), style=color)
+        self._render_args = (width, num_w, id_w, state_w, route_w)
+        text = Text(
+            self._render_line(width, num_w, id_w, state_w, route_w),
+            style=self._text_color(status),
+        )
+        # The exact Text this row painted, kept so a caller can inspect the
+        # cells (colour included) instead of re-parsing the widget's visual.
+        self._row_text = text
         try:
             self.update(text)
         except Exception:
             # Not mounted yet (constructor): just store the text under our
             # own name (``renderable`` is a Textual Static member, not ours).
             self._pending_text = text
+
+    def _is_selected(self) -> bool:
+        try:
+            return "selected" in self.classes
+        except Exception:
+            return False
+
+    def _text_color(self, status):
+        """The row colour for a status, lifted when this row is selected.
+
+        On the dark selection background the muted slate of the finished
+        statuses and the darker reds fall below the readable range, so a
+        selected chip uses ``SELECTED_STATE_COLORS`` instead.
+        """
+        if self._is_selected():
+            return SELECTED_STATE_COLORS.get(status, STATE_COLORS.get(status, DEFAULT_COLOR))
+        return STATE_COLORS.get(status, DEFAULT_COLOR)
+
+    def set_class(self, add, *class_names, **kwargs):
+        """Re-render the row when the ``selected`` class flips.
+
+        The text colour depends on the selection state, so a class change has
+        to repaint the text, not just the background.
+        """
+        selected_before = self._is_selected()
+        result = super().set_class(add, *class_names, **kwargs)
+        if selected_before != self._is_selected():
+            self._rerender()
+        return result
+
+    def _rerender(self) -> None:
+        """Repaint from the summary and width the last render used."""
+        args = getattr(self, "_render_args", None)
+        if args is not None:
+            self.update_summary(self.summary, *args)
 
     def _render_line(self, width, num_w, id_w, state_w, route_w):
         """One fixed-column line: dot number id state actor age (right-aligned)."""
@@ -2785,7 +2851,10 @@ class ConversationRow(NoSelectStatic):
             parts.append("%*s" % (len(ago), ago))
         parts.append("%*s" % (tok_w, tokens))
         plain = _truncate(_clean("  ".join(parts)), width, self.ascii_only)
-        text = Text(plain)
+        # An explicit foreground: the selected row paints over a dark navy
+        # background, where inheriting the theme text colour leaves the row
+        # without a contrast guarantee (and ``dim`` only lowers it further).
+        text = Text(plain, style=SELECTION_TEXT if selected else ROW_TEXT)
         if selected:
             text.stylize("bold")
         # The token total is context, not the point of the row: dim it -- but
@@ -2830,7 +2899,9 @@ class ConversationsScreen(Screen):
     #conv-list { height: 1fr; }
     ConversationRow { width: 1fr; height: 1; padding: 0 1; }
     ConversationRow:hover { background: $boost; }
-    ConversationRow.selected { background: $accent; }
+    ConversationRow.selected { background: #1e3a5f; color: #ffffff; }
+    ConversationRow.selected:hover { background: #264a78; color: #ffffff; }
+    ConversationRow.selected:focus { background: #264a78; color: #ffffff; }
     #conv-notice { width: 1fr; height: 1fr; text-align: center; content-align: center middle; color: $text-muted; }
     """
 
@@ -10296,7 +10367,9 @@ class FleetTuiApp(App):
 ProjectRow { width: 1fr; height: 1; padding: 0 1; }
 ProjectRow:hover { background: $boost; }
 ProjectRow:focus { background: $boost; }
-ProjectRow.active { background: $primary; }
+ProjectRow.active { background: #1e3a5f; color: #ffffff; }
+ProjectRow.active:hover { background: #264a78; color: #ffffff; }
+ProjectRow.active:focus { background: #264a78; color: #ffffff; }
 
 NewProjectRow { width: 1fr; height: 1; padding: 0 1; color: $text-muted; }
 NewProjectRow:hover { background: $boost; }
@@ -10310,7 +10383,9 @@ GraphCanvas { width: 1fr; height: 1fr; overflow-x: hidden; overflow-y: hidden; }
 TaskChip { width: 1fr; height: 1; padding: 0 1; }
 TaskChip:hover { background: $boost; }
 TaskChip:focus { background: $boost; }
-TaskChip.selected { background: $accent; }
+TaskChip.selected { background: #1e3a5f; }
+TaskChip.selected:hover { background: #264a78; }
+TaskChip.selected:focus { background: #264a78; }
 
 HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
 #help-box {
