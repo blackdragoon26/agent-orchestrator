@@ -924,9 +924,31 @@ def _task_matches_runner(task_require_arch, task_require_tags,
 
 
 def _waiting_reason(db, task, now):
-    """Plain-words explanation when a queued task is waiting on a pinned
-    machine (or architecture) that is currently offline/paused/unhealthy."""
-    if task.get("status") != "queued":
+    """Plain-words explanation when a queued or review_pending task is waiting
+    on a pinned machine, architecture, or provider."""
+    status = task.get("status")
+    if status == "review_pending":
+        ai = task.get("ai")
+        if isinstance(ai, str):
+            ai = _parse_ai(ai)
+        critic_prov = ((ai or {}).get("critic") or {}).get("provider")
+        if critic_prov:
+            if _benched(db, critic_prov, now):
+                return f"blocked: {critic_prov} critic is benched"
+            row = db.execute(
+                "SELECT a.runner AS worker_runner FROM patches p "
+                "LEFT JOIN attempts a ON a.id = p.attempt_id "
+                "WHERE p.task_id = ? ORDER BY p.rowid DESC LIMIT 1",
+                (task.get("id"),),
+            ).fetchone()
+            writer = row["worker_runner"] if row is not None else None
+            exclude = (writer,) if writer else ()
+            online = _online_providers(db, now, exclude=exclude,
+                                       task_id=task.get("id"), role="review")
+            if critic_prov not in online:
+                return f"blocked: no other online runner has {critic_prov} critic ready"
+        return ""
+    if status != "queued":
         return ""
     machine = task.get("require_machine")
     if machine:
@@ -956,6 +978,16 @@ def _waiting_reason(db, task, now):
             if _runner_health_ok(_parse_dict(row["health"]), row["health_ts"], now):
                 return ""
         return f"waiting for {arch} (offline)"
+    ai = task.get("ai")
+    if isinstance(ai, str):
+        ai = _parse_ai(ai)
+    worker_prov = ((ai or {}).get("worker") or {}).get("provider")
+    if worker_prov:
+        if _benched(db, worker_prov, now):
+            return f"waiting for {worker_prov} worker (benched)"
+        online = _online_providers(db, now, task_id=task.get("id"), role="work")
+        if worker_prov not in online:
+            return f"waiting for {worker_prov} worker (offline)"
     return ""
 
 
@@ -1716,6 +1748,33 @@ class QueueStore:
                         provider = row["writer"]
                     else:
                         provider = available[0]
+                    # Reserve the sole online critic-capable runner for review
+                    # whenever another online runner can write this code task
+                    # (otherwise the writer could never review its own patch).
+                    critic_wanted = (ai or {}).get("critic", {}).get("provider")
+                    if (critic_wanted is not None
+                            and str(row["mode"] or "code") != "report"
+                            and row["require_machine"] != runner):
+                        other_reviewers = _online_providers(
+                            db, now, exclude=(runner,),
+                            task_id=row["task_id"], role="review",
+                            policy=self._runner_policy)
+                        all_reviewers = _online_providers(
+                            db, now, exclude=(),
+                            task_id=row["task_id"], role="review",
+                            policy=self._runner_policy)
+                        if critic_wanted in all_reviewers and critic_wanted not in other_reviewers:
+                            other_workers = _online_providers(
+                                db, now, exclude=(runner,),
+                                task_id=row["task_id"], role="work",
+                                policy=self._runner_policy)
+                            other_can_write = (
+                                (wanted in other_workers) if wanted is not None
+                                else (row["writer"] in other_workers if row["writer"] is not None
+                                      else bool(other_workers))
+                            )
+                            if other_can_write:
+                                continue
                     task = row
                     worker_role = _role_for(ai, "worker", provider)
                     critic_role = (ai or {}).get("critic") or {}
@@ -1836,7 +1895,7 @@ class QueueStore:
                        t.acceptance, t.work_limit, t.revisions, t.last_feedback,
                        t.require_arch, t.require_tags, t.ai,
                        p.tree_id, p.digest, p.patch, a.provider AS worker_provider,
-                       a.runner AS worker_runner
+                       a.model AS worker_model, a.runner AS worker_runner
                 FROM tasks AS t
                 JOIN patches AS p ON p.task_id = t.id
                 LEFT JOIN attempts AS a ON a.id = p.attempt_id
@@ -1880,7 +1939,9 @@ class QueueStore:
                     continue
                 worker_provider = candidate["worker_provider"]
                 ai = _parse_ai(candidate["ai"])
-                worker_model = ((ai or {}).get("worker") or {}).get("model") or ""
+                worker_model = (candidate["worker_model"]
+                                or ((ai or {}).get("worker") or {}).get("model")
+                                or "")
                 wanted = (ai or {}).get("critic", {}).get("provider")
                 note = None
 
@@ -1896,8 +1957,10 @@ class QueueStore:
                         return False
                     if name != worker_provider:
                         return True
-                    if worker_model and model:
+                    if model and worker_model:
                         return model != worker_model
+                    if model and not worker_model:
+                        return True
                     return name in self._self_review
 
                 reviewer = None

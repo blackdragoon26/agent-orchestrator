@@ -1687,3 +1687,56 @@ class FallbackNoteTest(unittest.TestCase):
         self.assertEqual(review["provider"], "claude")
         self.assertEqual(review["fallback_note"], "")
         self.assertEqual(s.get_task("x")["fallback_note"], "")
+
+    def test_pinned_critic_model_reviews_when_worker_model_was_unpinned(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        clock = Clock()
+        s = QueueStore(str(Path(tmp.name) / "queue.db"), clock=clock)
+        # No worker model pinned, critic pinned to a specific model on vibe.
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="x",
+                 acceptance="true",
+                 ai={"critic": {"provider": "vibe", "model": "mistral-large-4-0"}})
+        work = s.lease_work("vm", ["vibe"])
+        self.assertEqual(work["provider"], "vibe")
+        s.complete_work(work["attempt_id"], "vm", 0, PATCH, TREE)
+        review = s.lease_review("vivo", ["vibe"])
+        self.assertIsNotNone(review)
+        self.assertEqual(review["provider"], "vibe")
+        self.assertEqual(review["ai"]["critic"]["model"], "mistral-large-4-0")
+
+    def test_sole_critic_runner_leaves_work_for_other_worker_and_surfaces_blocked(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        clock = Clock()
+        s = QueueStore(str(Path(tmp.name) / "queue.db"), clock=clock)
+        s.report_health("worker1", {"ok": True}, providers=["vibe", "claude"], roles=["work", "review"])
+        s.report_health("oracle-main", {"ok": True}, providers=["vibe"], roles=["work", "review"])
+        s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="x",
+                 acceptance="true",
+                 ai={"worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017"},
+                     "critic": {"provider": "claude", "model": "opus"}})
+        # worker1 is the ONLY runner with claude, and oracle-main can write vibe:
+        # worker1 must leave the work for oracle-main so worker1 can review it!
+        self.assertIsNone(s.lease_work("worker1", ["vibe", "claude"]))
+        work = s.lease_work("oracle-main", ["vibe"])
+        self.assertIsNotNone(work)
+        self.assertEqual(work["provider"], "vibe")
+        s.complete_work(work["attempt_id"], "oracle-main", 0, PATCH, TREE)
+        review = s.lease_review("worker1", ["vibe", "claude"])
+        self.assertIsNotNone(review)
+        self.assertEqual(review["provider"], "claude")
+
+        # If a review_pending task has NO other online runner with its pinned
+        # critic, waiting_reason surfaces it clearly as blocked.
+        s.submit(project="sandbox", base_sha=SHA, task="only one", task_id="y",
+                 acceptance="true",
+                 ai={"worker": {"provider": "claude", "model": "sonnet"},
+                     "critic": {"provider": "claude", "model": "opus"}})
+        w2 = s.lease_work("worker1", ["vibe", "claude"])
+        self.assertIsNotNone(w2)
+        s.complete_work(w2["attempt_id"], "worker1", 0, PATCH, TREE)
+        task_y = s.get_task("y")
+        self.assertEqual(task_y["status"], "review_pending")
+        self.assertIn("blocked:", task_y["waiting_reason"])
+        self.assertIn("claude", task_y["waiting_reason"])
