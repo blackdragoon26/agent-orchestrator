@@ -3573,7 +3573,7 @@ def _auto_task_created(task):
 #   - only once the job is truly finished -> pop and start the next queued
 #     message (unless its head is currently paused in an edit lease).
 
-IN_FLIGHT_TASK_STATUSES = frozenset({"queued", "running", "awaiting_review", "reviewing"})
+IN_FLIGHT_TASK_STATUSES = frozenset({"queued", "running", "review_pending", "reviewing"})
 ACTIONABLE_TASK_STATUSES = frozenset(BOSS_AUTO_PROMPTS)
 MAX_AUTO_CONTINUES = 3
 QUEUE_DISPATCH_INTERVAL = 5.0
@@ -7066,10 +7066,131 @@ def _wants_async(handler, body):
     return bool(value)
 
 
+#: How many messages' ``client_id``s one conversation remembers once accepted
+#: or queued, so a client whose connection dropped *after* the cockpit took the
+#: message can retry it without it ever running twice. Bounded, and kept with
+#: the conversation's own queue/job state, so it survives a restart.
+MAX_RECENT_CLIENT_IDS = 50
+
+
+def _request_client_id(body):
+    """The optional idempotency key a client sends with a direct chat turn."""
+    client_id = body.get("client_id", "")
+    if client_id is None:
+        return ""
+    if not isinstance(client_id, str):
+        raise HttpError(400, "client_id must be a string")
+    return client_id.strip()[:64]
+
+
+#: Serialises every read-modify-write of a conversation's
+#: ``recent_client_ids``: claiming an id for a turn, the enqueue that must
+#: honour an existing claim, and giving a claim back when the turn was refused.
+#: The store's own lock makes each single write atomic, not the check-then-add,
+#: so without this shared guard the two could drop each other's id.
+_CLIENT_ID_GUARD = threading.RLock()
+
+
+def _recent_client_ids(state, conversation_id):
+    """The ``client_id``s this conversation has already accepted."""
+    store = getattr(state, "store", None)
+    getter = getattr(store, "get_job_state", None)
+    if not callable(getter):
+        return []
+    try:
+        job = getter(conversation_id)
+    except Exception:
+        return []
+    recent = job.get("recent_client_ids") if isinstance(job, dict) else None
+    if not isinstance(recent, list):
+        return []
+    return [cid for cid in recent if isinstance(cid, str) and cid]
+
+
+def _write_recent_client_ids(state, conversation_id, recent):
+    """Persist one conversation's accepted ``client_id``s, bounded."""
+    store = getattr(state, "store", None)
+    updater = getattr(store, "update_job_state", None)
+    if not callable(updater):
+        return False
+    try:
+        updater(conversation_id,
+                recent_client_ids=list(recent)[-MAX_RECENT_CLIENT_IDS:])
+    except Exception:
+        return False
+    return True
+
+
+def reserve_turn_client_id(state, conversation_id, client_id):
+    """Claim ``client_id`` for a message this server is about to accept.
+
+    The claim is written *before* the turn starts, not after it finishes: a
+    client whose connection dropped cannot tell an accepted turn whose answer
+    got lost from a refused one, so its retry -- a second POST, or the /queue
+    fallback -- lands while the first turn is still running. Claiming first is
+    what makes that retry a duplicate instead of a second run. The claim lives
+    in the conversation's own persisted job state, beside its queue, so both
+    paths and a restarted server see it.
+
+    Returns False when the id was already claimed; True otherwise, including
+    for a client that sent no id at all (nothing to claim, never refused).
+    """
+    if not client_id:
+        return True
+    with _CLIENT_ID_GUARD:
+        recent = _recent_client_ids(state, conversation_id)
+        if client_id in recent:
+            return False
+        # A job state that cannot be written must not refuse the message: the
+        # turn itself fails on that store anyway.
+        _write_recent_client_ids(
+            state, conversation_id,
+            [cid for cid in recent if cid != client_id] + [client_id])
+        return True
+
+
+def release_turn_client_id(state, conversation_id, client_id):
+    """Give a claim back: the turn was refused, so nothing ran.
+
+    Without this a message refused for a busy conversation, a full queue or a
+    fleet update in progress would stay remembered as accepted, and the retry
+    -- the only way it ever runs -- would be answered as a duplicate.
+    """
+    if not client_id:
+        return False
+    with _CLIENT_ID_GUARD:
+        recent = _recent_client_ids(state, conversation_id)
+        if client_id not in recent:
+            return False
+        return _write_recent_client_ids(
+            state, conversation_id, [cid for cid in recent if cid != client_id])
+
+
+def _reply_duplicate_turn(handler, state, conversation_id, wants_async):
+    """Answer a retried ``client_id`` from the state that already exists.
+
+    Nothing runs twice: the caller gets the conversation as it stands, plus the
+    live turn when one is still going, so a retrying client attaches to the
+    turn it already started instead of starting a second one.
+    """
+    conversation = state.store.get_conversation(conversation_id)
+    doc = {"duplicate": True,
+           "turn": state.active_turns.view(conversation_id),
+           "conversation": conversation_view(conversation,
+                                             default_model(state),
+                                             active_ai(state, conversation))}
+    if wants_async:
+        doc["pending"] = True
+        handler._reply(202, doc)
+        return
+    doc["message"] = None
+    handler._reply(200, doc)
+
+
 @route("POST", "/v1/conversations/{id}/messages", r"/v1/conversations/([^/]+)/messages",
        {"chat", "actions"})
 def post_message(handler, body, role, groups):
-    error = require_keys(body, {"text", "async"}, {"text"})
+    error = require_keys(body, {"text", "async", "client_id"}, {"text"})
     if error:
         raise HttpError(400, error)
     text = body["text"]
@@ -7080,10 +7201,25 @@ def post_message(handler, body, role, groups):
     wants_async = _wants_async(handler, body)
     state = handler.server.state
     conversation_id = groups[0]
+    client_id = _request_client_id(body)
+    # Claim the message's id before anything runs, so a retry that lands while
+    # this very turn is still going -- the dropped connection -- is recognised
+    # as a duplicate instead of starting the message a second time.
+    if not reserve_turn_client_id(state, conversation_id, client_id):
+        # The client lost the connection after the turn was accepted and is
+        # retrying (or re-queueing) the very same message: never run it twice.
+        _reply_duplicate_turn(handler, state, conversation_id, wants_async)
+        return
     if wants_async:
         # 202 straight away: the turn runs in its own thread and the client
         # polls GET /v1/conversations/{id} for the live turn and the reply.
-        conversation, turn = start_async_turn(state, conversation_id, text)
+        try:
+            conversation, turn = start_async_turn(state, conversation_id, text)
+        except BaseException:
+            # Refused, so nothing ran: the claim goes back and a retry of this
+            # same message may still be the one that runs it.
+            release_turn_client_id(state, conversation_id, client_id)
+            raise
         try:
             messages = state.store.read_messages(conversation_id)
         except Exception:
@@ -7102,6 +7238,9 @@ def post_message(handler, body, role, groups):
         return
     lock = state.conversation_lock(conversation_id)
     if not lock.acquire(blocking=False):
+        # Refused: no turn will run, so the claim must not keep a retry from
+        # ever running the message.
+        release_turn_client_id(state, conversation_id, client_id)
         raise HttpError(409, "busy",
                         payload={"turn": state.active_turns.view(conversation_id)})
     try:
@@ -7117,6 +7256,11 @@ def post_message(handler, body, role, groups):
             # A transcript that cannot be read is the GET path's business: the
             # answer just went through, so usage falls back to the record.
             messages = []
+    except BaseException:
+        # The turn did not answer: the message never ran here, so its claim
+        # goes back and the caller may still send it.
+        release_turn_client_id(state, conversation_id, client_id)
+        raise
     finally:
         lock.release()
     # A synchronous reply is a reply like any other: ping the phone when that
@@ -7261,8 +7405,12 @@ def post_queue_message(handler, body, role, groups):
             and state.is_deleting_project(conversation.get("project"))):
         raise HttpError(409, "project is being deleted")
     try:
-        item, queued = state.store.enqueue_message(
-            cid, text, front=front, client_id=str(client_id or ""))
+        # Under the same guard as a turn's claim: an id is either already
+        # accepted (so this enqueue is the duplicate it is) or it is queued,
+        # and neither side can drop the other's id on the way through.
+        with _CLIENT_ID_GUARD:
+            item, queued = state.store.enqueue_message(
+                cid, text, front=front, client_id=str(client_id or ""))
     except ValueError as exc:
         raise HttpError(400, str(exc))
     dispatcher = getattr(state, "queue_dispatcher", None)

@@ -1709,6 +1709,68 @@ class ChatTurnOverHTTPTest(unittest.TestCase):
         self.assertEqual(got["messages"][-1]["text"], "slow answer")
         self.assertFalse(got["messages"][-1]["stopped"])
 
+    def test_a_retried_send_with_the_same_client_id_never_runs_twice(self):
+        """#41: the connection can drop after the cockpit accepted the 202.
+
+        The TUI retries the message -- by sending it again, and by falling back
+        to the queue -- under the very same ``client_id``, and the cockpit must
+        run it exactly once.
+        """
+        s = self.srv
+        self.reset("ok")
+        conv_id = self.conversation("dupproj")
+        self.reset("slowturn")
+        body = {"text": "only once", "async": True, "client_id": "c_dup_1"}
+        status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                             token=s.chat, body=body)
+        self.assertEqual(status, 202, doc)
+        self.assertTrue(doc["pending"])
+        self.assertFalse(doc.get("duplicate"))
+        # The answer never arrived: the retry carries the same id and is told
+        # the message it already accepted, instead of starting it again.
+        status, dup = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                             token=s.chat, body=body)
+        self.assertEqual(status, 202, dup)
+        self.assertTrue(dup["duplicate"])
+        self.assertTrue(dup["turn"]["thinking"])
+        # The queue fallback carries the same id too, so it is not queued either.
+        status, queued = s.call("POST", "/v1/conversations/%s/queue" % conv_id,
+                                token=s.chat,
+                                body={"text": "only once", "front": True,
+                                      "client_id": "c_dup_1"})
+        self.assertEqual(status, 201, queued)
+        self.assertTrue(queued["item"].get("duplicate"))
+        self.assertEqual(queued["queued_messages"], [])
+        (s.stub_home / "release").write_text("")
+        self.assertTrue(self.wait_for(
+            lambda: s.call("GET", "/v1/conversations/" + conv_id,
+                           token=s.chat)[1]["turn"] is None))
+        got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)[1]
+        self.assertEqual([m["text"] for m in got["messages"] if m["role"] == "user"],
+                         ["hello", "only once"])
+        self.assertEqual(
+            [m["text"] for m in got["messages"] if m["role"] == "assistant"],
+            ["Hello world", "slow answer"])
+
+    def test_a_client_id_is_optional_and_must_be_a_string(self):
+        """An older client that sends no id is accepted exactly as before."""
+        s = self.srv
+        self.reset("ok")
+        conv_id = self.conversation("cidproj")
+        status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                             token=s.chat, body={"text": "no id at all"})
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc["message"]["text"], "Hello world")
+        self.assertFalse(doc.get("duplicate"))
+        status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                             token=s.chat,
+                             body={"text": "bad id", "client_id": 7})
+        self.assertEqual(status, 400, doc)
+        status, doc = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                             token=s.chat, body={"text": "",
+                                                 "front": True})
+        self.assertEqual(status, 400, doc)
+
     def test_a_context_length_error_rolls_the_session_over(self):
         s = self.srv
         self.reset("ok")
@@ -1786,6 +1848,238 @@ class ChatTurnOverHTTPTest(unittest.TestCase):
         self.assertEqual([m["role"] for m in got["messages"]], ["user", "assistant"])
         self.assertEqual(got["messages"][-1]["text"], "slow answer")
         self.assertIsNone(got["turn"])
+
+
+class _RefusedTurn(Exception):
+    """A fake turn that never answered: nothing ran, so its claim goes back."""
+
+
+class ClientIdClaimTest(unittest.TestCase):
+    """#41: an accepted message's ``client_id`` is claimed atomically and
+    *before* the message starts.
+
+    A client whose connection drops cannot tell a turn the cockpit accepted
+    from one it refused, so its retry lands while that very turn is still
+    running. Claiming the id first -- and giving it back only when the start
+    was refused -- is what keeps the message from ever running twice, without
+    stranding a message that never started at all.
+    """
+
+    CLIENT_ID = "c_claim_1"
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = tmp / "repo"
+        repo.mkdir()
+        self.store = CockpitStore(tmp / "home")
+        self.store.add_project("p", str(repo), None, "local")
+        self.conversation = self.store.create_conversation("p", "sid-1")
+        self.cid = self.conversation["id"]
+        self.state = cockpit_server.CockpitState(
+            store=self.store, vibe=object(), projects_root=str(tmp / "projects"),
+            turns_dir=str(tmp / "turns"))
+
+    # -- helpers -----------------------------------------------------------
+
+    def _handler(self, path):
+        record = {}
+
+        def reply(status, doc=None):
+            record["status"] = status
+            record["doc"] = doc
+
+        handler = SimpleNamespace(path=path,
+                                  server=SimpleNamespace(state=self.state),
+                                  _reply=reply)
+        return handler, record
+
+    def _send(self, text, client_id=None, async_=False):
+        """Route one direct message exactly as the HTTP handler would."""
+        body = {"text": text, "async": async_}
+        if client_id is not None:
+            body["client_id"] = client_id
+        handler, record = self._handler(
+            "/v1/conversations/%s/messages" % self.cid)
+        cockpit_server.post_message(handler, body, "chat", (self.cid,))
+        return record["status"], record["doc"]
+
+    def _queue(self, text, client_id=None, front=True):
+        """Route one queued message exactly as the HTTP handler would."""
+        body = {"text": text, "front": front}
+        if client_id is not None:
+            body["client_id"] = client_id
+        handler, record = self._handler("/v1/conversations/%s/queue" % self.cid)
+        cockpit_server.post_queue_message(handler, body, "chat", (self.cid,))
+        return record["status"], record["doc"]
+
+    def _remembered(self):
+        return self.store.get_job_state(self.cid)["recent_client_ids"]
+
+    # -- the claim is written before the turn starts -----------------------
+
+    def test_a_retry_during_the_sync_turn_is_a_duplicate(self):
+        """The claim exists while the turn runs, so the retry that lands then
+        -- a dropped connection -- neither starts it again nor queues it."""
+        started = threading.Event()
+        release = threading.Event()
+        runs = []
+        claimed_before_turn = []
+
+        def fake_run_turn(state, conversation, text):
+            runs.append(text)
+            claimed_before_turn.append(self.CLIENT_ID in self._remembered())
+            started.set()
+            self.assertTrue(release.wait(10), "the test never released the turn")
+            raise _RefusedTurn()
+
+        sent = {}
+
+        def first_send():
+            try:
+                sent["reply"] = self._send("only once", client_id=self.CLIENT_ID)
+            except _RefusedTurn as exc:
+                sent["error"] = exc
+
+        with mock.patch.object(cockpit_server, "run_turn", fake_run_turn):
+            thread = threading.Thread(target=first_send)
+            thread.start()
+            self.assertTrue(started.wait(10), "the turn never started")
+            # Claimed before the very first turn ran, not after it finished.
+            self.assertEqual(claimed_before_turn, [True])
+            # The retry the dropped connection produces, in both its shapes.
+            status, doc = self._send("only once", client_id=self.CLIENT_ID)
+            self.assertEqual(status, 200, doc)
+            self.assertTrue(doc["duplicate"])
+            status, queued = self._queue("only once", client_id=self.CLIENT_ID)
+            self.assertEqual(status, 201, queued)
+            self.assertTrue(queued["item"].get("duplicate"))
+            self.assertEqual(queued["queued_messages"], [])
+            self.assertEqual(runs, ["only once"])
+            release.set()
+            thread.join(10)
+        self.assertFalse(thread.is_alive(), "the turn never finished")
+        self.assertIn("error", sent)
+        self.assertEqual(runs, ["only once"], "the message ran twice")
+        self.assertEqual(self.store.list_queued_messages(self.cid), [])
+        # The turn was refused, so its claim went back: a later send runs.
+        self.assertNotIn(self.CLIENT_ID, self._remembered())
+        self.assertTrue(
+            cockpit_server.reserve_turn_client_id(self.state, self.cid,
+                                                 self.CLIENT_ID))
+
+    def test_a_retry_while_the_async_start_is_still_in_flight_is_a_duplicate(self):
+        """The async path claims the id before ``start_async_turn`` does its
+        own queue round-trips, so a retry inside that window cannot slip in."""
+        starting = threading.Event()
+        release = threading.Event()
+        claimed_before_start = []
+        failures = []
+
+        def fake_start(state, conversation_id, text, auto=None, is_continue=False):
+            claimed_before_start.append(
+                self.CLIENT_ID in self._remembered())
+            starting.set()
+            self.assertTrue(release.wait(10), "the test never released the start")
+            raise _RefusedTurn()
+
+        def first_send():
+            try:
+                self._send("only once", client_id=self.CLIENT_ID, async_=True)
+            except _RefusedTurn as exc:
+                failures.append(exc)
+
+        with mock.patch.object(cockpit_server, "start_async_turn", fake_start):
+            thread = threading.Thread(target=first_send)
+            thread.start()
+            self.assertTrue(starting.wait(10), "the async start never ran")
+            self.assertEqual(claimed_before_start, [True])
+            status, dup = self._send("only once", client_id=self.CLIENT_ID,
+                                     async_=True)
+            self.assertEqual(status, 202, dup)
+            self.assertTrue(dup["duplicate"])
+            status, queued = self._queue("only once", client_id=self.CLIENT_ID)
+            self.assertEqual(status, 201, queued)
+            self.assertTrue(queued["item"].get("duplicate"))
+            self.assertEqual(queued["queued_messages"], [])
+            release.set()
+            thread.join(10)
+        self.assertFalse(thread.is_alive(), "the async start never finished")
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(self.store.list_queued_messages(self.cid), [])
+        self.assertNotIn(self.CLIENT_ID, self._remembered())
+
+    def test_a_refused_start_gives_the_claim_back(self):
+        """A busy conversation refuses the message, so the retry must be able
+        to run it: a claim kept on a refusal would strand it forever."""
+        lock = self.state.conversation_lock(self.cid)
+        self.assertTrue(lock.acquire(blocking=False))
+        try:
+            with self.assertRaises(cockpit_server.HttpError) as caught:
+                self._send("busy now", client_id=self.CLIENT_ID)
+            self.assertEqual(caught.exception.status, 409)
+        finally:
+            lock.release()
+        self.assertNotIn(self.CLIENT_ID, self._remembered())
+        self.assertTrue(
+            cockpit_server.reserve_turn_client_id(self.state, self.cid,
+                                                 self.CLIENT_ID))
+
+    def test_a_send_without_a_client_id_claims_nothing(self):
+        """Backward compatibility: no id, nothing remembered, nothing refused."""
+        with mock.patch.object(
+                cockpit_server, "run_turn",
+                lambda state, conversation, text: {"role": "assistant",
+                                                   "text": "hi"}):
+            with mock.patch.object(cockpit_server, "announce_chat_reply",
+                                   lambda *a, **k: None):
+                status, doc = self._send("no id at all")
+        self.assertEqual(status, 200, doc)
+        self.assertFalse(doc.get("duplicate"))
+        self.assertEqual(self._remembered(), [])
+
+    def test_a_claim_and_a_queued_message_never_drop_each_other(self):
+        """Both writers are read-modify-write on one list: neither may lose the
+        other's id, or the retry it was meant to recognise could run twice."""
+        # Only the ids matter here: a dispatcher would start real turns on this
+        # harness' fake engine.
+        self.state.queue_dispatcher = None
+        reserved = ["c_race_r%d" % n for n in range(8)]
+        enqueued = ["c_race_q%d" % n for n in range(8)]
+        guard = threading.Lock()
+        failures = []
+        start = threading.Barrier(len(reserved) + len(enqueued))
+
+        def reserve(client_id):
+            start.wait(10)
+            try:
+                cockpit_server.reserve_turn_client_id(self.state, self.cid,
+                                                      client_id)
+            except Exception as exc:  # pragma: no cover - a failure, not a flake
+                with guard:
+                    failures.append(exc)
+
+        def enqueue(client_id):
+            start.wait(10)
+            try:
+                status, doc = self._queue("queued once", client_id=client_id)
+                if status != 201 or doc["item"].get("duplicate"):
+                    with guard:
+                        failures.append((status, doc))
+            except Exception as exc:  # pragma: no cover
+                with guard:
+                    failures.append(exc)
+
+        threads = ([threading.Thread(target=reserve, args=(c,)) for c in reserved]
+                   + [threading.Thread(target=enqueue, args=(c,)) for c in enqueued])
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+        self.assertEqual(failures, [])
+        remembered = self._remembered()
+        for client_id in reserved + enqueued:
+            self.assertIn(client_id, remembered)
 
 
 class AsyncTurnBoardGuardTest(unittest.TestCase):

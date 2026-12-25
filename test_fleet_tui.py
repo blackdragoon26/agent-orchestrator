@@ -12174,6 +12174,76 @@ class TestFleetTuiCockpitRestart(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_a_send_that_loses_its_answer_keeps_its_client_id(self):
+        """#41: the direct send carries a stable id, and its fallback reuses it.
+
+        A connection that drops after the cockpit accepted the 202 is
+        indistinguishable from one that dropped before, so the message that
+        falls back to the queue (and the retry that pushes it) must carry the
+        very id its own send already used -- never a fresh one.
+        """
+
+        class _DroppingCockpit(_FakeCockpit):
+            """The cockpit took the POST; its answer never came back."""
+
+            def __init__(self, now):
+                super().__init__(now=now)
+                self.send_ids = []
+                self.enqueue_ids = []
+                self.queued_texts = []
+
+            def send_message(self, conversation_id, text, async_=False,
+                             client_id=None):
+                self._record("send_message",
+                             (conversation_id, text, bool(async_), client_id))
+                self.send_ids.append(client_id)
+                raise fleet_tui.CockpitError(0, "connection reset by peer")
+
+            def enqueue_message(self, cid, text, front=False, client_id=""):
+                self._record("enqueue_message", (cid, text, bool(front), client_id))
+                self.enqueue_ids.append(client_id)
+                self.queued_texts.append(text)
+                return {"item": {"id": "mq_1", "text": text,
+                                 "duplicate": bool(client_id
+                                                   and client_id in self.send_ids)},
+                        "queued_messages": [],
+                        "started": False, "turn": None, "updating": False}
+
+        async def _run():
+            cockpit = _DroppingCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c1", "alpha", "chat one", 30.0)
+            cockpit.add_conversation(conv, messages=[])
+            # The cockpit stays away until this test lets it answer, so the
+            # buffered message is still visible when it is inspected.
+            cockpit.errors["get_conversation"] = fleet_tui.CockpitError(
+                0, "connection reset by peer")
+            app = self._app(cockpit)
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.pause(0.05)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await _until(pilot, lambda: app.screen is screen))
+                await pilot.press(*list("run me once"))
+                await pilot.press("enter")
+                self.assertTrue(await _until(pilot, lambda: bool(screen._queue)))
+                self.assertEqual(len(cockpit.send_ids), 1)
+                sent_id = cockpit.send_ids[0]
+                self.assertTrue(sent_id)
+                # The waiting message carries the id its own send used.
+                self.assertEqual(
+                    [item.get("client_id") for item in screen._queue], [sent_id])
+
+                # The cockpit answers again: the queue is pushed under that
+                # very same id, so a turn it already accepted never re-runs.
+                cockpit.errors.pop("get_conversation", None)
+                self.assertTrue(await _until(
+                    pilot, lambda: cockpit.enqueue_ids == [sent_id]))
+                self.assertEqual(cockpit.queued_texts, ["run me once"])
+                self.assertEqual(len(cockpit.send_ids), 1)
+                self.assertEqual(screen._queue, [])
+
+        asyncio.run(_run())
+
     def test_a_404_is_not_a_disconnect_and_does_not_loop(self):
         async def _run():
             cockpit, conv = self._cockpit()

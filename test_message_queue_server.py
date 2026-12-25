@@ -454,6 +454,69 @@ class TestServerSideQueueDispatch(unittest.TestCase):
         self.assertEqual(user_msgs[2], "job 2 queued")
         self.assertEqual(self.store.list_queued_messages(self.cid), [])
 
+    def test_review_pending_task_holds_the_queue_and_never_counts_as_stuck(self):
+        """A task waiting for code review is still in flight for this job.
+
+        worker1's queue status for a task that finished its work and waits for
+        review is ``review_pending`` (there is no ``awaiting_review``): the next
+        queued message must wait for it instead of running over the unreviewed
+        work, and the wait must never be taken for a stuck job.
+        """
+        queue_actions = _FakeQueueActions()
+        gate = threading.Event()
+        spool = Path(self.store.home) / cockpit_server.SUBMIT_SPOOL_NAME
+
+        def handler(idx, kind, sid, repo, prompt, out, on_step=None, budget=None):
+            if idx == 0:
+                gate.wait(timeout=5.0)
+                queue_actions.put_task("t_review1", status="review_pending",
+                                       project="alpha",
+                                       source_conversation=self.cid,
+                                       title="alpha: build")
+                cockpit_server.append_submit_spool_line(str(spool), sid, "t_review1")
+                return fleet_cockpit_vibe.TurnResult(
+                    reply="queued worker task", stopped=False, usage=None,
+                    stop_reason="", steps=1)
+            return fleet_cockpit_vibe.TurnResult(
+                reply="handled %s" % prompt[:20], stopped=False, usage=None,
+                stop_reason="", steps=1)
+
+        state = self._make_state(_ScriptedVibe(handler),
+                                 queue_actions=queue_actions)
+        state.boss_auto.interval = 60.0
+        state.boss_auto.tick()
+
+        cockpit_server.start_async_turn(state, self.cid, "job 1 for review")
+        self.store.enqueue_message(self.cid, "job 2 queued")
+        gate.set()
+
+        # Wait for turn 1 to finish, leaving its task waiting for review.
+        self.assertTrue(self._wait(
+            lambda: len([m for m in self.store.read_messages(self.cid)
+                         if m["role"] == "assistant"]) == 1))
+        self.assertTrue(self._wait(lambda: state.active_turns.get(self.cid) is None))
+        self.assertEqual(state.queue_dispatcher.job_status_view(
+                             self.cid)["waiting_tasks"],
+                         ["t_review1"])
+        task_state = cockpit_server.conversation_worker_task_state(state, self.cid)
+        self.assertEqual(task_state["in_flight"], ["t_review1"])
+        self.assertEqual(task_state["unhandled_actionable"], [])
+
+        # Repeated dispatcher ticks hold job 2 back, calmly.
+        for _ in range(5):
+            self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid),
+                             "waiting_tasks")
+        self.assertEqual(
+            [it["text"] for it in self.store.list_queued_messages(self.cid)],
+            ["job 2 queued"])
+        job_st = self.store.get_job_state(self.cid)
+        self.assertFalse(job_st["stuck_paused"])
+        self.assertEqual(job_st["continue_attempts"], 0)
+        self.assertEqual(state.boss_auto.tick(), None)
+        self.assertEqual(len(self.store.list_queued_messages(self.cid)), 1)
+        self.assertNotIn("job 2 queued",
+                         [m["text"] for m in self.store.read_messages(self.cid)])
+
     def test_http_queue_endpoints_and_client_round_trip(self):
         gate = threading.Event()
 

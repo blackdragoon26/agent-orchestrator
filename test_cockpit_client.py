@@ -353,6 +353,48 @@ class CockpitClientAsyncTurnTest(unittest.TestCase):
         got = self.client.get_conversation(conv_id)
         self.assertEqual(got["messages"][-1]["text"], "slow answer")
 
+    def test_a_retried_async_send_with_the_same_client_id_runs_once(self):
+        """#41: a connection that drops after the cockpit accepted the 202 turn
+        must never get the same message run twice, so the client sends its own
+        stable ``client_id`` and the retry reuses it."""
+        self.reset("slowturn")
+        conv_id = self.client.create_conversation("asyncproj", None)["conversation"]["id"]
+        first = self.client.send_message(conv_id, "only once", async_=True,
+                                         client_id="c_retry_1")
+        self.assertTrue(first["pending"])
+        self.assertFalse(first.get("duplicate"))
+        self.assertTrue(first["turn"]["thinking"])
+        # The answer never arrived: the TUI cannot know it was accepted, so it
+        # retries the very same message under the very same id.
+        again = self.client.send_message(conv_id, "only once", async_=True,
+                                         client_id="c_retry_1")
+        self.assertTrue(again.get("duplicate"))
+        self.assertTrue(again["pending"])
+        self.assertTrue(again["turn"]["thinking"])
+        (self.srv.stub_home / "release").write_text("")
+        self.assertTrue(self.wait_for(
+            lambda: self.client.get_conversation(conv_id)["turn"] is None))
+        got = self.client.get_conversation(conv_id)
+        self.assertEqual([m["text"] for m in got["messages"] if m["role"] == "user"],
+                         ["only once"])
+        self.assertEqual([m["text"] for m in got["messages"] if m["role"] == "assistant"],
+                         ["slow answer"])
+
+    def test_sending_without_a_client_id_still_works(self):
+        """Backward compatibility: the id is optional, and an old caller that
+        never sends one is accepted exactly as before."""
+        self.reset("slowturn")
+        conv_id = self.client.create_conversation("asyncproj", None)["conversation"]["id"]
+        accepted = self.client.send_message(conv_id, "no id here", async_=True)
+        self.assertTrue(accepted["pending"])
+        self.assertFalse(accepted.get("duplicate"))
+        (self.srv.stub_home / "release").write_text("")
+        self.assertTrue(self.wait_for(
+            lambda: self.client.get_conversation(conv_id)["turn"] is None))
+        got = self.client.get_conversation(conv_id)
+        self.assertEqual([m["text"] for m in got["messages"] if m["role"] == "user"],
+                         ["no id here"])
+
     def test_an_async_first_turn_answers_at_once_with_a_live_turn(self):
         self.reset("slowturn")
         created = self.client.create_conversation("asyncproj", "the long first one",

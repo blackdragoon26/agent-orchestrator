@@ -315,7 +315,7 @@ class CockpitClient:
                                               "{agent}/log"))
         return doc
 
-    def send_message(self, conversation_id, text, async_=False):
+    def send_message(self, conversation_id, text, async_=False, client_id=None):
         """POST /v1/conversations/{id}/messages {"text"} ->
         {"message": message, "conversation": {...}}.
 
@@ -323,9 +323,17 @@ class CockpitClient:
         {"pending": True, "turn": {...}, "conversation": {...}} — and the turn
         runs in the background: poll get_conversation for the live
         ``thinking``/``step`` state and the reply. The synchronous answer is
-        kept for every existing caller."""
+        kept for every existing caller.
+
+        ``client_id`` is the message's own stable id: a caller that keeps it
+        across a dropped connection makes the retry idempotent, so a turn the
+        cockpit already accepted is never run a second time. It is optional,
+        and an older server simply refuses the extra key.
+        """
         path = "/v1/conversations/" + urllib.parse.quote(str(conversation_id), safe="") + "/messages"
         body = {"text": text}
+        if client_id:
+            body["client_id"] = str(client_id)
         if async_:
             body["async"] = True
             return self._request("POST", path, body, timeout=self._timeout)

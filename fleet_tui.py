@@ -7548,8 +7548,13 @@ class ChatScreen(Screen):
             return
         self._start_turn(text)
 
-    def _start_turn(self, text) -> None:
-        """Send one message now, as this conversation's live turn."""
+    def _start_turn(self, text, client_id=None) -> None:
+        """Send one message now, as this conversation's live turn.
+
+        ``client_id`` is that message's stable id: the caller that already has
+        one (a queued message, or a send being retried after a dropped
+        connection) passes it so the cockpit can never run it twice.
+        """
         self._sending = True
         # The POST has not been accepted yet: a poll that lands now cannot see
         # this turn, and must not take that silence for "the turn is over".
@@ -7593,7 +7598,8 @@ class ChatScreen(Screen):
         self._start_spinner()
         self._render_badge()
         self._scroll_end(force=True)
-        _spawn(self, self._submit(text, thinking, allow_retry=True, user_row=user_row))
+        _spawn(self, self._submit(text, thinking, allow_retry=True,
+                                  user_row=user_row, client_id=client_id))
 
     # -- follow-ups typed while the boss is busy ---------------------------
 
@@ -7700,13 +7706,40 @@ class ChatScreen(Screen):
                 pass
         return client.enqueue_message(conversation_id, text, bool(front))
 
-    async def _enqueue_on_server(self, text, front=False) -> None:
-        """Persist a queued message on worker1, updating the queue strip."""
+    @staticmethod
+    def _call_send_message(client, conversation_id, text, client_id=None):
+        """Invoke client.send_message carrying the message's own stable id.
+
+        The id is what makes a retry after a dropped connection idempotent. A
+        client too old to know the keyword, or a cockpit too old to accept it,
+        still gets the plain call so the message is never refused for carrying
+        its own name.
+        """
+        if client_id:
+            try:
+                return client.send_message(
+                    conversation_id, text, True, client_id=client_id)
+            except TypeError:
+                pass
+            except CockpitError as exc:
+                status = int(getattr(exc, "status", 0) or 0)
+                message = str(getattr(exc, "message", "") or "").casefold()
+                if status != 400 or "unknown keys" not in message:
+                    raise
+        return client.send_message(conversation_id, text, True)
+
+    async def _enqueue_on_server(self, text, front=False, client_id=None) -> None:
+        """Persist a queued message on worker1, updating the queue strip.
+
+        ``client_id`` is the message's stable id: a send that already carried
+        one keeps it here, so worker1 can recognise the message it may have
+        accepted before the connection dropped.
+        """
         client = self.app.cockpit()
         if client is None or not self.conversation_id:
-            self._enqueue(text, front=front)
+            self._enqueue(text, front=front, client_id=client_id)
             return
-        client_id = "c_" + uuid4().hex
+        client_id = client_id or ("c_" + uuid4().hex)
         try:
             result = await asyncio.to_thread(
                 self._call_enqueue, client, self.conversation_id, text,
@@ -7718,7 +7751,7 @@ class ChatScreen(Screen):
                 # Older server without /queue: fall back cleanly to local queue.
                 self._server_queue = False
                 self._server_queue_unsupported = True
-                self._enqueue(text, front=front)
+                self._enqueue(text, front=front, client_id=client_id)
                 return
             if _is_disconnect_error(exc):
                 self._buffer_server_enqueue(text, front=front, client_id=client_id)
@@ -7978,13 +8011,20 @@ class ChatScreen(Screen):
         if self._should_keep_polling():
             self._start_polling()
 
-    def _enqueue(self, text, front=False) -> None:
-        """Keep a follow-up typed while busy, and say that it is queued."""
+    def _enqueue(self, text, front=False, client_id=None) -> None:
+        """Keep a follow-up typed while busy, and say that it is queued.
+
+        A ``client_id`` rides along with the item, so the local FIFO keeps the
+        same identity the failed direct send already used and the cockpit can
+        recognise it if that send had in fact been accepted.
+        """
         self._queue_seq += 1
         if front:
-            fleet_tui_model.chat_queue_prepend(self._queue, text, self._queue_seq)
+            item = fleet_tui_model.chat_queue_prepend(self._queue, text, self._queue_seq)
         else:
-            fleet_tui_model.chat_queue_add(self._queue, text, self._queue_seq)
+            item = fleet_tui_model.chat_queue_add(self._queue, text, self._queue_seq)
+        if client_id and isinstance(item, dict):
+            item["client_id"] = str(client_id)
         self._paint_queue()
         if not self._updating:
             self._set_chat_status(fleet_tui_model.chat_queue_status(self._queue))
@@ -8108,7 +8148,9 @@ class ChatScreen(Screen):
         if item is None:
             return
         text = str(item.get("text") or "")
-        self._start_turn(text)
+        # The item's own id goes with it: a message whose first send lost its
+        # connection is never run twice by this retry.
+        self._start_turn(text, client_id=item.get("client_id"))
         self._paint_queue()
 
     def _resume_queue(self) -> None:
@@ -8349,17 +8391,26 @@ class ChatScreen(Screen):
             return True
         return False
 
-    async def _submit(self, text, thinking, allow_retry, user_row=None) -> None:
+    async def _submit(self, text, thinking, allow_retry, user_row=None,
+                      client_id=None) -> None:
         """Ask the server to start the turn (202) and attach to it.
 
         The POST returns as soon as the turn is accepted, so a message that
         takes many minutes never trips a client timeout; the polling loop
         paints the live step counter and the reply.
+
+        ``client_id`` is this message's own stable id, minted here on the first
+        attempt: a connection that drops *after* the cockpit accepted the turn
+        cannot be told apart from one that dropped before, so every fallback
+        (the retry, the local queue, the server queue) carries this very id and
+        the cockpit refuses to run the same message a second time.
         """
         client = self.app.cockpit()
+        client_id = client_id or ("c_" + uuid4().hex)
         try:
             result = await asyncio.to_thread(
-                client.send_message, self.conversation_id, text, True
+                self._call_send_message, client, self.conversation_id, text,
+                client_id
             )
         except CockpitError as exc:
             status = 0
@@ -8371,13 +8422,15 @@ class ChatScreen(Screen):
             if _is_updating_error(exc):
                 # Fleet is installing an update: stay still, say
                 # ``fleet is updating``, and queue the message to run once after.
-                self._abandon_send_for_update(text, user_row=user_row)
+                self._abandon_send_for_update(text, user_row=user_row,
+                                              client_id=client_id)
                 return
             if _is_disconnect_error(exc):
                 # The cockpit restarted while this message was on its way: the
                 # message is never dropped -- it goes to the front of this
                 # chat's queue and runs as soon as the cockpit answers.
-                self._abandon_send_for_disconnect(text, user_row=user_row)
+                self._abandon_send_for_disconnect(text, user_row=user_row,
+                                                  client_id=client_id)
                 return
             if status == 409:
                 turn = None
@@ -8402,14 +8455,16 @@ class ChatScreen(Screen):
                     self._end_loading()
                     self._attach_turn(turn, thinking)
                     if self._supports_server_queue():
-                        _spawn(self, self._enqueue_on_server(text, front=True))
+                        _spawn(self, self._enqueue_on_server(
+                            text, front=True, client_id=client_id))
                     else:
-                        self._enqueue(text, front=True)
+                        self._enqueue(text, front=True, client_id=client_id)
                     self.app._set_status("cockpit: %s" % message)
                     return
                 if allow_retry:
                     # Busy: keep "thinking...", retry exactly once.
-                    self._schedule_retry(text, thinking, user_row=user_row)
+                    self._schedule_retry(text, thinking, user_row=user_row,
+                                         client_id=client_id)
                     return
             self._finish_send()
             if user_row is not None and self._optimistic_user_row is user_row:
@@ -8429,7 +8484,8 @@ class ChatScreen(Screen):
             return
         except Exception as exc:
             if _is_disconnect_error(exc):
-                self._abandon_send_for_disconnect(text, user_row=user_row)
+                self._abandon_send_for_disconnect(text, user_row=user_row,
+                                                  client_id=client_id)
                 return
             self._finish_send()
             if user_row is not None and self._optimistic_user_row is user_row:
@@ -8473,6 +8529,15 @@ class ChatScreen(Screen):
                 pass
         if isinstance(turn, dict):
             self._attach_turn(turn, thinking)
+            return
+        if result.get("duplicate"):
+            # This very message was already accepted (the connection dropped
+            # after the cockpit took it), and no turn is live any more: it ran
+            # once, so paint what the server already has instead of waiting
+            # for a turn that is over.
+            self._retire_thinking("already sent, not sent twice", "dim",
+                                  row=thinking)
+            _spawn(self, self._reload_and_resume())
             return
         if message:
             # A synchronous server answered with the finished message: the
@@ -8920,11 +8985,12 @@ class ChatScreen(Screen):
         except Exception:
             pass
 
-    def _abandon_send_for_update(self, text, user_row=None) -> None:
+    def _abandon_send_for_update(self, text, user_row=None, client_id=None) -> None:
         """Keep a message blocked by a fleet update; it runs once after.
 
         Unlike an unexpected disconnect, never shows ``disconnected`` and never
-        wipes the log: shows ``fleet is updating`` and queues the message once.
+        wipes the log: shows ``fleet is updating`` and queues the message once,
+        under the ``client_id`` the refused direct send already carried.
         """
         if user_row is not None:
             try:
@@ -8939,18 +9005,23 @@ class ChatScreen(Screen):
         self._finish_send()
         self._mark_updating(from_error=True)
         if self._supports_server_queue():
-            _spawn(self, self._enqueue_on_server(text, front=True))
+            _spawn(self, self._enqueue_on_server(text, front=True,
+                                                 client_id=client_id))
         else:
-            self._enqueue(text, front=True)
+            self._enqueue(text, front=True, client_id=client_id)
             self._scroll_end()
 
-    def _abandon_send_for_disconnect(self, text, user_row=None) -> None:
+    def _abandon_send_for_disconnect(self, text, user_row=None, client_id=None) -> None:
         """Keep a message the disconnect interrupted; it runs after reconnect.
 
         The optimistic rows go (the queue paints its own), the message goes to
         the front of this conversation's queue, and the screen says
         ``disconnected``. Nothing the user typed is dropped, and the reconnect
         releases the queue the moment the cockpit answers again.
+
+        ``client_id`` is that send's own id, carried into the queue: the cockpit
+        may already have accepted the turn, and the same id is what stops the
+        message from running twice.
         """
         if user_row is not None:
             try:
@@ -8964,17 +9035,21 @@ class ChatScreen(Screen):
         self._clear_thinking()
         self._finish_send()
         if self._supports_server_queue():
-            self._buffer_server_enqueue(text, front=True)
+            self._buffer_server_enqueue(text, front=True, client_id=client_id)
         else:
-            self._enqueue(text, front=True)
+            self._enqueue(text, front=True, client_id=client_id)
             self._mark_disconnected()
             self._scroll_end()
 
-    def _schedule_retry(self, text, thinking, user_row=None) -> None:
+    def _schedule_retry(self, text, thinking, user_row=None, client_id=None) -> None:
+        """Retry a busy send exactly once, under the very same ``client_id``."""
+
         def fire():
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(self._submit(text, thinking, False, user_row=user_row))
+                loop.create_task(self._submit(text, thinking, False,
+                                              user_row=user_row,
+                                              client_id=client_id))
             except Exception:
                 pass
 
