@@ -12488,9 +12488,11 @@ class TestFleetTuiUpdateRestart(unittest.TestCase):
                     pilot, lambda: app.screen is screen and screen._updating))
                 self.assertTrue(screen._busy())
                 # Even if an update notification arrives after mount, it shows
-                # "fleet is updating" and clears cleanly when the update ends.
+                # "fleet is updating" (including the offline row when no
+                # transcript is loaded) and clears both when the update ends.
                 screen.note_cockpit_updating(True)
                 self.assertEqual(screen._chat_status_text, "fleet is updating")
+                self.assertIsNotNone(screen._disconnected_row)
 
                 cockpit.boss_auto = {
                     "quiet": False, "daily_count": 0, "daily_cap": 10, "updating": False,
@@ -12499,6 +12501,57 @@ class TestFleetTuiUpdateRestart(unittest.TestCase):
                 self.assertTrue(await _until(
                     pilot, lambda: not app._cockpit_updating and not screen._updating))
                 self.assertNotIn("fleet is updating", screen._chat_status_text)
+                self.assertIsNone(screen._disconnected_row)
+                self.assertFalse(any("fleet is updating" in line
+                                     for line in _chat_lines(app)))
+                self.assertFalse(screen._busy())
+
+        asyncio.run(_run())
+
+    def test_explicit_updating_false_clears_even_while_queue_is_down(self):
+        class _DownQueueClient(_FakeClient):
+            def __init__(self):
+                super().__init__()
+                self.offline = False
+
+            def status(self):
+                if self.offline:
+                    raise fleet_tui.CockpitError(0, "connection refused")
+                return super().status()
+
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            cockpit.boss_auto = {
+                "quiet": False, "daily_count": 0, "daily_cap": 10, "updating": True,
+            }
+            qclient = _DownQueueClient()
+            app = self._app(cockpit, client=qclient)
+            async with app.run_test(size=(130, 40)) as pilot:
+                await pilot.pause(0.05)
+                qclient.offline = True
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertTrue(app._cockpit_updating)
+                self.assertIn("fleet is updating", app._status_line())
+
+                screen = fleet_tui.ChatScreen(conversation={}, vibe_home="/tmp")
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot, lambda: app.screen is screen and screen._updating))
+
+                # Update ends on the healthy cockpit, while the queue service
+                # stays down: updating MUST clear so the real outage is shown.
+                cockpit.boss_auto = {
+                    "quiet": False, "daily_count": 0, "daily_cap": 10, "updating": False,
+                }
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertFalse(app._cockpit_updating)
+                self.assertTrue(app._cockpit_disconnected)
+                self.assertIn("disconnected", app._status_line())
+                self.assertIn("refresh error", app._status_line())
+                self.assertNotIn("fleet is updating", app._status_line())
+                self.assertFalse(screen._updating)
                 self.assertFalse(screen._busy())
 
         asyncio.run(_run())

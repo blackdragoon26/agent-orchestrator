@@ -6052,7 +6052,24 @@ class ChatScreen(Screen):
         self._updating_from_error = False
         self._updating_error_at = 0.0
         if was and self._chat_status_text == "fleet is updating":
-            self._set_chat_status("")
+            if self._disconnected:
+                self._set_chat_status("disconnected - reconnecting...", error=True)
+            else:
+                self._set_chat_status("")
+        if self._disconnected_row is not None:
+            if self._disconnected:
+                try:
+                    self._disconnected_row.update(
+                        Text("disconnected - reconnecting...", style="yellow"))
+                except Exception:
+                    pass
+            else:
+                row = self._disconnected_row
+                self._disconnected_row = None
+                try:
+                    row.remove()
+                except Exception:
+                    pass
         if was:
             self._paint_queue_panel()
             self._render_badge()
@@ -10959,7 +10976,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         updating_flag = payload.get("updating")
         if updating_flag is True:
             new_updating = True
-        elif updating_flag is False and not disconnected:
+        elif updating_flag is False:
             new_updating = False
         elif disconnected:
             new_updating = self._cockpit_updating
