@@ -7264,6 +7264,15 @@ class TestP2TuiBatch(unittest.TestCase):
 
     # -- 1. pooled attempts ------------------------------------------------
 
+    async def _first_fetch_painted(self, pilot, app):
+        """Wait for the first fetch: it runs in a thread, so a fixed pause can
+        end before its rows are on the canvas and in the task list."""
+        canvas = app.query_one("#graph")
+        return await _wait_until(
+            pilot,
+            lambda: "worker1" in canvas._boxes and not app._paint_lock.locked(),
+        )
+
     def _pool_client(self):
         return _pooled_client(self.NOW)
 
@@ -7271,8 +7280,8 @@ class TestP2TuiBatch(unittest.TestCase):
         async def _run():
             app = self._app(self._pool_client())
             async with app.run_test(size=(140, 44)) as pilot:
-                await pilot.pause(0.15)
                 canvas = app.query_one("#graph")
+                self.assertTrue(await self._first_fetch_painted(pilot, app))
                 lines = [
                     "".join(ch for ch, _style in line["cells"])
                     for line in canvas._boxes["worker1"]["lines"]
@@ -7316,8 +7325,8 @@ class TestP2TuiBatch(unittest.TestCase):
         async def _run():
             app = self._app(self._pool_client())
             async with app.run_test(size=(140, 44)) as pilot:
-                await pilot.pause(0.15)
                 canvas = app.query_one("#graph")
+                self.assertTrue(await self._first_fetch_painted(pilot, app))
                 ports = canvas._boxes["worker1"]["ports"]
                 self.assertEqual(
                     sorted(ports), ["worker1:vibe:3333", "worker1:vibe:4444"]
@@ -7386,10 +7395,10 @@ class TestP2TuiBatch(unittest.TestCase):
             client._projects = client._projects + [{"name": "myprod"}]
             app = self._app(client)
             async with app.run_test(size=(140, 44)) as pilot:
-                await pilot.pause(0.15)
+                canvas = app.query_one("#graph")
+                self.assertTrue(await self._first_fetch_painted(pilot, app))
                 await app.set_project("agent-orchestrator")
                 await pilot.pause(0.05)
-                canvas = app.query_one("#graph")
                 self.assertEqual(
                     list(canvas._boxes["worker1"]["ports"]), ["worker1:vibe"]
                 )
