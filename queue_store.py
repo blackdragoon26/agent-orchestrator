@@ -879,6 +879,23 @@ def _touch_runner(db, runner, now, projects=_UNSET, arch=_UNSET, tags=_UNSET,
     )
 
 
+def _refresh_runner_liveness(db, runner, now):
+    """Mark `runner` seen now, without laundering an unhealthy health report.
+
+    An attempt heartbeat proves the runner process is alive, but it carries no
+    health verdict of its own: the runner's stored one is left exactly as it
+    was. A runner whose last report said it is fine gets its report re-stamped,
+    so a busy runner that stops polling for a while -- it is at full capacity,
+    so it has nothing to ask for -- keeps looking healthy instead of ageing out
+    into "(unhealthy)". A runner that reported ``ok=False`` stays unhealthy
+    until it reports again: only its ``last_seen`` moves.
+    """
+    row = db.execute("SELECT health FROM runners WHERE runner = ?", (runner,)).fetchone()
+    health = _parse_dict(row["health"]) if row is not None else None
+    fresh = isinstance(health, dict) and health.get("ok") is True
+    _touch_runner(db, runner, now, health_ts=(now if fresh else _UNSET))
+
+
 def _load_runner_meta(db, runner):
     row = db.execute(
         "SELECT arch, tags, opt_in_tags, roles, health, health_ts FROM runners WHERE runner = ?",
@@ -2034,15 +2051,21 @@ class QueueStore:
             return None
 
     def heartbeat(self, attempt_id, runner, lease_seconds=120):
+        """Renew an attempt's lease and keep the runner's liveness fresh.
+
+        A heartbeat is liveness, not a health report: it refreshes the runner
+        for the same window a poll would, so a runner busy at full capacity --
+        one that has nothing to poll for -- is not mistaken for a sick one.
+        """
         now = self._clock()
         if _matches(_NAME, runner):
             # The runner was seen now even when its attempt turns out to be stale,
             # so the last_seen write commits in its own transaction first.
             with self._transaction() as db:
-                _touch_runner(db, runner, now)
+                _refresh_runner_liveness(db, runner, now)
         with self._transaction() as db:
             attempt = _current_attempt(db, attempt_id, runner, now)
-            _touch_runner(db, runner, now)
+            _refresh_runner_liveness(db, runner, now)
             lease_seconds = _finite_number(lease_seconds, "lease_seconds")
             lease_expires = _finite_number(now + lease_seconds, "lease expiry")
             db.execute(
@@ -2559,12 +2582,21 @@ class QueueStore:
             return runners
 
     def cancel(self, task_id):
+        """Cancel a task that is not yet final.
+
+        An ``applied`` task is final -- its patch is already in the repository
+        -- so cancelling it is refused, exactly as ``requeue`` and ``rereview``
+        refuse it. Otherwise a cancelled applied task would be a task
+        ``requeue`` accepts, and the applied work would run a second time.
+        """
         # A task whose runner is gone is not really running: sweep first so
         # the cancel is confirmed now instead of waiting for a dead lease.
         self._maybe_expire_leases()
         with self._transaction() as db:
             row = _find_task(db, task_id, "id, status")
             canonical_id, status = row["id"], row["status"]
+            if status == "applied":
+                raise ValueError(f"cannot cancel an {status} task")
             if status in ("running", "reviewing"):
                 db.execute("UPDATE tasks SET cancel_requested = 1 WHERE id = ?", (canonical_id,))
             elif status != "cancelled":

@@ -509,6 +509,22 @@ class ReviewServerTest(ServerTest):
                                        {"action": "mark_applied", "task_id": "x",
                                         "paths": "a.py"})[0], 400)
 
+    def test_cancel_refuses_an_applied_task(self):
+        self.make_candidate()
+        _, r = self.srv.call("POST", "/v1/lease", self.VIVO, {"providers": ["vibe"]})
+        code, body = self.srv.call("POST", f"/v1/attempts/{r['attempt_id']}/review",
+                                   self.VIVO, self.review_body())
+        self.assertEqual((code, body), (200, {"status": "ready"}))
+        self.assertEqual(self.srv.call("POST", "/v1/actions", self.ACT,
+                                       {"action": "mark_applied", "task_id": "x"})[0], 200)
+        # an applied task is final: cancelling it is refused, so the
+        # cancel -> cancelled -> requeue path cannot run applied work again
+        code, body = self.srv.call("POST", "/v1/actions", self.ACT,
+                                   {"action": "cancel", "task_id": "x"})
+        self.assertEqual(code, 400)
+        self.assertIn("applied", body["error"])
+        self.assertEqual(self.task("x")["status"], "applied")
+
     def test_review_lease_across_arch_carries_the_mismatch(self):
         # a task pinned to amd64 (its writer needed that arch) is reviewed by an
         # arm64 runner: the lease is granted and records the mismatch

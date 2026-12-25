@@ -468,6 +468,24 @@ class ReviewStoreTest(unittest.TestCase):
         with self.assertRaises(UnknownTask):
             s.mark_applied("nope")
 
+    def test_cancel_refuses_an_applied_task(self):
+        # An applied task is final: cancel must refuse it exactly as requeue
+        # does. Otherwise cancel -> cancelled -> requeue would run the applied
+        # work a second time (#29).
+        s = self.make()
+        self.ready(s)
+        s.mark_applied("x")
+        with self.assertRaises(ValueError) as caught:
+            s.cancel("x")
+        self.assertIn("applied", str(caught.exception))
+        task = s.get_task("x")
+        self.assertEqual((task["status"], task["cancel_requested"], task["cancel_confirmed"]),
+                         ("applied", False, True))
+        # and the applied task is still not requeueable afterwards
+        with self.assertRaises(ValueError):
+            s.requeue("x")
+        self.assertEqual(s.get_task("x")["status"], "applied")
+
     def test_mark_applied_clears_a_pending_cancel_request(self):
         s = self.make()
         self.ready(s)
@@ -1059,6 +1077,63 @@ class StaleConfirmationTest(unittest.TestCase):
             self.s.heartbeat(a["attempt_id"], "vm")
         seen = {r["runner"]: r["last_seen"] for r in self.s.list_runners()}
         self.assertEqual(seen["vm"], self.clock.t)
+
+
+class BusyRunnerLivenessTest(unittest.TestCase):
+    """A runner busy at full capacity heartbeats but has nothing to poll for.
+
+    Liveness used to move only on a poll, so after the 90 s online window a
+    busy runner aged out and its pinned task read "waiting for <runner>
+    (unhealthy)" (#33). An attempt heartbeat now keeps the runner fresh -- and
+    never launders an explicit ``ok=False`` report into a clean bill of health.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = str(Path(tmp.name) / "queue.db")
+        self.clock = Clock()
+        self.s = QueueStore(self.path, clock=self.clock)
+
+    def busy(self):
+        """One leased task -- the attempt the busy runner heartbeats -- and a
+        second task pinned to that same runner, so its waiting reason shows
+        what the queue thinks of the runner's health."""
+        self.s.submit(project="sandbox", base_sha=SHA, task="do it", task_id="busy")
+        a = self.s.lease_work("vm", ["codex"], lease_seconds=120, arch="amd64",
+                              health={"ok": True})
+        self.assertEqual(a["task_id"], "busy")
+        self.s.submit(project="sandbox", base_sha=SHA, task="wait", task_id="pinned",
+                      require_machine="vm")
+        self.assertEqual(self.s.get_task("pinned")["waiting_reason"], "")
+        return a
+
+    def beat(self, a, seconds, step=30):
+        """Heartbeat the attempt for `seconds` of clock time, never polling."""
+        for _ in range(int(seconds // step)):
+            self.clock.t += step
+            self.assertEqual(self.s.heartbeat(a["attempt_id"], "vm", lease_seconds=120),
+                             {"cancel": False})
+
+    def test_heartbeats_keep_a_busy_runner_healthy(self):
+        a = self.busy()
+        self.beat(a, 2 * queue_store._ONLINE_WINDOW + 30)   # no lease_work at all
+        self.assertEqual(self.s.get_task("pinned")["waiting_reason"], "")
+        [runner] = self.s.list_runners()
+        self.assertEqual((runner["runner"], runner["last_seen"], runner["health"]),
+                         ("vm", self.clock.t, {"ok": True}))
+
+    def test_heartbeats_never_launder_an_unhealthy_report(self):
+        a = self.busy()
+        self.s.report_health("vm", {"ok": False})           # the runner says it is sick
+        self.assertEqual(self.s.get_task("pinned")["waiting_reason"],
+                         "waiting for vm (unhealthy)")
+        self.beat(a, 2 * queue_store._ONLINE_WINDOW + 30)
+        # alive, but still unhealthy: a heartbeat is not a health report
+        [runner] = self.s.list_runners()
+        self.assertEqual((runner["last_seen"], runner["health"]), (self.clock.t, {"ok": False}))
+        self.assertEqual(self.s.get_task("pinned")["waiting_reason"],
+                         "waiting for vm (unhealthy)")
 
 
 class RunnerHealthMetricsTest(unittest.TestCase):
