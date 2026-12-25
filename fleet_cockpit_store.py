@@ -37,8 +37,16 @@ MAX_QUEUED_MESSAGES = 50
 EDIT_LEASE_SECONDS = 120.0
 MAX_TRACKED_JOB_TASKS = 50
 # How many task ids the watcher remembers: the oldest entries are forgotten
-# first, so the document cannot grow without bound on a long-lived server.
+# first, so the document cannot grow without bound on a long-lived server. An
+# entry recording an actionable state is protected while its task is still in
+# the queue -- forgetting one makes the watcher read a handled task as brand
+# new on the next tick and re-handle it forever.
 BOSS_AUTO_SEEN_MAX = 2000
+#: The states the watcher reacts to (``BOSS_AUTO_PROMPTS`` in cockpit_server),
+#: so a ``seen`` entry recording one of them is work it already handled (or
+#: still owes a turn for). ``done`` belongs here: it starts a report turn too.
+BOSS_AUTO_ACTIONABLE_STATUSES = frozenset({"done", "escalated", "ready",
+                                           "rejected"})
 BOSS_AUTO_SUMMARY_MAX = 300
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 # The provider every conversation from before swappable AI really ran on: only
@@ -175,7 +183,61 @@ def _boss_auto_day(value):
     return ""
 
 
-def _boss_auto_seen(value):
+def trim_boss_auto_seen(seen, present=None, cap=None):
+    """Bound the watcher's ``seen`` map without ever forgetting live work.
+
+    ``present`` is the set of task ids the queue still lists, or None when the
+    caller holds no snapshot. Entries whose task the queue no longer has go
+    first, then entries recording a passive state, oldest first.
+
+    While ``present`` is known, an entry recording an actionable state
+    (``BOSS_AUTO_ACTIONABLE_STATUSES``) is never evicted: forgetting one makes
+    the next tick read an already handled task as a new transition and handle
+    it again on every tick, so such a map is allowed past ``cap`` rather than
+    lose one. With no snapshot nothing can be shown to be live, and the cap
+    stays hard -- that is the bound :meth:`CockpitStore.save_boss_auto` puts on
+    a document handed to it whole.
+    """
+    cap = BOSS_AUTO_SEEN_MAX if cap is None else int(cap)
+    if len(seen) <= cap:
+        return dict(seen)
+    kept = dict(seen)
+    if present is None:
+        # No snapshot: forget what the watcher never reacts to first, then the
+        # oldest of whatever is left, so the map cannot outgrow the cap.
+        for task_id in [task_id for task_id, status in kept.items()
+                        if status not in BOSS_AUTO_ACTIONABLE_STATUSES]:
+            if len(kept) <= cap:
+                break
+            del kept[task_id]
+        while len(kept) > cap:
+            del kept[next(iter(kept))]
+        return kept
+    for task_id in [task_id for task_id in kept if task_id not in present]:
+        del kept[task_id]
+    excess = len(kept) - cap
+    for task_id, status in list(kept.items()):
+        if excess <= 0:
+            break
+        if status in BOSS_AUTO_ACTIONABLE_STATUSES:
+            continue
+        del kept[task_id]
+        excess -= 1
+    return kept
+
+
+def _presumed_live(seen):
+    """The ids a stored ``seen`` map records, presumed still in the queue.
+
+    Reading and merging hold no queue snapshot, yet they must not undo the
+    watcher's protection: trimming there would forget live actionable tasks
+    before a tick with the real queue gets to look at them. Only the watcher,
+    which does hold the snapshot, trims harder than this.
+    """
+    return set(seen) if isinstance(seen, dict) else set()
+
+
+def _boss_auto_seen(value, present=None):
     """Only ``{task id: status}`` pairs the watcher itself writes survive."""
     pairs = {}
     if isinstance(value, dict):
@@ -186,16 +248,18 @@ def _boss_auto_seen(value):
                 continue
             pairs[task_id] = status[:32]
     if len(pairs) > BOSS_AUTO_SEEN_MAX:
-        pairs = dict(list(pairs.items())[-BOSS_AUTO_SEEN_MAX:])
+        pairs = trim_boss_auto_seen(pairs, present=present)
     return pairs
 
 
-def normalize_boss_auto(raw):
+def normalize_boss_auto(raw, present=None):
     """A validated auto-boss state document; a wrong shape reads as default.
 
     Nothing here can raise: the document is this server's own, so a field of an
     unexpected shape (a hand-edited file, an older version) is dropped instead
-    of being trusted or crashing the watcher's next tick.
+    of being trusted or crashing the watcher's next tick. ``present`` is the set
+    of task ids the caller knows the queue still lists, or None when it holds no
+    snapshot (see :func:`trim_boss_auto_seen`).
     """
     doc = boss_auto_default()
     if not isinstance(raw, dict):
@@ -210,7 +274,7 @@ def normalize_boss_auto(raw):
     summary = raw.get("last_summary")
     if isinstance(summary, str):
         doc["last_summary"] = " ".join(summary.split())[:BOSS_AUTO_SUMMARY_MAX]
-    doc["seen"] = _boss_auto_seen(raw.get("seen"))
+    doc["seen"] = _boss_auto_seen(raw.get("seen"), present=present)
     return doc
 
 
@@ -452,20 +516,22 @@ class CockpitStore:
                                    % (BOSS_AUTO_NAME, error))
             if not isinstance(doc, dict):
                 raise CorruptState("%s has no object" % BOSS_AUTO_NAME)
-            return normalize_boss_auto(doc)
+            return normalize_boss_auto(doc, present=_presumed_live(doc.get("seen")))
 
     def boss_auto_state(self):
         """The persisted auto-boss state with every absent field at default."""
         doc = self.load_boss_auto()
         return boss_auto_default() if doc is None else doc
 
-    def save_boss_auto(self, state):
+    def save_boss_auto(self, state, present=None):
         """Persist the whole auto-boss state atomically (0600); returns it.
 
         The document is validated before anything is written -- ``quiet`` a
         bool, ``daily_count`` a non-negative int, ``seen`` an object -- so a
         caller can never leave a shape on disk the watcher would then have to
-        guess at.
+        guess at. ``present`` is the set of task ids the caller knows the queue
+        still lists; without it the ``seen`` cap is hard, because a document
+        handed over whole proves nothing about which tasks are still live.
         """
         if not isinstance(state, dict):
             raise ValueError("boss auto state must be an object")
@@ -478,17 +544,23 @@ class CockpitStore:
         seen = state.get("seen", {})
         if seen is not None and not isinstance(seen, dict):
             raise ValueError("seen must be an object")
-        doc = normalize_boss_auto(state)
+        doc = normalize_boss_auto(state, present=present)
         with self._lock:
             self._save(self.boss_auto_path, doc)
             return dict(doc)
 
     def update_boss_auto(self, **fields):
-        """Merge ``fields`` into the persisted auto-boss state, atomically."""
+        """Merge ``fields`` into the persisted auto-boss state, atomically.
+
+        A merge never forgets an entry recording an actionable state: the ids
+        the stored map already records are presumed still in the queue, so a
+        ``last_summary`` or ``quiet`` write cannot undo the watcher's trim.
+        """
         with self._lock:
             merged = self.boss_auto_state()
             merged.update(fields)
-            return self.save_boss_auto(merged)
+            return self.save_boss_auto(
+                merged, present=_presumed_live(merged.get("seen")))
 
     # -- projects -----------------------------------------------------------
 

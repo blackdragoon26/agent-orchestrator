@@ -3070,6 +3070,69 @@ class TestConfirmHandshake(unittest.TestCase):
         self.assertEqual(len(doc["log"].encode("utf-8")), 256 * 1024)
 
 
+class TestNoteRequeueMetadata(unittest.TestCase):
+    """note-requeue derives a new task through the submit path, so every
+    optional field the queue accepts on POST /v1/tasks has to travel with it;
+    a retry that silently dropped the mode, the machine pin, the model choice
+    or the conversation the task came from is a different task (issue #28)."""
+
+    def state_with(self, task_doc):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        stub = _StubQueueActions(task_doc)
+        state = cockpit_server.CockpitState(
+            store=CockpitStore(root / "home"), vibe=None,
+            projects_root=str(root / "projects"),
+            turns_dir=str(root / "turns"), queue_actions=stub)
+        return state, stub
+
+    def submitted(self, stub):
+        return [call[1] for call in stub.calls if call[0] == "submit"][0]
+
+    def test_note_requeue_keeps_every_optional_field_of_the_task(self):
+        metadata = {
+            "work_limit": 900,
+            "priority": 3,
+            "writer": "vibe",
+            "require_arch": "arm64",
+            "require_tags": ["gpu", "big"],
+            "require_machine": "worker2",
+            "mode": "report",
+            "ai": {"worker": {"provider": "claude", "model": "opus",
+                              "effort": "high"},
+                   "critic": {"provider": "mistral"}},
+            "short_name": "fixture retry",
+            "source_conversation": "conv-7",
+        }
+        state, stub = self.state_with(dict(FIXTURE_TASK, **metadata))
+        result = cockpit_server.execute_task_action(
+            state, "fixture-1", "note-requeue", "please retry")
+        self.assertEqual(result, {"submitted": "fixture-1-r3",
+                                  "cancelled": "fixture-1"})
+        derived = self.submitted(stub)
+        for key, value in metadata.items():
+            self.assertEqual(derived[key], value, key)
+        # the brief and the core fields still come from the old task
+        self.assertEqual(derived["id"], "fixture-1-r3")
+        self.assertEqual(derived["project"], FIXTURE_TASK["project"])
+        self.assertEqual(derived["task"],
+                         FIXTURE_TASK["task"] + "\n\n## Feedback\n\nplease retry")
+
+    def test_blank_optional_strings_are_left_out(self):
+        """The queue refuses an empty name or mode: an unset string field must
+        not be forwarded as "" and turn the retry into a 400."""
+        blank = {"mode": "", "require_machine": "", "short_name": "",
+                 "source_conversation": "", "writer": "   "}
+        state, stub = self.state_with(dict(FIXTURE_TASK, **blank))
+        cockpit_server.execute_task_action(
+            state, "fixture-1", "note-requeue", "try again")
+        derived = self.submitted(stub)
+        for key in blank:
+            self.assertNotIn(key, derived)
+        self.assertEqual(derived["work_limit"], FIXTURE_TASK["work_limit"])
+
+
 class TestPendingExpiryInProcess(unittest.TestCase):
     """The pending TTL is lazy and the clock is injectable: an expired pending
     answers 409 with zero queue calls (in-process server, no sleeps)."""

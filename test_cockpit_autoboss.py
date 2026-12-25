@@ -25,6 +25,7 @@ from pathlib import Path
 import tempfile
 
 import cockpit_server
+import fleet_cockpit_store
 from fleet_cockpit_admin import ACTIVATION_STALE_AFTER, ConfirmBoard
 from fleet_cockpit_chat import TurnBoard
 from fleet_cockpit_store import CockpitStore
@@ -254,6 +255,94 @@ class WatcherTest(unittest.TestCase):
             day=lambda: harness.day)
         self.assertTrue(restarted.status()["quiet"])
         self.assertFalse(restarted.set_quiet(False)["quiet"])
+
+    # -- the seen cap -------------------------------------------------------
+
+    def cap_seen(self, value):
+        """Shrink the cap on remembered tasks (the store holds the one the
+        trim reads), so a handful of tasks proves what 2000 would."""
+        original = fleet_cockpit_store.BOSS_AUTO_SEEN_MAX
+        fleet_cockpit_store.BOSS_AUTO_SEEN_MAX = value
+        self.addCleanup(setattr, fleet_cockpit_store, "BOSS_AUTO_SEEN_MAX", original)
+
+    def test_the_seen_cap_never_forgets_a_handled_task_the_queue_still_holds(self):
+        """A queue larger than the cap must not turn an old handled task into a
+        new transition on every tick (issue #32): the oldest entries here are
+        the actionable ones, and they stay remembered."""
+        self.cap_seen(5)
+        tasks = [task("t_old_ready", READY, 1.0),
+                 task("t_old_escalated", ESCALATED, 2.0)]
+        tasks += [task("t_q%d" % number, "queued", 10.0 + number)
+                  for number in range(8)]
+        harness = self.harness(tasks=tasks, cap=20)
+        self.assertIsNone(harness.watcher.tick())  # seed: a deploy never fires
+        self.assertEqual(harness.started, [])
+        seen = harness.seen()
+        # the two actionable entries survive even though they are the oldest
+        self.assertEqual(seen["t_old_ready"], READY)
+        self.assertEqual(seen["t_old_escalated"], ESCALATED)
+        # and the cap is still met, by forgetting the oldest passive entries
+        self.assertEqual(len(seen), 5)
+        self.assertNotIn("t_q0", seen)
+        self.assertIn("t_q7", seen)
+        # the same queue read again and again starts nothing at all
+        self.assertEqual(harness.ticks(6), [None] * 6)
+        self.assertEqual(harness.started, [])
+        self.assertEqual(len(harness.seen()), 5)
+
+    def test_the_cap_keeps_every_handled_task_while_the_queue_still_lists_it(self):
+        """With more actionable tasks than the cap there is nothing safe to
+        forget: the map stays above the cap rather than re-handling them."""
+        self.cap_seen(3)
+        tasks = [task("t_%d" % number, READY, float(number + 1))
+                 for number in range(6)]
+        harness = self.harness(tasks=tasks, cap=20)
+        self.assertIsNone(harness.watcher.tick())  # seed
+        self.assertEqual(sorted(harness.seen()),
+                         ["t_%d" % number for number in range(6)])
+        self.assertEqual(harness.ticks(5), [None] * 5)
+        self.assertEqual(harness.started, [])
+
+    def test_a_handled_task_the_queue_dropped_is_forgotten_first(self):
+        """A task the queue no longer lists frees its slot before any entry
+        whose task is still there."""
+        self.cap_seen(2)
+        harness = self.harness(tasks=[task("t_gone", READY, 1.0),
+                                      task("t_here", READY, 2.0)], cap=20)
+        harness.watcher.tick()  # seed both
+        harness.queue.set_tasks([task("t_here", READY, 2.0),
+                                 task("t_new", "queued", 3.0)])
+        self.assertIsNone(harness.watcher.tick())
+        seen = harness.seen()
+        self.assertNotIn("t_gone", seen)
+        self.assertEqual((seen["t_here"], seen["t_new"]), (READY, "queued"))
+
+    def test_the_protected_states_are_the_ones_the_watcher_reacts_to(self):
+        """The store protects every state that starts a turn, no more and no
+        less: a state the watcher prompts for but the trim treats as passive is
+        evicted past the cap and then re-handled on every tick."""
+        self.assertEqual(fleet_cockpit_store.BOSS_AUTO_ACTIONABLE_STATUSES,
+                         frozenset(cockpit_server.BOSS_AUTO_PROMPTS))
+
+    def test_a_handled_done_report_is_not_forgotten_or_handled_again(self):
+        """``done`` starts a report turn, so it is actionable too: past the cap
+        a handled report still in the queue must not be evicted and reported
+        again and again (issue #32)."""
+        self.cap_seen(4)
+        tasks = [task("t_report", READY, 1.0)]
+        tasks += [task("t_q%d" % number, "queued", 10.0 + number)
+                  for number in range(6)]
+        harness = self.harness(tasks=tasks, cap=20)
+        self.assertIsNone(harness.watcher.tick())  # seed
+        harness.queue.set_status("t_report", "done")
+        self.assertEqual(harness.watcher.tick(), "t_report")
+        self.assertEqual(harness.started[-1]["status"], "done")
+        seen = harness.seen()
+        self.assertEqual((seen["t_report"], len(seen)), ("done", 4))
+        # the handled report stays remembered while the queue still lists it
+        self.assertEqual(harness.ticks(6), [None] * 6)
+        self.assertEqual(len(harness.started), 1)
+        self.assertEqual(harness.seen()["t_report"], "done")
 
     # -- the daily cap ------------------------------------------------------
 

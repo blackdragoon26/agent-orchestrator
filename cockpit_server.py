@@ -67,7 +67,6 @@ from fleet_cockpit_admin import (
 )
 from fleet_cockpit_pending import PendingStore, is_pending_id
 from fleet_cockpit_store import (
-    BOSS_AUTO_SEEN_MAX,
     CorruptState,
     ProjectConflict,
     StoreError,
@@ -79,6 +78,7 @@ from fleet_cockpit_store import (
     load_runner_projects,
     project_repos,
     repo_name_for,
+    trim_boss_auto_seen,
     validate_project_name,
 )
 from fleet_cockpit_agy import AgyRunner, AgySessions
@@ -1358,9 +1358,18 @@ def execute_task_action(state, task_id, action, note):
             "paths": task.get("paths") or "",
             "acceptance": task.get("acceptance") or "",
         }
-        for key in ("work_limit", "priority", "writer", "require_arch", "require_tags"):
-            if task.get(key) is not None:
-                derived[key] = task[key]
+        for key in ("work_limit", "priority", "writer", "require_arch",
+                    "require_tags", "require_machine", "mode", "ai",
+                    "short_name", "source_conversation"):
+            value = task.get(key)
+            if value is None:
+                continue
+            # The queue refuses an empty name or mode ("invalid <field>"): an
+            # empty value here means the old task never set it either, so the
+            # queue's own default stands instead of a 400 on the retry.
+            if isinstance(value, str) and not value.strip():
+                continue
+            derived[key] = value
         result = {"submitted": None, "cancelled": None}
         try:
             queue.submit_task(derived)
@@ -3362,7 +3371,13 @@ class BossAutoWatcher:
         return [task for task in tasks if isinstance(task, dict)]
 
     def _seed(self, snapshot):
-        """Remember the queue exactly as it is now: a deploy never fires."""
+        """Remember the queue exactly as it is now: a deploy never fires.
+
+        Every seeded id is live by definition, so the map is capped the way a
+        tick would cap it: a long queue's passive rows do not all have to be
+        remembered, while a seeded actionable row is never dropped (dropping it
+        would fire a turn for work that was already there).
+        """
         doc = boss_auto_default()
         doc["day"] = self._today()
         seen = {}
@@ -3370,7 +3385,7 @@ class BossAutoWatcher:
             task_id = _auto_task_id(task)
             if task_id:
                 seen[task_id] = _auto_task_status(task)
-        doc["seen"] = seen
+        doc["seen"] = trim_boss_auto_seen(seen, present=set(seen))
         self._write(doc)
 
     def _transitions(self, snapshot, seen):
@@ -3397,19 +3412,21 @@ class BossAutoWatcher:
         next tick still reads it as an unhandled transition.
         """
         seen = doc["seen"]
+        present = set()
         for task in snapshot:
             task_id = _auto_task_id(task)
             if not task_id:
                 continue
+            present.add(task_id)
             current = _auto_task_status(task)
             if current in BOSS_AUTO_PROMPTS:
                 if task_id == started and current == status:
                     seen[task_id] = current
                 continue
             seen[task_id] = current
-        if len(seen) > BOSS_AUTO_SEEN_MAX:
-            seen = dict(list(seen.items())[-BOSS_AUTO_SEEN_MAX:])
-        doc["seen"] = seen
+        # Capped, but never at the cost of re-handling: only entries for tasks
+        # the queue dropped, and passive states, are ever forgotten.
+        doc["seen"] = trim_boss_auto_seen(seen, present=present)
 
     def _boss_conversation(self):
         """The pinned ``★`` boss conversation, created when it is missing."""
