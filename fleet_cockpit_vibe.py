@@ -860,15 +860,31 @@ class VibeRunner:
         steps = max(out_reader.step_count(), info.get("steps") or 0)
         reply = out_reader.reply() or ""
         outcome = info.get("outcome")
-        # The export's error.code is structured evidence, not a reading of the
-        # child's stderr, so it outranks a reply the run also happened to write.
         context_code = (info.get("error_code") or "") == CONTEXT_ERROR_CODE
+        if context_code:
+            # The export's error.code is structured evidence, not a reading of
+            # the child's stderr, so it outranks a reply the run also happened
+            # to write, a chunk stop it also recorded, and the exit status
+            # itself: a run that overflowed its window cannot be continued in
+            # this session whatever else it says.
+            return TurnResult(reply, True, info.get("usage"),
+                              stop_reason="context_too_long",
+                              context_too_long=True, steps=steps)
         if returncode == 0:
             if outcome in CHUNK_STOP_REASONS:
                 # Exit 0 with a chunk stop (turn_limit/token_limit/length/
                 # deadline): vibe stopped on its own chunk limit rather than
                 # finishing, so the caller continues the message exactly as it
-                # does for exit 3.
+                # does for exit 3. A chunk stop that answered nothing is no
+                # chunk: the export and stderr are the only evidence of why,
+                # so an overflow rolls over and an outage falls back instead of
+                # continuing an empty answer.
+                if not reply.strip():
+                    if looks_context_too_long(info, stderr):
+                        return TurnResult(reply, True, info.get("usage"),
+                                          stop_reason="context_too_long",
+                                          context_too_long=True, steps=steps)
+                    self._raise_unavailable(stderr)
                 return TurnResult(reply, True, info.get("usage"),
                                   stop_reason=outcome, steps=steps)
             # A clean exit that answered is served. Whatever the child wrote to
@@ -877,7 +893,7 @@ class VibeRunner:
             # reply into a rollover or an outage. The reply text is the test,
             # not the entry list: streaming echoes the user's own message
             # first, so entries alone prove nothing was answered.
-            if reply.strip() and not context_code:
+            if reply.strip():
                 return TurnResult(reply, False, info.get("usage"), steps=steps)
             # Exit 0 that answered nothing: the export and stderr are the only
             # evidence of why there is no answer.

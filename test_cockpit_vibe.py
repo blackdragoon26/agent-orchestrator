@@ -179,6 +179,36 @@ if mode == "zerochunk":
     write_export_outcome("turn_limit")
     sys.exit(0)
 
+if mode == "zerochunkcontext":
+    # Exit 0 that recorded a chunk stop AND the structured overflow code: the
+    # export's error.code is authoritative, so this is a rollover, never an
+    # ordinary chunk stop the caller would try to continue.
+    write_lines([
+        {"id": "a1", "type": "message", "role": "assistant",
+         "content": [{"type": "text", "text": "partial answer"}]},
+    ])
+    write_export_outcome("turn_limit", error="context_too_long")
+    sys.exit(0)
+
+if mode == "zerochunkquota":
+    # Exit 0 with a chunk stop that answered nothing (only the user echo) and
+    # a quota line on stderr: no chunk of it becomes an answer, so the turn
+    # belongs to the fallback provider.
+    write_lines([{"id": "u1", "type": "message", "role": "user",
+                  "content": [{"type": "text", "text": "hi"}]}])
+    sys.stderr.write("Error: 429 RESOURCE_EXHAUSTED: quota exceeded for this plan\n")
+    write_export_outcome("turn_limit")
+    sys.exit(0)
+
+if mode == "zerochunkemptycontext":
+    # Same shape, but the prompt no longer fits the window: a rollover instead
+    # of an ordinary chunk stop that answered nothing.
+    write_lines([{"id": "u1", "type": "message", "role": "user",
+                  "content": [{"type": "text", "text": "hi"}]}])
+    sys.stderr.write("error: the prompt is too long for this model\n")
+    write_export_outcome("turn_limit")
+    sys.exit(0)
+
 if mode == "contextstderr":
     # The provider reports the overflow on stderr instead of in export.json.
     sys.stderr.write("error: the prompt is too long for this model\n")
@@ -595,6 +625,28 @@ class VibeRunnerTest(unittest.TestCase):
         self.assertTrue(result.stopped)
         self.assertEqual(result.stop_reason, "context_too_long")
 
+    def test_a_structured_overflow_code_outranks_a_chunk_stop(self):
+        """The export's error.code stays authoritative next to a chunk-stop
+        outcome: an overflow cannot be continued in this session, so it rolls
+        over instead of being read as an ordinary chunk stop."""
+        self.set_mode("zerochunkcontext")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertTrue(result.context_too_long)
+        self.assertTrue(result.stopped)
+        self.assertEqual(result.stop_reason, "context_too_long")
+        self.assertEqual(result.reply, "partial answer")
+
+    def test_a_chunk_stop_without_a_reply_rolls_over_on_an_overflow_line(self):
+        """Exit 0 with a chunk stop that answered nothing and an overflow on
+        stderr: the prompt no longer fits, so the caller opens a fresh session
+        rather than continuing an empty answer."""
+        self.set_mode("zerochunkemptycontext")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertEqual(result.reply, "")
+        self.assertTrue(result.stopped)
+        self.assertTrue(result.context_too_long)
+        self.assertEqual(result.stop_reason, "context_too_long")
+
     def test_a_timeout_keeps_the_partial_reply(self):
         self.set_mode("slowstream")
         runner = VibeRunner([str(self.stub)], self.vibe_home, "test-model", 6, 60000, 180,
@@ -828,6 +880,15 @@ class VibeOutageTest(VibeRunnerTest):
         """Exit 0 with only the user echo answered nothing: a quota line on
         stderr is a provider outage, not a clean empty reply."""
         self.set_mode("echoquota")
+        with self.assertRaises(ProviderUnavailableError) as caught:
+            self.runner.create("sid-1", str(self.workdir), "hi", str(self.out))
+        self.assertEqual(caught.exception.provider, "vibe")
+
+    def test_a_chunk_stop_without_a_reply_is_an_outage_on_a_quota_line(self):
+        """Exit 0 with a chunk-stop outcome but nothing answered and a quota
+        line on stderr: no chunk of this turns it into an answer, so the turn
+        goes to the fallback provider instead of continuing here."""
+        self.set_mode("zerochunkquota")
         with self.assertRaises(ProviderUnavailableError) as caught:
             self.runner.create("sid-1", str(self.workdir), "hi", str(self.out))
         self.assertEqual(caught.exception.provider, "vibe")
