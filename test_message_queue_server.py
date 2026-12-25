@@ -721,6 +721,39 @@ class TestServerSideQueueDispatch(unittest.TestCase):
         self.assertEqual([it["text"] for it in self.store.list_queued_messages(self.cid)],
                          ["next job"])
 
+    def test_a_spent_daily_cap_pauses_with_the_daily_cap_reason(self):
+        queue_actions = _FakeQueueActions()
+        queue_actions.put_task("t_cap2", status="ready", project="alpha",
+                               source_conversation=self.cid, title="alpha: build")
+        state = self._make_state(_ScriptedVibe(lambda *a, **kw: None),
+                                 queue_actions=queue_actions)
+        self.store.record_task(self.cid, "t_cap2")
+        self.store.record_job_task(self.cid, "t_cap2")
+        self.store.enqueue_message(self.cid, "next job")
+        # The watcher runs, but today's auto turns are already spent (1/1): it
+        # will never wake for t_cap2, so the queue pauses instead of waiting.
+        watcher = state.boss_auto
+        watcher.interval = 60.0
+        watcher.daily_cap = 1
+        watcher.set_quiet(False)
+        watcher.store.update_boss_auto(day=watcher._today(), daily_count=1)
+        self.assertTrue(watcher.enabled())
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "paused")
+        view = state.queue_dispatcher.job_status_view(self.cid)
+        self.assertTrue(view["stuck_paused"])
+        self.assertFalse(view["busy"])  # the user can step in immediately
+        self.assertEqual(view["stuck_reason"],
+                         "auto-boss daily cap reached; step in to handle finished task")
+        self.assertEqual(view["stuck_reason"],
+                         cockpit_server.BOSS_AUTO_CAP_PAUSE_REASON)
+        self.assertEqual([it["text"] for it in self.store.list_queued_messages(self.cid)],
+                         ["next job"])
+        # and the transcript says why the queue stopped, in the same words
+        notes = [m["text"] for m in self.store.read_messages(self.cid)
+                 if m["role"] == "system"]
+        self.assertTrue(any(cockpit_server.BOSS_AUTO_CAP_PAUSE_REASON in note
+                            for note in notes), notes)
+
     def test_disabled_auto_boss_pauses_instead_of_deadlocking_queue(self):
         queue_actions = _FakeQueueActions()
         queue_actions.put_task("t_off1", status="ready", project="alpha",
@@ -769,12 +802,24 @@ class TestServerSideQueueDispatch(unittest.TestCase):
         self.assertEqual(restarted_store.list_queued_messages(self.cid), [])
 
     def test_a_waiting_activation_never_holds_queued_messages_back(self):
-        state = self._make_state(_ScriptedVibe(
-            lambda *a, **kw: fleet_cockpit_vibe.TurnResult(
-                reply="ran the queued job", stopped=False, usage=None,
-                stop_reason="", steps=1)))
         marker = {"sha": "c7dfa7312b9e", "state": "waiting",
                   "updated": time.time(), "waiting_for": ["worker1"]}
+        swap_started = threading.Event()
+
+        def handler(idx, kind, sid, repo, prompt, out, on_step=None, budget=None):
+            if idx == 0:
+                # The swap begins while this very turn is still running, so the
+                # turn's own post-turn dispatch (which runs after the turn is
+                # marked finished, and only then reads the activation marker)
+                # can never race the enqueue and swallow the held message.
+                marker["state"] = "in-flight"
+                self.store.enqueue_message(self.cid, "held while swapping")
+                swap_started.set()
+            return fleet_cockpit_vibe.TurnResult(
+                reply="ran the queued job", stopped=False, usage=None,
+                stop_reason="", steps=1)
+
+        state = self._make_state(_ScriptedVibe(handler))
 
         def preflight():
             raise cockpit_server.AdminError(502, "the queue is not configured")
@@ -791,12 +836,11 @@ class TestServerSideQueueDispatch(unittest.TestCase):
         self.store.enqueue_message(self.cid, "run after the update")
         self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid),
                          "dispatched")
+        self.assertTrue(swap_started.wait(timeout=5.0))
         self.assertTrue(self._wait(lambda: state.active_turns.get(self.cid) is None))
         self.assertIn("run after the update",
                       [m["text"] for m in self.store.read_messages(self.cid)])
         # an in-flight activation still holds them, calmly
-        marker["state"] = "in-flight"
-        self.store.enqueue_message(self.cid, "held while swapping")
         self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "busy")
         self.assertEqual([item["text"] for item in
                           self.store.list_queued_messages(self.cid)],

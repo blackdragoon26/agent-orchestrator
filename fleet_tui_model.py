@@ -1463,6 +1463,54 @@ def loading_line(label=None, index=0, ascii_only=False):
 
 
 # ---------------------------------------------------------------------------
+# The autonomous boss watcher: the day's auto-turn cap
+# ---------------------------------------------------------------------------
+
+#: The plain words the dashboard says when the day's auto turns are spent.
+#: ASCII only, and about *the human's* consequence ("auto-wake paused"), so the
+#: line reads the same on a terminal without unicode and needs no legend.
+BOSS_AUTO_CAP_NOTICE = "auto-wake paused: daily limit reached"
+
+
+def boss_auto_cap_count(doc):
+    """``(count, cap)`` the watcher's status reports, or None without one.
+
+    The server sends the day's auto turns started (``daily_count``) and the cap
+    it may not pass (``daily_cap``); anything unreadable -- no status yet, an
+    older server, a hand-built dict -- is None, so no caller invents a state.
+    """
+    if not isinstance(doc, dict):
+        return None
+    try:
+        count = int(doc.get("daily_count") or 0)
+        cap = int(doc.get("daily_cap") or 0)
+    except (TypeError, ValueError):
+        return None
+    if count < 0 or cap <= 0:
+        return None
+    return count, cap
+
+
+def boss_auto_cap_reached(doc):
+    """True when today's auto turns are spent: the watcher is standing down."""
+    figures = boss_auto_cap_count(doc)
+    return bool(figures) and figures[0] >= figures[1]
+
+
+def boss_auto_cap_line(doc):
+    """``auto-wake paused: daily limit reached (200/200)``, or "" while it runs.
+
+    The TUI's status line prepends this to whatever else it says, so the pause
+    is stated in plain words with the figures that explain it instead of only
+    riding along as a counter the human has to compare against a cap.
+    """
+    if not boss_auto_cap_reached(doc):
+        return ""
+    count, cap = boss_auto_cap_count(doc)
+    return "%s (%d/%d)" % (BOSS_AUTO_CAP_NOTICE, count, cap)
+
+
+# ---------------------------------------------------------------------------
 # The chat's queue: messages typed while a turn is already running
 # ---------------------------------------------------------------------------
 

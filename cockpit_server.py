@@ -2812,7 +2812,9 @@ AUTO_REPORT_PROMPT_CHARS = 8000
 #: Project whose tasks always wake the pinned boss conversation.
 BOSS_AUTO_OWN_PROJECT = "agent-orchestrator"
 #: How many auto boss turns one day may start before the watcher stands down.
-BOSS_AUTO_DEFAULT_CAP = 10
+#: Two hundred turns is a working day's worth of hands-off progress; the cap is
+#: a runaway guard, not a budget the operator has to think about.
+BOSS_AUTO_DEFAULT_CAP = 200
 #: How much of a finished auto turn's answer rides along in its summary line.
 BOSS_AUTO_SUMMARY_CHARS = 200
 
@@ -3140,7 +3142,7 @@ class BossAutoWatcher:
         self.daily_cap = max(1, int(daily_cap or BOSS_AUTO_DEFAULT_CAP))
         self._clock = clock
         # The local calendar day the daily cap counts in (the operator's own
-        # clock: "ten turns a day" means their day, not UTC's).
+        # clock: "200 turns a day" means their day, not UTC's).
         self._day = day if day is not None else self._local_day
         self._dispatch = dispatch
         self._lock = threading.RLock()
@@ -3197,7 +3199,12 @@ class BossAutoWatcher:
     # -- the switch --------------------------------------------------------
 
     def status(self):
-        """The status the badge and ``GET /v1/boss/auto`` report."""
+        """The status the badge and ``GET /v1/boss/auto`` report.
+
+        ``daily_count >= daily_cap`` is the stand-down state: the watcher starts
+        no further auto turn today, so a client can read the cap's remaining
+        room straight off the two figures without a separate flag.
+        """
         doc = self._doc()
         day = self._today()
         count = int(doc["daily_count"]) if doc["day"] == day else 0
@@ -3535,6 +3542,11 @@ class BossAutoWatcher:
 
 BOSS_AUTO_CAP_NOTE = ("[auto] daily cap reached: %(count)d/%(cap)d auto turns "
                       "today, standing down until tomorrow")
+#: The job's ``stuck_reason`` when a waiting task cannot be woken because the
+#: day's auto turns are spent: the one place the pause is described, so the
+#: dashboard, the job status and the tests all say the same thing.
+BOSS_AUTO_CAP_PAUSE_REASON = ("auto-boss daily cap reached; step in to handle "
+                              "finished task")
 
 
 def _auto_task_id(task):
@@ -3929,7 +3941,7 @@ class MessageQueueDispatcher:
                         blocked_reason = "auto-boss is muted; step in to handle finished task"
                     elif (wdoc.get("day") == watcher._today()
                           and int(wdoc.get("daily_count") or 0) >= watcher.daily_cap):
-                        blocked_reason = "auto-boss daily cap reached; step in to handle finished task"
+                        blocked_reason = BOSS_AUTO_CAP_PAUSE_REASON
                 if blocked_reason:
                     has_queued = bool(store.queued_message_count(conversation_id))
                     note = ("Queued messages are waiting (%s)." % blocked_reason
@@ -8462,9 +8474,10 @@ def build_parser():
                              "polls; the watcher starts one boss turn when a task "
                              "moves into ready/rejected/escalated. 0 (or a negative "
                              "value) turns it off entirely (default 60)")
-    parser.add_argument("--boss-daily-cap", type=int, default=10,
+    parser.add_argument("--boss-daily-cap", type=int, default=BOSS_AUTO_DEFAULT_CAP,
                         help="how many auto boss turns one day may start before the "
-                             "watcher stands down until tomorrow (default 10)")
+                             "watcher stands down until tomorrow (default %d)"
+                             % BOSS_AUTO_DEFAULT_CAP)
     return parser
 
 

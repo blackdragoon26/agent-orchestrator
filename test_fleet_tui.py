@@ -12362,6 +12362,110 @@ class TestFleetTuiCockpitRestart(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
+class TestFleetTuiBossDailyCap(unittest.TestCase):
+    """The spent daily auto-turn cap, painted on ``#status`` in plain words.
+
+    The assertions read the *mounted* ``#status`` widget, not
+    ``_status_line()``: the notice has to survive the refresh that brings the
+    figures in, the turn that spends the cap, and the daily reset that clears
+    it -- a stale line that only the next unrelated repaint fixes would still
+    pass a direct ``_status_line()`` check while the screen says the wrong
+    thing.
+    """
+
+    NOW = 2000.0
+
+    def _app(self, cockpit, refresh=60.0):
+        app = fleet_tui.FleetTuiApp(
+            client=_FakeClient(),
+            projects_file="/tmp/projects.json",
+            refresh=refresh,
+            clock=lambda: self.NOW,
+            cockpit_client=cockpit,
+        )
+        return app
+
+    def _cockpit(self):
+        cockpit = _FakeCockpit(now=self.NOW)
+        conv = _cockpit_conversation("c1", "alpha", "chat one", 30.0)
+        cockpit.add_conversation(conv, messages=[])
+        return cockpit
+
+    @staticmethod
+    def _status(app):
+        return _widget_plain(app.query_one("#status"))
+
+    def test_the_cap_notice_is_painted_when_the_last_turn_is_used(self):
+        async def _run():
+            cockpit = self._cockpit()
+            cockpit.boss_auto = {"quiet": False, "daily_count": 199,
+                                 "daily_cap": 200, "updating": False}
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                await pilot.pause(0.05)
+                # one turn of room left: no pause claimed on the widget
+                self.assertEqual(app.boss_auto_badge_text(), "AUTO 199/200")
+                self.assertNotIn("auto-wake paused", self._status(app))
+
+                # the refresh that spends the day's last turn repaints #status
+                cockpit.boss_auto = {"quiet": False, "daily_count": 200,
+                                     "daily_cap": 200, "updating": False}
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertEqual(app.boss_auto_badge_text(), "AUTO 200/200")
+                self.assertIn("auto-wake paused: daily limit reached (200/200)",
+                              self._status(app))
+
+                # midnight: the counter resets and the notice leaves the line
+                cockpit.boss_auto = {"quiet": False, "daily_count": 0,
+                                     "daily_cap": 200, "updating": False}
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertEqual(app.boss_auto_badge_text(), "AUTO 0/200")
+                self.assertNotIn("auto-wake paused", self._status(app))
+                self.assertNotIn("daily limit reached", self._status(app))
+
+        asyncio.run(_run())
+
+    def test_a_first_load_already_at_the_cap_paints_the_notice(self):
+        async def _run():
+            cockpit = self._cockpit()
+            cockpit.boss_auto = {"quiet": False, "daily_count": 200,
+                                 "daily_cap": 200, "updating": False}
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                await pilot.pause(0.05)
+                self.assertIn("auto-wake paused: daily limit reached (200/200)",
+                              self._status(app))
+
+        asyncio.run(_run())
+
+    def test_the_notice_is_plain_ascii_on_a_narrow_screen(self):
+        async def _run():
+            cockpit = self._cockpit()
+            cockpit.boss_auto = {"quiet": True, "daily_count": 200,
+                                 "daily_cap": 200, "updating": False}
+            app = self._app(cockpit)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.1)
+                await app._rebuild()
+                await pilot.pause(0.05)
+                status = self._status(app)
+                self.assertIn("auto-wake paused: daily limit reached (200/200)",
+                              status)
+                self.assertEqual(len(status.splitlines()), 1)
+                self.assertLessEqual(len(status), app.screen.size.width)
+                # quiet on top of the spent cap still says the pause first
+                self.assertEqual(app.boss_auto_badge_text(), "QUIET 200/200")
+
+        asyncio.run(_run())
+
+
+@unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
 class TestFleetTuiUpdateRestart(unittest.TestCase):
     """Other chats with queued messages stay still during an update.
 

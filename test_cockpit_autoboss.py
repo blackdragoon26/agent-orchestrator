@@ -291,6 +291,35 @@ class WatcherTest(unittest.TestCase):
         status = harness.watcher.status()
         self.assertEqual((status["day"], status["daily_count"]), ("2024-05-02", 1))
 
+    def test_the_default_cap_is_two_hundred_turns_a_day(self):
+        # One number, in the module, on the watcher and behind the flag: 200
+        # auto turns a day before the watcher stands down until tomorrow.
+        self.assertEqual(cockpit_server.BOSS_AUTO_DEFAULT_CAP, 200)
+        self.assertEqual(cockpit_server.build_parser().parse_args(
+            ["--host", "127.0.0.1"]).boss_daily_cap,
+                         cockpit_server.BOSS_AUTO_DEFAULT_CAP)
+        harness = self.harness(tasks=[])
+        watcher = cockpit_server.BossAutoWatcher(harness.state, interval=60.0)
+        self.assertEqual(watcher.status()["daily_cap"], 200)
+
+    def test_a_spent_cap_is_visible_in_the_status_the_badge_reads(self):
+        # What ``GET /v1/boss/auto`` sends: today's turns and the cap, so a
+        # client reads the stand-down straight off ``count >= cap``.
+        harness = self.harness(tasks=[task("t_a", "queued", 1.0),
+                                      task("t_b", "queued", 2.0),
+                                      task("t_c", "queued", 3.0)], cap=2)
+        harness.watcher.tick()  # seed
+        for task_id in ("t_a", "t_b", "t_c"):
+            harness.queue.set_status(task_id, READY)
+        self.assertEqual(harness.watcher.tick(), "t_a")
+        self.assertEqual(harness.watcher.tick(), "t_b")
+        status = harness.watcher.status()
+        self.assertEqual((status["daily_count"], status["daily_cap"]), (2, 2))
+        # t_c is still waiting to be woken: the cap is what holds it back
+        self.assertIsNone(harness.watcher.tick())
+        self.assertEqual(harness.watcher.status()["daily_count"], 2)
+        self.assertEqual(harness.seen()["t_c"], "queued")
+
     # -- the status the badge reads -----------------------------------------
 
     def test_status_reports_the_vetted_shape(self):

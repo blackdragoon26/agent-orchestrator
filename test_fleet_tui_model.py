@@ -1799,5 +1799,41 @@ class TestActivationWaitLabel(unittest.TestCase):
                          "waiting for worker task")
 
 
+class TestBossAutoDailyCap(unittest.TestCase):
+    """The day's auto-turn cap, said in plain words instead of a bare figure."""
+
+    def test_the_notice_appears_only_once_the_cap_is_reached(self):
+        self.assertEqual(model.boss_auto_cap_line(
+            {"quiet": False, "daily_count": 199, "daily_cap": 200}), "")
+        self.assertEqual(model.boss_auto_cap_line(
+            {"quiet": False, "daily_count": 200, "daily_cap": 200}),
+            "auto-wake paused: daily limit reached (200/200)")
+        # and it stays up while the counter cannot grow any further
+        self.assertEqual(model.boss_auto_cap_line(
+            {"quiet": False, "daily_count": 201, "daily_cap": 200}),
+            "auto-wake paused: daily limit reached (201/200)")
+
+    def test_the_predicate_reads_the_two_figures_the_server_sends(self):
+        self.assertFalse(model.boss_auto_cap_reached(
+            {"daily_count": 0, "daily_cap": 200}))
+        self.assertTrue(model.boss_auto_cap_reached(
+            {"daily_count": 200, "daily_cap": 200}))
+        self.assertTrue(model.boss_auto_cap_reached(
+            {"daily_count": "200", "daily_cap": "200"}))
+
+    def test_an_unknown_or_unreadable_status_never_claims_a_pause(self):
+        for doc in (None, {}, {"daily_count": 200}, {"daily_cap": 200},
+                    {"daily_count": None, "daily_cap": None},
+                    {"daily_count": "lots", "daily_cap": 200},
+                    {"daily_count": 200, "daily_cap": 0}):
+            self.assertFalse(model.boss_auto_cap_reached(doc), doc)
+            self.assertEqual(model.boss_auto_cap_line(doc), "", doc)
+
+    def test_the_ascii_only_screen_gets_the_same_words(self):
+        line = model.boss_auto_cap_line({"daily_count": 200, "daily_cap": 200})
+        self.assertEqual(line, "%s (200/200)" % model.BOSS_AUTO_CAP_NOTICE)
+        self.assertTrue(line.isascii())
+
+
 if __name__ == "__main__":
     unittest.main()

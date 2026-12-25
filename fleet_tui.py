@@ -11535,8 +11535,14 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
                 ascii_only=self.ascii_only)
         else:
             line = self._status_text
+        sep = "|" if self.ascii_only else "·"
+        cap_line = fleet_tui_model.boss_auto_cap_line(self._boss_auto)
+        if cap_line:
+            # The day's auto turns are spent: the pause is the news, so it goes
+            # first and in plain words -- the badge's ``200/200`` alone asks the
+            # human to remember what the second number was.
+            line = ("%s %s %s" % (cap_line, sep, line)) if line else cap_line
         if self._cockpit_updating:
-            sep = "|" if self.ascii_only else "·"
             note = "fleet is updating"
             line = ("%s %s %s" % (note, sep, line)) if line else note
         elif self._cockpit_disconnected:
@@ -11544,7 +11550,6 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             # says, it also says ``disconnected`` (the dashboard keeps its
             # last good data instead of blanking). The note goes first, so a
             # long error beside it can never push it off a narrow line.
-            sep = "|" if self.ascii_only else "·"
             note = "disconnected - reconnecting..."
             line = ("%s %s %s" % (note, sep, line)) if line else note
         return line
@@ -11622,6 +11627,8 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             return
         self._boss_auto = result if isinstance(result, dict) else dict(doc, quiet=want)
         self._render_boss_auto()
+        # Quiet is not the daily cap, but the status line reads the same dict.
+        self._render_status()
         self._set_status("auto boss quiet: %s" % ("on" if want else "off"))
 
     async def _rebuild(self) -> None:
@@ -11910,7 +11917,14 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             # A None while the cockpit is away is not an answer: the last good
             # badge stays up with the rest of the last good data instead of
             # blanking while the restart lasts.
-            self._boss_auto = boss_auto if isinstance(boss_auto, dict) else None
+            new_boss_auto = boss_auto if isinstance(boss_auto, dict) else None
+            if new_boss_auto != self._boss_auto:
+                # The status line reads the watcher's figures (the daily-limit
+                # notice is prefixed from them), so every real change repaints
+                # it at once -- the 199->200 turn that spends the cap, and the
+                # daily reset back to 0 that clears the notice.
+                self._boss_auto = new_boss_auto
+                self._render_status()
         deletions = payload.get("project_deletions")
         if deletions is not None:
             self._project_deletions = list(deletions)

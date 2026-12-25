@@ -6144,7 +6144,7 @@ class BossAutoHTTPTest(unittest.TestCase):
         self.assertFalse(doc["enabled"])       # --boss-watch-interval 0
         self.assertFalse(doc["quiet"])
         self.assertEqual(doc["daily_count"], 0)
-        self.assertEqual(doc["daily_cap"], 10)
+        self.assertEqual(doc["daily_cap"], 200)
         self.assertFalse(doc["in_flight"])
         self.assertEqual(doc["last_summary"], "")
         self.assertFalse(doc["updating"])
