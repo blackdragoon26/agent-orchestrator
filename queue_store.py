@@ -2326,13 +2326,15 @@ class QueueStore:
                 status, feedback = task["status"], None
                 cancelled_now = False
                 if status in ("running", "reviewing"):
-                    if interruptions >= 2:
-                        status = "escalated"
-                        feedback = f"{interruptions} ambiguous attempts"
-                    elif task["cancel_requested"]:
+                    # A cancel the owner already asked for wins over the retry
+                    # count: a second dead runner never revives a cancelled task.
+                    if task["cancel_requested"]:
                         status = "cancelled"
                         # Lease expiry cancels without the runner's confirmed result.
                         cancelled_now = True
+                    elif interruptions >= 2:
+                        status = "escalated"
+                        feedback = f"{interruptions} ambiguous attempts"
                     elif status == "reviewing":
                         status = "review_pending"
                     else:
@@ -2348,12 +2350,36 @@ class QueueStore:
                 )
             return [task_id for task_id, _ in affected]
 
+    def _maybe_expire_leases(self):
+        """Reclaim expired leases before a read answers with a stale status.
+
+        Only a lease call sweeps expired leases, so a task whose runner died
+        and that nobody asks for again would read as ``running`` (or
+        ``reviewing``) for ever. Every read entry point that reports task or
+        attempt state -- ``get_task``, ``list_tasks``, ``list_runners``,
+        ``cancel`` -- calls this first. The probe is a plain read, so the
+        common case -- nothing is expired -- costs no write transaction. It
+        must run outside a ``self._transaction()`` block: ``expire_leases``
+        writes on a connection of its own.
+        """
+        with self._transaction(write=False) as db:
+            expired = db.execute(
+                """
+                SELECT 1 FROM attempts
+                WHERE status = 'launching' AND lease_expires < ? LIMIT 1
+                """,
+                (self._clock(),),
+            ).fetchone()
+        if expired is not None:
+            self.expire_leases()
+
     def resolve_task_id(self, ref, allow_partial=False):
         """Resolve a task ID or short name to its canonical task_id."""
         with self._transaction(write=False) as db:
             return _resolve_task_id(db, ref, allow_partial=allow_partial)
 
     def get_task(self, task_id):
+        self._maybe_expire_leases()
         with self._transaction(write=False) as db:
             now = self._clock()
             task = _task_dict(_find_task(db, task_id, _TASK_FIELDS, allow_partial=True))
@@ -2369,6 +2395,7 @@ class QueueStore:
             return task
 
     def list_tasks(self):
+        self._maybe_expire_leases()
         with self._transaction(write=False) as db:
             now = self._clock()
             tasks = {
@@ -2463,6 +2490,9 @@ class QueueStore:
         """Every runner this queue has ever seen or that was ever paused,
         ordered by name, with its last heartbeat/lease time and the attempt
         it is currently launching (if any)."""
+        # A dead runner's lease is not activity: sweep first, so the entry
+        # never names an attempt whose lease already ran out (#34).
+        self._maybe_expire_leases()
         with self._transaction(write=False) as db:
             now = self._clock()
             meta = {}
@@ -2483,10 +2513,10 @@ class QueueStore:
                 active_rows = db.execute(
                     """
                     SELECT id, task_id, kind, provider, model, started FROM attempts
-                    WHERE runner = ? AND status = 'launching'
+                    WHERE runner = ? AND status = 'launching' AND lease_expires >= ?
                     ORDER BY started DESC, rowid DESC
                     """,
-                    (name,),
+                    (name, now),
                 ).fetchall()
                 attempt = active_rows[0] if active_rows else None
                 entry = {
@@ -2529,6 +2559,9 @@ class QueueStore:
             return runners
 
     def cancel(self, task_id):
+        # A task whose runner is gone is not really running: sweep first so
+        # the cancel is confirmed now instead of waiting for a dead lease.
+        self._maybe_expire_leases()
         with self._transaction() as db:
             row = _find_task(db, task_id, "id, status")
             canonical_id, status = row["id"], row["status"]

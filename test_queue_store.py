@@ -1748,3 +1748,103 @@ class FallbackNoteTest(unittest.TestCase):
         self.assertEqual(task_y["status"], "review_pending")
         self.assertIn("blocked:", task_y["waiting_reason"])
         self.assertIn("claude", task_y["waiting_reason"])
+
+
+class DeadRunnerOnReadTest(unittest.TestCase):
+    """A runner that dies is noticed without another runner polling.
+
+    Nothing swept expired leases except a lease call, so a task whose runner
+    vanished used to read ``running`` (or ``reviewing``) for ever, and its
+    runner to look busy for ever (#34). And a task the owner had already
+    cancelled escalated instead of cancelling when its second runner died too
+    (#35).
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.path = str(self.home / "queue.db")
+        self.clock = Clock()
+        self.s = QueueStore(self.path, clock=self.clock)
+
+    def submit(self, **kw):
+        args = dict(project="sandbox", base_sha=SHA, task="do it")
+        args.update(kw)
+        return self.s.submit(**args)
+
+    def reopened(self):
+        """A fresh store on the same database: no in-process state can help."""
+        return QueueStore(self.path, clock=self.clock)
+
+    def die(self, lease_seconds=10):
+        """Lease the one task, then let the wall clock run past its lease."""
+        self.s.lease_work("vm", ["codex"], lease_seconds=lease_seconds)
+        self.clock.t += lease_seconds + 1
+
+    def test_35_a_cancelled_task_whose_second_runner_dies_stays_cancelled(self):
+        self.submit(task_id="x")
+        self.die()
+        self.assertEqual(self.s.expire_leases(), ["x"])          # first dead runner
+        self.assertEqual(self.s.get_task("x")["status"], "queued")
+        again = self.s.lease_work("vm", ["codex"], lease_seconds=10)
+        self.assertEqual(again["task_id"], "x")
+        self.s.cancel("x")                                       # owner gives up
+        self.assertEqual(self.s.get_task("x")["status"], "running")
+        self.clock.t += 11
+        self.assertEqual(self.s.expire_leases(), ["x"])          # second dead runner
+        task = self.s.get_task("x")
+        self.assertEqual(task["status"], "cancelled")
+        # the runner never confirmed it, so the cancel is not confirmed either
+        self.assertIs(task["cancel_confirmed"], False)
+
+    def test_34_get_task_reclaims_a_lease_its_runner_never_renewed(self):
+        self.submit(task_id="x")
+        self.die()
+        task = self.reopened().get_task("x")
+        self.assertEqual(task["status"], "queued")
+        self.assertEqual([a["status"] for a in task["attempts"]], ["ambiguous"])
+
+    def test_34_list_tasks_reclaims_a_lease_its_runner_never_renewed(self):
+        self.submit(task_id="y")
+        self.die()
+        statuses = {task["id"]: task["status"] for task in self.reopened().list_tasks()}
+        self.assertEqual(statuses, {"y": "queued"})
+
+    def test_34_a_cancelled_task_is_reclaimed_as_cancelled(self):
+        self.submit(task_id="c")
+        self.die()
+        self.s.cancel("c")
+        statuses = {task["id"]: task["status"] for task in self.reopened().list_tasks()}
+        self.assertEqual(statuses, {"c": "cancelled"})
+
+    def test_34_a_second_dead_runner_still_escalates_on_read(self):
+        self.submit(task_id="e")
+        self.die()
+        self.reopened().list_tasks()                             # first interruption
+        self.s.lease_work("vm", ["codex"], lease_seconds=10)
+        self.clock.t += 11
+        self.assertEqual(self.reopened().get_task("e")["status"], "escalated")
+
+    def test_34_list_runners_stops_calling_the_dead_lease_active(self):
+        self.submit(task_id="r")
+        self.die()
+        # `fleet runners` and the cockpit build their runner list from here: a
+        # lease that ran out must not be shown as a runner still at work.
+        [runner] = self.reopened().list_runners()
+        self.assertEqual(runner["runner"], "vm")
+        self.assertIsNone(runner["task_id"])
+        self.assertIsNone(runner["attempt_id"])
+        self.assertEqual(runner["active_attempts"], [])
+        # The reclaim itself happened, not just the filter.
+        self.assertEqual(self.s.get_task("r")["status"], "queued")
+        self.assertEqual([a["status"] for a in self.s.get_task("r")["attempts"]],
+                         ["ambiguous"])
+
+    def test_34_a_live_lease_is_still_reported_as_active(self):
+        self.submit(task_id="live")
+        self.s.lease_work("vm", ["codex"], lease_seconds=10)
+        self.clock.t += 5
+        [runner] = self.reopened().list_runners()
+        self.assertEqual(runner["task_id"], "live")
+        self.assertEqual([a["task_id"] for a in runner["active_attempts"]], ["live"])
