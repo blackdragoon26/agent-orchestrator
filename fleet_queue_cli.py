@@ -546,7 +546,8 @@ def _update_projects_file(projects_file, name, target_real, force):
                 raise ValueError("project %s is already mapped to %s (use --force to replace)"
                                  % (name, raw))
             if not replaced:
-                new_entries.append({"name": name, "path": target_real})
+                entry["path"] = target_real
+                new_entries.append(entry)
                 replaced = True
             continue
         new_entries.append(entry)

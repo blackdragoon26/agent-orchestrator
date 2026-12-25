@@ -577,6 +577,16 @@ class FleetQueueCliProjectsTest(unittest.TestCase):
         p1_entry = next(e for e in doc_after_refusal["projects"] if e["name"] == "p1")
         self.assertEqual(p1_entry["path"], os.path.realpath(repo1))
 
+        # Extra keys on the existing mapping must survive a forced path change
+        for entry in doc_after_refusal["projects"]:
+            if entry["name"] == "p1":
+                entry.update({
+                    "test": "pytest -q",
+                    "roles": ["dev"],
+                    "acceptance_prefix": "A-",
+                })
+        nested_projects.write_text(json.dumps(doc_after_refusal), encoding="utf-8")
+
         # With --force -> replaced, other entries & unknown keys kept, mode 0600
         r = self._cli("project", "add", str(repo1_alt), "--force", "--no-wait",
                       env_extra=env_nested)
@@ -585,6 +595,9 @@ class FleetQueueCliProjectsTest(unittest.TestCase):
         doc_after_force = json.loads(nested_projects.read_text(encoding="utf-8"))
         by_name = {e["name"]: e for e in doc_after_force["projects"]}
         self.assertEqual(by_name["p1"]["path"], os.path.realpath(repo1_alt))
+        self.assertEqual(by_name["p1"]["test"], "pytest -q")
+        self.assertEqual(by_name["p1"]["roles"], ["dev"])
+        self.assertEqual(by_name["p1"]["acceptance_prefix"], "A-")
         self.assertEqual(by_name["keeper"]["test"], "pytest -q")
         self.assertEqual(by_name["keeper"]["after_apply"],
                          [{"if_changed": ["*.py"], "run": "true"}])
