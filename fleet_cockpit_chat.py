@@ -2398,6 +2398,14 @@ class ChatEngine:
         project repo is not available and VibeFailure when the very first
         subprocess run fails before producing anything.
 
+        A review-fix round that cannot start raises the provider's own error
+        too, but only after the answer the first round already gave -- and the
+        usage it spent -- is stored: a fix round that never began cannot take a
+        reply that did land with it. That reply is stored behind the same "Not
+        done yet" notice every other unpassed review writes, carrying the
+        reviewer's reason and the round that never began, so the transcript
+        never ends in a "done" the review refused.
+
         The user's own message is stored the moment the turn starts, before any
         subprocess runs: it is what the human said, so it stays in the
         transcript through a failure, a stop, a repaint and a session rollover.
@@ -2512,32 +2520,7 @@ class ChatEngine:
             # The user row is already in the transcript (written at turn start);
             # a multi-chunk message is still exactly one user row, and the
             # answer follows it.
-            if run.note:
-                # A fallback or a provider switch is the user's business: one
-                # plain system row, before the answer it explains, never inside
-                # it.
-                self.store.append_message(conversation_id, "system", run.note)
-            message, _entry = self.store.append_message(
-                conversation_id, "assistant", reply, stopped=run.stopped,
-                usage=run.usage)
-            if run.tokens:
-                # session_tokens takes only the part of the spend that belongs
-                # to the session still current at the end of the message: a
-                # rollover must never charge the fresh session with the old
-                # one's spend.
-                self.store.add_usage(conversation_id, run.tokens,
-                                     session_tokens=run.session_spend)
-            if run.role:
-                # Which provider, model and effort the conversation's session
-                # really runs on now: the header and GET
-                # /v1/conversations/{id} read this, so a fallback is visible
-                # instead of guessed at, and the next message knows whether the
-                # stored session still matches the resolved triple.
-                self.store.set_session_provider(conversation_id,
-                                                run.role["provider"],
-                                                model=run.role.get("model"),
-                                                effort=run.role.get("effort"),
-                                                fallback=run.fallback)
+            message = self._store_answer(conversation_id, reply, run)
             failed = False
         finally:
             # A turn that raised ends failed, one that answered ends done: the
@@ -2553,6 +2536,41 @@ class ChatEngine:
                        review_failed=run.review_failed,
                        review_detail=run.review_detail,
                        limit_reason=run.limit_reason)
+
+    def _store_answer(self, conversation_id, reply, run):
+        """Store what one message produced: its note, answer and accounting.
+
+        One place so that the two callers -- the normal end of :meth:`run` and
+        a review-fix round that could not start, which has to keep the answer
+        the first round already gave -- write the same rows and counters, once
+        each, never twice.
+        """
+        if run.note:
+            # A fallback or a provider switch is the user's business: one
+            # plain system row, before the answer it explains, never inside
+            # it.
+            self.store.append_message(conversation_id, "system", run.note)
+        message, _entry = self.store.append_message(
+            conversation_id, "assistant", reply, stopped=run.stopped,
+            usage=run.usage)
+        if run.tokens:
+            # session_tokens takes only the part of the spend that belongs to
+            # the session still current at the end of the message: a rollover
+            # must never charge the fresh session with the old one's spend.
+            self.store.add_usage(conversation_id, run.tokens,
+                                 session_tokens=run.session_spend)
+        if run.role:
+            # Which provider, model and effort the conversation's session
+            # really runs on now: the header and GET
+            # /v1/conversations/{id} read this, so a fallback is visible
+            # instead of guessed at, and the next message knows whether the
+            # stored session still matches the resolved triple.
+            self.store.set_session_provider(conversation_id,
+                                            run.role["provider"],
+                                            model=run.role.get("model"),
+                                            effort=run.role.get("effort"),
+                                            fallback=run.fallback)
+        return message
 
     @staticmethod
     def _merge_runs(first_run, second_run):
@@ -2708,11 +2726,38 @@ class ChatEngine:
             )
             fix_conv = self.store.get_conversation(conversation_id)
             fix_dir = os.path.join(output_dir, "review-fix")
-            fix_run = self._drive(
-                fix_conv, project, repo, fix_prompt, fix_prompt, fix_dir,
-                started, create=False, is_boss=is_boss, role=role,
-                runner=runner, stop=stop,
-            )
+            try:
+                fix_run = self._drive(
+                    fix_conv, project, repo, fix_prompt, fix_prompt, fix_dir,
+                    started, create=False, is_boss=is_boss, role=role,
+                    runner=runner, stop=stop,
+                )
+            except Exception:
+                # The fix round could not start at all. The answer the first
+                # round gave is real work and real spend, so it is stored here,
+                # with its usage, before the failure leaves the turn. But the
+                # review did not pass, so the transcript must not end in the
+                # "done" the model wrote: the same notice every other unpassed
+                # exit writes goes in front of it, with the reviewer's own
+                # reason and the round that never began. The unreviewed
+                # baseline stays on file, so a later turn still cannot claim
+                # done.
+                details = "; ".join(
+                    "%s: %s" % (r.get("reviewer") or "another model",
+                                r.get("reason") or "changes need fixes")
+                    for _rp, _bs, r, _ts in rejected
+                )
+                notice = ("Not done yet — code review did not pass (%s) and "
+                          "the fix round could not start." % details)
+                self.store.append_message(conversation_id, "system", notice)
+                reply = (notice + "\n\n" + reply.strip()) if reply.strip() else notice
+                try:
+                    self._store_answer(conversation_id, reply, run)
+                except Exception:
+                    # A store that also fails must never hide the provider's
+                    # own failure: that is the error the human has to see.
+                    pass
+                raise
             if fix_run.reply.strip():
                 reply = fix_run.reply
             run = self._merge_runs(run, fix_run)

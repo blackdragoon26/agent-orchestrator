@@ -35,7 +35,7 @@ from fleet_cockpit_chat import (
 import cockpit_server
 import fleet_ai_config
 from fleet_cockpit_store import CockpitStore
-from fleet_cockpit_vibe import TurnResult, VibeFailure
+from fleet_cockpit_vibe import ProviderUnavailableError, TurnResult, VibeFailure
 
 
 class FakeClock:
@@ -118,6 +118,32 @@ def stopped(reply, reason, total=100, steps=1, context=False):
 
 def finished(reply, total=100, steps=1):
     return TurnResult(reply, False, usage(total), steps=steps)
+
+
+def init_git_repo(path):
+    """A one-commit git repository, so the review gate has a real baseline."""
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.email", "t@e.invalid"],
+                   check=True)
+    (path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "app.py"], check=True)
+    subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "init"], check=True)
+
+
+def editing_run(text, reply, total=120):
+    """A scripted run that edits ``app.py`` in its workdir and then answers."""
+    def script(record):
+        (Path(record["workdir"]) / "app.py").write_text(text, encoding="utf-8")
+        return finished(reply, total=total, steps=1)
+    return script
+
+
+def failing_run(error):
+    """A scripted run that cannot start: nothing is produced."""
+    def script(record):
+        raise error
+    return script
 
 
 class EngineFixture(unittest.TestCase):
@@ -1306,6 +1332,105 @@ class MachineNameTest(EngineFixture):
         agent = board.agents(conversation["id"])[0]
         self.assertEqual(agent["machine"], "oracle-main")
         self.assertNotIn("oracle-main-fleet", agent["machine"])
+
+
+class ReviewFixRoundFailureTest(unittest.TestCase):
+    """Issue #47: the review gate's single fix round runs before the first
+    answer is stored, so a fix round that cannot start used to take the reply
+    the model had already produced -- and the usage it spent -- with it."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        init_git_repo(self.repo)
+        self.store = CockpitStore(self.tmp / "home")
+        self.store.add_project("proj", str(self.repo), None, "local")
+        self.turns = self.tmp / "turns"
+        self.board = TurnBoard(clock=FakeClock())
+
+    def engine(self, results, reviewer):
+        vibe = FakeVibe(results)
+        engine = ChatEngine(
+            store=self.store, vibe=vibe, turns_dir=str(self.turns),
+            config=ChatConfig(), board=self.board, code_reviewer=reviewer)
+        return engine, vibe
+
+    def conversation(self):
+        return self.store.create_conversation("proj", "session-1")
+
+    def messages(self, conversation):
+        return self.store.read_messages(conversation["id"])
+
+    def test_a_fix_round_that_cannot_start_keeps_the_first_answer_and_usage(self):
+        conversation = self.conversation()
+        error = ProviderUnavailableError("antigravity", "signed out")
+        engine, vibe = self.engine(
+            [editing_run("x = 2\n", "Updated app.py, all done."),
+             failing_run(error)],
+            lambda **kwargs: {"verdict": "reject",
+                              "reason": "missing bounds check",
+                              "reviewer": "claude/sonnet"})
+
+        with self.assertRaises(ProviderUnavailableError) as caught:
+            engine.run(conversation["id"], "change x to 2")
+
+        # The fix round really was attempted on the conversation's session...
+        self.assertEqual([call["kind"] for call in vibe.calls], ["create", "resume"])
+        # ... and its failure still surfaces, naming the provider that died.
+        self.assertEqual(caught.exception.provider, "antigravity")
+
+        # The answer the model already gave is not lost, and neither is its
+        # usage: both are in the transcript a reread shows. The review did not
+        # pass, though, so the transcript does not end in the model's "done":
+        # the notice every other unpassed exit writes goes in front of the
+        # answer, with the reviewer's own reason and the round that never
+        # began.
+        messages = self.messages(conversation)
+        self.assertEqual([message["role"] for message in messages],
+                         ["user", "system", "assistant"])
+        notice = messages[1]["text"]
+        self.assertTrue(notice.startswith("Not done yet"), notice)
+        self.assertIn("claude/sonnet: missing bounds check", notice)
+        self.assertIn("fix round could not start", notice)
+        self.assertTrue(messages[2]["text"].startswith(notice), messages[2]["text"])
+        self.assertIn("Updated app.py, all done.", messages[2]["text"])
+        self.assertEqual(messages[2]["usage"]["total_tokens"], 120)
+        entry = self.store.get_conversation(conversation["id"])
+        self.assertEqual(entry["total_tokens"], 120)
+        self.assertEqual(entry["session_tokens"], 120)
+
+        # The code was never reviewed: the baseline stays on file, so a later
+        # turn still cannot claim done.
+        self.assertTrue(engine._pending_reviews.get(conversation["id"]))
+
+    def test_a_fix_round_that_succeeds_stores_one_answer_and_one_spend(self):
+        conversation = self.conversation()
+        verdicts = [
+            {"verdict": "reject", "reason": "missing bounds check",
+             "reviewer": "claude/sonnet"},
+            {"verdict": "pass", "reason": "", "reviewer": "claude/sonnet"},
+        ]
+        engine, vibe = self.engine(
+            [editing_run("x = 2\n", "Updated app.py, all done.", total=120),
+             editing_run("x = max(0, 2)\n", "Fixed the bounds check.", total=80)],
+            lambda **kwargs: verdicts.pop(0))
+
+        run = engine.run(conversation["id"], "change x to 2")
+
+        self.assertEqual([call["kind"] for call in vibe.calls], ["create", "resume"])
+        # One user row, one assistant row: the fix round extends the answer
+        # instead of appending a second copy of it.
+        messages = self.messages(conversation)
+        self.assertEqual([message["role"] for message in messages],
+                         ["user", "assistant"])
+        self.assertIn("Fixed the bounds check.", messages[1]["text"])
+        self.assertIn("Reviewed by claude/sonnet: passed.", messages[1]["text"])
+        self.assertFalse(run.review_failed)
+        # Both rounds were charged, once each.
+        self.assertEqual(
+            self.store.get_conversation(conversation["id"])["total_tokens"], 200)
 
 
 if __name__ == "__main__":
