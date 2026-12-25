@@ -292,6 +292,57 @@ class StabilizeMarkdownTest(unittest.TestCase):
             "```\na\n```\n\ntext\n")
 
 
+class OneLineFenceTest(unittest.TestCase):
+    """A one-line ```` ```code``` ```` is an inline span, not a code block.
+
+    CommonMark forbids a backtick in a backtick fence's info string, so the
+    line below opens nothing at all.  Reading it as an opener made the whole
+    rest of the reply paint as a code block -- ``stabilize_markdown`` closed
+    the "block" it thought it saw -- and handed the copy button a snippet made
+    of the prose that followed it (issue #57).
+    """
+
+    def test_a_one_line_fence_leaves_the_text_after_it_as_prose(self):
+        text = "```code```\nthe text after it is prose."
+        self.assertEqual(fleet_tui_model.stabilize_markdown(text), text + "\n")
+        self.assertEqual(fleet_tui_model.fenced_code_blocks(text), [])
+
+    def test_a_wider_inline_span_is_not_a_block_either(self):
+        for marker in ("````", "`````"):
+            text = "%scode%s\nstill prose." % (marker, marker)
+            with self.subTest(marker=marker):
+                self.assertEqual(
+                    fleet_tui_model.stabilize_markdown(text), text + "\n")
+                self.assertEqual(fleet_tui_model.fenced_code_blocks(text), [])
+
+    def test_a_backtick_in_the_info_string_never_opens_a_block(self):
+        text = "  ```py`thon\nnot code either."
+        self.assertEqual(fleet_tui_model.stabilize_markdown(text), text + "\n")
+        self.assertEqual(fleet_tui_model.fenced_code_blocks(text), [])
+
+    def test_a_tilde_fence_info_string_may_hold_a_backtick(self):
+        # Only a backtick fence forbids it, so this one is a real block.
+        self.assertEqual(
+            fleet_tui_model.fenced_code_blocks("~~~js`x\nrun()\n~~~\n"),
+            [{"language": "js`x", "code": "run()"}])
+
+    def test_a_real_multiline_block_still_opens(self):
+        for text, language, code in (
+                ("```python\nprint(1)\n```\n", "python", "print(1)"),
+                ("```\nplain\nlines\n```\n", "", "plain\nlines"),
+                ("  ````md\n  x = 1\n  ````\n", "md", "x = 1"),
+                ("~~~sh\nls -l\n~~~\n", "sh", "ls -l")):
+            with self.subTest(text=text):
+                self.assertEqual(fleet_tui_model.fenced_code_blocks(text),
+                                 [{"language": language, "code": code}])
+
+    def test_a_real_block_after_a_one_line_span_is_still_found(self):
+        text = "```code```\nthen:\n\n```python\nprint(1)\n```\n"
+        self.assertEqual(fleet_tui_model.fenced_code_blocks(text),
+                         [{"language": "python", "code": "print(1)"}])
+        self.assertEqual(fleet_tui_model.stabilize_markdown(text), text)
+
+
 def _app(cockpit, cache_dir=None):
     """The dashboard app pointed at one fake cockpit, with a fixed clock.
 

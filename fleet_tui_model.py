@@ -2492,11 +2492,6 @@ def _clip(text, width, ascii_only=False):
 # three spaces of indent. Only the run itself is captured, so a closing fence
 # (no info string) and an opening one match the same way.
 _MD_FENCE = re.compile(r"^\s{0,3}(?P<fence>`{3,}|~{3,})")
-# The same fence, read as an opener: the indentation is kept (the block's own
-# lines are dedented by it) and so is the info string, which is the language tag
-# the block is highlighted with and named by.
-_MD_FENCE_OPEN = re.compile(
-    r"^(?P<indent>[ ]{0,3})(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
 # The block constructs that stand alone on a line.
 _MD_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+\S")
 _MD_QUOTE = re.compile(r"^\s{0,3}>\s*\S")
@@ -2526,6 +2521,22 @@ _MD_INLINE = (
 def _markdown_lines(text):
     """``text`` as lines, with every line ending normalised to ``\\n``."""
     return str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def _fence_opener(line):
+    """``line`` read as a fenced code block's opener, or None when it is not.
+
+    A backtick fence's info string may not contain a backtick (CommonMark), so
+    a one-line inline span like ```` ```code``` ```` opens nothing, and neither
+    does a line such as "```py`thon".  Read as an opener, the span swallowed
+    every line after it as code.
+    """
+    match = _MD_FENCE.match(line)
+    if match is None:
+        return None
+    if match.group("fence")[0] == "`" and "`" in line[match.end():]:
+        return None
+    return match
 
 
 def is_markdown(text):
@@ -2568,7 +2579,7 @@ def stabilize_markdown(text):
     if not body.strip():
         return ""
     fences = [match.group("fence") for match in
-              (_MD_FENCE.match(line) for line in body.split("\n")) if match]
+              (_fence_opener(line) for line in body.split("\n")) if match]
     if len(fences) % 2:
         # The last opener is still open: close it with its own marker.
         body = "%s\n%s\n" % (body.rstrip("\n"), fences[-1])
@@ -2586,23 +2597,27 @@ def fenced_code_blocks(text):
     so without a Markdown parser, so a checkout with no Textual can still check
     the snippet.  A fence opens with ```` ``` ```` or ``~~~`` (three or more,
     indented at most three spaces) and closes with the same character repeated
-    at least as many times; the text of the block is dedented by the fence's own
-    indentation and has its trailing blank space removed, which is exactly what
-    the renderer hands to the block it paints.  A last block that never closes
-    -- a reply still arriving -- runs to the end of the text instead of being
-    dropped, so the button a partial reply shows copies the code it already has.
+    at least as many times; a one-line inline span is not an opener, because a
+    backtick fence's info string may not hold a backtick.  The text of the block
+    is dedented by the fence's own indentation and has its trailing blank space
+    removed, which is exactly what the renderer hands to the block it paints.
+    A last block that never closes -- a reply still arriving -- runs to the end
+    of the text instead of being dropped, so the button a partial reply shows
+    copies the code it already has.
     """
     blocks = []
     lines = _markdown_lines(text)
     index = 0
     total = len(lines)
     while index < total:
-        opening = _MD_FENCE_OPEN.match(lines[index])
+        line = lines[index]
+        opening = _fence_opener(line)
         if opening is None:
             index += 1
             continue
         marker = opening.group("fence")
-        indent = len(opening.group("indent").expandtabs(4))
+        indent = len(line[:opening.start("fence")].expandtabs(4))
+        language = line[opening.end():].strip()
         code_lines = []
         index += 1
         while index < total:
@@ -2615,7 +2630,7 @@ def fenced_code_blocks(text):
             code_lines.append(_dedent_line(line, indent))
             index += 1
         blocks.append({
-            "language": opening.group("info").strip(),
+            "language": language,
             "code": "\n".join(code_lines).rstrip(),
         })
     return blocks
