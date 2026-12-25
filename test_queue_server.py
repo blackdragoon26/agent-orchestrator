@@ -278,7 +278,7 @@ class RunnerFlowTest(ServerTest):
 
     def test_body_limits(self):
         self.submit()
-        code, _ = self.srv.call("POST", "/v1/tasks", self.SUB, raw=b"{" + b" " * (9 * 1024 * 1024) + b"}")
+        code, _ = self.srv.call("POST", "/v1/tasks", self.SUB, raw=b"{" + b" " * (33 * 1024 * 1024) + b"}")
         self.assertEqual(code, 413)
         self.assertEqual(self.srv.call("POST", "/v1/tasks", self.SUB, raw=b"[1,2]")[0], 400)
         self.assertEqual(self.srv.call("POST", "/v1/tasks", self.SUB, raw=b"{bad")[0], 400)

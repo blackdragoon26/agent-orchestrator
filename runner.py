@@ -85,6 +85,23 @@ HTTP_TIMEOUT = 30
 # EOF before closing them.
 PIPE_GRACE = 10.0
 
+# A finished attempt's result is spooled here (one <attempt_id>.json per
+# attempt) when the queue cannot be reached, and delivered on a later tick:
+# the worktree is about to go, so this file is the only copy left.
+PENDING_RESULTS_DIR = "pending_results"
+_ATTEMPT_REPORT_RE = re.compile(
+    r"/v1/attempts/((?:worker|review)_[0-9a-f]{12})/(result|review)")
+# 4xx answers the queue will never change its mind about: the attempt is
+# unknown, stale or too large. Everything else (a lost connection, a 5xx) is
+# an outage, and the result is kept for the next tick.
+_PERMANENT_REJECTS = frozenset({400, 404, 409, 410, 413})
+# The most bytes one report body may have before this runner stops putting it
+# on the wire: the queue's own MAX_BODY, which is also below its DRAIN_CAP.
+# Over MAX_BODY the queue answers 413; past DRAIN_CAP it gives up draining and
+# closes with bytes still unread, and post() sees no status at all -- an
+# apparent outage that would spool a file nothing can ever deliver.
+RESULT_BODY_LIMIT = 32 * 1024 * 1024
+
 _PROJECT_ROLES = ("work", "review")
 SYNC_INTERVAL = 60.0
 CLONE_TIMEOUT = 600
@@ -1010,6 +1027,24 @@ class _LeaseState:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
+
+
+def _body_size(payload):
+    """The bytes post() puts on the wire for one report body."""
+    try:
+        return len(json.dumps(payload).encode("utf-8"))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _error_detail(body):
+    """The queue's own words for a refusal, short enough for a log line."""
+    if isinstance(body, dict):
+        for key in ("error", "reason"):
+            detail = body.get(key)
+            if isinstance(detail, str) and detail.strip():
+                return detail.strip()[:200]
+    return "no detail"
 
 
 class Runner:
@@ -2627,21 +2662,30 @@ class Runner:
             return body, None
         return None, "lease request failed (status %s)" % status
 
+    def _post_report(self, path, payload):
+        """(status, parsed body) of one report, retried on transient failures:
+        status is None when the queue could not be reached at all. 3 total
+        attempts with 2s then 4s backoff; never a retry after 200 or a 4xx."""
+        delays = (2, 4)
+        status, body = None, None
+        for attempt in range(len(delays) + 1):
+            status, body = self.post(path, payload)
+            if status == 200:
+                return status, body
+            retryable = status is None or (isinstance(status, int) and 500 <= status < 600)
+            if not retryable or attempt >= len(delays):
+                return status, body
+            self.sleep(delays[attempt])
+        return status, body
+
     def report(self, path, payload):
         """True when the queue answered a report with 200.
         Retries transient network errors (status is None) and 5xx up to 3 total
-        attempts with 2s then 4s backoff. Never retries 200 or 4xx (e.g. 409)."""
-        delays = (2, 4)
-        status = None
-        for attempt in range(len(delays) + 1):
-            status, _ = self.post(path, payload)
-            if status == 200:
-                return True
-            retryable = status is None or (isinstance(status, int) and 500 <= status < 600)
-            if not retryable or attempt >= len(delays):
-                return False
-            self.sleep(delays[attempt])
-        return False
+        attempts with 2s then 4s backoff. Never retries 200 or 4xx (e.g. 409).
+        A finished attempt's result or verdict goes through
+        _deliver_attempt_report instead: a refusal of one of those is never
+        dropped in silence."""
+        return self._post_report(path, payload)[0] == 200
 
     def release_attempt(self, attempt_id):
         """Cleanly release an attempt back to the queue."""
@@ -2653,6 +2697,183 @@ class Runner:
             "/v1/runners/health",
             self._health_payload(False, state="offline"),
         )
+
+    # -- finished results that must outlive a queue outage --------------------
+
+    def _pending_results_dir(self):
+        return os.path.join(self.home, PENDING_RESULTS_DIR)
+
+    def _spool_result(self, path, payload):
+        """Write one finished attempt's endpoint and payload to disk.
+
+        The file is named after the attempt and appears through a temp file
+        and os.replace, so no reader ever sees half of it. Returns its path,
+        or None when it could not be written (the caller says so on stderr:
+        a result that cannot be kept anywhere is the one thing nobody else
+        can reproduce)."""
+        match = _ATTEMPT_REPORT_RE.fullmatch(path)
+        if match is None:
+            return None
+        attempt_id = match.group(1)
+        folder = self._pending_results_dir()
+        target = os.path.join(folder, attempt_id + ".json")
+        tmp = os.path.join(folder, ".%s.%d.tmp" % (attempt_id, os.getpid()))
+        try:
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            os.chmod(folder, 0o700)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    fd = None
+                    json.dump({"path": path, "payload": payload}, handle)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+            os.replace(tmp, target)
+        except (OSError, TypeError, ValueError) as error:
+            sys.stderr.write("runner: cannot spool the result for %s: %s\n"
+                             % (attempt_id, error))
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return None
+        return target
+
+    def _drop_spooled_result(self, name):
+        try:
+            os.unlink(os.path.join(self._pending_results_dir(), name))
+        except OSError:
+            pass
+
+    @staticmethod
+    def _oversized_result_body(payload, size):
+        """The compact worker result that reports a 413 in place of the patch.
+
+        complete_work reads `refused` and ignores `report` for a code task,
+        so the size limit goes in `refused`: that is the text the task's
+        last_feedback carries. The empty patch keeps the result valid (no
+        tree, no digest to verify)."""
+        cancelled = payload.get("cancel_confirmed")
+        return {
+            "exit_code": 1,
+            "patch_b64": "",
+            "digest": hashlib.sha256(b"").hexdigest(),
+            "tree_id": "",
+            "refused": "patch too large to upload (%d bytes exceeded queue limit)"
+                       % size,
+            "cancel_confirmed": cancelled if isinstance(cancelled, bool) else False,
+            "dropped_files": [],
+        }
+
+    def _deliver_attempt_report(self, path, payload, spool_on_failure=True):
+        """Deliver a finished attempt's result or review verdict.
+
+        The queue answering 2xx is the only success. A queue that cannot be
+        reached, or answers 5xx, is an outage: the exact endpoint and payload
+        are spooled under <home>/pending_results and delivered on a later
+        poll tick, because the worktree is about to be removed. A permanent
+        4xx is never dropped in silence: it is logged with its status and the
+        queue's error detail. A 413 on a worker result is answered with the
+        compact oversized-patch report, never with silence: the size limit is
+        the failure the task has to record.
+
+        The size is checked before the body is posted at all: over the queue's
+        limit the post either earns a 413 or, past its drain cap, a closed
+        connection that looks like an outage -- so a body that large is
+        compacted here (worker result) or dropped with its reason on stderr
+        (anything else) rather than posted and spooled forever.
+
+        Returns the last HTTP status (None when the queue was unreachable)."""
+        size = _body_size(payload)
+        if size > RESULT_BODY_LIMIT:
+            if not path.endswith("/result"):
+                sys.stderr.write(
+                    "runner: %s is %d bytes, over the queue's %d-byte body "
+                    "limit; dropped, it can never be delivered\n"
+                    % (path, size, RESULT_BODY_LIMIT))
+                return 413
+            sys.stderr.write(
+                "runner: %s is %d bytes, over the queue's %d-byte body limit; "
+                "reporting the size limit instead of the patch\n"
+                % (path, size, RESULT_BODY_LIMIT))
+            payload = self._oversized_result_body(payload, size)
+        status, body = self._post_report(path, payload)
+        if status == 413 and path.endswith("/result"):
+            size = _body_size(payload)
+            sys.stderr.write(
+                "runner: %s rejected this result as too large (HTTP 413: %s); "
+                "reporting the size limit instead of the patch\n"
+                % (path, _error_detail(body)))
+            payload = self._oversized_result_body(payload, size)
+            status, body = self._post_report(path, payload)
+        if status == 200:
+            return status
+        if status is None or (isinstance(status, int) and 500 <= status < 600):
+            why = "unreachable" if status is None else "status %d" % status
+            if spool_on_failure:
+                kept = self._spool_result(path, payload)
+                sys.stderr.write(
+                    "runner: %s failed (%s); result %s\n"
+                    % (path, why,
+                       "spooled to %s" % kept if kept
+                       else "could not be spooled and is lost"))
+            else:
+                sys.stderr.write("runner: %s still cannot be delivered (%s); "
+                                 "kept for the next tick\n" % (path, why))
+            return status
+        sys.stderr.write("runner: %s was rejected%s (HTTP %s: %s); dropped\n"
+                         % (path,
+                            " for good" if status in _PERMANENT_REJECTS else "",
+                            status, _error_detail(body)))
+        return status
+
+    def _flush_pending_results(self):
+        """Deliver the finished results a queue outage left behind, oldest
+        first. Called at the top of every poll tick, before new work is
+        leased: a result the queue never took is the one thing this runner
+        holds and nobody else can reproduce.
+
+        One result that cannot go out never holds up the rest: a file the
+        queue still will not take is kept for the next tick, and the loop
+        carries on with the newer ones. A spooled body over the queue's limit
+        is compacted (worker result) or dropped with its reason (anything
+        else) on the way out, so nothing undeliverable stays in the folder."""
+        folder = self._pending_results_dir()
+        try:
+            names = [name for name in os.listdir(folder) if name.endswith(".json")]
+            names.sort(key=lambda name: (os.stat(os.path.join(folder, name)).st_mtime,
+                                         name))
+        except OSError:
+            return
+        for name in names:
+            try:
+                with open(os.path.join(folder, name), "r", encoding="utf-8") as handle:
+                    doc = json.load(handle)
+            except (OSError, UnicodeDecodeError, ValueError) as error:
+                sys.stderr.write("runner: unreadable pending result %s dropped: %s\n"
+                                 % (name, error))
+                self._drop_spooled_result(name)
+                continue
+            path = doc.get("path") if isinstance(doc, dict) else None
+            payload = doc.get("payload") if isinstance(doc, dict) else None
+            if not isinstance(path, str) or not isinstance(payload, dict):
+                sys.stderr.write("runner: malformed pending result %s dropped\n" % name)
+                self._drop_spooled_result(name)
+                continue
+            status = self._deliver_attempt_report(path, payload, spool_on_failure=False)
+            if status == 200:
+                sys.stderr.write("runner: delivered the pending result %s to %s\n"
+                                 % (name, path))
+                self._drop_spooled_result(name)
+            elif status is None or (isinstance(status, int) and 500 <= status < 600):
+                # Still an outage: keep this one for the next tick and go on
+                # with the newer results, which must not wait behind it.
+                continue
+            else:
+                # A permanent answer, already explained on stderr above.
+                self._drop_spooled_result(name)
 
     # -- lease validation ---------------------------------------------------
 
@@ -3274,8 +3495,9 @@ class Runner:
                     "dropped_files": dropped}
         if report is not None:
             body["report"] = report
-        ok = self.report("/v1/attempts/%s/result" % attempt_id, body)
-        return 0 if ok else 1
+        status = self._deliver_attempt_report(
+            "/v1/attempts/%s/result" % attempt_id, body)
+        return 0 if status == 200 else 1
 
     # -- review leases ---------------------------------------------------------
 
@@ -3437,11 +3659,11 @@ class Runner:
                 if written.returncode == 0:
                     tree = written.stdout.strip()
             if applied.returncode != 0 or tree != tree_id:
-                ok = self.report("/v1/attempts/%s/review" % attempt_id, {
+                ok = self._deliver_attempt_report("/v1/attempts/%s/review" % attempt_id, {
                     "verdict": "escalate",
                     "reason": redact.redact("patch does not reproduce its tree"),
                     "tree_id": tree_id, "digest": digest,
-                    "cancel_confirmed": False})
+                    "cancel_confirmed": False}) == 200
                 return 0 if ok else 1
 
             # A reviewing runner never trusts the patch's paths: before
@@ -3449,10 +3671,10 @@ class Runner:
             # same guardrail checks a worker's output gets.
             refused = self._changed_path_refusal(worktree, base_sha)
             if refused is not None:
-                ok = self.report("/v1/attempts/%s/review" % attempt_id, {
+                ok = self._deliver_attempt_report("/v1/attempts/%s/review" % attempt_id, {
                     "verdict": "escalate", "reason": redact.redact(refused),
                     "tree_id": tree_id, "digest": digest,
-                    "cancel_confirmed": False})
+                    "cancel_confirmed": False}) == 200
                 return 0 if ok else 1
 
             # The stray-files rule, before acceptance and any reviewer: added
@@ -3462,13 +3684,13 @@ class Runner:
             added, modified_or_deleted = self._staged_name_status(worktree, base_sha)
             strays = stray_files(added, lease["paths"], lease["task"])
             if strays:
-                ok = self.report("/v1/attempts/%s/review" % attempt_id, {
+                ok = self._deliver_attempt_report("/v1/attempts/%s/review" % attempt_id, {
                     "verdict": "reject",
                     "reason": redact.redact(
                         "Stray files added (remove them): "
                         + ", ".join("%s (%s)" % (p, why) for p, why in strays)),
                     "tree_id": tree_id, "digest": digest,
-                    "cancel_confirmed": False})
+                    "cancel_confirmed": False}) == 200
                 return 0 if ok else 1
             outside = outside_paths(modified_or_deleted, lease["paths"])
             task_text = lease["task"]
@@ -3538,11 +3760,11 @@ class Runner:
                     # Cancelled while acceptance ran: the review adapter is
                     # NOT run; the outcome is posted as a reject.
                     confirmed = self._group_gone(stopped.proc)
-                    ok = self.report("/v1/attempts/%s/review" % attempt_id, {
+                    ok = self._deliver_attempt_report("/v1/attempts/%s/review" % attempt_id, {
                         "verdict": "reject",
                         "reason": redact.redact("cancelled while acceptance was running"),
                         "tree_id": tree_id, "digest": digest,
-                        "cancel_confirmed": confirmed})
+                        "cancel_confirmed": confirmed}) == 200
                     return 0 if ok else 1
                 if astate.timed_out:
                     reason = "acceptance timed out after %ds" % lease["work_limit"]
@@ -3566,10 +3788,10 @@ class Runner:
                     if first_failure is not None:
                         acceptance_result["first_failure"] = redact.redact(first_failure)
                 if acceptance_result is None and pin_mismatch is None:
-                    ok = self.report("/v1/attempts/%s/review" % attempt_id, {
+                    ok = self._deliver_attempt_report("/v1/attempts/%s/review" % attempt_id, {
                         "verdict": verdict, "reason": redact.redact(reason),
                         "tree_id": tree_id, "digest": digest,
-                        "cancel_confirmed": False})
+                        "cancel_confirmed": False}) == 200
                     return 0 if ok else 1
                 if acceptance_result is None:
                     # Inconclusive: the local acceptance failure is not an
@@ -3581,10 +3803,10 @@ class Runner:
             if acceptance.strip() and not self._set_tree(worktree, tree_id):
                 # The check may have changed files, and the reviewer judges what
                 # it sees: exactly the candidate, or nothing.
-                ok = self.report("/v1/attempts/%s/review" % attempt_id, {
+                ok = self._deliver_attempt_report("/v1/attempts/%s/review" % attempt_id, {
                     "verdict": "retry",
                     "reason": "the candidate could not be restored after the check",
-                    "tree_id": tree_id, "digest": digest, "cancel_confirmed": False})
+                    "tree_id": tree_id, "digest": digest, "cancel_confirmed": False}) == 200
                 return 0 if ok else 1
 
             spec = {"task": task_text, "acceptance": lease["acceptance"],
@@ -3689,10 +3911,10 @@ class Runner:
                 failed = sorted(name for name, _ in check_failures(first_failure))
                 reason = ("%s (the check failed once and passed when run again: %s)"
                           % (reason, ", ".join(failed)[:300] or "no test named")).strip()
-            ok = self.report("/v1/attempts/%s/review" % attempt_id, {
+            ok = self._deliver_attempt_report("/v1/attempts/%s/review" % attempt_id, {
                 "verdict": verdict, "reason": redact.redact(reason),
                 "tree_id": tree_id, "digest": digest,
-                "cancel_confirmed": cancel_confirmed})
+                "cancel_confirmed": cancel_confirmed}) == 200
             return 0 if ok else 1
         finally:
             if created:
@@ -3712,6 +3934,7 @@ class Runner:
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.pool) as executor:
             in_flight = set()
             while True:
+                self._flush_pending_results()
                 fill_error = False
                 while len(in_flight) < self.pool:
                     self._capacity_slots = len(in_flight) + 1
@@ -3763,6 +3986,8 @@ class Runner:
             return self._run_pool(once)
         self._capacity_slots = 1
         while True:
+            # Before leasing new work: deliver what an outage left behind.
+            self._flush_pending_results()
             short = self._capacity_short()
             if short is not None:
                 # Not enough disk or memory on this runner: request no lease.

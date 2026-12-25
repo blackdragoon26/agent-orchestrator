@@ -219,6 +219,122 @@ class HappyPathTest(WithQueue):
         self.assertEqual(self.adapter_runs(), [])
 
 
+class OversizedResultTest(WithQueue):
+    """A patch over the queue's body limit must reach a human with the real
+    reason, not as "worker produced no changes" (issue #26)."""
+
+    def test_a_patch_over_the_queue_limit_is_recorded_as_a_size_limit(self):
+        # 25 MiB of random bytes: git's binary patch is ~32 MiB and the base64
+        # result body ~45 MiB, over MAX_BODY but under DRAIN_CAP, so the queue
+        # would answer a plain 413 on the post.
+        self.set_adapter("head -c %d /dev/urandom > big.bin" % (25 * 1024 * 1024))
+        self.submit(paths="big.bin")
+        r = self.run_once(self.url, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("over the queue's", r.stderr)
+        self.assertIn("body limit", r.stderr)
+        task = self.store().get_task("x")
+        self.assertEqual(task["status"], "escalated")
+        self.assertIn("patch too large to upload", task["last_feedback"])
+        self.assertRegex(task["last_feedback"],
+                         r"\(\d+ bytes exceeded queue limit\)")
+        self.assertNotIn("worker produced no changes", task["last_feedback"])
+        self.assertIsNone(self.store().get_patch("x"))
+
+    def test_a_patch_past_the_queue_drain_cap_is_recorded_as_a_size_limit(self):
+        # 45 MiB of random bytes: git's binary patch is ~58 MiB and the base64
+        # result body ~81 MiB, past DRAIN_CAP. The queue stops draining there,
+        # answers 413 and closes with bytes still unread, so the runner would
+        # normally see a reset (no status at all) and spool a file nothing can
+        # ever deliver. The size has to be caught before the post.
+        self.set_adapter("head -c %d /dev/urandom > big.bin" % (45 * 1024 * 1024))
+        self.submit(paths="big.bin")
+        r = self.run_once(self.url, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("over the queue's", r.stderr)
+        self.assertIn("body limit", r.stderr)
+        self.assertNotIn("spooled", r.stderr)
+        task = self.store().get_task("x")
+        self.assertEqual(task["status"], "escalated")
+        self.assertIn("patch too large to upload", task["last_feedback"])
+        self.assertRegex(task["last_feedback"],
+                         r"\(\d+ bytes exceeded queue limit\)")
+        self.assertNotIn("worker produced no changes", task["last_feedback"])
+        self.assertIsNone(self.store().get_patch("x"))
+        spool = self.home / "pending_results"
+        self.assertEqual(sorted(spool.glob("*.json")) if spool.exists() else [], [])
+
+
+class PendingResultFlushTest(WithQueue):
+    """A spooled result the queue can never take must not poison the spool: it
+    goes out as the compact size-limit report, and the newer results behind it
+    are delivered in the same tick."""
+
+    def make_runner(self):
+        args = SimpleNamespace(
+            queue=self.url, token=self.token, providers=["codex"], home=str(self.home),
+            heartbeat=30.0, idle=30.0, pool=1, arch=None, tags=[], opt_in_tags=[],
+            roles=None, auth_checks={},
+            projects={"sandbox": {"path": str(self.repo), "roles": ["work", "review"],
+                                  "acceptance_prefix": None}},
+            projects_path=None, allowed_remotes=None,
+            clone_dir=str(self.home / "clones"), _defer_auto_load=True,
+            adapters={}, reviews={})
+        r = runner.Runner(args)
+        r.sleep = lambda _s: None
+        return r
+
+    def lease_two(self):
+        leases = {}
+        for _ in range(2):
+            code, lease = self.call("POST", "/v1/lease", self.token,
+                                    {"providers": ["codex"]})
+            self.assertEqual(code, 200, lease)
+            leases[lease["task_id"]] = lease["attempt_id"]
+        return leases
+
+    def test_a_spooled_result_past_the_body_limit_does_not_block_the_rest(self):
+        self.submit(paths="README.md")
+        self.submit("y", mode="report", paths="README.md")
+        leases = self.lease_two()
+        folder = self.home / "pending_results"
+        folder.mkdir(parents=True)
+        # Task x: a body past the queue's limit, exactly the spool file an
+        # older runner left behind and can never deliver as it stands.
+        huge = folder / (leases["x"] + ".json")
+        huge.write_text(json.dumps({
+            "path": "/v1/attempts/%s/result" % leases["x"],
+            "payload": {"exit_code": 0, "patch_b64": "A" * (40 * 1024 * 1024),
+                        "digest": hashlib.sha256(b"").hexdigest(), "tree_id": "",
+                        "cancel_confirmed": False, "dropped_files": []}}))
+        # Task y: a good, small result. It is newer, so it comes second and
+        # must not wait behind the one that cannot be delivered.
+        small = folder / (leases["y"] + ".json")
+        small.write_text(json.dumps({
+            "path": "/v1/attempts/%s/result" % leases["y"],
+            "payload": {"exit_code": 0, "patch_b64": "",
+                        "digest": hashlib.sha256(b"").hexdigest(), "tree_id": "",
+                        "cancel_confirmed": False, "dropped_files": [],
+                        "report": "wrote the report"}}))
+        now = time.time()
+        os.utime(huge, (now - 10, now - 10))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.make_runner()._flush_pending_results()
+        log = err.getvalue()
+        self.assertIn("over the queue's", log)
+        self.assertEqual(sorted(p.name for p in folder.glob("*.json")), [])
+        self.assertIn("delivered the pending result %s" % small.name, log)
+        big_task = self.store().get_task("x")
+        self.assertEqual(big_task["status"], "escalated")
+        self.assertIn("patch too large to upload", big_task["last_feedback"])
+        self.assertRegex(big_task["last_feedback"],
+                         r"\(\d+ bytes exceeded queue limit\)")
+        self.assertNotIn("worker produced no changes", big_task["last_feedback"])
+        self.assertIsNone(self.store().get_patch("x"))
+        self.assertEqual(self.store().get_task("y")["status"], "done")
+
+
 class PlacementTest(WithQueue):
     def check_placement(self, task_id):
         r = self.run_once(self.url)
@@ -564,6 +680,155 @@ class HostileHardeningTest(Base):
         body = json.loads(dict(q.requests)[f"/v1/attempts/{self.A}/placement"])
         self.assertEqual(body, {"reason": "worktree add failed"})
         self.assertEqual(keep.read_text(), "mine\n")
+
+
+class FlakyQueue:
+    """A queue that can be taken away: while ``down`` is set, every result
+    post is answered 503, which is what a queue out of service (or half of
+    one) looks like to a runner. Leases and heartbeats still work."""
+
+    def __init__(self, lease):
+        self.leases = list(lease) if isinstance(lease, list) else ([] if lease is None else [lease])
+        self.requests = []
+        self.delivered = []
+        self.down = True
+        # While set, a result post without `refused` is answered 413: the queue
+        # (or a proxy in front of it) refuses bodies the runner thought fine.
+        self.too_large = False
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n)
+                fake.requests.append((self.path, body))
+                if self.path == "/v1/lease":
+                    if not fake.leases:
+                        self.send_response(204)
+                        self.end_headers()
+                        return
+                    data = json.dumps(fake.leases.pop(0)).encode()
+                    self.send_response(200)
+                elif self.path.endswith("/result") and fake.down:
+                    data = b'{"error": "queue is down"}'
+                    self.send_response(503)
+                elif (self.path.endswith("/result") and fake.too_large
+                      and b'"refused"' not in body):
+                    data = b'{"error": "payload too large"}'
+                    self.send_response(413)
+                elif self.path.endswith("/result"):
+                    fake.delivered.append((self.path, json.loads(body)))
+                    data = b'{"status": "review_pending"}'
+                    self.send_response(200)
+                else:
+                    data = b'{"cancel": false}'
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d" % self.httpd.server_port
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class LateTooLargeTest(Base):
+    """A 413 the runner did not foresee -- a queue (or a proxy in front of it)
+    with a lower body limit than this runner assumes -- still goes out as the
+    compact size-limit report, never as silence and never to the spool."""
+
+    def make_runner(self, url):
+        self.home.mkdir(parents=True, exist_ok=True)
+        args = SimpleNamespace(
+            queue=url, token="tok-vm-" + "0" * 8, providers=["codex"],
+            home=str(self.home), heartbeat=30.0, idle=30.0, pool=1, arch=None,
+            tags=[], opt_in_tags=[], roles=None, auth_checks={}, projects={},
+            projects_path=None, allowed_remotes=None,
+            clone_dir=str(self.home / "clones"), _defer_auto_load=True,
+            adapters={}, reviews={})
+        r = runner.Runner(args)
+        r.sleep = lambda _s: None
+        return r
+
+    def test_a_413_on_the_post_is_reported_as_the_size_limit(self):
+        q = FlakyQueue(None)
+        self.addCleanup(q.close)
+        q.down = False
+        q.too_large = True
+        r = self.make_runner(q.url)
+        attempt = "worker_" + "d" * 12
+        path = "/v1/attempts/%s/result" % attempt
+        err = io.StringIO()
+        with redirect_stderr(err):
+            status = r._deliver_attempt_report(path, {
+                "exit_code": 0, "patch_b64": "AAAA",
+                "digest": hashlib.sha256(b"\x00\x00\x00").hexdigest(),
+                "tree_id": "", "cancel_confirmed": False, "dropped_files": []})
+        log = err.getvalue()
+        self.assertEqual(status, 200, log)
+        self.assertIn("HTTP 413", log)
+        self.assertEqual([posted for posted, _body in q.delivered], [path])
+        self.assertIn("patch too large to upload",
+                      q.delivered[0][1]["refused"])
+        spool = self.home / "pending_results"
+        self.assertEqual(sorted(spool.glob("*.json")) if spool.exists() else [], [])
+
+
+class PendingResultTest(Base):
+    """A finished result outlives the queue being away for a few seconds."""
+    lease = HostileQueueTest.lease
+    A = "worker_" + "c" * 12
+
+    def wait_for(self, predicate, timeout=90):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_a_finished_result_is_spooled_and_delivered_on_a_later_tick(self):
+        self.set_adapter("printf 'new\\n' >> README.md")
+        q = FlakyQueue(self.lease(attempt_id=self.A))
+        self.addCleanup(q.close)
+        proc = subprocess.Popen(
+            self.runner_argv(q.url, extra=["--idle", "0.2", "--heartbeat", "5"]),
+            env=self.env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        spool = self.home / "pending_results" / (self.A + ".json")
+        self.assertTrue(self.wait_for(spool.exists),
+                        "the finished result was never spooled to disk")
+        self.assertEqual(self.adapter_runs(), [str(self.home / "work" / self.A)])
+        # The cleanup that removes the worktree must not take the spool with it.
+        self.assertTrue(self.wait_for(lambda: not (self.home / "work" / self.A).exists()))
+        self.assertTrue(spool.exists(), "the spool was lost with the worktree")
+        self.assertEqual(oct(spool.parent.stat().st_mode & 0o777), "0o700")
+        self.assertEqual(oct(spool.stat().st_mode & 0o777), "0o600")
+        doc = json.loads(spool.read_text())
+        self.assertEqual(doc["path"], "/v1/attempts/%s/result" % self.A)
+        self.assertTrue(doc["payload"]["patch_b64"])
+        self.assertEqual(q.delivered, [])
+        # The queue comes back: a later tick delivers the exact same payload.
+        q.down = False
+        self.assertTrue(self.wait_for(lambda: q.delivered),
+                        "the spooled result was never delivered")
+        sent = [("/v1/attempts/%s/result" % self.A, doc["payload"])]
+        self.assertEqual(q.delivered, sent)
+        self.assertTrue(self.wait_for(lambda: not spool.exists()),
+                        "the delivered result was not removed from the spool")
+        proc.kill()
+        _out, err = proc.communicate()
+        self.assertIn("spooled", err.decode("utf-8", "replace"))
+        self.assertIn("delivered the pending result", err.decode("utf-8", "replace"))
 
 
 class WithReviewer(WithQueue):

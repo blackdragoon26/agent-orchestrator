@@ -24,8 +24,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import queue_commits
 from queue_store import ProjectConflict, QueueStore, StaleAttempt, UnknownTask
 
-MAX_BODY = 8 * 1024 * 1024
-DRAIN_CAP = 16 * 1024 * 1024
+MAX_BODY = 32 * 1024 * 1024
+DRAIN_CAP = 64 * 1024 * 1024
 # How long a closing connection may take to drain what the peer still sends.
 # A close() with unread bytes in the receive buffer makes the kernel answer
 # with RST, which the client sees as "Connection reset by peer" even though its
