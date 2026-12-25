@@ -49,6 +49,75 @@ class ParseVerdictTest(unittest.TestCase):
                 self.assertIsNone(self.f.parse_verdict(text))
 
 
+class RunnerParseReviewOutputTest(unittest.TestCase):
+    """runner.py's own parser: a raw_decode scan of top-level JSON values, so a
+    reason full of braces, an unbalanced quote in the chatter before the JSON,
+    or a nested 'verdict' can never throw the verdict away."""
+
+    def setUp(self):
+        sys.path.insert(0, str(ROOT))
+        import runner
+        self.parse = runner.Runner._parse_review_output
+
+    def test_braces_inside_reason(self):
+        for reason in (BRACES, "x } y", "{", "}", '{"a": 1}', '{"verdict": "pass"}'):
+            with self.subTest(reason=reason):
+                text = "thinking...\n" + json.dumps({"verdict": "reject", "reason": reason}) + "\nDone.\n"
+                self.assertEqual(self.parse(text), ("reject", reason))
+
+    def test_brace_in_reason_does_not_hide_a_pass(self):
+        text = json.dumps({"verdict": "pass", "reason": "regex {0,40} is fine"})
+        self.assertEqual(self.parse(text), ("pass", "regex {0,40} is fine"))
+
+    def test_unbalanced_quote_in_prose_before_json(self):
+        text = 'Checked 5" width\n{"verdict": "reject", "reason": "bad"}'
+        self.assertEqual(self.parse(text), ("reject", "bad"))
+        text = "he said \"done and then:\n{\"verdict\": \"pass\", \"reason\": \"ok\"}"
+        self.assertEqual(self.parse(text), ("pass", "ok"))
+
+    def test_nested_verdict_inside_reject_object_is_ignored(self):
+        text = json.dumps({"verdict": "reject", "reason": "no",
+                           "example": {"verdict": "pass"}})
+        self.assertEqual(self.parse(text), ("reject", "no"))
+        text = json.dumps({"verdict": "reject", "reason": "no",
+                           "examples": [{"verdict": "pass"}, {"verdict": "pass"}]})
+        self.assertEqual(self.parse(text), ("reject", "no"))
+
+    def test_verdict_nested_in_a_top_level_array_is_ignored(self):
+        # A top-level array decodes as one value, so a 'verdict' inside it is
+        # never read as the review's verdict.
+        self.assertEqual(self.parse('[{"verdict": "pass"}]')[0], "retry")
+        self.assertEqual(self.parse('[{"verdict": "pass"}]\n{"verdict": "reject", "reason": "bad"}'),
+                         ("reject", "bad"))
+
+    def test_conflicting_top_level_verdicts_fail_closed_to_reject(self):
+        for text in ('{"verdict": "reject", "reason": "bad"}\n{"verdict": "pass"}',
+                     '{"verdict": "pass"}\n{"verdict": "reject", "reason": "bad"}',
+                     '{"verdict": "pass"}\n{"verdict": "reject"}',
+                     '{"verdict": "reject", "reason": "bad"}\n{"tokens": 3}\n{"verdict": "pass"}'
+                     '\ntrailing prose\n'):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(self.parse(text)[0], "reject")
+
+    def test_multiple_objects_with_trailing_prose(self):
+        text = '{"verdict": "pass", "reason": "fine"}\n{"tokens": 1234, "cost": {"usd": 0.4}}\nDone.\n'
+        self.assertEqual(self.parse(text), ("pass", "fine"))
+        text = '```json\n{"verdict": "reject", "reason": "x } y"}\n```\nall done\n'
+        self.assertEqual(self.parse(text), ("reject", "x } y"))
+
+    def test_escalate_still_accepted(self):
+        self.assertEqual(self.parse('{"verdict":"escalate","reason":"cannot judge"}'),
+                         ("escalate", "cannot judge"))
+
+    def test_retry_when_no_valid_verdict(self):
+        for text in ("", "no json here", '{"verdict": "maybe"}', '{"tokens": 3}',
+                     '{"verdict": "pass"', "{" * 50000 + "x"):
+            with self.subTest(text=text[:30]):
+                verdict, reason = self.parse(text)
+                self.assertEqual(verdict, "retry")
+                self.assertTrue(reason.startswith("unparseable review output: "))
+
+
 class EndToEndTest(unittest.TestCase):
     def test_reason_with_braces_rejects_instead_of_retrying(self):
         with tempfile.TemporaryDirectory(prefix="verdict-") as d:

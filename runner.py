@@ -3362,21 +3362,49 @@ class Runner:
 
     @staticmethod
     def _parse_review_output(out_s):
-        """Parse the JSON object between the last '{' and the last '}' of the
-        review adapter's stdout. Returns (verdict, reason): a dict whose
-        'verdict' is pass/reject/escalate is accepted; anything else is a
-        retry with the unparseable tail."""
-        lo = out_s.rfind("{")
-        hi = out_s.rfind("}")
-        parsed = None
-        if 0 <= lo < hi:
+        """Parse the reviewer's ``{"verdict": ..., "reason": ...}`` JSON from the
+        review adapter's stdout. Returns (verdict, reason): a top-level dict
+        whose 'verdict' is pass/reject/escalate is accepted; anything else is a
+        retry with the unparseable tail.
+
+        Every '{' or '[' is a candidate start for ``json.JSONDecoder``.
+        ``raw_decode`` is quote-aware, so a '{' or '}' inside the reason -- or
+        an unbalanced quote in the chatter before the JSON -- never breaks the
+        scan. Only top-level values are inspected: after a successful decode
+        the scan resumes past its end, so a ``{"verdict": "pass"}`` nested
+        inside an outer object or array can never override it. Conflicting
+        top-level verdicts fail closed -- a reject always wins over a pass."""
+        cleaned = str(out_s or "").strip()
+        decoder = json.JSONDecoder()
+        found = []
+        idx = 0
+        while idx < len(cleaned):
+            if cleaned[idx] not in "{[":
+                idx += 1
+                continue
             try:
-                parsed = json.loads(out_s[lo:hi + 1])
+                obj, end = decoder.raw_decode(cleaned, idx)
             except ValueError:
-                parsed = None
-        if (isinstance(parsed, dict)
-                and parsed.get("verdict") in ("pass", "reject", "escalate")):
-            return parsed["verdict"], str(parsed.get("reason") or "")
+                idx += 1
+                continue
+            if isinstance(obj, dict):
+                kind = str(obj.get("verdict") or "").strip().lower()
+                if kind in ("pass", "reject", "escalate"):
+                    found.append(obj)
+            idx = end if end > idx else idx + 1
+        if found:
+            kinds = {str(obj.get("verdict") or "").strip().lower() for obj in found}
+            if "pass" in kinds and "reject" in kinds:
+                # Fail closed: reporting a retry would let the fallback
+                # reviewer turn an explicit reject into a pass.
+                rejects = [obj for obj in found
+                           if str(obj.get("verdict") or "").strip().lower() == "reject"]
+                reject = rejects[-1]
+                return ("reject", str(reject.get("reason") or "").strip()
+                        or "conflicting verdicts in reviewer output")
+            chosen = found[-1]
+            return (str(chosen.get("verdict") or "").strip().lower(),
+                    str(chosen.get("reason") or ""))
         return "retry", "unparseable review output: %s" % out_s[-200:]
 
     def _handle_review(self, lease, attempt_id, repo, base_sha, worktree,
