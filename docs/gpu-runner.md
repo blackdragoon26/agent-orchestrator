@@ -9,6 +9,7 @@ that ask for a GPU. With no GPU online those tasks wait in the queue.
 | takes tasks tagged | `gpu` | `gpu` and `rented` |
 | also has the tag | `nvidia` | `amd` |
 | system tag | `linux`, or `windows` with `--ssh` | `linux` |
+| container jobs | `linux-container`, with `--ssh` and WSL | no |
 | after unplugging | keeps its clone in `~/.fleet-gpu` | deletes its clone and logs |
 
 Needed on the machine: Linux, Python 3.10+, git, this repo, and a working
@@ -46,8 +47,8 @@ another terminal. `bin/fleet gpu check` only shows the card.
 
 ## Use a Windows laptop, with an icon
 
-The laptop needs its NVIDIA driver and Windows' OpenSSH Server. No WSL, no
-Tailscale app, no fleet software and no token. The runner stays on an always-on
+The laptop needs its NVIDIA driver and Windows' OpenSSH Server. No Tailscale app, no
+fleet software and no token. WSL is only for container jobs (below). The runner stays on an always-on
 Linux machine that can reach the laptop with `ssh`.
 
 Build the small program that connects the laptop to your tailnet (it uses
@@ -68,8 +69,9 @@ that user and only with one of those keys, never with a password and never as th
 laptop's owner. The user is not an administrator, is not on the sign-in screen, and
 is disabled while the window is closed. It cannot open the other users' home
 folders, but like every Windows user it can read most folders made directly in
-`C:\`, so keep private files out of those. To change the keys, run
-`install.ps1` again. The ssh settings from before are kept in
+`C:\`, and change them, so keep private files out of those. Delete the folder you ran
+this from: the script keeps a safe copy in `C:\Program Files\gpu-share`. To change the keys, run
+`install.ps1` again (it keeps the name). The ssh settings from before are kept in
 `C:\ProgramData\ssh\sshd_config.before-gpu-share`.
 
 This also puts an icon on the desktop. The first time, its window shows a login link:
@@ -79,7 +81,7 @@ months.
 
 While the window is open, you can `ssh fleet-gpu@gpu-laptop`, the fleet can use the
 card, and the laptop stays awake. Closing it ends every ssh session and takes the
-laptop off the tailnet. It also starts off after a restart. ssh listens on the
+laptop off the tailnet. Signing out does the same. It also starts off after a restart. ssh listens on the
 laptop itself only, so this window is the only way in.
 
 On the always-on machine:
@@ -110,6 +112,90 @@ take a CUDA build, because a plain `pip install torch` gives Windows the CPU-onl
     ssh fleet-gpu@gpu-laptop "python -m pip install --user torch --index-url https://download.pytorch.org/whl/<cuda-version>"
 
 Games and other apps share the card's memory and speed, so close them for big jobs.
+
+## Container jobs on that laptop
+
+A job in a Linux container with the NVIDIA card. It names a repo and commit, an image
+or a Dockerfile, a command, and the files it wants back. Add Linux once, as
+administrator, with the icon's window closed:
+
+    powershell -ExecutionPolicy Bypass -File "C:\Program Files\gpu-share\install.ps1" -Linux
+
+This installs WSL and nothing else: no Docker Desktop, no tray icon, no start menu
+entry, nothing that starts with Windows. It needs virtualization turned on in the
+BIOS, and it stops if somebody on the laptop uses WSL already. The first job then sets
+up a small Linux with Docker (about 1 GB, kept in `fleet-gpu`'s own folder). Restart the
+runner on the always-on machine once, so it offers `linux-container`.
+
+**What happens to a job.** It gets a fresh copy of that small Linux, runs there in a
+container, and then the whole copy is deleted, with its images, build cache and data.
+Only the result, the log and the wanted files come back. The copy can grow to 100 GB,
+so the laptop needs 110 GB free. Closing the window stops the job and WSL as well.
+
+**What a job can reach.** The container is unprivileged. Linux has no access to the
+Windows drives, not even as root, and cannot start Windows programs. A job does reach
+the internet and the network the laptop is in, like the Windows tasks do. There is no
+login on the laptop, so the repo and the image must be public.
+
+As a task, tagged `linux-container`:
+
+    fleet submit --repo . --require-tag gpu --require-tag linux-container \
+        --paths "gpu-result.txt gpu-files" --work-limit 3600 --task \
+    'gpu-repo: https://github.com/<owner>/<repo>
+    gpu-commit: <all 40 characters>
+    gpu-dockerfile: docker/Dockerfile
+    gpu-files: out/report.json, out/plots
+    gpu-run: python3 bench.py --out out
+    Record this run in gpu-result.txt and gpu-files. A failing run is still a valid record.'
+
+| line | |
+|---|---|
+| `gpu-image:` or `gpu-dockerfile:` | one of them; the Dockerfile is a path in the repo |
+| `gpu-repo:`, `gpu-commit:` | leave both out to use the task's own repo and commit |
+| `gpu-run:` | runs with `sh -c`, so the image needs a shell |
+| `gpu-files:` | files or folders to bring back, up to 4 MB in all |
+| `gpu-mode:` | `all-in` (default) or `lowkey` |
+| `gpu-privileged:` | `yes` asks for a privileged container, see below |
+
+`gpu-result.txt` ends with the last 20 kB of the output, `gpu-files/log.txt` has all of it
+(up to 1 MB). The wanted files are next to it.
+
+The repo is in `/work`, where the command starts. `/scratch` is an empty folder for
+large data. Other file paths mean a place in the container.
+
+Or without the queue, from any machine whose ssh key the laptop knows. Big files are
+fine here, and `log.txt` holds the whole output:
+
+    bin/fleet gpu job --ssh fleet-gpu@gpu-laptop --image <image> --run '<command>' \
+        --repo https://github.com/<owner>/<repo> --commit <all 40 characters> \
+        --file out/report.json --out results/
+
+The laptop runs one job at a time. While one started by hand runs, the queue waits.
+
+**All in or lowkey.** All in gives Linux every processor and three quarters of the
+memory. Lowkey gives a quarter of both. Nothing limits the card itself: it is shared
+with whatever else runs, and a job that needs more card memory than is free fails.
+On a laptop with little memory an all-in job next to a game can make Windows enlarge
+its page file until the next restart.
+
+**Privileged containers** are for jobs that need them, such as a small Kubernetes. They
+are off unless a person allows that one job. The first try is refused and prints a
+code. Then, on the machine that runs `fleet gpu`:
+
+    bin/fleet gpu allow <code>
+
+It shows the job, asks, and allows it once. Start the same job again. Any change to
+the job needs a new yes. Such a job is root in its own Linux, but still without the
+Windows drives. It finds the driver's files in `/gpu-driver`.
+
+**Take it away again**, as administrator with the window closed:
+
+    powershell -ExecutionPolicy Bypass -File "C:\Program Files\gpu-share\install.ps1" -Remove Linux
+    powershell -ExecutionPolicy Bypass -File "C:\Program Files\gpu-share\install.ps1" -Remove All
+
+The first removes WSL and everything of the container jobs. The second also removes the
+icon, the user `fleet-gpu` with its files, and the ssh settings. Windows' OpenSSH Server
+stays installed but off. Delete the machine in the Tailscale admin page yourself.
 
 ## Plug in a rented machine
 

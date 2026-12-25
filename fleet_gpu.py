@@ -6,6 +6,8 @@
     fleet gpu plug --queue URL --project NAME --repo HTTPS_URL --rented
     fleet gpu plug --ssh USER@LAPTOP ... (a Windows machine, used from this one)
     fleet gpu unplug
+    fleet gpu job --ssh USER@LAPTOP ... (one container job, without the queue)
+    fleet gpu allow CODE (a privileged container, for one job, once)
 
 plug stays in the foreground and is a normal pull runner (runner.py) with fixed
 limits: work only, never reviews, one task at a time, one repo, and only tasks
@@ -14,7 +16,6 @@ command a task names and sends the output back as gpu-result.txt.
 """
 
 import argparse
-import base64
 import fcntl
 import getpass
 import json
@@ -30,28 +31,25 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import fleet_gpu_linux as linux
 import runner
+from fleet_gpu_linux import LOST, SSH, GpuError
 
 HOME = "~/.fleet-gpu"
 LOCK = "~/.fleet-gpu.lock"
 SMI_TIMEOUT = 45  # longer than ssh needs to notice that the machine went away
 _SSH_HOST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@-]*")
-SSH = ("ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-       "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3")
 # The one folder a Windows machine runs tasks in, inside the user's home.
 REMOTE_DIR = ".fleet-gpu-run"
-LOST = 75  # gpu_run.sh exits with this when the ssh machine went away
 UNPLUG_TIMEOUT = 120
+TASK_FILES_MAX = 4 * 1024 * 1024  # wanted files travel in the task's patch
+JOB_FILES_MAX = 20 * 1024 ** 3
 # Logins a rented machine must not hold while it is plugged in.
 LOGIN_FILES = ("~/.config/gh/hosts.yml", "~/.git-credentials", "~/.netrc",
                "~/.claude/.credentials.json", "~/.codex/auth.json", "~/.vibe/.env")
 LOGIN_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
              "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
              "OPENAI_API_KEY", "MISTRAL_API_KEY", "GEMINI_API_KEY")
-
-
-class GpuError(Exception):
-    """A plain-words reason why this machine cannot join."""
 
 
 def _say(text):
@@ -94,12 +92,12 @@ def _first_line(text):
 
 # cmd.exe's words depend on the Windows language and nvidia-smi can exit 255 like
 # ssh does, so the remote command turns both problems into exit codes of its own.
-_NO_SMI, _BAD_SMI = 44, 45
+_NO_SMI, _BAD_SMI, _BY_HAND = 44, 45, 46
 
 
 def _smi_there(argv, host):
-    command = "where /q %s || exit %d & %s || exit %d" % (
-        argv[0], _NO_SMI, " ".join(argv), _BAD_SMI)
+    command = "where /q %s || exit %d & %s || exit %d & if exist %s exit %d" % (
+        argv[0], _NO_SMI, " ".join(argv), _BAD_SMI, linux.HAND, _BY_HAND)
     try:
         proc = subprocess.run([*SSH, host, command], capture_output=True, text=True,
                               errors="replace", stdin=subprocess.DEVNULL, timeout=SMI_TIMEOUT)
@@ -109,6 +107,8 @@ def _smi_there(argv, host):
         raise GpuError("the GPU machine is on, but nvidia-smi does not finish")
     if proc.returncode == 255:
         raise GpuError(_ssh_reason(proc.stderr))
+    if proc.returncode == _BY_HAND:
+        raise GpuError("the GPU machine is busy with a job started by hand")
     if proc.returncode == _NO_SMI:
         raise GpuError("the GPU machine is on, but has no nvidia-smi; install the NVIDIA driver")
     if proc.returncode:
@@ -201,23 +201,6 @@ def wait_for(host, idle, sleep=time.sleep):
 
 # -- a Windows machine over ssh ------------------------------------------------
 
-def _encoded(script):
-    script = '$ProgressPreference = "SilentlyContinue"\n' + script
-    return "powershell -NoProfile -EncodedCommand " + base64.b64encode(
-        script.encode("utf-16-le")).decode("ascii")
-
-
-def _powershell(host, script):
-    """Run a PowerShell script there: its exit code, or LOST."""
-    try:
-        code = subprocess.run([*SSH, host, _encoded(script)],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=60).returncode
-    except (OSError, subprocess.TimeoutExpired):
-        return LOST
-    return LOST if code == 255 else code
-
-
 # Windows keeps a command running after its ssh connection is gone, and a standard
 # user may not look up child processes over ssh. So _START puts itself into a job
 # that kills everything in it (flag 0x2000) once _START is gone, and notes its id.
@@ -252,12 +235,22 @@ if ($id -and $id -ne $PID -and (Get-Process -Id $id -ErrorAction SilentlyContinu
     if (Get-Process -Id $id -ErrorAction SilentlyContinue) { exit 1 }
 }
 if (Test-Path %s) { Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue }
-""" % ((REMOTE_DIR,) * 4)
+""" % ((REMOTE_DIR,) * 4) + linux.STOP
 
 
 def _stop_there(host):
     """True when the machine answered and no command runs there any more."""
-    return _powershell(host, _STOP + "exit 0\n") == 0
+    return linux.powershell(host, _STOP + "exit 0\n") == 0
+
+
+def _has_linux(host):
+    """True when it can run container jobs."""
+    try:
+        return subprocess.run([*SSH, host, 'if exist "%s" (exit 0) else exit 1' % linux.WSL],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=SMI_TIMEOUT).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def _run_cmd():
@@ -284,7 +277,7 @@ def _not_sent(code):
 
 def run_there(host, command):
     """Send the current worktree's commit to the machine and run the command."""
-    code = _powershell(host, _STOP + "\nNew-Item -ItemType Directory -Force %s\n" % REMOTE_DIR)
+    code = linux.powershell(host, _STOP + "\nNew-Item -ItemType Directory -Force %s\n" % REMOTE_DIR)
     if code:
         return _not_sent(code)
     with tempfile.TemporaryDirectory() as stage:
@@ -301,7 +294,7 @@ def run_there(host, command):
     code = subprocess.run([*SSH, host, "tar -xf - -C " + REMOTE_DIR], input=packed).returncode
     if code:
         return _not_sent(code)
-    code = subprocess.run([*SSH, host, _encoded(_START)],
+    code = subprocess.run([*SSH, host, linux.encoded(_START)],
                           stdin=subprocess.DEVNULL).returncode
     if code == 255:
         return LOST
@@ -537,6 +530,9 @@ def cmd_plug(args):
         os.environ["TMPDIR"] = os.path.join(home, "tmp")
         _clone(args.repo, repo)
         rented = ["rented"] if args.rented else []
+        system = ["windows" if args.ssh else "linux"]
+        if args.ssh and _has_linux(args.ssh):
+            system.append("linux-container")
         machine = GpuRunner(SimpleNamespace(
             queue=args.queue, token=token, home=home, heartbeat=15, idle=args.idle, pool=1,
             providers=["gpu"], reviews={},
@@ -545,7 +541,7 @@ def cmd_plug(args):
                                      "acceptance_prefix": None}},
             arch="amd64" if args.ssh else runner._normalize_arch(platform.machine()),
             roles=["work"],
-            tags=["gpu", vendor, "windows" if args.ssh else "linux"] + rented,
+            tags=["gpu", vendor] + system + rented,
             opt_in_tags=["gpu"] + rented,
             _defer_auto_load=True))
         machine.gpu = describe(cards)
@@ -573,8 +569,63 @@ def cmd_plug(args):
         lock.close()
 
 
+def _git_out(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
+
+
 def cmd_run_there(args):
-    return run_there(os.environ["FLEET_GPU_SSH"], args.command)
+    host = os.environ["FLEET_GPU_SSH"]
+    try:
+        spec = linux.parse_task(Path(args.prompt).read_text(encoding="utf-8", errors="replace"),
+                                _git_out("remote", "get-url", "origin"), _git_out("rev-parse", "HEAD"))
+        if spec is None:
+            return run_there(host, args.command)
+        linux.check_allowed(spec)
+        # The runner stops it at the task's own limit.
+        return linux.run(host, spec, os.environ["FLEET_GPU_OUT"], 86400, TASK_FILES_MAX)
+    except GpuError as error:  # the task's own mistake: a result, not a lost machine
+        print("fleet: %s" % error)
+        return 1
+
+
+def cmd_job(args):
+    if not _SSH_HOST.fullmatch(args.ssh):
+        raise GpuError("--ssh needs USER@MACHINE")
+    spec = linux.make_spec(args.run, args.image, args.dockerfile, args.repo, args.commit,
+                           args.file, "lowkey" if args.lowkey else "", args.privileged)
+    out = Path(args.out)
+    if out.exists() and any(out.iterdir()):
+        raise GpuError("%s is not empty" % out)
+    linux.check_allowed(spec)
+    out.mkdir(parents=True, exist_ok=True)
+    # Everything the job prints goes to the screen and into log.txt.
+    tee = subprocess.Popen(["tee", str(out / "log.txt")], stdin=subprocess.PIPE,
+                           start_new_session=True)
+    screen = os.dup(1), os.dup(2)
+    os.dup2(tee.stdin.fileno(), 1)
+    os.dup2(tee.stdin.fileno(), 2)
+    tee.stdin.close()
+    try:
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, _interrupt)
+        code = linux.run(args.ssh, spec, out / "files", args.limit, JOB_FILES_MAX, by_hand=True)
+    finally:
+        sys.stdout.flush()
+        for copy, real in zip(screen, (1, 2)):
+            os.dup2(copy, real)
+            os.close(copy)
+        tee.wait()
+    if code == LOST:
+        raise GpuError("lost the connection to the GPU machine; is it still on?")
+    _say("exit code %d; log and files are in %s" % (code, out))
+    return code
+
+
+def cmd_allow(args):
+    if not sys.stdin.isatty():
+        raise GpuError("only a person at a terminal can allow this")
+    _say("allowed, once" if linux.allow(args.code) else "not allowed")
+    return 0
 
 
 def cmd_unplug(args):
@@ -614,8 +665,26 @@ def main(argv=None):
     plug.add_argument("--idle", type=float, default=30, help=argparse.SUPPRESS)
     plug.set_defaults(fn=cmd_plug)
     sub.add_parser("unplug", help="stop and hand a running task back").set_defaults(fn=cmd_unplug)
+    job = sub.add_parser("job", help="run one container job on a Windows machine, without the queue")
+    job.add_argument("--ssh", required=True, metavar="USER@MACHINE")
+    job.add_argument("--repo", default="", metavar="HTTPS_URL")
+    job.add_argument("--commit", default="", help="the full 40 characters")
+    job.add_argument("--image", default="")
+    job.add_argument("--dockerfile", default="", metavar="PATH", help="in the repo; builds it there")
+    job.add_argument("--run", required=True, metavar="COMMAND")
+    job.add_argument("--file", action="append", default=[], metavar="PATH",
+                     help="a file or folder to bring back; may be given more than once")
+    job.add_argument("--out", required=True, metavar="FOLDER", help="for log.txt and the files")
+    job.add_argument("--lowkey", action="store_true", help="a quarter of the machine, not all of it")
+    job.add_argument("--privileged", action="store_true", help="needs 'fleet gpu allow' each time")
+    job.add_argument("--limit", type=int, default=3600, metavar="SECONDS")
+    job.set_defaults(fn=cmd_job)
+    allow = sub.add_parser("allow", help="allow a privileged container for one job, once")
+    allow.add_argument("code")
+    allow.set_defaults(fn=cmd_allow)
     there = sub.add_parser("run-there")  # used by workers/gpu_run.sh
     there.add_argument("command")
+    there.add_argument("prompt")
     there.set_defaults(fn=cmd_run_there)
     args = parser.parse_args(argv)
     try:
