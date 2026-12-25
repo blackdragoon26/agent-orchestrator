@@ -63,6 +63,45 @@ class _WaitingCockpit(_OrderedCockpit):
         return doc
 
 
+class _ServerQueueCockpit(_OrderedCockpit):
+    """A cockpit that keeps the queue on worker1 while a turn and tasks run.
+
+    Its conversation answer carries the same ``queued_messages`` and
+    ``job_state`` the real server publishes, so every poll exercises the
+    server-side queue path exactly as a live chat does.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.server_queues = {}
+
+    def get_conversation(self, conversation_id):
+        doc = super().get_conversation(conversation_id)
+        cid = str(conversation_id)
+        doc["queued_messages"] = [dict(item)
+                                  for item in self.server_queues.get(cid) or []]
+        doc["job_state"] = {
+            "waiting_tasks": [], "needs_continue": False, "continue_reason": "",
+            "stuck_paused": False, "stuck_reason": "", "updating": False,
+            "busy": True,
+        }
+        return doc
+
+    def enqueue_message(self, cid, text, front=False, client_id=""):
+        self._record("enqueue_message", (cid, text, front, client_id))
+        cid = str(cid)
+        queue = self.server_queues.setdefault(cid, [])
+        item = {"id": "mq_%d" % (len(queue) + 1), "text": str(text),
+                "created_at": self.now}
+        if front:
+            queue.insert(0, item)
+        else:
+            queue.append(item)
+        return {"item": dict(item),
+                "queued_messages": [dict(entry) for entry in queue],
+                "started": False, "turn": None, "updating": False}
+
+
 class TestChatQueueModel(unittest.TestCase):
     """The pure queue: order, slots, the edit pause and the panel's words."""
 
@@ -250,9 +289,11 @@ class TestFleetTuiChatQueue(unittest.TestCase):
                 self.assertIn("1. second ask", lines)
                 self.assertEqual(len(self._panel_buttons(screen, "edit")), 1)
                 self.assertEqual(len(self._panel_buttons(screen, "cancel")), 1)
-                # the transcript keeps its own dim row where it was typed
-                self.assertTrue(any("queued, runs next" in line
-                                    for line in _chat_lines(app)))
+                # the transcript says nothing about the queue: the strip above
+                # the input is the only place a waiting message appears
+                self.assertFalse([line for line in _chat_lines(app)
+                                  if "queued" in line or "second ask" in line],
+                                 _chat_lines(app))
                 # the turn ends and the queued message runs next, by itself
                 cockpit.turn_gate.set()
                 self.assertTrue(await _until(
@@ -535,6 +576,156 @@ class TestFleetTuiChatQueue(unittest.TestCase):
                 # no message ever went out while another turn of its own chat ran
                 self.assertEqual(cockpit.live_at_send, [False, False, False, False])
                 self.assertEqual(screen_two._queue, [])
+
+        asyncio.run(_run())
+
+
+    def test_a_queued_message_never_flickers_the_transcript(self):
+        """Queued + running turn + running workers: ten calm refreshes.
+
+        The queue lives in the strip above the input and nowhere else: the
+        transcript never grows a ``queued, runs next`` echo that the next poll
+        takes away again. And a refresh that finds the same conversation must
+        reconcile in place -- no chat row and no live agent row is removed and
+        re-added, and nothing jumps by a line while a turn, two worker tasks,
+        two running workers, a pending card and a follow-up are all live at the
+        same time.
+        """
+
+        async def _run():
+            cockpit = _ServerQueueCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c1", "alpha", "chat c1", 30.0)
+            cockpit.add_conversation(
+                conv,
+                messages=[
+                    {"role": "you", "text": "first ask", "ts": self.NOW - 10},
+                    {"role": "assistant", "text": "pong: first ask",
+                     "ts": self.NOW - 5},
+                ],
+                tasks=[
+                    {"id": "t-write", "project": "alpha", "status": "writing"},
+                    {"id": "t-review", "project": "beta", "status": "reviewing"},
+                ],
+            )
+            cockpit.add_confirm("c1", "merge the alpha branch")
+            # Two workers really run: their lines count the seconds up, so
+            # every refresh below has something new to say about them while the
+            # rows themselves must stay exactly where they are.
+            cockpit.add_agents("c1", [
+                {"id": "attempt:worker_1", "role": "worker", "provider": "vibe",
+                 "model": "deepseek", "machine": "worker1",
+                 "status": "running", "activity": "patching alpha.py",
+                 "started_at": self.NOW - 5.0},
+                {"id": "attempt:worker_2", "role": "worker", "provider": "vibe",
+                 "model": "deepseek", "machine": "worker2",
+                 "status": "running", "activity": "reviewing beta.py",
+                 "started_at": self.NOW - 5.0},
+            ])
+            app = self._app(cockpit)
+            clock = {"value": self.NOW}
+            async with app.run_test(size=(110, 36)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app, conv)
+                # The ten polls below are the only refreshes this test drives,
+                # and the live agents' own clock ticks with each of them.
+                screen._poll_delay = 60.0
+                screen._agent_clock = lambda: clock["value"]
+                await self._busy_chat(pilot, cockpit, screen, text="second ask")
+                self.assertTrue(await _until(
+                    pilot, lambda: len(screen.query("#confirm-card")) == 1))
+                # a follow-up typed mid-turn waits on worker1, not in the log
+                await screen._send("third ask")
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: [item.get("text") for item in screen._queue]
+                    == ["third ask"]))
+                self.assertTrue(await _until(
+                    pilot, lambda: self._panel(screen).display))
+                self.assertIn("1. third ask", self._panel_lines(screen))
+                # one refresh settles the tasks row before the snapshot
+                await screen._poll_once()
+                await pilot.pause(0.05)
+                log = screen.query_one("#chat-log")
+                box = screen.query_one("#chat-agents")
+                panel = screen.query_one("#agents-lines")
+                self.assertTrue(any(line.startswith("tasks: ")
+                                    for line in _chat_lines(app)), _chat_lines(app))
+                self.assertEqual(len(list(panel.children)), 2)
+                children = []
+                lines = []
+                scrolls = []
+                agent_rows = []
+                agent_ids = []
+                agent_texts = []
+                for _ in range(10):
+                    clock["value"] += 1.0
+                    await screen._poll_once()
+                    await pilot.pause(0.02)
+                    children.append(list(log.children))
+                    lines.append([_widget_plain(row)
+                                  for row in log.query(".chat-msg")])
+                    scrolls.append((log.scroll_y, log.max_scroll_y,
+                                    log.size.height, log.region.y))
+                    agent_rows.append(list(panel.children))
+                    agent_ids.append([row.id for row in panel.children])
+                    agent_texts.append([_widget_plain(row)
+                                        for row in panel.children])
+                    scrolls[-1] += (box.size.height, box.region.y)
+                # never a queued echo inside the transcript ...
+                for index, rows in enumerate(lines):
+                    self.assertFalse(
+                        [row for row in rows if "queued, runs next" in row],
+                        "refresh %d echoed the queue into the transcript: %r"
+                        % (index, rows))
+                    self.assertFalse([row for row in rows if "third ask" in row],
+                                     "refresh %d echoed the queued message: %r"
+                                     % (index, rows))
+                # ... while the strip above the input still shows it
+                self.assertTrue(self._panel(screen).display)
+                self.assertIn("1. third ask", self._panel_lines(screen))
+                # the working line kept running through every refresh
+                self.assertTrue(screen.query_one("#chat-thinking").display)
+                # no chat child was ever removed and re-added: same objects,
+                # same order, same number of lines, same scroll position
+                first = children[0]
+                self.assertTrue(first)
+                for index, snapshot in enumerate(children[1:], start=1):
+                    self.assertEqual(
+                        len(snapshot), len(first),
+                        "refresh %d changed the chat's line count" % index)
+                    for before, after in zip(first, snapshot):
+                        self.assertIs(
+                            before, after,
+                            "refresh %d removed and re-added a chat child" % index)
+                self.assertEqual(lines[0], lines[-1])
+                self.assertEqual(scrolls[0], scrolls[-1])
+                self.assertEqual(scrolls[0][0], 0)
+                # the live worker rows above the transcript are reconciled in
+                # place too: the same two widgets, in the same order, at the
+                # same height -- their ticking clock repaints them, never
+                # remounts them
+                self.assertTrue(box.display)
+                self.assertEqual(agent_ids[0], ["agent-0", "agent-1"])
+                for index in range(1, 10):
+                    self.assertEqual(
+                        agent_ids[index], agent_ids[0],
+                        "refresh %d renumbered the live worker rows" % index)
+                    self.assertEqual(
+                        len(agent_rows[index]), 2,
+                        "refresh %d changed the live worker line count" % index)
+                    for before, after in zip(agent_rows[0], agent_rows[index]):
+                        self.assertIs(
+                            before, after,
+                            "refresh %d removed and re-added a live worker row"
+                            % index)
+                # those repaints did happen: the same widgets said new things
+                self.assertNotEqual(agent_texts[0], agent_texts[-1])
+                for index in range(9):
+                    self.assertNotEqual(
+                        agent_texts[index][0], agent_texts[index + 1][0],
+                        "refresh %d did not tick the worker's clock" % index)
+                self.assertTrue(agent_texts[-1][0].endswith("15s"),
+                                agent_texts[-1][0])
 
         asyncio.run(_run())
 

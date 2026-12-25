@@ -4546,12 +4546,21 @@ class TestFleetTuiCockpit(unittest.TestCase):
                     )
                 )
                 self.assertEqual(chat._chat_status_text, "queued, runs next")
+                # The queue lives in the strip above the input alone: the
+                # transcript never grows a queued echo the next poll removes.
                 lines = _chat_lines(app)
-                self.assertTrue(
-                    any("queued, runs next: You: follow up after auto" in line
-                        for line in lines),
+                self.assertFalse(
+                    [line for line in lines if "queued" in line],
                     lines,
                 )
+                panel = chat.query_one("#chat-queue")
+                self.assertTrue(panel.display)
+                heading = _widget_plain(panel.query_one(".chat-queued-heading"))
+                self.assertTrue(heading.strip().startswith("queued"), heading)
+                rows = [_widget_plain(row.query_one(".chat-queued-text"))
+                        for row in panel.query(".chat-queued-row")]
+                self.assertIn("1. follow up after auto",
+                              [row.strip() for row in rows])
                 # The live auto turn finishes; the queued message runs next.
                 cockpit.errors.pop("send_message", None)
                 auto_gate.set()
@@ -5495,6 +5504,17 @@ class TestFleetTuiChatPolish(unittest.TestCase):
     def _thinking_rows(app):
         return [line for line in _chat_lines(app) if line.startswith("thinking...")]
 
+    @staticmethod
+    def _queue_box(screen):
+        """The strip's own words: its heading, then one row per waiting message."""
+        panel = screen.query_one("#chat-queue")
+        if not panel.display:
+            return []
+        lines = [_widget_plain(panel.query_one(".chat-queued-heading")).strip()]
+        for row in panel.query(".chat-queued-row"):
+            lines.append(_widget_plain(row.query_one(".chat-queued-text")).strip())
+        return [line for line in lines if line]
+
     async def _busy_chat(self, pilot, cockpit, screen, text="first ask"):
         """Open the screen and start one live turn that stays live."""
         cockpit.turn_gate = threading.Event()
@@ -5554,11 +5574,16 @@ class TestFleetTuiChatPolish(unittest.TestCase):
                 await pilot.press(*list("second ask"))
                 await pilot.press("enter")
                 self.assertTrue(await _until(
-                    pilot, lambda: any("queued, runs next" in line
-                                       for line in _chat_lines(app))))
-                queued = [line for line in _chat_lines(app)
-                          if "queued, runs next" in line]
-                self.assertIn("second ask", queued[0])
+                    pilot, lambda: len(screen._queue) == 1))
+                self.assertTrue(await _until(
+                    pilot, lambda: any("second ask" in line
+                                       for line in self._queue_box(screen))))
+                # the strip above the input names it; the transcript does not
+                # echo the queue at all (a row there would flicker every poll)
+                self.assertIn("1. second ask", self._queue_box(screen))
+                self.assertFalse([line for line in _chat_lines(app)
+                                  if "queued" in line or "second ask" in line],
+                                 _chat_lines(app))
                 # it is queued, not sent: the running turn is untouched
                 self.assertEqual(len(cockpit.calls_of("send_message")), 1)
                 self.assertEqual(len(screen._queue), 1)
@@ -5571,8 +5596,7 @@ class TestFleetTuiChatPolish(unittest.TestCase):
                 self.assertTrue(await _until(
                     pilot, lambda: any("pong: second ask" in line
                                        for line in _chat_lines(app))))
-                self.assertFalse(any("queued, runs next" in line
-                                     for line in _chat_lines(app)))
+                self.assertEqual(self._queue_box(screen), [])
                 self.assertEqual(screen._queue, [])
 
         asyncio.run(_run())
@@ -5589,20 +5613,23 @@ class TestFleetTuiChatPolish(unittest.TestCase):
                 await self._busy_chat(pilot, cockpit, screen)
                 await screen._send("queued one")
                 self.assertTrue(await _until(
-                    pilot, lambda: any("queued, runs next" in line
-                                       for line in _chat_lines(app))))
-                # several polls land while it waits: the row never goes away
+                    pilot, lambda: any("queued one" in line
+                                       for line in self._queue_box(screen))))
+                # several polls land while it waits: the strip keeps it, and
+                # the transcript is never given a queued row to take away
                 await pilot.pause(0.3)
-                self.assertTrue(any("queued, runs next" in line
-                                    for line in _chat_lines(app)))
+                self.assertIn("1. queued one", self._queue_box(screen))
+                self.assertFalse([line for line in _chat_lines(app)
+                                  if "queued" in line or "queued one" in line],
+                                 _chat_lines(app))
                 # and a full repaint from the server's own answer keeps it too
                 data = await asyncio.to_thread(cockpit.get_conversation, "c1")
                 await screen._render_data(data)
                 await pilot.pause(0.05)
-                self.assertTrue(any("queued, runs next" in line
-                                    for line in _chat_lines(app)))
-                self.assertTrue(any("queued one" in line
-                                    for line in _chat_lines(app)))
+                self.assertIn("1. queued one", self._queue_box(screen))
+                self.assertFalse([line for line in _chat_lines(app)
+                                  if "queued" in line or "queued one" in line],
+                                 _chat_lines(app))
 
         asyncio.run(_run())
 
@@ -6268,6 +6295,50 @@ class TestFleetTuiChatAgents(unittest.TestCase):
                 self.assertIn("@worker1", text)
                 self.assertEqual(
                     len(screen.query_one("#agents-lines").children), 1)
+
+        asyncio.run(_run())
+
+    def test_a_ticking_worker_line_is_repainted_where_it_stands(self):
+        """A poll that only moves the clock on keeps the very same row.
+
+        The line counts its seconds up, so every poll has new words for it; the
+        row itself must never leave the box above the transcript (taking it
+        down and mounting it again shrinks that box for a frame and moves the
+        whole chat by a line).
+        """
+        async def _run():
+            cockpit = _FakeCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c24", "alpha", "chat twenty four", 30.0)
+            cockpit.add_conversation(conv, messages=[])
+            cockpit.add_agents("c24", [
+                self._agent("attempt:worker_24", role="worker", machine="worker1",
+                            activity="writing the patch"),
+            ])
+            now = {"value": self.NOW}
+            app = self._app(cockpit)
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.1)
+                screen = self._screen(conv, agent_clock=lambda: now["value"])
+                app.push_screen(screen)
+                self.assertTrue(await _until(
+                    pilot, lambda: len(screen.query(fleet_tui.AgentLine)) == 1))
+                line = screen.query(fleet_tui.AgentLine).first()
+                panel = screen.query_one("#agents-lines")
+                height = screen.query_one("#chat-agents").size.height
+                self.assertTrue(_widget_plain(line).endswith("5s"),
+                                _widget_plain(line))
+                seconds = []
+                for _ in range(5):
+                    now["value"] += 1.0
+                    await screen._apply_agents(cockpit.agents["c24"])
+                    await pilot.pause(0.02)
+                    # same widget, same place, same box: new words only
+                    self.assertEqual(len(list(panel.children)), 1)
+                    self.assertIs(list(panel.children)[0], line)
+                    self.assertEqual(screen.query_one("#chat-agents").size.height,
+                                     height)
+                    seconds.append(_widget_plain(line).split()[-1])
+                self.assertEqual(seconds, ["6s", "7s", "8s", "9s", "10s"])
 
         asyncio.run(_run())
 
@@ -12152,13 +12223,23 @@ class TestFleetTuiCockpitRestart(unittest.TestCase):
                 await pilot.press("enter")
                 self.assertTrue(await _until(
                     pilot,
-                    lambda: any("sent while away" in line
-                                for line in _chat_lines(app))))
+                    lambda: [item.get("text") for item in screen._queue]
+                    == ["sent while away"]))
                 # the send could not land (one attempt, no reply), so the
-                # message waits in this chat's queue instead of vanishing
+                # message waits in this chat's queue instead of vanishing.
                 self.assertEqual(len(cockpit.calls_of("send_message")), 1)
-                self.assertEqual([item.get("text") for item in screen._queue],
-                                 ["sent while away"])
+                # The strip above the input shows it; the transcript never
+                # echoes a waiting message (a row there would come and go on
+                # every refresh). It is painted once it really runs.
+                panel = screen.query_one("#chat-queue")
+                self.assertTrue(panel.display)
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any("sent while away" in line for line in
+                                [_widget_plain(row.query_one(".chat-queued-text"))
+                                 for row in panel.query(".chat-queued-row")])))
+                self.assertFalse(any("sent while away" in line
+                                     for line in _chat_lines(app)))
                 self.assertIn("disconnected", screen._chat_status_text)
                 self.assertFalse(any("pong: sent while away" in line
                                      for line in _chat_lines(app)))

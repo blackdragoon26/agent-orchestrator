@@ -4852,6 +4852,55 @@ def _update_no_layout(widget, renderable) -> None:
         widget.update(renderable)
 
 
+def _agent_row_key(row):
+    """What makes one agents-panel row that row, apart from its ticking text.
+
+    A running line says ``12s`` and a second later ``13s``: the words change on
+    every poll while the row itself is the same row. The key names the row, so
+    a paint can tell "this line said something new" from "this is another
+    line", and repaint the first without ever unmounting it.
+    """
+    if row.get("agent") is None:
+        return ("note", str(row.get("id") or ""), str(row.get("text") or ""))
+    return ("agent", str(row.get("id") or ""))
+
+
+def _agent_row(row, index):
+    """One freshly mounted agents-panel row, in the place its index names."""
+    if row["agent"] is None:
+        line = NoSelectStatic(Text(row["text"]), classes="agents-note",
+                              id="agents-note-%d" % index)
+    else:
+        line = AgentLine(row["text"], row["agent"], dim=row["dim"],
+                         id="agent-%d" % index)
+    line._agent_row_key = _agent_row_key(row)
+    line._agent_row_text = row["text"]
+    return line
+
+
+def _repaint_agent_row(line, row) -> None:
+    """Give a mounted panel row the words it says now, without remounting it.
+
+    The row keeps its place, its widget identity (so a press landing during a
+    refresh still opens the agent it was aimed at) and its single line, and
+    the update asks for no layout pass: nothing above or below it moves.
+    """
+    line._agent_row_key = _agent_row_key(row)
+    if getattr(line, "_agent_row_text", None) == row["text"]:
+        return
+    if isinstance(line, AgentLine):
+        line.agent = dict(row["agent"] or {})
+        try:
+            line.set_class(bool(row["dim"]), "chat-agent-done")
+        except Exception:
+            pass
+        text = Text(_clean(row["text"]), style="dim" if row["dim"] else "")
+    else:
+        text = Text(_clean(row["text"]))
+    _update_no_layout(line, text)
+    line._agent_row_text = row["text"]
+
+
 class ChatLog(VerticalScroll):
     """Scrollable transcript container that notifies ``ChatScreen`` on scroll.
 
@@ -5189,13 +5238,12 @@ class ChatScreen(Screen):
             self._queue = []
         # The next slot id (never reused, so a late edit or cancel names the
         # message it was meant for), the item open in the input editor, the
-        # draft that editor took the input from, and the mounted rows.
+        # draft that editor took the input from, and the mounted strip rows.
         self._queue_seq = 0
         self._queue_edit_id = None
         self._queue_edit_draft = ""
-        self._queued_rows = []
-        self._queued_row_texts = []
         self._queue_panel_rows = {}
+        self._queue_heading_text = None
         # Server-side message queue state (persisted on worker1): when the
         # server reports ``queued_messages`` (or supports /queue), worker1 owns
         # the queue and dispatch so queued messages keep flowing when the Mac
@@ -5285,7 +5333,7 @@ class ChatScreen(Screen):
         if bool(getattr(self.app, "_cockpit_updating", False)):
             self._updating = True
             self._set_chat_status("fleet is updating")
-        self._paint_queue()
+        self._paint_queue_panel()
         # What was typed here before (and never sent) comes back exactly as it
         # was left, which the box's own change handler turns into the right
         # height and line counter.
@@ -5385,7 +5433,7 @@ class ChatScreen(Screen):
         # The panel's lines are clipped to the terminal width: a resize
         # repaints them from the agents already in hand.
         self._agent_signature = None
-        # The queued rows are clipped the same way, from the queue in hand.
+        # The strip's rows are clipped the same way, from the queue in hand.
         self._paint_queue_panel()
         _spawn(self, self._apply_agents(self._agents))
 
@@ -5809,9 +5857,6 @@ class ChatScreen(Screen):
                        self._disconnected_row):
             if widget is not None:
                 trailers.append(widget)
-        for row in self._queued_rows:
-            if row is not None:
-                trailers.append(row)
         return trailers
 
     def _append_message(self, message, after=None) -> "ChatMessage | None":
@@ -6260,7 +6305,13 @@ class ChatScreen(Screen):
             self._agents_rendering = False
 
     async def _paint_agents(self):
-        """Mount the panel's rows for the agents in hand; None when not painted."""
+        """Draw the panel's rows for the agents in hand; None when not painted.
+
+        Rows are reconciled, not rebuilt: the same rows stay the same widgets,
+        so a poll that only changed a running line's ticking duration repaints
+        that line in place instead of emptying the box above the transcript
+        and filling it again.
+        """
         if not self.is_mounted:
             return None
         # Forget the finish memory of agents the server no longer lists, so it
@@ -6284,23 +6335,34 @@ class ChatScreen(Screen):
         # so an idle conversation is only its transcript.
         visible = any(row["agent"] is not None for row in rows)
         try:
-            box.display = visible
+            if bool(box.display) != visible:
+                box.display = visible
         except Exception:
             pass
         if signature == self._agent_signature:
             return signature
-        for child in list(panel.children):
-            await _remove_widget(child)
-        if not visible:
-            return signature
-        for index, row in enumerate(rows):
-            if row["agent"] is None:
-                line = NoSelectStatic(Text(row["text"]), classes="agents-note",
-                                      id="agents-note-%d" % index)
-            else:
-                line = AgentLine(row["text"], row["agent"], dim=row["dim"],
-                                 id="agent-%d" % index)
-            await panel.mount(line)
+        # The mounted lines are the lines themselves, never a snapshot of the
+        # previous words: a poll that only ticked a running line's ``12s`` to
+        # ``13s`` repaints that line where it stands. Taking the box down and
+        # mounting it again -- one row at a time, in a ``height: auto`` box
+        # sitting directly above the transcript -- shrinks it for a frame and
+        # moves the whole chat by a line and back on every poll, which is the
+        # jump the user sees while workers run.
+        drawn = rows if visible else []
+        mounted = list(panel.children)
+        keys = [_agent_row_key(row) for row in drawn]
+        same_rows = (len(mounted) == len(drawn)
+                     and all(getattr(line, "_agent_row_key", None) == key
+                             for line, key in zip(mounted, keys)))
+        if same_rows:
+            for line, row in zip(mounted, drawn):
+                _repaint_agent_row(line, row)
+        elif mounted or drawn:
+            with self._batch_update():
+                for line in mounted:
+                    await _remove_widget(line)
+                for index, row in enumerate(drawn):
+                    await panel.mount(_agent_row(row, index))
         return signature
 
     async def on_agent_line_pressed(self, message) -> None:
@@ -7134,9 +7196,7 @@ class ChatScreen(Screen):
             self._apply_tasks(data.get("tasks") or [])
             await self._apply_confirm(data.get("confirm"))
             await self._apply_agents(data.get("agents"))
-            self._apply_server_queue(data, repaint_log=True)
-            if not self._server_queue:
-                self._paint_queue()
+            self._apply_server_queue(data)
             turn = data.get("turn")
             live = isinstance(turn, dict) and turn.get("thinking", True)
             if live:
@@ -7175,8 +7235,6 @@ class ChatScreen(Screen):
             self._stop_confirm = None
             self._tasks_row = None
             self._tasks_line_text = ""
-            self._queued_rows = []
-            self._queued_row_texts = []
             self._optimistic_user_row = None
             self._optimistic_user_text = ""
             self._retired_rows = []
@@ -7228,8 +7286,7 @@ class ChatScreen(Screen):
             # Who is working on this conversation, as the server sees it.
             await self._apply_agents(data.get("agents"))
             # Follow-ups waiting on worker1 (or local queue for older servers).
-            self._apply_server_queue(data, repaint_log=False)
-            self._paint_queue()
+            self._apply_server_queue(data)
             turn = data.get("turn")
             live = isinstance(turn, dict) and turn.get("thinking", True)
             if live:
@@ -7603,35 +7660,21 @@ class ChatScreen(Screen):
 
     # -- follow-ups typed while the boss is busy ---------------------------
 
-    def _queued_text(self, item) -> str:
-        """The transcript row one waiting follow-up keeps while it waits.
+    def _apply_server_queue(self, data) -> None:
+        """Sync the visible queue and job state from worker1's response.
 
-        It holds the message's place in the log, right where it was typed; the
-        strip above the input (``_paint_queue_panel``) is where it can be
-        edited or dropped.
+        The queue is painted in one place only -- the strip above the input --
+        and that strip reconciles its own rows in place, so a poll that finds
+        the same queue leaves the screen exactly as it was. The transcript is
+        never given a queued echo to add and take away again.
         """
-        text = item.get("text") if isinstance(item, dict) else item
-        text = str(text or "")
-        first = text.strip().splitlines()[0] if text.strip() else ""
-        return "queued, runs next: You: %s" % _clean(first)
-
-    def _apply_server_queue(self, data, repaint_log=True) -> None:
-        """Sync the visible queue and job state from worker1's response."""
         if not isinstance(data, dict):
             return
         self._sync_activation_waiting(data)
-        prev_sig = (
-            [(it.get("id"), it.get("text"), bool(it.get("editing")))
-             for it in self._queue if isinstance(it, dict)],
-            fleet_tui_model.chat_queue_wait_note(self._job_state),
-        )
         if isinstance(data.get("job_state"), dict):
             self._job_state = dict(data["job_state"])
         if not isinstance(data.get("queued_messages"), list):
-            if repaint_log:
-                new_note = fleet_tui_model.chat_queue_wait_note(self._job_state)
-                if new_note != prev_sig[1]:
-                    self._paint_queue_panel()
+            self._paint_queue_panel()
             return
         was_server_queue = self._server_queue
         self._server_queue = True
@@ -7686,13 +7729,7 @@ class ChatScreen(Screen):
             self._queue_edit_id = None
             self._queue_edit_draft = ""
             self._set_chat_status("that message already went out")
-        new_sig = (
-            [(it.get("id"), it.get("text"), bool(it.get("editing")))
-             for it in self._queue if isinstance(it, dict)],
-            fleet_tui_model.chat_queue_wait_note(self._job_state),
-        )
-        if repaint_log and new_sig != prev_sig:
-            self._paint_queue()
+        self._paint_queue_panel()
         self._render_badge()
 
     @staticmethod
@@ -7771,7 +7808,7 @@ class ChatScreen(Screen):
         result = result or {}
         self._server_queue = True
         still_updating = self._sync_updating_from_data(result)
-        self._apply_server_queue(result, repaint_log=True)
+        self._apply_server_queue(result)
         if result.get("started") and isinstance(result.get("turn"), dict):
             self._attach_turn(result["turn"])
             _spawn(self, self._load_transcript())
@@ -7803,7 +7840,7 @@ class ChatScreen(Screen):
             self._queue.insert(0, item)
         else:
             self._queue.append(item)
-        self._paint_queue()
+        self._paint_queue_panel()
         self._mark_disconnected()
         self._scroll_end(force=True)
 
@@ -7866,7 +7903,7 @@ class ChatScreen(Screen):
                                       if not (isinstance(it, dict) and it.get("id") in failed_ids)]
                     self._keep_typed_text("\n".join(str(it.get("text") or "")
                                                     for it in failed_items))
-                self._paint_queue()
+                self._paint_queue_panel()
                 self._set_chat_status(
                     "could not queue message: %s" % (last_error or "server error"),
                     error=True,
@@ -7946,7 +7983,7 @@ class ChatScreen(Screen):
                     self._queue_edit_id = None
                     self._queue_edit_draft = ""
                 fleet_tui_model.chat_queue_remove(self._queue, item_id)
-                self._paint_queue()
+                self._paint_queue_panel()
                 self._set_chat_status("that message already went out")
                 return
             if _is_disconnect_error(exc):
@@ -7977,7 +8014,7 @@ class ChatScreen(Screen):
         if close_editor and item_id == self._queue_edit_id:
             self._end_queue_edit()
         if isinstance(result, dict):
-            self._apply_server_queue(result, repaint_log=True)
+            self._apply_server_queue(result)
         if success_status:
             self._set_chat_status(success_status)
         if self._should_keep_polling():
@@ -7995,7 +8032,7 @@ class ChatScreen(Screen):
             status = int(getattr(exc, "status", 0) or 0)
             if status == 404:
                 fleet_tui_model.chat_queue_remove(self._queue, item_id)
-                self._paint_queue()
+                self._paint_queue_panel()
                 self._set_chat_status("that message already went out")
                 return
             self._set_chat_status("queue: %s" % _cockpit_error_message(exc), error=True)
@@ -8006,7 +8043,7 @@ class ChatScreen(Screen):
         if not self.is_mounted:
             return
         if isinstance(result, dict):
-            self._apply_server_queue(result, repaint_log=True)
+            self._apply_server_queue(result)
         self._set_chat_status("dropped a queued message")
         if self._should_keep_polling():
             self._start_polling()
@@ -8025,48 +8062,21 @@ class ChatScreen(Screen):
             item = fleet_tui_model.chat_queue_add(self._queue, text, self._queue_seq)
         if client_id and isinstance(item, dict):
             item["client_id"] = str(client_id)
-        self._paint_queue()
+        self._paint_queue_panel()
         if not self._updating:
             self._set_chat_status(fleet_tui_model.chat_queue_status(self._queue))
         self._render_badge()
         self._scroll_end(force=True)
-
-    def _clear_queued_rows(self) -> None:
-        rows = self._queued_rows
-        self._queued_rows = []
-        self._queued_row_texts = []
-        for row in rows:
-            try:
-                row.remove()
-            except Exception:
-                pass
-
-    def _paint_queue(self) -> None:
-        """Re-paint the queued follow-ups, in the log and in the strip.
-
-        The rows live in ``self._queue``, not in the widgets, so a poll, a
-        repaint, a live update or a rollover can never lose them. Unchanged
-        queued rows are left in place so polling never flickers.
-        """
-        desired = [self._queued_text(item) for item in self._queue]
-        if (len(desired) == len(self._queued_rows)
-                and self._queued_row_texts == desired
-                and all(getattr(row, "is_mounted", True) for row in self._queued_rows)):
-            self._paint_queue_panel()
-            return
-        with self._batch_update():
-            self._clear_queued_rows()
-            self._queued_row_texts = list(desired)
-            for text in desired:
-                self._queued_rows.append(self._append_row(text, "dim"))
-            self._paint_queue_panel()
 
     def _paint_queue_panel(self) -> None:
         """Paint the ``queued`` strip: one editable row per waiting message.
 
         Rows are reconciled, never rebuilt wholesale: a row that is still
         queued is repainted in place, so the line keeps the order it will run
-        in and a click never lands on a widget that just vanished.
+        in and a click never lands on a widget that just vanished. Its heading
+        is a fixed one-row line and is only rewritten when its words change, so
+        a steady refresh poll never re-lays-out the chat for a strip that says
+        exactly what it said a second ago.
         """
         try:
             panel = self.query_one("#chat-queue", QueuedPanel)
@@ -8084,13 +8094,13 @@ class ChatScreen(Screen):
             panel.display = bool(self._queue)
         except Exception:
             pass
-        try:
-            note = ("fleet is updating" if self._updating
-                    else fleet_tui_model.chat_queue_wait_note(self._job_state))
-            heading.update(Text(fleet_tui_model.chat_queue_heading(
-                self._queue, width, ascii_only, note=note)))
-        except Exception:
-            pass
+        note = ("fleet is updating" if self._updating
+                else fleet_tui_model.chat_queue_wait_note(self._job_state))
+        heading_text = fleet_tui_model.chat_queue_heading(
+            self._queue, width, ascii_only, note=note)
+        if heading_text != self._queue_heading_text:
+            self._queue_heading_text = heading_text
+            _update_no_layout(heading, Text(heading_text))
         wanted = {}
         for position, item in enumerate(self._queue, start=1):
             if isinstance(item, dict):
@@ -8151,7 +8161,7 @@ class ChatScreen(Screen):
         # The item's own id goes with it: a message whose first send lost its
         # connection is never run twice by this retry.
         self._start_turn(text, client_id=item.get("client_id"))
-        self._paint_queue()
+        self._paint_queue_panel()
 
     def _resume_queue(self) -> None:
         """Repaint the line, then run the oldest message if nothing is in the way.
@@ -8159,7 +8169,7 @@ class ChatScreen(Screen):
         A conversation that is still mid-turn keeps its line waiting: the
         running turn's own end is what releases it, never a repaint.
         """
-        self._paint_queue()
+        self._paint_queue_panel()
         self._render_badge()
         if self._turn_running():
             return
@@ -8244,7 +8254,7 @@ class ChatScreen(Screen):
             # It went out (or was cancelled) while the press travelled: a slow
             # press is a calm no-op, never an edit of another message.
             self._set_chat_status("that message already went out")
-            self._paint_queue()
+            self._paint_queue_panel()
             return
         self._queue_edit_id = item.get("id")
         # The input becomes this message's editor: whatever was typed there
@@ -8252,7 +8262,7 @@ class ChatScreen(Screen):
         self._queue_edit_draft = self._queue_input_text()
         self._set_queue_input_text(str(item.get("text") or ""))
         position = fleet_tui_model.chat_queue_index(self._queue, self._queue_edit_id) + 1
-        self._paint_queue()
+        self._paint_queue_panel()
         self._set_chat_status(
             "editing queued %d of %d: enter saves, ctrl+g cancels"
             % (max(1, position), len(self._queue)))
@@ -8337,7 +8347,7 @@ class ChatScreen(Screen):
             # A cancel that arrives after the message went out is a calm
             # no-op: it never crashes and never sends anything twice.
             self._set_chat_status("that message already went out")
-            self._paint_queue()
+            self._paint_queue_panel()
             return
         if item_id == self._queue_edit_id:
             self._end_queue_edit()
@@ -8751,7 +8761,7 @@ class ChatScreen(Screen):
         # server's answer every poll.
         await self._apply_agents(data.get("agents"))
         self._apply_tasks(data.get("tasks"))
-        self._apply_server_queue(data, repaint_log=True)
+        self._apply_server_queue(data)
         turn = data.get("turn")
         incoming_messages = data.get("messages")
         if isinstance(incoming_messages, list):
