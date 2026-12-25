@@ -29,6 +29,10 @@ else
     AGY_TIMEOUT=""
 fi
 TIMEOUT="$(time_limit "$AGY_TIMEOUT")s"
+# agy is handed --model only for a model the runner named, so EXTRA is empty
+# whenever nobody did. Expanding an empty array with the [@] subscript is an
+# unbound-variable error under `set -u` in bash 3.2 (stock macOS), so it is
+# expanded guarded, the form that is safe on every bash.
 EXTRA=()
 [ -n "$MODEL" ] && EXTRA+=(--model "$MODEL")
 agy_takes_effort_flag "$MODEL" && EXTRA+=(--effort "$EFFORT")
@@ -36,4 +40,4 @@ agy_takes_effort_flag "$MODEL" && EXTRA+=(--effort "$EFFORT")
 # SSH_CONNECTION is set.
 export SSH_CONNECTION="${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 22}"
 run_worker agy -p "$(cat "$PROMPTFILE")" --dangerously-skip-permissions \
-    --print-timeout "$TIMEOUT" "${EXTRA[@]}"
+    --print-timeout "$TIMEOUT" ${EXTRA[@]+"${EXTRA[@]}"}

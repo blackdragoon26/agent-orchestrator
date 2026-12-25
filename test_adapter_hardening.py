@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -23,6 +24,64 @@ def _make_stub_cli(bin_dir, name, dump_file, stdout_line='{"verdict":"pass"}'):
     )
     os.chmod(script, stat.S_IRWXU)
     return script
+
+
+def _make_stub_timer(bin_dir, name, dump_file):
+    """A stand-in for timeout(1) / gtimeout(1): records its argv, runs nothing."""
+    script = Path(bin_dir) / name
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"open({str(dump_file)!r}, 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    os.chmod(script, stat.S_IRWXU)
+    return script
+
+
+def _adapter_bin(tmp_path, omit=("timeout", "gtimeout", "claude", "agy")):
+    """A PATH of the adapter's own: this machine's tools, minus the named ones.
+
+    Everything executable on the real PATH is symlinked into a fresh directory
+    except the programs in `omit`, so an adapter run with this as its whole PATH
+    really does see a PATH without coreutils `timeout` -- the stock macOS case a
+    source-level assertion cannot cover -- while still finding python3, cat,
+    dirname and env, which the adapters and their stubs need.
+    """
+    bin_dir = Path(tmp_path) / "bin"
+    bin_dir.mkdir()
+    seen = set()
+    for directory in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        if not directory or not os.path.isdir(directory):
+            continue
+        for name in sorted(os.listdir(directory)):
+            if name in seen or name in omit:
+                continue
+            source = os.path.join(directory, name)
+            if not (os.path.isfile(source) and os.access(source, os.X_OK)):
+                continue
+            seen.add(name)
+            try:
+                os.symlink(source, bin_dir / name)
+            except OSError:
+                pass
+    return bin_dir
+
+
+def _bash_interpreters():
+    """Every bash on this machine, deduplicated: macOS ships 3.2 at /bin/bash."""
+    found, seen = [], set()
+    candidates = ["/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash",
+                  "/opt/homebrew/bin/bash", shutil.which("bash")]
+    for candidate in candidates:
+        if not candidate or not os.path.isfile(candidate):
+            continue
+        real = os.path.realpath(candidate)
+        if real in seen:
+            continue
+        seen.add(real)
+        found.append(candidate)
+    return found or ["bash"]
 
 
 class TestAdapterHardening(unittest.TestCase):
@@ -642,3 +701,154 @@ class AntigravityEffortTest(unittest.TestCase):
                                                "ORCH_EFFORT_FLAG": "1"})
                 self.assertIn("--effort", argv)
                 self.assertEqual(argv[argv.index("--effort") + 1], "high")
+
+
+class ClaudeTimeoutGuardTest(unittest.TestCase):
+    """Issue #38: a missing coreutils `timeout` must not sink a claude run.
+
+    `timeout` is GNU coreutils; stock macOS has neither it nor `gtimeout` unless
+    brew installed them, so the adapters have to fall back to gtimeout and then
+    to running claude directly instead of dying with exit 127.
+    """
+
+    ADAPTERS = ("claude.sh", "claude_review.sh")
+
+    def _worktree(self, tmp_path):
+        wt = tmp_path / "wt"
+        wt.mkdir()
+        prompt = tmp_path / "prompt.txt"
+        prompt.write_text("Edit hello.py\n", encoding="utf-8")
+        spec = tmp_path / "spec.json"
+        spec.write_text(json.dumps({"task": "Edit hello.py", "acceptance": "true",
+                                    "paths": "hello.py", "base": "e" * 40}),
+                        encoding="utf-8")
+        return wt, prompt, spec
+
+    def _run(self, adapter, bin_dir, worktree, second, extra_env=None):
+        env = {"PATH": str(bin_dir), "HOME": os.environ.get("HOME", "/tmp")}
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [_bash_interpreters()[0], str(ROOT / "workers" / adapter),
+             str(worktree), str(second)],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+
+    def test_claude_runs_directly_when_no_timer_is_installed(self):
+        for adapter in self.ADAPTERS:
+            with self.subTest(adapter=adapter):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    wt, prompt, spec = self._worktree(tmp_path)
+                    bin_dir = _adapter_bin(tmp_path)
+                    self.assertFalse((bin_dir / "timeout").exists())
+                    self.assertFalse((bin_dir / "gtimeout").exists())
+                    dump = tmp_path / "argv.json"
+                    _make_stub_cli(bin_dir, "claude", dump)
+                    second = spec if adapter.endswith("review.sh") else prompt
+                    proc = self._run(adapter, bin_dir, wt, second,
+                                     {"ORCH_CLAUDE_TIMELIMIT": "300"})
+                    self.assertEqual(proc.returncode, 0,
+                                     msg=f"{adapter}: stdout={proc.stdout}\nstderr={proc.stderr}")
+                    self.assertNotIn("127", proc.stderr)
+                    argv = json.loads(dump.read_text(encoding="utf-8"))
+                    # claude is the program run_worker execs: no timer in front.
+                    self.assertEqual(argv[0], "-p", msg=f"{adapter}: {argv}")
+                    self.assertNotIn("300", argv)
+                    self.assertIn("--model", argv)
+                    self.assertIn("Edit hello.py", argv[argv.index("-p") + 1])
+
+    def test_claude_is_bounded_by_timeout_when_it_exists(self):
+        for adapter in self.ADAPTERS:
+            with self.subTest(adapter=adapter):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    wt, prompt, spec = self._worktree(tmp_path)
+                    bin_dir = _adapter_bin(tmp_path)
+                    timer = tmp_path / "timer.json"
+                    _make_stub_timer(bin_dir, "timeout", timer)
+                    _make_stub_cli(bin_dir, "claude", tmp_path / "argv.json")
+                    second = spec if adapter.endswith("review.sh") else prompt
+                    proc = self._run(adapter, bin_dir, wt, second,
+                                     {"ORCH_WORK_LIMIT": "240"})
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    argv = json.loads(timer.read_text(encoding="utf-8"))
+                    self.assertEqual(argv[0], "240", msg=f"{adapter}: {argv}")
+                    self.assertEqual(argv[1], "claude", msg=f"{adapter}: {argv}")
+                    self.assertIn("-p", argv)
+
+    def test_claude_falls_back_to_gtimeout_when_timeout_is_missing(self):
+        for adapter in self.ADAPTERS:
+            with self.subTest(adapter=adapter):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    wt, prompt, spec = self._worktree(tmp_path)
+                    bin_dir = _adapter_bin(tmp_path)
+                    self.assertFalse((bin_dir / "timeout").exists())
+                    timer = tmp_path / "timer.json"
+                    _make_stub_timer(bin_dir, "gtimeout", timer)
+                    _make_stub_cli(bin_dir, "claude", tmp_path / "argv.json")
+                    second = spec if adapter.endswith("review.sh") else prompt
+                    proc = self._run(adapter, bin_dir, wt, second,
+                                     {"ORCH_WORK_LIMIT": "240"})
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    argv = json.loads(timer.read_text(encoding="utf-8"))
+                    self.assertEqual(argv[0], "240", msg=f"{adapter}: {argv}")
+                    self.assertEqual(argv[1], "claude", msg=f"{adapter}: {argv}")
+
+
+class AntigravityEmptyExtraArrayTest(unittest.TestCase):
+    """Issue #56: `"${EXTRA[@]}"` on an empty array is fatal in bash 3.2.
+
+    Stock macOS ships bash 3.2, where `set -u` plus an empty array expansion is
+    an unbound-variable error, so `EXTRA=()` with no model named killed both agy
+    adapters; the bash-3.2-safe form is `${EXTRA[@]+"${EXTRA[@]}"}`.
+    """
+
+    ADAPTERS = ("antigravity.sh", "antigravity_review.sh")
+    UNGUARDED = re.compile(r'(?<!\+)"\$\{EXTRA\[@\]\}"')
+
+    def test_no_adapter_expands_an_empty_extra_array_unguarded(self):
+        for adapter in self.ADAPTERS:
+            with self.subTest(adapter=adapter):
+                src = (ROOT / "workers" / adapter).read_text(encoding="utf-8")
+                offending = self.UNGUARDED.findall(src)
+                self.assertEqual(offending, [],
+                                 msg=f"{adapter}: unguarded empty-array expansion")
+                self.assertIn('${EXTRA[@]+"${EXTRA[@]}"}', src, adapter)
+
+    def test_an_empty_extra_survives_set_u_under_every_bash(self):
+        for bash in _bash_interpreters():
+            for adapter in self.ADAPTERS:
+                with self.subTest(bash=bash, adapter=adapter):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        tmp_path = Path(tmp)
+                        wt = tmp_path / "wt"
+                        wt.mkdir()
+                        prompt = tmp_path / "prompt.txt"
+                        prompt.write_text("Edit hello.py\n", encoding="utf-8")
+                        spec = tmp_path / "spec.json"
+                        spec.write_text(json.dumps({"task": "Edit hello.py",
+                                                    "acceptance": "true",
+                                                    "paths": "hello.py",
+                                                    "base": "f" * 40}),
+                                        encoding="utf-8")
+                        bin_dir = tmp_path / "bin"
+                        bin_dir.mkdir()
+                        dump = tmp_path / "argv.json"
+                        _make_stub_cli(bin_dir, "agy", dump)
+                        # No model and no effort, which is the empty EXTRA case.
+                        env = {"PATH": str(bin_dir) + ":" + os.environ.get(
+                            "PATH", "/usr/bin:/bin"),
+                            "HOME": os.environ.get("HOME", "/tmp")}
+                        proc = subprocess.run(
+                            [bash, str(ROOT / "workers" / adapter), str(wt),
+                             str(spec if adapter.endswith("review.sh") else prompt)],
+                            env=env, capture_output=True, text=True, timeout=60)
+                        self.assertEqual(proc.returncode, 0,
+                                         msg=f"{bash} {adapter}: {proc.stderr}")
+                        self.assertNotIn("unbound variable", proc.stderr)
+                        argv = json.loads(dump.read_text(encoding="utf-8"))
+                        self.assertNotIn("--model", argv)
+                        self.assertNotIn("--effort", argv)
+                        self.assertIn("--print-timeout", argv)

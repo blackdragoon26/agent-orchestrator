@@ -27,4 +27,13 @@ ARGS=(-p "$PROMPT"
       --disallowedTools "Bash(git commit:*)" "Bash(git push:*)" "WebFetch"
       --model "$MODEL"
       --effort "$EFFORT")
-run_worker timeout "$LIMIT" claude "${ARGS[@]}"
+# `timeout` is GNU coreutils and `gtimeout` is its brew name: stock macOS has
+# neither, and a missing timer must cost only the hard kill, never the run
+# (exit 127 on the unresolvable command). Run claude directly when both are gone.
+if command -v timeout >/dev/null 2>&1; then
+    run_worker timeout "$LIMIT" claude "${ARGS[@]}"
+elif command -v gtimeout >/dev/null 2>&1; then
+    run_worker gtimeout "$LIMIT" claude "${ARGS[@]}"
+else
+    run_worker claude "${ARGS[@]}"
+fi
