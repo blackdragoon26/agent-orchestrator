@@ -398,6 +398,71 @@ class TestFleetTuiChatPerformance(unittest.TestCase):
                 await pilot.pause(0.05)
                 self.assertGreaterEqual(log.scroll_y, log.max_scroll_y - 2.0)
 
+                # 4. If the agents panel expands and shrinks #chat-log (growing
+                # max_scroll_y while scroll_y stays put), the user never
+                # scrolled up so auto-follow stays True and a new reply still
+                # scrolls to the bottom.
+                prev_h = log.size.height
+                await screen._apply_agents([
+                    {"id": "a1", "role": "boss", "provider": "antigravity",
+                     "model": "Gemini Neon (High)", "status": "running",
+                     "activity": "thinking", "started_at": self.NOW - 5},
+                    {"id": "a2", "role": "worker", "provider": "vibe",
+                     "model": "deepseek-v4-1-flash-1017", "status": "running",
+                     "activity": "writing", "started_at": self.NOW - 3},
+                ])
+                await pilot.pause(0.05)
+                self.assertLess(log.size.height, prev_h)
+                self.assertTrue(screen._follow_bottom)
+                cockpit.messages["c-scroll"].append({
+                    "role": "assistant",
+                    "text": "Reply after agents panel shrank chat-log",
+                    "ts": 2202.0,
+                })
+                data3 = cockpit.get_conversation("c-scroll", limit=50)
+                await screen._render_data(data3)
+                await pilot.pause(0.05)
+                self.assertGreaterEqual(log.scroll_y, log.max_scroll_y - 2.0)
+
+        asyncio.run(_run())
+
+    def test_failed_send_followed_by_retry_leaves_no_orphan_optimistic_row(self):
+        async def _run():
+            cockpit = _PaginatedCockpit(now=self.NOW)
+            conv = base._cockpit_conversation("c-opt", "alpha", "opt chat", 30.0)
+            cockpit.add_conversation(conv, messages=[
+                {"role": "assistant", "text": "initial", "ts": 1000.0},
+            ])
+            app = self._app(cockpit)
+            async with app.run_test(size=(110, 34)) as pilot:
+                await pilot.pause(0)
+                screen = self._screen(conv)
+                screen._poll_delay = 0.02
+                app.push_screen(screen)
+                self.assertTrue(await base._until(
+                    pilot,
+                    lambda: app.screen is screen and screen._transcript_loaded,
+                    timeout=10.0,
+                ))
+                await pilot.pause(0)
+                # First send fails with a 500 error.
+                cockpit.errors["send_message"] = fleet_tui.CockpitError(500, "boom")
+                await screen._send("first attempt")
+                self.assertTrue(await base._until(
+                    pilot, lambda: not screen._sending, timeout=5.0))
+                await pilot.pause(0.05)
+                # Second send succeeds before any full rebuild.
+                cockpit.errors.pop("send_message", None)
+                await screen._send("second attempt")
+                self.assertTrue(await base._until(
+                    pilot, lambda: len(cockpit.messages["c-opt"]) >= 3, timeout=5.0))
+                data = cockpit.get_conversation("c-opt", limit=50)
+                await screen._render_data(data)
+                await pilot.pause(0.05)
+                log = screen.query_one("#chat-log")
+                copies = [w.copy_text for w in log.query(fleet_tui.ChatMessage)]
+                self.assertEqual(copies, ["initial", "second attempt", "pong: second attempt"])
+
         asyncio.run(_run())
 
     def test_300_message_chat_speed_regression(self):

@@ -6838,8 +6838,7 @@ class ChatScreen(Screen):
         except Exception:
             log = None
 
-        was_at_bottom = (True if not was_loaded
-                         else (self._follow_bottom and self._is_at_bottom(log)))
+        was_at_bottom = True if not was_loaded else bool(self._follow_bottom)
 
         (window_messages, new_offset, total_messages, has_older,
          buffered_older, force_rebuild) = self._resolve_window_messages(
@@ -7408,6 +7407,10 @@ class ChatScreen(Screen):
                     child.remove()
         except Exception:
             pass
+        if self._optimistic_user_row is not None:
+            self._retired_rows.append(self._optimistic_user_row)
+            self._optimistic_user_row = None
+            self._optimistic_user_text = ""
         user_row = self._append_message({"role": "you", "text": text})
         self._optimistic_user_row = user_row
         self._optimistic_user_text = text
@@ -8234,6 +8237,10 @@ class ChatScreen(Screen):
                     self._schedule_retry(text, thinking, user_row=user_row)
                     return
             self._finish_send()
+            if user_row is not None and self._optimistic_user_row is user_row:
+                self._retired_rows.append(user_row)
+                self._optimistic_user_row = None
+                self._optimistic_user_text = ""
             if status == 409:
                 self._retire_thinking("busy: still working", "dim", row=thinking)
             else:
@@ -8250,6 +8257,10 @@ class ChatScreen(Screen):
                 self._abandon_send_for_disconnect(text, user_row=user_row)
                 return
             self._finish_send()
+            if user_row is not None and self._optimistic_user_row is user_row:
+                self._retired_rows.append(user_row)
+                self._optimistic_user_row = None
+                self._optimistic_user_text = ""
             self._retire_thinking(
                 "error: %s - keep typing to retry" % _clean(str(exc)), "red",
                 row=thinking
