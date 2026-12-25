@@ -6,6 +6,7 @@ The vibe subprocess is a fake in-process runner (no network, no real vibe, no
 sleeps); the store is a real CockpitStore in a tempfile.mkdtemp().
 Run from the repo root: python3 -m unittest -q test_cockpit_chat
 """
+import hashlib
 import json
 import os
 import shutil
@@ -1431,6 +1432,81 @@ class ReviewFixRoundFailureTest(unittest.TestCase):
         # Both rounds were charged, once each.
         self.assertEqual(
             self.store.get_conversation(conversation["id"])["total_tokens"], 200)
+
+
+class RepoCodeSignatureTest(unittest.TestCase):
+    """The review gate's snapshot sees an edit anywhere in an untracked file.
+
+    ``repo_code_signature`` used to hash only the first 256 KiB of an untracked
+    file and to leave its size out of the snapshot, so an edit past that cut
+    left the signature -- and the review gate -- thinking nothing had changed.
+    """
+
+    #: Comfortably past the old 262144-byte cut.
+    BODY = 400 * 1024
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="signature-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.name", "Test"],
+                       check=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.email",
+                        "t@e.invalid"], check=True)
+        (self.repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "app.py"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "init"],
+                       check=True)
+
+    def untracked(self, name="notes.txt"):
+        """A fresh untracked file of ``BODY`` bytes, all of them identical."""
+        path = self.repo / name
+        path.write_bytes(b"a" * self.BODY)
+        return path
+
+    @staticmethod
+    def edit_past_the_cut(path):
+        """One byte, 300 KiB in: the file keeps its size, only its tail moves."""
+        with open(path, "r+b") as handle:
+            handle.seek(300 * 1024)
+            handle.write(b"Z")
+
+    def test_an_edit_past_the_first_256_kib_changes_the_signature(self):
+        path = self.untracked()
+        before = fleet_cockpit_chat.repo_code_signature(str(self.repo))
+        self.assertIsNotNone(before)
+
+        self.edit_past_the_cut(path)
+        self.assertEqual(path.stat().st_size, self.BODY)
+
+        after = fleet_cockpit_chat.repo_code_signature(str(self.repo))
+        self.assertNotEqual(before["sig"], after["sig"])
+        self.assertNotEqual(before["untracked_hashes"]["notes.txt"],
+                            after["untracked_hashes"]["notes.txt"])
+
+    def test_the_untracked_digest_covers_the_whole_file(self):
+        path = self.untracked()
+        snapshot = fleet_cockpit_chat.repo_code_signature(str(self.repo))
+        self.assertEqual(snapshot["untracked_hashes"]["notes.txt"],
+                         hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_a_preexisting_large_untracked_file_is_not_reviewed_until_edited(self):
+        path = self.untracked()
+        before = fleet_cockpit_chat.repo_code_signature(str(self.repo))
+
+        entries, error = fleet_cockpit_chat.repo_diff_files_for_review(
+            str(self.repo), before)
+        self.assertEqual(error, "")
+        self.assertEqual([rel for rel, _text in entries], [])
+
+        self.edit_past_the_cut(path)
+        entries, error = fleet_cockpit_chat.repo_diff_files_for_review(
+            str(self.repo), before)
+        self.assertEqual(error, "")
+        self.assertEqual([rel for rel, _text in entries], ["notes.txt"])
 
 
 if __name__ == "__main__":

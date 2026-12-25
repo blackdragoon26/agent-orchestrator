@@ -1448,17 +1448,29 @@ def repo_code_signature(repo):
     untracked_hashes = {}
     for rel in untracked:
         full = os.path.join(repo, rel)
+        # The whole file, in bounded chunks: an edit anywhere in it -- past any
+        # prefix, at any size -- has to change the signature, or the review gate
+        # would miss it.
+        file_hasher = hashlib.sha256()
+        size = 0
         try:
             with open(full, "rb") as fh:
-                data = fh.read(262144)
+                while True:
+                    chunk = fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    file_hasher.update(chunk)
         except OSError:
             return None
-        file_hash = hashlib.sha256(data).hexdigest()
+        file_hash = file_hasher.hexdigest()
         untracked_hashes[rel] = file_hash
         hasher.update(b"\x00U:")
         hasher.update(rel.encode("utf-8", "replace"))
         hasher.update(b"\x00")
-        hasher.update(data)
+        hasher.update(str(size).encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(file_hash.encode("utf-8"))
     if not status_raw:
         tree_sha = ""
         try:
@@ -1629,7 +1641,7 @@ def repo_diff_files_for_review(repo, before_baseline, end_ref=None):
                     raw_bytes = fh.read()
             except OSError:
                 return [], "unreadable new file %s" % rel
-            file_hash = hashlib.sha256(raw_bytes[:262144]).hexdigest()
+            file_hash = hashlib.sha256(raw_bytes).hexdigest()
             if rel in prior_untracked and prior_untracked[rel] == file_hash:
                 # Pre-existing untracked file untouched by this chat turn.
                 continue
@@ -3267,7 +3279,11 @@ class ChatEngine:
         if partial:
             history.append({"role": "assistant", "text": partial})
         summary = build_summary(history, cfg.summary_messages, cfg.summary_chars)
-        header = self._header(project["name"], repo, is_boss, answering)
+        # The rebuilt header is the first message's header: a project that
+        # holds several repositories keeps being told all of them, not just the
+        # one this turn runs in.
+        header = self._header(project["name"], repo, is_boss, answering,
+                              multi_repos(project))
         parts = []
         if header:
             parts.append(header)

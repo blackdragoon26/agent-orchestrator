@@ -625,6 +625,127 @@ def ended_without_its_answer(payload, require_usage=True):
     return None
 
 
+def repos_preamble(name, repo, is_boss=False, repos=None):
+    """A header that records the repository list it was handed.
+
+    The real one (``cockpit_server.build_preamble``) names every repository of a
+    multi-repo project; this one prints their paths so a test can see whether
+    the list reached the new session at all.
+    """
+    listed = ",".join(sorted(os.path.realpath(str(entry.get("path") or ""))
+                             for entry in (repos or [])))
+    return "PREAMBLE %s repos=%s" % (name, listed or "none")
+
+
+class RolloverRepoListTest(EngineFixture):
+    """A fresh session still knows the project's repositories (#46).
+
+    ``_rollover_prompt`` rebuilt the session header without ``repos``, so after
+    a context rollover or a provider switch the conversation went on being told
+    about one repository where the first message had listed them all.
+    """
+
+    def multi_repo_project(self, name="multi"):
+        """A project holding two repositories; returns their real paths."""
+        first = self.tmp / "alpha"
+        second = self.tmp / "beta"
+        first.mkdir()
+        second.mkdir()
+        self.store.add_project(name, str(first), None, "local")
+        self.store.add_project_repo(name, str(second), None)
+        return os.path.realpath(str(first)), os.path.realpath(str(second))
+
+    def engine_with_repos_header(self, results, config=None):
+        runner = ScriptedRunner(results)
+        engine = ChatEngine(
+            store=self.store, vibe=runner, turns_dir=str(self.turns),
+            preamble=repos_preamble, config=config or ChatConfig(),
+            board=self.board, clock=self.clock)
+        return engine, runner
+
+    def assert_lists_both(self, prompt, alpha, beta):
+        self.assertIn("repos=%s,%s" % (alpha, beta), prompt)
+
+    def test_a_pre_turn_rollover_keeps_the_projects_repositories(self):
+        alpha, beta = self.multi_repo_project()
+        conversation = self.store.create_conversation("multi", "session-1")
+        self.store.append_message(conversation["id"], "user", "earlier question")
+        self.store.append_message(conversation["id"], "assistant", "earlier answer")
+        self.store.add_usage(conversation["id"], 150)
+        engine, runner = self.engine_with_repos_header(
+            [finished("fresh answer")], config=ChatConfig(rollover_tokens=140))
+
+        engine.run(conversation["id"], "now the next part")
+
+        self.assertEqual(runner.calls[0]["kind"], "create")
+        prompt = runner.calls[0]["prompt"]
+        self.assertIn("summary carried over", prompt)
+        self.assert_lists_both(prompt, alpha, beta)
+
+    def test_a_mid_turn_rollover_keeps_the_projects_repositories(self):
+        alpha, beta = self.multi_repo_project()
+        conversation = self.store.create_conversation("multi", "session-1")
+        engine, runner = self.engine_with_repos_header(
+            [stopped("part one", "turn_limit", total=100, steps=2),
+             finished("part two", total=120, steps=1)],
+            config=ChatConfig(rollover_tokens=50))
+
+        engine.run(conversation["id"], "build the whole thing")
+
+        self.assertEqual([call["kind"] for call in runner.calls],
+                         ["create", "create"])
+        # the first message's header listed both, and so does the rollover's
+        self.assert_lists_both(runner.calls[0]["prompt"], alpha, beta)
+        self.assert_lists_both(runner.calls[1]["prompt"], alpha, beta)
+
+    def test_a_context_too_long_rollover_keeps_the_projects_repositories(self):
+        alpha, beta = self.multi_repo_project()
+        conversation = self.store.create_conversation("multi", "session-1")
+        engine, runner = self.engine_with_repos_header(
+            [stopped("", "context_too_long", total=50, steps=0, context=True),
+             finished("the answer, from a fresh session", total=90)])
+
+        engine.run(conversation["id"], "the long one")
+
+        self.assertEqual([call["kind"] for call in runner.calls],
+                         ["create", "create"])
+        self.assert_lists_both(runner.calls[1]["prompt"], alpha, beta)
+
+    def test_a_provider_switch_keeps_the_projects_repositories(self):
+        alpha, beta = self.multi_repo_project()
+        current = {"provider": "vibe", "model": "mistral-large-4-0",
+                   "effort": "high"}
+        runner = ScriptedRunner([finished("first"), finished("second")])
+        engine = ChatEngine(
+            store=self.store, vibe=runner, turns_dir=str(self.turns),
+            preamble=repos_preamble, config=ChatConfig(), board=self.board,
+            clock=self.clock, resolve=lambda project: dict(current),
+            runner_factory=lambda role: runner)
+        conversation = self.store.create_conversation(
+            "multi", "session-1", model="mistral-large-4-0", provider="vibe")
+        engine.run(conversation["id"], "one")
+        # the settings screen now names another provider: the next message
+        # starts a fresh session on it
+        current.update({"provider": "antigravity", "model": "gemini-3-pro"})
+
+        engine.run(conversation["id"], "two")
+
+        self.assertEqual([call["kind"] for call in runner.calls],
+                         ["create", "create"])
+        self.assert_lists_both(runner.calls[1]["prompt"], alpha, beta)
+
+    def test_a_single_repo_project_still_has_no_repository_list(self):
+        conversation = self.conversation()
+        self.store.append_message(conversation["id"], "user", "earlier question")
+        self.store.add_usage(conversation["id"], 150)
+        engine, runner = self.engine_with_repos_header(
+            [finished("fresh answer")], config=ChatConfig(rollover_tokens=140))
+
+        engine.run(conversation["id"], "go on")
+
+        self.assertIn("repos=none", runner.calls[0]["prompt"])
+
+
 class ConversationReadOrderTest(unittest.TestCase):
     """The live turn is read before the store, and a turn that ends while the
     queue reads are in flight never answers a pre-reply transcript."""
