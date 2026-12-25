@@ -6923,6 +6923,32 @@ def post_message(handler, body, role, groups):
 
 @route("GET", "/v1/conversations/{id}", r"/v1/conversations/([^/]+)", {"chat", "actions"})
 def get_conversation(handler, body, role, groups):
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query,
+                                  keep_blank_values=True)
+    if set(query) - {"limit", "before"}:
+        raise HttpError(400, "unknown query keys")
+    limit = None
+    if "limit" in query:
+        values = query["limit"]
+        if len(values) != 1:
+            raise HttpError(400, "limit must be given at most once")
+        try:
+            limit = int(values[0])
+        except (TypeError, ValueError):
+            raise HttpError(400, "limit must be a positive integer")
+        if limit < 1:
+            raise HttpError(400, "limit must be a positive integer")
+    before = None
+    if "before" in query:
+        values = query["before"]
+        if len(values) != 1:
+            raise HttpError(400, "before must be given at most once")
+        try:
+            before = int(values[0])
+        except (TypeError, ValueError):
+            raise HttpError(400, "before must be a non-negative integer")
+        if before < 0:
+            raise HttpError(400, "before must be a non-negative integer")
     state = handler.server.state
     # The live turn is read FIRST, and deliberately: a turn leaves the board
     # only after the reply, the usage counters and the session it produced are
@@ -6937,7 +6963,15 @@ def get_conversation(handler, body, role, groups):
     # Drain any tasks submitted mid-turn so the Agents box and tasks line see
     # newly queued jobs immediately while the chat is still working.
     conversation = sync_conversation_tasks(state, conversation)
-    messages = state.store.read_messages(groups[0])
+    all_messages = state.store.read_messages(groups[0])
+    total_messages = len(all_messages)
+    if limit is not None or before is not None:
+        end = total_messages if before is None else min(total_messages, before)
+        start = 0 if limit is None else max(0, end - limit)
+        messages = all_messages[start:end]
+    else:
+        start = 0
+        messages = all_messages
     # The boss's pending plain-words card, or None. It lives on the server, so
     # leaving the chat screen and coming back shows the same card. A
     # coding-only conversation is never shown one: it has no admin powers, so
@@ -6962,13 +6996,16 @@ def get_conversation(handler, body, role, groups):
     handler._reply(200, {"conversation": conversation_view(
                              conversation, default_model(state), ai),
                          "messages": messages,
+                         "messages_total": total_messages,
+                         "messages_offset": start,
+                         "has_older_messages": start > 0,
                          # The usage strip's numbers, resolved here so a remote
                          # client (Mac, Termux) needs no $VIBE_HOME of its own:
                          # the conversation's spend, the current session's real
                          # context against the active model's real window, and
                          # each provider's remaining quota when one exists.
                          "usage": conversation_usage(state, conversation,
-                                                     messages, ai),
+                                                     all_messages, ai),
                          "tasks": conversation_tasks(state, conversation,
                                                      docs=docs),
                          # Who is working on this conversation right now: its

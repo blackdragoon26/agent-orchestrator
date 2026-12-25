@@ -3840,9 +3840,18 @@ def _chat_lines(app):
     except Exception:
         return []
     try:
-        return [_widget_plain(row) for row in log.query(".chat-msg")]
+        lines = [_widget_plain(row) for row in log.query(".chat-msg")]
     except Exception:
-        return []
+        lines = []
+    try:
+        thinking = app.screen.query_one("#chat-thinking")
+        if getattr(thinking, "display", False):
+            text = _widget_plain(thinking).strip()
+            if text:
+                lines.append(text)
+    except Exception:
+        pass
+    return lines
 
 
 @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")

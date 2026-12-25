@@ -1188,6 +1188,76 @@ class CockpitServerTest(unittest.TestCase):
         self.assertEqual(projects["convproj"]["conversations"], 1)
         status, got = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)
         self.assertEqual(len(got["messages"]), 4)
+        self.assertEqual(got["messages_total"], 4)
+        self.assertEqual(got["messages_offset"], 0)
+        self.assertFalse(got["has_older_messages"])
+
+    def test_get_conversation_pagination_limit_and_before(self):
+        s = self.srv
+        s.set_stub_mode("ok")
+        self.ensure_local_project("pageproj")
+        status, doc = s.call("POST", "/v1/conversations", token=s.chat,
+                             body={"project": "pageproj", "message": "m0"})
+        self.assertEqual(status, 201)
+        conv_id = doc["conversation"]["id"]
+        for i in range(1, 5):
+            st, _ = s.call("POST", "/v1/conversations/%s/messages" % conv_id,
+                           token=s.chat, body={"text": "m%d" % i})
+            self.assertEqual(st, 200)
+        # 5 user + 5 assistant = 10 messages total.
+        status, full = s.call("GET", "/v1/conversations/" + conv_id, token=s.chat)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(full["messages"]), 10)
+        self.assertEqual(full["messages_total"], 10)
+        self.assertEqual(full["messages_offset"], 0)
+        self.assertFalse(full["has_older_messages"])
+
+        # Latest 3 messages.
+        status, tail = s.call(
+            "GET", "/v1/conversations/%s?limit=3" % conv_id, token=s.chat)
+        self.assertEqual(status, 200)
+        self.assertEqual(tail["messages"], full["messages"][7:10])
+        self.assertEqual(tail["messages_total"], 10)
+        self.assertEqual(tail["messages_offset"], 7)
+        self.assertTrue(tail["has_older_messages"])
+        # Usage still reflects the whole transcript.
+        self.assertEqual(tail["usage"], full["usage"])
+
+        # Older slice before index 7.
+        status, mid = s.call(
+            "GET", "/v1/conversations/%s?limit=4&before=7" % conv_id, token=s.chat)
+        self.assertEqual(status, 200)
+        self.assertEqual(mid["messages"], full["messages"][3:7])
+        self.assertEqual(mid["messages_total"], 10)
+        self.assertEqual(mid["messages_offset"], 3)
+        self.assertTrue(mid["has_older_messages"])
+
+        # Earliest slice reaches index 0 -> has_older_messages is False.
+        status, head = s.call(
+            "GET", "/v1/conversations/%s?limit=5&before=3" % conv_id, token=s.chat)
+        self.assertEqual(status, 200)
+        self.assertEqual(head["messages"], full["messages"][0:3])
+        self.assertEqual(head["messages_offset"], 0)
+        self.assertFalse(head["has_older_messages"])
+
+        # Client wrapper passes limit/before cleanly.
+        import fleet_cockpit_client
+        with tempfile.TemporaryDirectory() as td:
+            tok_path = os.path.join(td, "chat.token")
+            with open(tok_path, "w", encoding="utf-8") as fh:
+                fh.write(s.chat + "\n")
+            os.chmod(tok_path, 0o600)
+            client = fleet_cockpit_client.CockpitClient(s.base, tok_path)
+            c_tail = client.get_conversation(conv_id, limit=3)
+            self.assertEqual(c_tail["messages"], full["messages"][7:10])
+            c_mid = client.get_conversation(conv_id, limit=4, before=7)
+            self.assertEqual(c_mid["messages"], full["messages"][3:7])
+
+        # Invalid query parameters are rejected with 400.
+        for bad in ("?limit=0", "?limit=abc", "?before=-1", "?unknown=1"):
+            st, _ = s.call("GET", "/v1/conversations/%s%s" % (conv_id, bad),
+                           token=s.chat)
+            self.assertEqual(st, 400, bad)
 
     def test_conversations_list_reports_each_total_tokens(self):
         """GET /v1/conversations carries every conversation's whole spend.

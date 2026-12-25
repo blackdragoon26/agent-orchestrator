@@ -4534,7 +4534,7 @@ class ChatMessage(Horizontal):
                 classes="chat-msg")
         yield CopyButton(self.copy_text)
 
-    def set_text(self, text, style=None) -> None:
+    def set_text(self, text, style=None, raw=None) -> None:
         """Repaint this message from ``text``: the incremental update path.
 
         A reply that is still arriving grows here instead of being remounted,
@@ -4545,17 +4545,26 @@ class ChatMessage(Horizontal):
         self.row_text = str(text or "")
         if style is not None:
             self.row_style = style
+        if raw is not None:
+            self.copy_text = str(raw)
+        updated_body = False
         for child in list(self.children):
+            if isinstance(child, CopyButton):
+                if raw is not None:
+                    child.copy_text = self.copy_text
+                continue
+            if updated_body:
+                continue
             if isinstance(child, ChatMarkdown):
-                child.set_markdown(self.row_text)
-                return
-            if isinstance(child, Static):
+                child.set_markdown(self.copy_text or self.row_text)
+                updated_body = True
+            elif isinstance(child, Static):
                 try:
                     child.update(Text(_clean(self.row_text),
                                       style=self.row_style))
                 except Exception:
                     pass
-                return
+                updated_body = True
 
 
 def _confirm_summary_text(confirm):
@@ -4761,6 +4770,32 @@ class QueuedPanel(Vertical):
         yield Vertical(classes="chat-queued-rows")
 
 
+def _update_no_layout(widget, renderable) -> None:
+    """Update a fixed-height Static without triggering a layout pass."""
+    try:
+        widget.update(renderable, layout=False)
+    except TypeError:
+        widget.update(renderable)
+
+
+class ChatLog(VerticalScroll):
+    """Scrollable transcript container that notifies ``ChatScreen`` on scroll.
+
+    Watching ``scroll_y`` keeps auto-follow accurate (scrolling up to read
+    never snaps back to the bottom) and triggers lazy loading of older
+    messages when the viewport reaches the top.
+    """
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        parent_watch = getattr(super(), "watch_scroll_y", None)
+        if callable(parent_watch):
+            parent_watch(old_value, new_value)
+        screen = getattr(self, "screen", None)
+        handler = getattr(screen, "_on_chat_log_scroll", None)
+        if callable(handler):
+            handler(old_value, new_value)
+
+
 class ChatScreen(Screen):
     """One conversation: the transcript plus a multi-line input.
 
@@ -4793,6 +4828,7 @@ class ChatScreen(Screen):
     .chat-agent:hover { background: $boost; }
     .chat-agent-done { color: $text-muted; text-style: dim; }
     #chat-log { height: 1fr; padding: 0 1; }
+    #chat-thinking { height: 1; padding: 0 1; color: $text-muted; text-style: dim italic; }
     #chat-queue { height: auto; max-height: 8; padding: 0 1; margin: 0 1; border: round $panel; }
     .chat-queued-heading { height: 1; color: $text-muted; text-style: bold; }
     .chat-queued-rows { height: auto; }
@@ -4864,6 +4900,23 @@ class ChatScreen(Screen):
     #: Short enough that a restart is followed within a second or two; tests
     #: set ``_reconnect_delay`` to 0 for a deterministic run.
     RECONNECT_INTERVAL = 1.0
+
+    #: How often the working line ticks its spinner and elapsed time (twice a
+    #: second is plenty; updating its fixed line skips layout completely).
+    SPINNER_INTERVAL = 0.5
+
+    #: How often the ``loading chat...`` / ``sending...`` spinner ticks.
+    LOADING_INTERVAL = 0.5
+
+    #: How many latest messages open initially; older ones load on scroll up.
+    INITIAL_MESSAGE_WINDOW = 50
+
+    #: How many older messages each scroll-up batch prepends.
+    OLDER_MESSAGE_BATCH = 50
+
+    #: Vertical scroll offset (in rows from the top) that triggers loading older
+    #: messages.
+    SCROLL_LOAD_THRESHOLD = 2
 
     #: The class the live ``thinking...`` row carries. Every path that
     #: repaints it (a spinner tick, a poll, a step change) finds that one row
@@ -4939,6 +4992,17 @@ class ChatScreen(Screen):
         self._confirm_summary = ""
         self._confirm_inflight = False
         self._messages = []
+        self._message_widgets = []
+        self._buffered_older = []
+        self._loaded_offset = 0
+        self._total_messages = 0
+        self._has_older_messages = False
+        self._loading_older = False
+        self._follow_bottom = True
+        self._suppress_scroll_watch = False
+        self._optimistic_user_row = None
+        self._optimistic_user_text = ""
+        self._retired_rows = []
         # The chat's live ``tasks: ...`` line: updated in place on every poll
         # so newly submitted jobs appear while the chat is still working and
         # finished tasks never stay stuck on ``writing``.
@@ -5053,7 +5117,11 @@ class ChatScreen(Screen):
         with Vertical(id="chat-agents"):
             yield NoSelectStatic(Text("Agents"), id="agents-heading")
             yield Vertical(id="agents-lines")
-        yield VerticalScroll(id="chat-log")
+        yield ChatLog(id="chat-log")
+        # Fixed 1-line working/thinking indicator outside the transcript log so
+        # ticking it never triggers a layout pass on ``#chat-log``.
+        yield NoSelectStatic(Text(""), id="chat-thinking",
+                             classes=self.THINKING_CLASS)
         # What waits behind this turn: its own ``queued`` strip, right under
         # the transcript and just above the input, collapsed while empty.
         yield QueuedPanel(id="chat-queue")
@@ -5069,6 +5137,11 @@ class ChatScreen(Screen):
             yield Button("send", id="chat-send")
 
     async def on_mount(self) -> None:
+        # Collapse the fixed working indicator while idle so it uses zero rows.
+        try:
+            self.query_one("#chat-thinking", Static).display = False
+        except Exception:
+            pass
         # The box takes the focus before anything on this screen can wait:
         # Textual focuses the first focusable widget it finds (the transcript),
         # and a paste that lands before the box has the caret reaches nothing.
@@ -5548,37 +5621,99 @@ class ChatScreen(Screen):
             pass
         return row
 
-    def _append_message(self, message) -> "ChatMessage | None":
+    def _build_message_widget(self, message) -> "ChatMessage":
+        """Build one unmounted ``ChatMessage`` widget for ``message``."""
+        message = message or {}
+        text, style = self._message_style(message)
+        raw = str(message.get("text") or "")
+        return ChatMessage(text, style, raw,
+                           markdown=fleet_tui_model.is_markdown(raw))
+
+    def _mount_message_widgets(self, log, widgets, after=None):
+        """Mount ``widgets`` right after the existing messages, before trailers."""
+        if not widgets:
+            return None
+        if after is not None and getattr(after, "is_mounted", False):
+            try:
+                return log.mount(*widgets, after=after)
+            except Exception:
+                pass
+        for trailer in self._trailing_log_widgets():
+            if getattr(trailer, "is_mounted", False):
+                try:
+                    return log.mount(*widgets, before=trailer)
+                except Exception:
+                    pass
+        return log.mount(*widgets)
+
+    def _trailing_log_widgets(self):
+        """Non-message widgets that sit below the transcript inside ``#chat-log``."""
+        trailers = []
+        for widget in (self._tasks_row, self._confirm_card, self._stop_confirm,
+                       self._disconnected_row):
+            if widget is not None:
+                trailers.append(widget)
+        for row in self._queued_rows:
+            if row is not None:
+                trailers.append(row)
+        return trailers
+
+    def _append_message(self, message, after=None) -> "ChatMessage | None":
         """Mount one message block: its row plus that message's copy button.
 
         The button carries the message's exact raw text (newlines intact) so a
         press copies what the server stored, never the display-cleaned row.
         """
-        message = message or {}
-        text, style = self._message_style(message)
-        raw = str(message.get("text") or "")
         try:
             log = self.query_one("#chat-log")
         except Exception:
             return None
-        block = ChatMessage(text, style, raw,
-                            markdown=fleet_tui_model.is_markdown(raw))
-        result = log.mount(block)
+        block = self._build_message_widget(message)
+        anchor = after
+        if (anchor is None and self._optimistic_user_row is None
+                and self._message_widgets
+                and getattr(self._message_widgets[-1], "is_mounted", False)):
+            anchor = self._message_widgets[-1]
+        result = self._mount_message_widgets(log, [block], after=anchor)
         if result is not None:
             # fire-and-forget: the block paints on the next frame either way
             pass
         return block
 
     def _replace_with_message(self, row, message) -> None:
-        """Swap a transient row (the dim ``thinking...`` line) for a message."""
-        if row is not None:
+        """Clear the live thinking indicator and append a finished message."""
+        self._clear_thinking()
+        if not self._messages or self._messages[-1] is not message:
+            self._messages.append(dict(message or {}))
+        adopted_user = None
+        if self._optimistic_user_row is not None:
+            adopted_user = self._optimistic_user_row
+            self._message_widgets.append(adopted_user)
+            self._messages.insert(max(0, len(self._messages) - 1),
+                                  {"role": "you", "text": self._optimistic_user_text})
+            self._total_messages += 1
+            self._optimistic_user_row = None
+            self._optimistic_user_text = ""
+        anchor = (adopted_user
+                  if adopted_user is not None
+                  and getattr(adopted_user, "is_mounted", False)
+                  else None)
+        if adopted_user is not None and anchor is None:
+            # ``adopted_user`` is still finishing its fire-and-forget mount;
+            # mounting before trailers (with after=None) keeps FIFO order so
+            # the reply always lands after the user's message.
             try:
-                row.remove()
+                log = self.query_one("#chat-log")
+                block = self._build_message_widget(message)
+                self._mount_message_widgets(log, [block], after=None)
             except Exception:
-                pass
-        self._thinking_row = None
-        self._stop_spinner()
-        self._append_message(message)
+                block = None
+        else:
+            block = self._append_message(message, after=anchor)
+        if block is not None:
+            self._message_widgets.append(block)
+            self._total_messages = max(self._total_messages,
+                                       self._loaded_offset + len(self._message_widgets))
         self._scroll_end()
 
     def _set_chat_status(self, text, error=False) -> None:
@@ -5593,8 +5728,8 @@ class ChatScreen(Screen):
         except Exception:
             return
         try:
-            widget.update(Text(self._chat_status_text,
-                               style="bold red" if error else "dim"))
+            _update_no_layout(widget, Text(self._chat_status_text,
+                                           style="bold red" if error else "dim"))
         except Exception:
             pass
 
@@ -5668,87 +5803,70 @@ class ChatScreen(Screen):
             pass
 
     # ------------------------------------------------------------------
-    # The one live thinking line
+    # The one live thinking line (fixed row outside ``#chat-log``)
     # ------------------------------------------------------------------
 
-    def _thinking_rows(self):
-        """Every live ``thinking...`` row the log still paints (normally one)."""
+    def _thinking_widget(self):
+        """The fixed 1-line working indicator mounted beneath ``#chat-log``."""
         try:
-            children = list(self.query_one("#chat-log").children)
+            return self.query_one("#chat-thinking", Static)
+        except Exception:
+            return None
+
+    def _thinking_rows(self):
+        """Every live ``thinking...`` widget currently shown (0 or 1)."""
+        widget = self._thinking_widget()
+        if widget is None:
+            return []
+        try:
+            if not getattr(widget, "display", False):
+                return []
+            if self._thinking_row is None:
+                return []
+            return [widget]
         except Exception:
             return []
-        rows = []
-        for child in children:
-            try:
-                if child.has_class(self.THINKING_CLASS):
-                    rows.append(child)
-            except Exception:
-                continue
-        return rows
 
     def _show_thinking(self, text, row=None) -> None:
-        """Paint the live ``thinking...`` line: one row, updated in place.
+        """Paint the live ``thinking...`` line outside ``#chat-log``.
 
-        A long turn is repainted on every spinner tick, on every poll and on
-        every step change, and all three land here: they rewrite the row the
-        screen already remembers instead of mounting a new line, so the chat
-        log keeps exactly one live line however long the turn runs. A row the
-        screen no longer remembers (one an interrupted repaint left behind) is
-        taken down here rather than stacking under the new line.
+        The widget has a fixed 1-row height and sits outside ``#chat-log``.
+        Once visible, every tick repaints it with ``layout=False`` so Textual
+        never re-lays out the transcript while the agent is working.
         """
-        current = row if row is not None else self._thinking_row
-        live = self._thinking_rows()
-        if current is not None and all(other is not current for other in live):
-            # The row we were handed already left the log (a repaint took it
-            # down): paint the one that is really there, never a second line.
-            current = live[0] if live else None
-        for stray in live:
-            if stray is current:
-                continue
-            try:
-                stray.remove()
-            except Exception:
-                pass
-        if current is None:
-            current = self._append_row(
-                text, "dim italic",
-                classes="chat-msg %s" % self.THINKING_CLASS)
-        else:
-            self._replace_row(current, text, "dim italic")
-        self._thinking_row = current
-
-    def _retire_thinking(self, text, style=None, row=None) -> None:
-        """Turn the live line into a fixed row: the turn's own outcome.
-
-        The row stays in the log (an error, a ``busy`` notice, ``stopped``),
-        but it stops being the live line: it loses the class and the screen
-        forgets it, so the next turn neither rewrites nor removes it.
-        """
-        current = self._thinking_row if row is None else row
-        self._thinking_row = None
-        self._stop_spinner()
-        if current is None:
-            self._append_row(text, style)
+        widget = self._thinking_widget()
+        if widget is None:
             return
+        renderable = Text(_clean(text), style="dim italic")
+        was_visible = bool(getattr(widget, "display", False))
         try:
-            current.remove_class(self.THINKING_CLASS)
+            _update_no_layout(widget, renderable)
+            if not was_visible:
+                widget.display = True
         except Exception:
             pass
-        self._replace_row(current, text, style)
+        self._thinking_row = widget
+
+    def _retire_thinking(self, text, style=None, row=None) -> None:
+        """Clear the fixed working line and record the turn's outcome in the log."""
+        self._clear_thinking()
+        retired = self._append_row(text, style)
+        if retired is not None:
+            self._retired_rows.append(retired)
 
     def _clear_thinking(self) -> None:
-        """Take the live line down: the turn is over (or gone for good)."""
-        current = self._thinking_row
+        """Hide the fixed working line: the turn is over (or gone for good)."""
         self._thinking_row = None
         self._stop_spinner()
-        rows = self._thinking_rows()
-        if current is not None and all(row is not current for row in rows):
-            rows.append(current)
-        for thinking in rows:
-            try:
-                thinking.remove()
-            except Exception:
-                pass
+        widget = self._thinking_widget()
+        if widget is None:
+            return
+        try:
+            _update_no_layout(widget, Text(""))
+            if getattr(widget, "display", False):
+                widget.display = False
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # The one live loading line (a network call in flight)
@@ -5818,7 +5936,8 @@ class ChatScreen(Screen):
         if self._loading_timer is not None:
             return
         try:
-            self._loading_timer = self.set_interval(0.15, self._advance_loading)
+            self._loading_timer = self.set_interval(
+                self.LOADING_INTERVAL, self._advance_loading)
         except Exception:
             self._loading_timer = None
 
@@ -5845,12 +5964,52 @@ class ChatScreen(Screen):
         self._loading_status_text = text
         self._set_chat_status(text)
 
-    def _scroll_end(self) -> None:
+    def _is_at_bottom(self, log=None) -> bool:
+        """True when ``#chat-log`` is already at (or within 2 lines of) bottom."""
+        if log is None:
+            try:
+                log = self.query_one("#chat-log")
+            except Exception:
+                return True
+        try:
+            max_y = float(getattr(log, "max_scroll_y", 0) or 0)
+            if max_y <= 0:
+                return True
+            cur_y = float(getattr(log, "scroll_y", 0) or 0)
+            return cur_y >= max_y - 2.0
+        except Exception:
+            return True
+
+    def _on_chat_log_scroll(self, old_value: float, new_value: float) -> None:
+        """Track whether the user scrolled up to read, and lazy-load older rows."""
+        if self._suppress_scroll_watch or not self._transcript_loaded:
+            return
+        self._follow_bottom = self._is_at_bottom()
+        if (new_value < old_value
+                and new_value <= self.SCROLL_LOAD_THRESHOLD
+                and self._has_older_messages
+                and not self._loading_older
+                and self.is_mounted):
+            _spawn(self, self._load_older_messages())
+
+    def _scroll_end(self, force: bool = False) -> None:
+        """Scroll ``#chat-log`` to the bottom unless the user scrolled up."""
         try:
             log = self.query_one("#chat-log")
+        except Exception:
+            return
+        if not force and not self._follow_bottom:
+            return
+        if force:
+            self._follow_bottom = True
+        prev = self._suppress_scroll_watch
+        self._suppress_scroll_watch = True
+        try:
             log.scroll_end(animate=False)
         except Exception:
             pass
+        finally:
+            self._suppress_scroll_watch = prev
 
     # ------------------------------------------------------------------
     # The live agents panel
@@ -6229,7 +6388,8 @@ class ChatScreen(Screen):
         try:
             try:
                 data = await asyncio.to_thread(
-                    client.get_conversation, self.conversation_id
+                    self._fetch_conversation, client,
+                    self.INITIAL_MESSAGE_WINDOW
                 )
             except Exception as exc:
                 if _is_disconnect_error(exc):
@@ -6252,7 +6412,8 @@ class ChatScreen(Screen):
                 await self._flush_pending_server_enqueues()
                 try:
                     data = await asyncio.to_thread(
-                        client.get_conversation, self.conversation_id
+                        self._fetch_conversation, client,
+                        self.INITIAL_MESSAGE_WINDOW
                     )
                 except Exception as exc:
                     if _is_disconnect_error(exc):
@@ -6263,8 +6424,8 @@ class ChatScreen(Screen):
             if not self.is_mounted:
                 return
             # Everything that happened while the cockpit was away is painted
-            # smoothly (in place when messages did not change, batched when
-            # they did) so the log never flashes black.
+            # smoothly (in place when messages did not change, incremental
+            # when new rows arrived) so the log never flashes black.
             await self._render_data(data or {})
             if still_updating:
                 self._start_polling()
@@ -6279,8 +6440,142 @@ class ChatScreen(Screen):
     # Transcript
     # ------------------------------------------------------------------
 
+    def _fetch_conversation(self, client, limit=None, before=None):
+        """Fetch one conversation window, falling back cleanly for old clients."""
+        if limit is not None or before is not None:
+            try:
+                return client.get_conversation(
+                    self.conversation_id, limit=limit, before=before
+                )
+            except TypeError:
+                pass
+        return client.get_conversation(self.conversation_id)
+
+    async def _load_older_messages(self) -> None:
+        """Prepend one batch of older messages without jumping the viewport."""
+        if (self._loading_older or not self._has_older_messages
+                or not self._transcript_loaded or not self.is_mounted):
+            return
+        self._loading_older = True
+        try:
+            async with self._render_lock:
+                if (not self._has_older_messages or not self.is_mounted
+                        or self._loaded_offset <= 0):
+                    self._has_older_messages = False
+                    return
+                try:
+                    log = self.query_one("#chat-log")
+                except Exception:
+                    return
+                batch = []
+                new_offset = self._loaded_offset
+                has_older = self._has_older_messages
+                if self._buffered_older:
+                    take = min(self.OLDER_MESSAGE_BATCH, len(self._buffered_older))
+                    batch = self._buffered_older[-take:]
+                    self._buffered_older = self._buffered_older[:-take]
+                    new_offset = max(0, self._loaded_offset - len(batch))
+                    has_older = bool(self._buffered_older) or new_offset > 0
+                else:
+                    client = self.app.cockpit()
+                    if client is None or not self.conversation_id:
+                        return
+                    try:
+                        data = await asyncio.to_thread(
+                            self._fetch_conversation, client,
+                            self.OLDER_MESSAGE_BATCH, self._loaded_offset
+                        )
+                    except Exception:
+                        return
+                    if not self.is_mounted:
+                        return
+                    data = data or {}
+                    raw_msgs = [dict(m) for m in (data.get("messages") or [])
+                                if isinstance(m, dict)]
+                    if "messages_offset" in data:
+                        srv_offset = max(0, int(data.get("messages_offset") or 0))
+                        # Clamp to messages strictly older than what is loaded.
+                        keep_count = max(0, self._loaded_offset - srv_offset)
+                        batch = raw_msgs[:keep_count]
+                        new_offset = srv_offset
+                        has_older = bool(data.get("has_older_messages",
+                                                  new_offset > 0))
+                    else:
+                        # Unpaginated server/fake: slice the batch directly
+                        # before ``_loaded_offset`` and buffer the rest.
+                        end = min(len(raw_msgs), self._loaded_offset)
+                        start = max(0, end - self.OLDER_MESSAGE_BATCH)
+                        batch = raw_msgs[start:end]
+                        self._buffered_older = raw_msgs[:start]
+                        new_offset = start
+                        has_older = start > 0
+                if not batch:
+                    self._has_older_messages = False
+                    return
+                anchor = (self._message_widgets[0]
+                          if self._message_widgets
+                          and getattr(self._message_widgets[0], "is_mounted", False)
+                          else None)
+                old_scroll_y = float(getattr(log, "scroll_y", 0.0) or 0.0)
+                old_virtual_h = float(getattr(getattr(log, "virtual_size", None),
+                                              "height", 0.0) or 0.0)
+                old_anchor_y = (float(getattr(getattr(anchor, "virtual_region", None),
+                                              "y", 0.0) or 0.0)
+                                if anchor is not None else 0.0)
+                new_widgets = [self._build_message_widget(m) for m in batch]
+                self._suppress_scroll_watch = True
+                restored = asyncio.Event()
+                try:
+                    with self._batch_update():
+                        if anchor is not None:
+                            res = log.mount(*new_widgets, before=anchor)
+                        else:
+                            res = log.mount(*new_widgets, before=0)
+                        if res is not None:
+                            await res
+                    self._messages = list(batch) + self._messages
+                    self._message_widgets = list(new_widgets) + self._message_widgets
+                    self._loaded_offset = new_offset
+                    self._has_older_messages = has_older
+
+                    def _restore_scroll() -> None:
+                        try:
+                            delta = 0.0
+                            if anchor is not None and getattr(anchor, "is_mounted", False):
+                                new_anchor_y = float(
+                                    getattr(getattr(anchor, "virtual_region", None),
+                                            "y", 0.0) or 0.0)
+                                delta = new_anchor_y - old_anchor_y
+                            if delta <= 0.0:
+                                new_vh = float(
+                                    getattr(getattr(log, "virtual_size", None),
+                                            "height", 0.0) or 0.0)
+                                delta = max(0.0, new_vh - old_virtual_h)
+                            target_y = max(0.0, old_scroll_y + delta)
+                            log.scroll_to(y=target_y, animate=False, immediate=True)
+                            self._follow_bottom = False
+                        except Exception:
+                            pass
+                        finally:
+                            restored.set()
+
+                    caller = getattr(log, "call_after_refresh", None)
+                    if callable(caller):
+                        caller(_restore_scroll)
+                        try:
+                            await asyncio.wait_for(restored.wait(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            _restore_scroll()
+                    else:
+                        _restore_scroll()
+                finally:
+                    self._suppress_scroll_watch = False
+                    self._follow_bottom = False
+        finally:
+            self._loading_older = False
+
     async def _load_transcript(self) -> None:
-        """Re-fetch the whole conversation and render it (never local state).
+        """Fetch the latest window of the conversation and render it.
 
         The call is a network round trip, so the screen says ``loading chat``
         while it runs and clears that line whichever way it ends: the
@@ -6300,7 +6595,7 @@ class ChatScreen(Screen):
             return
         try:
             data = await asyncio.to_thread(
-                client.get_conversation, self.conversation_id
+                self._fetch_conversation, client, self.INITIAL_MESSAGE_WINDOW
             )
         except CockpitError as exc:
             if _is_disconnect_error(exc):
@@ -6325,7 +6620,7 @@ class ChatScreen(Screen):
             await self._flush_pending_server_enqueues()
             try:
                 data = await asyncio.to_thread(
-                    client.get_conversation, self.conversation_id
+                    self._fetch_conversation, client, self.INITIAL_MESSAGE_WINDOW
                 )
             except Exception as exc:
                 if _is_disconnect_error(exc):
@@ -6382,30 +6677,98 @@ class ChatScreen(Screen):
             await self._paint_data(data)
 
     @staticmethod
+    def _message_sig(message):
+        if not isinstance(message, dict):
+            return ("", "", "", False)
+        return (str(message.get("role") or ""),
+                str(message.get("text") or ""),
+                str(message.get("ts") or ""),
+                bool(message.get("stopped")))
+
+    @staticmethod
     def _messages_signature(messages):
         """Comparable fingerprint of the transcript rows for in-place updates."""
-        out = []
-        for m in messages or ():
-            if not isinstance(m, dict):
-                continue
-            out.append((str(m.get("role") or ""), str(m.get("text") or ""),
-                        str(m.get("ts") or "")))
-        return out
+        return [ChatScreen._message_sig(m) for m in (messages or ())
+                if isinstance(m, dict)]
+
+    def _resolve_window_messages(self, data, raw_messages, was_loaded):
+        """Compute ``(window_messages, new_offset, total, has_older, buffered_older, force_rebuild)``."""
+        paginated = "messages_offset" in data
+        if not paginated:
+            total = len(raw_messages)
+            if not was_loaded:
+                start = max(0, total - self.INITIAL_MESSAGE_WINDOW)
+                return (raw_messages[start:], start, total, start > 0,
+                        raw_messages[:start], False)
+            if total >= self._loaded_offset:
+                start = self._loaded_offset
+                return (raw_messages[start:], start, total, start > 0,
+                        raw_messages[:start], False)
+            start = max(0, total - self.INITIAL_MESSAGE_WINDOW)
+            return (raw_messages[start:], start, total, start > 0,
+                    raw_messages[:start], True)
+
+        srv_offset = max(0, int(data.get("messages_offset") or 0))
+        srv_total = max(srv_offset + len(raw_messages),
+                        int(data.get("messages_total") or 0))
+        srv_has_older = bool(data.get("has_older_messages", srv_offset > 0))
+        if not was_loaded:
+            if len(raw_messages) > self.INITIAL_MESSAGE_WINDOW:
+                trim = len(raw_messages) - self.INITIAL_MESSAGE_WINDOW
+                return (raw_messages[trim:], srv_offset + trim, srv_total,
+                        True, raw_messages[:trim], False)
+            return (raw_messages, srv_offset, srv_total, srv_has_older, [], False)
+
+        cur_end = self._loaded_offset + len(self._messages)
+        if srv_offset <= self._loaded_offset:
+            drop = self._loaded_offset - srv_offset
+            if drop <= len(raw_messages):
+                return (raw_messages[drop:], self._loaded_offset, srv_total,
+                        self._has_older_messages or srv_has_older or self._loaded_offset > 0,
+                        self._buffered_older, False)
+        elif srv_offset <= cur_end:
+            keep = srv_offset - self._loaded_offset
+            merged = list(self._messages[:keep]) + raw_messages
+            return (merged, self._loaded_offset, srv_total,
+                    self._has_older_messages or self._loaded_offset > 0,
+                    self._buffered_older, False)
+        # Disjoint jump (e.g. >50 messages arrived between polls): adopt the
+        # returned tail cleanly.
+        return (raw_messages, srv_offset, srv_total, srv_has_older, [], True)
+
+    async def _clear_retired_rows(self) -> None:
+        rows = self._retired_rows
+        self._retired_rows = []
+        for row in rows:
+            try:
+                await _remove_widget(row)
+            except Exception:
+                pass
+
+    async def _clear_empty_placeholder(self, log) -> None:
+        if log is None:
+            return
+        for child in list(log.children):
+            try:
+                if child.has_class("chat-empty"):
+                    await _remove_widget(child)
+            except Exception:
+                pass
 
     async def _paint_data(self, data) -> None:
-        """Paint one whole conversation answer without flashing black.
+        """Paint one conversation answer incrementally without rebuilding.
 
-        When the transcript messages are unchanged, update metadata, tasks,
-        confirm card, agents, queue and live turn in place without tearing down
-        ``#chat-log``. When a full rebuild is needed, batch the DOM update so
-        Textual never composites an intermediate blank frame.
+        On initial load, mounts only the latest 50 messages in one batch.
+        On refresh, reconciles mounted ``ChatMessage`` widgets in place:
+        unchanged rows are untouched, changed rows update in place, and only
+        newly arrived messages are mounted. Scroll position is preserved
+        whenever the user has scrolled up to read.
         """
         data = data or {}
-        messages = [dict(m) for m in (data.get("messages") or [])
-                    if isinstance(m, dict)]
-        # This answer came from a cockpit that is answering: whatever the
-        # screens said about it being away is over.
+        raw_messages = [dict(m) for m in (data.get("messages") or [])
+                        if isinstance(m, dict)]
         was_disconnected = self._disconnected
+        was_loaded = self._transcript_loaded
         self._clear_disconnected()
         self._sync_updating_from_data(data, reconnected=was_disconnected)
         try:
@@ -6413,23 +6776,24 @@ class ChatScreen(Screen):
         except Exception:
             log = None
 
-        can_update_in_place = False
-        if (log is not None and self._transcript_loaded
-                and not self._awaiting_send and bool(messages)
-                and self._messages_signature(messages)
-                    == self._messages_signature(self._messages)):
-            try:
-                children = list(log.children)
-                msg_count = sum(1 for c in children if isinstance(c, ChatMessage))
-                has_empty = any(
-                    getattr(c, "has_class", lambda _x: False)("chat-empty")
-                    for c in children
-                )
-                can_update_in_place = (msg_count == len(messages) and not has_empty)
-            except Exception:
-                can_update_in_place = False
+        was_at_bottom = (True if not was_loaded
+                         else (self._follow_bottom and self._is_at_bottom(log)))
 
-        if can_update_in_place:
+        (window_messages, new_offset, total_messages, has_older,
+         buffered_older, force_rebuild) = self._resolve_window_messages(
+            data, raw_messages, was_loaded
+        )
+
+        # Verify our cached widget list still matches the live DOM before
+        # attempting an incremental update.
+        can_incremental = (
+            log is not None and was_loaded and not force_rebuild
+            and len(self._message_widgets) == len(self._messages)
+            and all(getattr(w, "is_mounted", False) for w in self._message_widgets)
+        )
+
+        new_messages_added = False
+        if can_incremental:
             if self._disconnected_row is not None:
                 try:
                     await _remove_widget(self._disconnected_row)
@@ -6442,7 +6806,96 @@ class ChatScreen(Screen):
                 except Exception:
                     pass
                 self._loading_row = None
-            self._messages = messages
+            await self._clear_retired_rows()
+
+            old_msgs = self._messages
+            old_widgets = self._message_widgets
+            old_len = len(old_msgs)
+            new_len = len(window_messages)
+
+            if new_len > 0:
+                await self._clear_empty_placeholder(log)
+
+            # Find common prefix of unchanged messages.
+            common = 0
+            limit = min(old_len, new_len)
+            while (common < limit
+                   and self._message_sig(old_msgs[common])
+                       == self._message_sig(window_messages[common])):
+                common += 1
+
+            # Update overlapping changed slots [common .. limit) in place when
+            # possible, replacing only individual slots whose rendering mode changed.
+            for idx in range(common, limit):
+                msg = window_messages[idx]
+                widget = old_widgets[idx]
+                text, style = self._message_style(msg)
+                raw = str(msg.get("text") or "")
+                want_md = bool(fleet_tui_model.is_markdown(raw)) and style is None
+                if bool(getattr(widget, "markdown", False)) == want_md:
+                    widget.set_text(text, style=style, raw=raw)
+                else:
+                    replacement = self._build_message_widget(msg)
+                    try:
+                        res = log.mount(replacement, before=widget)
+                        if res is not None:
+                            await res
+                        await _remove_widget(widget)
+                        old_widgets[idx] = replacement
+                    except Exception:
+                        pass
+
+            # Remove excess trailing widgets if the window shrank.
+            if new_len < old_len:
+                for widget in old_widgets[new_len:]:
+                    try:
+                        await _remove_widget(widget)
+                    except Exception:
+                        pass
+                del old_widgets[new_len:]
+
+            # Mount only newly arrived messages [old_len .. new_len).
+            if new_len > old_len:
+                to_mount_msgs = window_messages[old_len:]
+                adopted = 0
+                if (self._optimistic_user_row is not None
+                        and getattr(self._optimistic_user_row, "is_mounted", False)
+                        and to_mount_msgs):
+                    first_new = to_mount_msgs[0]
+                    if (str(first_new.get("role") or "").lower() in ("you", "user")
+                            and str(first_new.get("text") or "") == self._optimistic_user_text):
+                        old_widgets.append(self._optimistic_user_row)
+                        self._optimistic_user_row = None
+                        self._optimistic_user_text = ""
+                        adopted = 1
+                remaining = to_mount_msgs[adopted:]
+                if remaining:
+                    anchor = (old_widgets[-1]
+                              if old_widgets and getattr(old_widgets[-1], "is_mounted", False)
+                              else None)
+                    new_widgets = [self._build_message_widget(m) for m in remaining]
+                    res = self._mount_message_widgets(log, new_widgets, after=anchor)
+                    if res is not None:
+                        await res
+                    old_widgets.extend(new_widgets)
+                new_messages_added = True
+
+            # Drop any leftover unmatched optimistic row when no send is in flight.
+            if (self._optimistic_user_row is not None
+                    and not self._awaiting_send and not self._sending):
+                try:
+                    await _remove_widget(self._optimistic_user_row)
+                except Exception:
+                    pass
+                self._optimistic_user_row = None
+                self._optimistic_user_text = ""
+
+            self._messages = window_messages
+            self._message_widgets = old_widgets
+            self._loaded_offset = new_offset
+            self._total_messages = total_messages
+            self._has_older_messages = has_older
+            self._buffered_older = buffered_older
             self._usage_data = self._payload_usage(data)
             conversation = dict(data.get("conversation") or {})
             if conversation:
@@ -6471,14 +6924,20 @@ class ChatScreen(Screen):
                     self._start_polling()
                 else:
                     self._stop_polling()
+            if not self._messages and not live and self._confirm_card is None:
+                has_empty = any(
+                    getattr(c, "has_class", lambda _x: False)("chat-empty")
+                    for c in list(log.children)
+                )
+                if not has_empty:
+                    self._append_row("no messages yet - type below to start", "dim",
+                                     classes="chat-empty")
+            if new_messages_added and was_at_bottom:
+                self._scroll_end(force=True)
             return
 
         with self._batch_update():
-            # The live line is part of what is being repainted: forget it (and
-            # its clock) first, so no tick rewrites the row that is going away.
-            # The turn attached at the bottom of this method paints it again.
-            self._thinking_row = None
-            self._stop_spinner()
+            self._clear_thinking()
             self._disconnected_row = None
             self._transcript_loaded = True
             self._loading_row = None
@@ -6491,6 +6950,10 @@ class ChatScreen(Screen):
             self._tasks_line_text = ""
             self._queued_rows = []
             self._queued_row_texts = []
+            self._optimistic_user_row = None
+            self._optimistic_user_text = ""
+            self._retired_rows = []
+            self._message_widgets = []
             if log is not None:
                 removed_batch = False
                 remover = getattr(log, "remove_children", None)
@@ -6508,7 +6971,11 @@ class ChatScreen(Screen):
                             await _remove_widget(child)
                         except Exception:
                             pass
-            self._messages = messages
+            self._messages = window_messages
+            self._loaded_offset = new_offset
+            self._total_messages = total_messages
+            self._has_older_messages = has_older
+            self._buffered_older = buffered_older
             # The server's own usage object answers the strip; an older server
             # sends none and the strip falls back to what is on this host.
             self._usage_data = self._payload_usage(data)
@@ -6521,8 +6988,12 @@ class ChatScreen(Screen):
             # Painted whether or not the answer carried a record: a turn's
             # usage is in ``data["usage"]`` alone on the send path.
             self._render_usage()
-            for message in messages:
-                self._append_message(message)
+            if log is not None and window_messages:
+                widgets = [self._build_message_widget(m) for m in window_messages]
+                res = log.mount(*widgets)
+                if res is not None:
+                    await res
+                self._message_widgets = widgets
             self._apply_tasks(data.get("tasks") or [])
             # The boss's pending plain-words card comes from the server too, so
             # it survives leaving this screen and coming back.
@@ -6558,7 +7029,7 @@ class ChatScreen(Screen):
                 # blank pane. Its own class keeps it out of the message rows.
                 self._append_row("no messages yet - type below to start", "dim",
                                  classes="chat-empty")
-            self._scroll_end()
+            self._scroll_end(force=(not was_loaded or was_at_bottom))
 
     # ------------------------------------------------------------------
     # The boss's plain-words confirm card
@@ -6866,14 +7337,23 @@ class ChatScreen(Screen):
         # it, this screen says ``sending...`` under the input, so the wait is
         # never a chat that looks like it ignored the message.
         self._begin_loading("sending")
-        # The user row appears immediately, then a dim, alive thinking row.
+        # The user row appears immediately, then the fixed working line below.
         self._turn_painted = False
+        try:
+            log = self.query_one("#chat-log")
+            for child in list(log.children):
+                if getattr(child, "has_class", lambda _x: False)("chat-empty"):
+                    child.remove()
+        except Exception:
+            pass
         user_row = self._append_message({"role": "you", "text": text})
+        self._optimistic_user_row = user_row
+        self._optimistic_user_text = text
         self._show_thinking(self._thinking_text(None))
         thinking = self._thinking_row
         self._start_spinner()
         self._render_badge()
-        self._scroll_end()
+        self._scroll_end(force=True)
         _spawn(self, self._submit(text, thinking, allow_retry=True, user_row=user_row))
 
     # -- follow-ups typed while the boss is busy ---------------------------
@@ -7025,7 +7505,7 @@ class ChatScreen(Screen):
             return
         if not still_updating:
             self._set_chat_status(fleet_tui_model.chat_queue_status(self._queue))
-        self._scroll_end()
+        self._scroll_end(force=True)
         if self._should_keep_polling():
             self._start_polling()
 
@@ -7052,7 +7532,7 @@ class ChatScreen(Screen):
             self._queue.append(item)
         self._paint_queue()
         self._mark_disconnected()
-        self._scroll_end()
+        self._scroll_end(force=True)
 
     async def _flush_pending_server_enqueues(self) -> None:
         """Push offline-buffered ``local_`` items from app-owned ``self._queue``.
@@ -7269,7 +7749,7 @@ class ChatScreen(Screen):
         if not self._updating:
             self._set_chat_status(fleet_tui_model.chat_queue_status(self._queue))
         self._render_badge()
-        self._scroll_end()
+        self._scroll_end(force=True)
 
     def _clear_queued_rows(self) -> None:
         rows = self._queued_rows
@@ -7676,6 +8156,9 @@ class ChatScreen(Screen):
                             user_row.remove()
                         except Exception:
                             pass
+                        if self._optimistic_user_row is user_row:
+                            self._optimistic_user_row = None
+                            self._optimistic_user_text = ""
                     self._end_loading()
                     self._attach_turn(turn, thinking)
                     if self._supports_server_queue():
@@ -7776,11 +8259,12 @@ class ChatScreen(Screen):
             ascii_only=ascii_only)
 
     def _start_spinner(self) -> None:
-        """Tick the thinking line's spinner, twice a second at most churn."""
+        """Tick the working line's spinner at most twice a second."""
         if self._spinner_timer is not None:
             return
         try:
-            self._spinner_timer = self.set_interval(0.15, self._advance_spinner)
+            self._spinner_timer = self.set_interval(
+                self.SPINNER_INTERVAL, self._advance_spinner)
         except Exception:
             self._spinner_timer = None
 
@@ -7871,7 +8355,7 @@ class ChatScreen(Screen):
         self._polling = True
         try:
             data = await asyncio.to_thread(
-                client.get_conversation, self.conversation_id
+                self._fetch_conversation, client, self.INITIAL_MESSAGE_WINDOW
             )
         except CockpitError as exc:
             status = 0
@@ -7913,7 +8397,8 @@ class ChatScreen(Screen):
                 await self._flush_pending_server_enqueues()
                 try:
                     data = await asyncio.to_thread(
-                        client.get_conversation, self.conversation_id
+                        self._fetch_conversation, client,
+                        self.INITIAL_MESSAGE_WINDOW
                     )
                 except Exception as exc:
                     if _is_disconnect_error(exc):
@@ -7935,7 +8420,8 @@ class ChatScreen(Screen):
             await self._flush_pending_server_enqueues()
             try:
                 data = await asyncio.to_thread(
-                    client.get_conversation, self.conversation_id
+                    self._fetch_conversation, client,
+                    self.INITIAL_MESSAGE_WINDOW
                 )
             except Exception as exc:
                 if _is_disconnect_error(exc):
@@ -7954,15 +8440,21 @@ class ChatScreen(Screen):
         self._apply_tasks(data.get("tasks"))
         self._apply_server_queue(data, repaint_log=True)
         turn = data.get("turn")
+        incoming_messages = data.get("messages")
+        if isinstance(incoming_messages, list):
+            incoming_total = (int(data.get("messages_total"))
+                              if data.get("messages_total") is not None
+                              else len(incoming_messages))
+        else:
+            incoming_total = self._total_messages
         if isinstance(turn, dict) and turn.get("thinking", True):
-            incoming_messages = data.get("messages")
-            expected = len(self._messages) + (1 if self._sending else 0)
+            expected = self._total_messages + (1 if self._sending else 0)
             if (self._server_queue
                     and isinstance(incoming_messages, list)
-                    and len(incoming_messages) > expected):
+                    and incoming_total > expected):
                 # Worker1 finished a previous turn and already started a new
                 # turn (auto-continue, worker wake, or next queued message)
-                # between polls: repaint the transcript so nothing is missed.
+                # between polls: update the transcript incrementally.
                 await self._render_data(data)
                 return
             if not self._sending:
@@ -7997,9 +8489,15 @@ class ChatScreen(Screen):
             self._turn_painted = True
             _spawn(self, self._after_turn(data))
         else:
-            incoming_messages = data.get("messages")
+            tail_changed = (
+                isinstance(incoming_messages, list)
+                and bool(incoming_messages)
+                and (not self._messages
+                     or self._message_sig(incoming_messages[-1])
+                         != self._message_sig(self._messages[-1]))
+            )
             if (isinstance(incoming_messages, list)
-                    and len(incoming_messages) != len(self._messages)):
+                    and (incoming_total != self._total_messages or tail_changed)):
                 _spawn(self, self._after_turn(data))
             else:
                 self._run_next_queued()
@@ -8098,7 +8596,7 @@ class ChatScreen(Screen):
         log.mount(card)
         self._stop_confirm = card
         self._set_chat_status("stop this turn? y to stop, n to keep working")
-        self._scroll_end()
+        self._scroll_end(force=True)
 
     def _hide_stop_confirm(self) -> None:
         card = self._stop_confirm
@@ -8185,6 +8683,9 @@ class ChatScreen(Screen):
                 user_row.remove()
             except Exception:
                 pass
+            if self._optimistic_user_row is user_row:
+                self._optimistic_user_row = None
+                self._optimistic_user_text = ""
         self._end_loading()
         self._clear_thinking()
         self._finish_send()
@@ -8208,6 +8709,9 @@ class ChatScreen(Screen):
                 user_row.remove()
             except Exception:
                 pass
+            if self._optimistic_user_row is user_row:
+                self._optimistic_user_row = None
+                self._optimistic_user_text = ""
         self._end_loading()
         self._clear_thinking()
         self._finish_send()

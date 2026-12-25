@@ -270,9 +270,14 @@ class CockpitClient:
         return self._request("POST", "/v1/conversations", body,
                              timeout=self._turn_timeout)
 
-    def get_conversation(self, conversation_id):
+    def get_conversation(self, conversation_id, limit=None, before=None):
         """GET /v1/conversations/{id} -> {"conversation", "messages", "tasks",
         "agents", "turn", "confirm"}.
+
+        Optional ``limit`` and ``before`` request a slice of the transcript
+        (the last ``limit`` messages, or up to ``limit`` messages before index
+        ``before``) while leaving older servers and callers without them
+        unchanged.
 
         ``agents`` is who is working on this conversation right now: its own
         live (or just finished) turn, any subagent that turn spawned, and every
@@ -281,6 +286,13 @@ class CockpitClient:
         "activity", "steps", "started_at", "finished_at", "task_id"}``.
         """
         path = "/v1/conversations/" + urllib.parse.quote(str(conversation_id), safe="")
+        params = []
+        if limit is not None:
+            params.append(("limit", str(int(limit))))
+        if before is not None:
+            params.append(("before", str(int(before))))
+        if params:
+            path += "?" + urllib.parse.urlencode(params)
         return self._request("GET", path)
 
     def agent_log(self, conversation_id, agent_id):
