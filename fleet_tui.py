@@ -4545,18 +4545,21 @@ class ChatMessage(Horizontal):
         self.row_text = str(text or "")
         if style is not None:
             self.row_style = style
+        md_source = str(raw) if raw is not None else self.row_text
         if raw is not None:
             self.copy_text = str(raw)
+        elif self.markdown:
+            self.copy_text = self.row_text
         updated_body = False
         for child in list(self.children):
             if isinstance(child, CopyButton):
-                if raw is not None:
+                if raw is not None or self.markdown:
                     child.copy_text = self.copy_text
                 continue
             if updated_body:
                 continue
             if isinstance(child, ChatMarkdown):
-                child.set_markdown(self.copy_text or self.row_text)
+                child.set_markdown(md_source)
                 updated_body = True
             elif isinstance(child, Static):
                 try:
@@ -4783,8 +4786,17 @@ class ChatLog(VerticalScroll):
 
     Watching ``scroll_y`` keeps auto-follow accurate (scrolling up to read
     never snaps back to the bottom) and triggers lazy loading of older
-    messages when the viewport reaches the top.
+    messages when the viewport reaches the top. Scroll-up gestures at the top
+    (including when ``max_scroll_y == 0`` in a very tall terminal) also load
+    older messages so history is always reachable.
     """
+
+    def _notify_top_scroll_up(self) -> bool:
+        screen = getattr(self, "screen", None)
+        handler = getattr(screen, "_on_chat_log_scroll_up_at_top", None)
+        if callable(handler):
+            return bool(handler())
+        return False
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         parent_watch = getattr(super(), "watch_scroll_y", None)
@@ -4794,6 +4806,46 @@ class ChatLog(VerticalScroll):
         handler = getattr(screen, "_on_chat_log_scroll", None)
         if callable(handler):
             handler(old_value, new_value)
+
+    def _on_mouse_scroll_up(self, event) -> None:
+        if (float(getattr(self, "scroll_y", 0.0) or 0.0)
+                <= ChatScreen.SCROLL_LOAD_THRESHOLD
+                and self._notify_top_scroll_up()):
+            try:
+                event.stop()
+            except Exception:
+                pass
+            return
+        parent = getattr(super(), "_on_mouse_scroll_up", None)
+        if callable(parent):
+            parent(event)
+
+    def action_scroll_up(self) -> None:
+        if (float(getattr(self, "scroll_y", 0.0) or 0.0)
+                <= ChatScreen.SCROLL_LOAD_THRESHOLD
+                and self._notify_top_scroll_up()):
+            return
+        parent = getattr(super(), "action_scroll_up", None)
+        if callable(parent):
+            parent()
+
+    def action_page_up(self) -> None:
+        if (float(getattr(self, "scroll_y", 0.0) or 0.0)
+                <= ChatScreen.SCROLL_LOAD_THRESHOLD
+                and self._notify_top_scroll_up()):
+            return
+        parent = getattr(super(), "action_page_up", None)
+        if callable(parent):
+            parent()
+
+    def action_scroll_home(self) -> None:
+        if (float(getattr(self, "scroll_y", 0.0) or 0.0)
+                <= ChatScreen.SCROLL_LOAD_THRESHOLD
+                and self._notify_top_scroll_up()):
+            return
+        parent = getattr(super(), "action_scroll_home", None)
+        if callable(parent):
+            parent()
 
 
 class ChatScreen(Screen):
@@ -5991,6 +6043,16 @@ class ChatScreen(Screen):
                 and not self._loading_older
                 and self.is_mounted):
             _spawn(self, self._load_older_messages())
+
+    def _on_chat_log_scroll_up_at_top(self) -> bool:
+        """Load older messages on a scroll-up gesture even if ``max_scroll_y == 0``."""
+        if (self._suppress_scroll_watch or not self._transcript_loaded
+                or not self._has_older_messages or self._loading_older
+                or not self.is_mounted):
+            return False
+        self._follow_bottom = False
+        _spawn(self, self._load_older_messages())
+        return True
 
     def _scroll_end(self, force: bool = False) -> None:
         """Scroll ``#chat-log`` to the bottom unless the user scrolled up."""

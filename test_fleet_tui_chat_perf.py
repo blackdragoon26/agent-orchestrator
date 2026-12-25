@@ -286,6 +286,56 @@ class TestFleetTuiChatPerformance(unittest.TestCase):
                 self.assertIs(after2[-1], last_widget)
                 self.assertIn("(edited)", last_widget.copy_text)
 
+                # Calling ChatMessage.set_text(text) WITHOUT raw on a Markdown
+                # reply must still update the rendered Markdown and copy_text.
+                md_widget = [w for w in after2 if getattr(w, "markdown", False)][-1]
+                md_widget.set_text("## Updated heading\n\n- updated item")
+                await pilot.pause(0)
+                md_child = md_widget.query_one(fleet_tui.ChatMarkdown)
+                self.assertIn("Updated heading", md_child.raw_source)
+                self.assertIn("Updated heading", md_widget.copy_text)
+
+        asyncio.run(_run())
+
+    def test_tall_terminal_without_overflow_still_loads_older_on_scroll_up(self):
+        async def _run():
+            cockpit = _PaginatedCockpit(now=self.NOW)
+            conv = base._cockpit_conversation("c-tall", "alpha", "tall", 30.0)
+            short_msgs = [
+                {"role": "user", "text": "short %d" % i, "ts": 1000.0 + i}
+                for i in range(80)
+            ]
+            cockpit.add_conversation(conv, messages=short_msgs)
+            app = self._app(cockpit)
+            # 70-row terminal: 50 one-line messages fit with max_scroll_y == 0.
+            async with app.run_test(size=(110, 70)) as pilot:
+                await pilot.pause(0)
+                screen = self._screen(conv)
+                app.push_screen(screen)
+                self.assertTrue(await base._until(
+                    pilot,
+                    lambda: app.screen is screen and screen._transcript_loaded,
+                    timeout=10.0,
+                ))
+                await pilot.pause(0)
+                log = screen.query_one("#chat-log")
+                self.assertEqual(len(list(log.query(fleet_tui.ChatMessage))), 50)
+                self.assertEqual(log.max_scroll_y, 0)
+                self.assertTrue(screen._has_older_messages)
+
+                # Scrolling up at top loads the remaining 30 older messages.
+                log.action_scroll_up()
+                self.assertTrue(await base._until(
+                    pilot,
+                    lambda: len(list(log.query(fleet_tui.ChatMessage))) == 80
+                    and not screen._loading_older,
+                    timeout=10.0,
+                ))
+                mounted = list(log.query(fleet_tui.ChatMessage))
+                self.assertEqual(len(mounted), 80)
+                self.assertIn("short 0", mounted[0].copy_text)
+                self.assertFalse(screen._has_older_messages)
+
         asyncio.run(_run())
 
     def test_scrolled_up_user_is_not_pulled_back_to_bottom(self):
