@@ -3,6 +3,7 @@ receipts, review reasons, feedback, lessons) but never rewrites patches, and ref
 launch when preflight.check_capacity says disk or memory is short.
 Run from the repo root: python3 -m unittest -v test_wiring
 """
+import importlib
 import json
 import os
 import sqlite3
@@ -135,6 +136,97 @@ class CapacityWiringTest(Base):
         self.fleet("run", "--once", env=dict(self.env, ORCH_REVIEW_CMD=str(review)))
         self.assertTrue(self.marker.exists())
         self.assertEqual(self.status(), "ready")
+
+
+REGISTRY_ENTRY = {          # the shape config/workers.json uses for a dispatchable worker
+    "name": "stub",
+    "enabled": True,
+    "fallback": True,
+    "drain": True,
+    "weight": 2.0,
+    "worker": "workers/stub.sh",
+    "review": "workers/stub_review.sh",
+    "reset": {"type": "credits", "note": "test registry entry"},
+}
+
+
+class DispatchWiringTest(unittest.TestCase):
+    """core/dispatch.py died with KeyError: 'adapter' on every real registry entry
+    because config/workers.json stores the adapter path under "worker". Dispatching
+    must read the "worker" form, keep accepting the older "adapter" key, and name
+    the offending entry when it has neither."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="dispatch-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / "config").mkdir()
+        (self.root / "workers").mkdir()
+        self.workdir = self.root / "work"
+        self.workdir.mkdir()
+        self.marker = self.root / "worker_ran"
+        self.adapter = self.root / "workers" / "stub.sh"
+        self.adapter.write_text("#!/usr/bin/env bash\n"
+                                f'touch "{self.marker}"\n'
+                                'cat "$2"\n')
+        self.mod = self.load()
+
+    def load(self):
+        import core.dispatch as module
+        module = importlib.reload(module)      # fresh globals for a private root
+        module.ROOT = self.root
+        module.STATE = self.root / "state"
+        module.USAGE = module.STATE / "usage.json"
+        return module
+
+    def register(self, *entries):
+        (self.root / "config" / "workers.json").write_text(json.dumps({"workers": list(entries)}))
+
+    def test_worker_key_dispatches(self):
+        self.register(REGISTRY_ENTRY)
+        result = self.mod.dispatch(self.workdir, "add settings")
+        self.assertNotIn("error", result, result)
+        self.assertEqual(result["worker"], "stub", result)
+        self.assertEqual(result["exit"], 0, result)
+        self.assertTrue(self.marker.exists(), 'the adapter named by "worker" never ran')
+        self.assertIn("add settings", result["stdout_tail"], "prompt did not reach the adapter")
+        usage = json.loads((self.root / "state" / "usage.json").read_text())
+        self.assertEqual(usage["stub"]["calls"], 1, usage)
+        self.assertFalse((self.workdir / ".orch_prompt.txt").exists(), "prompt file left behind")
+
+    def test_legacy_adapter_key_still_dispatches(self):
+        legacy = dict(REGISTRY_ENTRY, adapter=REGISTRY_ENTRY["worker"])
+        del legacy["worker"]
+        self.register(legacy)
+        result = self.mod.dispatch(self.workdir, "add settings")
+        self.assertEqual(result["worker"], "stub", result)
+        self.assertEqual(result["exit"], 0, result)
+        self.assertTrue(self.marker.exists(), 'the adapter named by "adapter" never ran')
+
+    def test_entry_without_an_adapter_names_itself_in_the_error(self):
+        self.register({"name": "surveys", "enabled": True, "weight": 1.0,
+                       "review": "workers/stub_review.sh"})
+        with self.assertRaises(ValueError) as caught:
+            self.mod.dispatch(self.workdir, "add settings")
+        self.assertIn("surveys", str(caught.exception))
+        self.assertIn("worker", str(caught.exception))
+        self.assertFalse(self.marker.exists(), "a worker with no adapter was launched")
+
+    def test_review_only_entry_is_not_dispatchable(self):
+        review_only = {"name": "critic", "enabled": True, "roles": ["review"],
+                       "review": "workers/stub_review.sh"}
+        self.register(review_only, REGISTRY_ENTRY)
+        result = self.mod.dispatch(self.workdir, "add settings")
+        self.assertEqual(result["worker"], "stub", result)
+
+    def test_the_repo_registry_resolves_every_enabled_adapter(self):
+        import core.dispatch as module
+        module = importlib.reload(module)      # unpatched ROOT: the repo's own config
+        workers = module.load_workers()
+        self.assertTrue(workers, "config/workers.json lists no enabled workers")
+        for worker in workers:
+            adapter = module.adapter_path(worker)
+            self.assertTrue(adapter.is_file(), adapter)
 
 
 if __name__ == "__main__":

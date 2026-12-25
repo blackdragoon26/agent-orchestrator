@@ -22,9 +22,35 @@ STATE = ROOT / "state"
 USAGE = STATE / "usage.json"
 
 
+def worker_name(worker):
+    name = worker.get("name")
+    if not name:
+        raise ValueError("worker entry without a name in config/workers.json: %r" % (worker,))
+    return name
+
+
+def adapter_path(worker):
+    """The worker's adapter script. config/workers.json stores it under "worker";
+    "adapter" is the older spelling of the same key, still accepted."""
+    path = worker.get("worker") or worker.get("adapter")
+    if not path:
+        raise ValueError('worker %r has no adapter in config/workers.json: set "worker"'
+                         % worker.get("name"))
+    return ROOT / path
+
+
 def load_workers():
+    """Enabled registry entries. A review-only provider (roles: ["review"]) has
+    no worker adapter by design, so it is never dispatchable and is dropped."""
     cfg = json.loads((ROOT / "config" / "workers.json").read_text())
-    return [w for w in cfg["workers"] if w.get("enabled", True)]
+    workers = []
+    for entry in cfg.get("workers") or []:
+        if not isinstance(entry, dict) or not entry.get("enabled", True):
+            continue
+        if list(entry.get("roles") or []) == ["review"]:
+            continue
+        workers.append(entry)
+    return workers
 
 
 def load_usage():
@@ -41,18 +67,19 @@ def pick_worker(workers, usage, exclude=()):
     Ties break toward the worker used least recently."""
     best, best_key = None, None
     for w in workers:
-        if w["name"] in exclude:
+        name = worker_name(w)
+        if name in exclude:
             continue
-        rec = usage.get(w["name"], {"calls": 0, "last": 0.0})
-        weight = float(w.get("weight", 1.0)) or 1.0
-        key = (rec["calls"] / weight, rec["last"])
+        rec = usage.get(name, {"calls": 0, "last": 0.0})
+        weight = float(w.get("weight") or 1.0)
+        key = (rec.get("calls", 0) / weight, rec.get("last", 0.0))
         if best_key is None or key < best_key:
             best, best_key = w, key
     return best
 
 
 def run_adapter(worker, workdir, prompt):
-    adapter = ROOT / worker["adapter"]
+    adapter = adapter_path(worker)
     prompt_file = Path(workdir) / ".orch_prompt.txt"
     prompt_file.write_text(prompt)
     started = time.time()
@@ -64,7 +91,7 @@ def run_adapter(worker, workdir, prompt):
     finally:
         prompt_file.unlink(missing_ok=True)
     return {
-        "worker": worker["name"],
+        "worker": worker_name(worker),
         "exit": proc.returncode,
         "stdout_tail": proc.stdout[-4000:],
         "stderr_tail": proc.stderr[-4000:],
@@ -79,7 +106,7 @@ def dispatch(workdir, prompt, exclude=()):
     if not worker:
         return {"error": "no eligible worker", "excluded": list(exclude)}
     result = run_adapter(worker, workdir, prompt)
-    rec = usage.setdefault(worker["name"], {"calls": 0, "last": 0.0})
+    rec = usage.setdefault(worker_name(worker), {"calls": 0, "last": 0.0})
     rec["calls"] += 1
     rec["last"] = time.time()
     save_usage(usage)
