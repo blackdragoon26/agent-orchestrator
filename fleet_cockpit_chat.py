@@ -1765,25 +1765,51 @@ def _parse_review_verdict_full(text):
     Returns ``(verdict, reason, summary)``. Strips markdown code fences and
     uses ``raw_decode`` so braces inside strings never break parsing. Never
     guesses ``pass`` from prose.
+
+    Only top-level JSON values are inspected: after a successful decode the scan
+    resumes past its end, so a ``{"verdict": "pass"}`` nested inside an outer
+    object or array can never override it. Conflicting top-level verdicts fail
+    closed -- a reject always wins over a pass.
     """
     raw = str(text or "").strip()
     if not raw:
         return "error", "reviewer returned empty output", ""
     cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
     decoder = json.JSONDecoder()
-    found = None
-    for idx, ch in enumerate(cleaned):
-        if ch != "{":
+    found = []
+    idx = 0
+    while idx < len(cleaned):
+        if cleaned[idx] not in "{[":
+            idx += 1
             continue
         try:
-            obj, _end = decoder.raw_decode(cleaned, idx)
+            obj, end = decoder.raw_decode(cleaned, idx)
         except ValueError:
+            idx += 1
             continue
-        if isinstance(obj, dict) and str(obj.get("verdict") or "").lower() in ("pass", "reject"):
-            found = obj
-    if found is not None:
+        if isinstance(obj, dict):
+            kind = str(obj.get("verdict") or "").strip().lower()
+            if kind in ("pass", "reject"):
+                found.append(obj)
+        idx = end if end > idx else idx + 1
+    if found:
+        kinds = {str(obj["verdict"]).strip().lower() for obj in found}
+        if len(kinds) > 1:
+            # A reject always wins: reporting "error" would make the fallback
+            # reviewer try again and an explicit reject could still become a pass.
+            rejects = [obj for obj in found
+                       if str(obj.get("verdict") or "").strip().lower() == "reject"]
+            reject = rejects[-1]
+            return (
+                "reject",
+                str(reject.get("reason") or "").strip()
+                or "conflicting verdicts in reviewer output",
+                str(reject.get("summary") or "").strip(),
+            )
+        found = found[-1]
+    if found:
         return (
-            str(found["verdict"]).lower(),
+            str(found["verdict"]).strip().lower(),
             str(found.get("reason") or "").strip(),
             str(found.get("summary") or "").strip(),
         )

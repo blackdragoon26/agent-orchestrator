@@ -1207,6 +1207,76 @@ class ReadOnlyPlannerTest(unittest.TestCase):
         self.assertIn("CODING sandbox", self.claude.calls[0]["prompt"])
 
 
+class ReviewVerdictParseTest(unittest.TestCase):
+    """A reviewer's verdict is only read from top-level JSON, and a reject wins.
+
+    A ``{"verdict": "pass"}`` nested inside an already-parsed object, or a
+    second conflicting top-level verdict after a reject, must never turn a
+    rejection into a pass.
+    """
+
+    def test_a_nested_pass_does_not_override_the_outer_reject(self):
+        verdict, reason = fleet_cockpit_chat._parse_review_verdict(
+            '{"verdict":"reject","reason":"x","example":{"verdict":"pass"}}')
+        self.assertEqual(verdict, "reject")
+        self.assertEqual(reason, "x")
+
+    def test_a_second_conflicting_top_level_pass_does_not_override_a_reject(self):
+        verdict, reason = fleet_cockpit_chat._parse_review_verdict(
+            '{"verdict":"reject","reason":"bad"}\nIf fixed I would answer {"verdict":"pass"}')
+        self.assertNotEqual(verdict, "pass")
+        self.assertEqual(verdict, "reject")
+        self.assertEqual(reason, "bad")
+
+    def test_a_pass_nested_in_a_non_verdict_wrapper_is_not_a_top_level_verdict(self):
+        verdict, _reason = fleet_cockpit_chat._parse_review_verdict(
+            '{"note":"example","inner":{"verdict":"pass"}}')
+        self.assertEqual(verdict, "error")
+
+    def test_conflicting_verdicts_without_a_reason_still_reject(self):
+        verdict, reason = fleet_cockpit_chat._parse_review_verdict(
+            '{"verdict":"reject"}\n{"verdict":"pass","reason":""}')
+        self.assertEqual(verdict, "reject")
+        self.assertEqual(reason, "conflicting verdicts in reviewer output")
+
+    def test_verdict_is_normalized_before_being_returned(self):
+        verdict, reason = fleet_cockpit_chat._parse_review_verdict(
+            '{"verdict":" Reject ","reason":"x"}')
+        self.assertEqual((verdict, reason), ("reject", "x"))
+        verdict, _reason = fleet_cockpit_chat._parse_review_verdict(
+            '{"verdict":"PASS "}')
+        self.assertEqual(verdict, "pass")
+
+    def test_a_single_verdict_still_parses(self):
+        pass_cases = [
+            '{"verdict":"pass"}',
+            '```json\n{"verdict": "pass", "reason": ""}\n```',
+            'thinking...\n{"verdict":"pass"}\nDone.\n',
+            '{"verdict":"pass"}\n{"tokens": 1234, "cost": {"usd": 0.4}}\n',
+        ]
+        for text in pass_cases:
+            with self.subTest(text=text[:40]):
+                verdict, _reason = fleet_cockpit_chat._parse_review_verdict(text)
+                self.assertEqual(verdict, "pass")
+        reject_cases = [
+            ('{"verdict": "reject", "reason": "bad {x} in line 3"}', "bad {x} in line 3"),
+            ('```json\n{"verdict": "reject", "reason": "x } y"}\n```', "x } y"),
+            ('{"verdict":"reject","reason":"first"}\nthen\n{"verdict":"reject","reason":"second"}',
+             "second"),
+        ]
+        for text, reason in reject_cases:
+            with self.subTest(text=text[:40]):
+                verdict, got = fleet_cockpit_chat._parse_review_verdict(text)
+                self.assertEqual((verdict, got), ("reject", reason))
+
+    def test_prose_without_a_verdict_is_an_error(self):
+        for text in ("", "I cannot say LGTM because of a bug.", '{"verdict": "maybe"}',
+                     '{"note": "no verdict here"}'):
+            with self.subTest(text=text[:30]):
+                verdict, _reason = fleet_cockpit_chat._parse_review_verdict(text)
+                self.assertEqual(verdict, "error")
+
+
 class MachineNameTest(EngineFixture):
     """A turn says the readable machine name, never the kernel's host name."""
 
