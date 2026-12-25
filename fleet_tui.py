@@ -7411,6 +7411,14 @@ class ChatScreen(Screen):
             self._retired_rows.append(self._optimistic_user_row)
             self._optimistic_user_row = None
             self._optimistic_user_text = ""
+        if self._retired_rows:
+            retired = self._retired_rows
+            self._retired_rows = []
+            for old_row in retired:
+                try:
+                    old_row.remove()
+                except Exception:
+                    pass
         user_row = self._append_message({"role": "you", "text": text})
         self._optimistic_user_row = user_row
         self._optimistic_user_text = text

@@ -451,15 +451,21 @@ class TestFleetTuiChatPerformance(unittest.TestCase):
                 self.assertTrue(await base._until(
                     pilot, lambda: not screen._sending, timeout=5.0))
                 await pilot.pause(0.05)
-                # Second send succeeds before any full rebuild.
+                # Second send clears the failed attempt/error immediately (no
+                # out-of-order rows even before the next _render_data).
                 cockpit.errors.pop("send_message", None)
+                cockpit.turn_gate = base.threading.Event()
                 await screen._send("second attempt")
+                await pilot.pause(0.05)
+                log = screen.query_one("#chat-log")
+                in_flight_lines = [base._widget_plain(r) for r in log.query(".chat-msg")]
+                self.assertEqual(in_flight_lines, ["initial", "You: second attempt"])
+                cockpit.turn_gate.set()
                 self.assertTrue(await base._until(
                     pilot, lambda: len(cockpit.messages["c-opt"]) >= 3, timeout=5.0))
                 data = cockpit.get_conversation("c-opt", limit=50)
                 await screen._render_data(data)
                 await pilot.pause(0.05)
-                log = screen.query_one("#chat-log")
                 copies = [w.copy_text for w in log.query(fleet_tui.ChatMessage)]
                 self.assertEqual(copies, ["initial", "second attempt", "pong: second attempt"])
 
