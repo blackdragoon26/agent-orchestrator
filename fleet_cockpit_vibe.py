@@ -21,6 +21,7 @@ healthy turn that had barely begun.
 
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -85,7 +86,7 @@ class VibeFailure(ProviderUnavailableError):
 # Phrases that mean "this provider will not serve another call right now" when
 # they turn up in a CLI's status line or on stderr. The chat and the worker
 # paths both treat them as a fallback trigger rather than a failed turn.
-QUOTA_PHRASES = ("429", "resource_exhausted", "resource exhausted",
+QUOTA_PHRASES = ("resource_exhausted", "resource exhausted",
                  "quota", "rate limit", "rate_limit", "rate-limited",
                  "too many requests", "usage limit", "usage_limit",
                  "insufficient credits", "out of credits", "exceeded your")
@@ -93,6 +94,10 @@ AUTH_PHRASES = ("unauthorized", "unauthenticated", "not signed in",
                 "signed out", "login required", "please log in",
                 "auth failed", "authentication failed", "invalid api key",
                 "missing credentials", "permission denied", "forbidden")
+# The HTTP status that means "too many requests" is matched as a standalone
+# number: a log line that merely contains those digits ("indexed 1429 files")
+# says nothing about the provider's quota.
+STATUS_CODE_PATTERNS = (re.compile(r"(?<!\d)429(?!\d)"),)
 
 
 def looks_provider_unavailable(text):
@@ -100,6 +105,9 @@ def looks_provider_unavailable(text):
     haystack = (text or "").lower()
     if not haystack:
         return False
+    for pattern in STATUS_CODE_PATTERNS:
+        if pattern.search(haystack):
+            return True
     for phrase in QUOTA_PHRASES + AUTH_PHRASES:
         if phrase in haystack:
             return True
@@ -849,30 +857,12 @@ class VibeRunner:
     def _finish(self, returncode, out_reader, stderr, output_dir):
         info = read_export(output_dir)
         stopped_codes = STOPPED_EXIT_CODES + tuple(-s for s in STOPPED_SIGNALS)
-        context_too_long = looks_context_too_long(info, stderr)
         steps = max(out_reader.step_count(), info.get("steps") or 0)
         reply = out_reader.reply() or ""
         outcome = info.get("outcome")
-        if context_too_long:
-            # The prompt no longer fits the model window: a stop the caller
-            # answers with a fresh session, whatever exit code vibe chose.
-            return TurnResult(reply, True, info.get("usage"),
-                              stop_reason="context_too_long",
-                              context_too_long=True, steps=steps)
-        if looks_provider_unavailable(stderr):
-            # Signed out, rate limited, out of quota or over the plan's usage
-            # cap: no chunk of this turns it into an answer, so the caller
-            # switches to the fallback provider instead of continuing here.
-            raise ProviderUnavailableError(
-                "vibe", "vibe is unavailable (signed out or out of quota)",
-                raw=tail(stderr))
-        if returncode in stopped_codes:
-            reason = outcome
-            if not reason:
-                reason = ("limit" if returncode in STOPPED_EXIT_CODES
-                          else "interrupted")
-            return TurnResult(reply, True, info.get("usage"), stop_reason=reason,
-                              steps=steps)
+        # The export's error.code is structured evidence, not a reading of the
+        # child's stderr, so it outranks a reply the run also happened to write.
+        context_code = (info.get("error_code") or "") == CONTEXT_ERROR_CODE
         if returncode == 0:
             if outcome in CHUNK_STOP_REASONS:
                 # Exit 0 with a chunk stop (turn_limit/token_limit/length/
@@ -881,14 +871,43 @@ class VibeRunner:
                 # does for exit 3.
                 return TurnResult(reply, True, info.get("usage"),
                                   stop_reason=outcome, steps=steps)
-            # Any parsed entry means the run spoke our format; a turn whose
-            # assistant entry carries no text is an empty reply, not a
-            # failure. A "Tool call denied:" line in stderr is not an error
-            # either: the reply is kept as-is.
+            # A clean exit that answered is served. Whatever the child wrote to
+            # stderr ("context window", "permission denied", a 429 in a URL)
+            # describes something it survived, so it can never turn a delivered
+            # reply into a rollover or an outage. The reply text is the test,
+            # not the entry list: streaming echoes the user's own message
+            # first, so entries alone prove nothing was answered.
+            if reply.strip() and not context_code:
+                return TurnResult(reply, False, info.get("usage"), steps=steps)
+            # Exit 0 that answered nothing: the export and stderr are the only
+            # evidence of why there is no answer.
+            if looks_context_too_long(info, stderr):
+                return TurnResult(reply, True, info.get("usage"),
+                                  stop_reason="context_too_long",
+                                  context_too_long=True, steps=steps)
+            self._raise_unavailable(stderr)
             if out_reader.entries_snapshot():
+                # The run spoke our format and its assistant entry carries no
+                # text: an empty reply, not a failure.
                 return TurnResult(reply, False, info.get("usage"), steps=steps)
             raise VibeFailure("vibe output unreadable",
                               raw=tail(out_reader.preview()) + "\n" + tail(stderr))
+        # A non-zero exit failed to serve the turn, so what it says about the
+        # cause outranks the exit status itself.
+        if looks_context_too_long(info, stderr):
+            # The prompt no longer fits the model window: a stop the caller
+            # answers with a fresh session, whatever exit code vibe chose.
+            return TurnResult(reply, True, info.get("usage"),
+                              stop_reason="context_too_long",
+                              context_too_long=True, steps=steps)
+        self._raise_unavailable(stderr)
+        if returncode in stopped_codes:
+            reason = outcome
+            if not reason:
+                reason = ("limit" if returncode in STOPPED_EXIT_CODES
+                          else "interrupted")
+            return TurnResult(reply, True, info.get("usage"), stop_reason=reason,
+                              steps=steps)
         detail = tail(stderr)
         if detail:
             # What the CLI itself said, with the status that carries it: neither
@@ -896,6 +915,16 @@ class VibeRunner:
             raise VibeFailure("vibe exited with status %d: %s"
                               % (returncode, detail), raw=detail)
         raise VibeFailure("vibe exited with status %d" % returncode)
+
+    @staticmethod
+    def _raise_unavailable(stderr):
+        """Signed out, rate limited, out of quota or over the plan's usage cap:
+        no chunk of this turns it into an answer, so the caller switches to the
+        fallback provider instead of continuing here."""
+        if looks_provider_unavailable(stderr):
+            raise ProviderUnavailableError(
+                "vibe", "vibe is unavailable (signed out or out of quota)",
+                raw=tail(stderr))
 
 
 class SessionEnvMixin:

@@ -27,6 +27,7 @@ from fleet_cockpit_vibe import (
     VibeRunner,
     _StreamReader,
     last_stderr_line,
+    looks_provider_unavailable,
     parse_entries,
     parse_reply,
     read_export,
@@ -122,6 +123,10 @@ if mode == "quota":
     sys.stderr.write("Error: 429 RESOURCE_EXHAUSTED: quota exceeded for this plan\n")
     sys.exit(1)
 
+if mode == "signedout":
+    sys.stderr.write("Error: not signed in, please log in with `vibe auth`\n")
+    sys.exit(1)
+
 if mode == "denied":
     sys.stderr.write("Tool call denied: run rm -rf /\n")
 
@@ -178,6 +183,63 @@ if mode == "contextstderr":
     # The provider reports the overflow on stderr instead of in export.json.
     sys.stderr.write("error: the prompt is too long for this model\n")
     sys.exit(1)
+
+if mode == "cleancontextstderr":
+    # A full reply on a clean exit, with stderr mentioning the context window
+    # anyway (issue #43): the answer must be served, not rolled over.
+    sys.stderr.write("warning: the context window is 200000 tokens\n")
+    write_lines([
+        {"id": "a1", "type": "message", "role": "assistant",
+         "content": [{"type": "text", "text": "Hello world"}]},
+    ])
+    write_export()
+    sys.exit(0)
+
+if mode == "cleanpermissionstderr":
+    # A full reply on a clean exit, with a tool refusal on stderr (issue #44):
+    # a refused tool is not a provider outage.
+    sys.stderr.write("Error: permission denied reading /etc/shadow\n")
+    write_lines([
+        {"id": "a1", "type": "message", "role": "assistant",
+         "content": [{"type": "text", "text": "Hello world"}]},
+    ])
+    write_export()
+    sys.exit(0)
+
+if mode == "indexed":
+    # A failed run whose log line carries the digits of HTTP 429 inside a
+    # bigger number (issue #44): that is not rate limiting.
+    sys.stderr.write("indexed 1429 files in 0.2s\nindex failed: disk full\n")
+    sys.exit(1)
+
+if mode == "echoquota":
+    # Exit 0 that streamed only the user echo (vibe always prints it) and
+    # said on stderr that the quota is gone: nothing was answered, so the turn
+    # belongs to the fallback provider, not to a silent empty answer.
+    write_lines([{"id": "u1", "type": "message", "role": "user",
+                  "content": [{"type": "text", "text": "hi"}]}])
+    sys.stderr.write("Error: 429 quota exceeded for this plan\\n")
+    write_export()
+    sys.exit(0)
+
+if mode == "echocontext":
+    # Same shape, but the prompt no longer fits the window: the caller rolls
+    # over to a fresh session instead of storing an empty answer.
+    write_lines([{"id": "u1", "type": "message", "role": "user",
+                  "content": [{"type": "text", "text": "hi"}]}])
+    sys.stderr.write("error: the prompt is too long for this model\\n")
+    write_export()
+    sys.exit(0)
+
+if mode == "contextcodeclean":
+    # A structured overflow code in the export outranks whatever text the run
+    # streamed before it.
+    write_lines([
+        {"id": "a1", "type": "message", "role": "assistant",
+         "content": [{"type": "text", "text": "partial answer"}]},
+    ])
+    write_export_outcome("infrastructure_failure", error="context_too_long")
+    sys.exit(0)
 
 if mode == "slowbrief":
     # Answers quickly, then keeps working a little past our hard kill: a turn
@@ -403,6 +465,15 @@ class VibeRunnerTest(unittest.TestCase):
         self.assertEqual(result.reply, "Hello world")
         self.assertFalse(result.stopped)
 
+    def test_a_permission_denied_line_cannot_overwrite_a_clean_reply(self):
+        """Issue #44: a delivered reply is not thrown away as a provider
+        outage because the child mentioned permission denied on stderr."""
+        self.set_mode("cleanpermissionstderr")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertEqual(result.reply, "Hello world")
+        self.assertFalse(result.stopped)
+        self.assertIsNone(result.stop_reason)
+
     def test_usage_is_none_without_export(self):
         self.set_mode("nousage")
         result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
@@ -489,6 +560,36 @@ class VibeRunnerTest(unittest.TestCase):
     def test_a_context_phrase_on_stderr_is_flagged_for_rollover(self):
         """Not every provider uses the structured error.code."""
         self.set_mode("contextstderr")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertTrue(result.context_too_long)
+        self.assertTrue(result.stopped)
+        self.assertEqual(result.stop_reason, "context_too_long")
+
+    def test_a_context_phrase_on_stderr_cannot_overwrite_a_clean_reply(self):
+        """Issue #43: exit 0 with a parsed answer is served, whatever the child
+        put on stderr, so the chat does not open a fresh session and resend."""
+        self.set_mode("cleancontextstderr")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertEqual(result.reply, "Hello world")
+        self.assertFalse(result.stopped)
+        self.assertFalse(result.context_too_long)
+        self.assertIsNone(result.stop_reason)
+
+    def test_an_overflow_echoing_only_the_user_message_still_rolls_over(self):
+        """Vibe echoes the user's message before answering, so a streamed entry
+        is no proof of an answer: exit 0 that answered nothing and reported the
+        overflow must roll over, never store a silent empty reply."""
+        self.set_mode("echocontext")
+        result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertEqual(result.reply, "")
+        self.assertTrue(result.stopped)
+        self.assertTrue(result.context_too_long)
+        self.assertEqual(result.stop_reason, "context_too_long")
+
+    def test_a_structured_overflow_code_outranks_a_streamed_reply(self):
+        """The export's error.code is structured evidence, not stderr grepping:
+        it stays authoritative even when the run also streamed text."""
+        self.set_mode("contextcodeclean")
         result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
         self.assertTrue(result.context_too_long)
         self.assertTrue(result.stopped)
@@ -716,6 +817,31 @@ class VibeOutageTest(VibeRunnerTest):
         with self.assertRaises(ProviderUnavailableError):
             self.runner.create("sid-1", str(self.workdir), "hi", str(self.out))
 
+    def test_a_signed_out_error_is_a_provider_outage(self):
+        self.set_mode("signedout")
+        with self.assertRaises(ProviderUnavailableError) as caught:
+            self.runner.create("sid-1", str(self.workdir), "hi", str(self.out))
+        self.assertEqual(caught.exception.provider, "vibe")
+        self.assertIn("unavailable", caught.exception.message)
+
+    def test_a_quota_error_echoing_only_the_user_message_is_an_outage(self):
+        """Exit 0 with only the user echo answered nothing: a quota line on
+        stderr is a provider outage, not a clean empty reply."""
+        self.set_mode("echoquota")
+        with self.assertRaises(ProviderUnavailableError) as caught:
+            self.runner.create("sid-1", str(self.workdir), "hi", str(self.out))
+        self.assertEqual(caught.exception.provider, "vibe")
+
+    def test_digits_inside_a_number_are_not_a_rate_limit(self):
+        """Issue #44: "indexed 1429 files" is not HTTP 429, so a failed run
+        keeps its own meaning instead of being read as an outage."""
+        self.set_mode("indexed")
+        with self.assertRaises(VibeFailure) as caught:
+            self.runner.create("sid-1", str(self.workdir), "hi", str(self.out))
+        self.assertIn("exited with status 1", str(caught.exception))
+        self.assertIn("index failed", str(caught.exception))
+        self.assertNotIn("unavailable", str(caught.exception))
+
 
 class VibeFallbackTest(VibeRunnerTest):
     """The engine's automatic Mistral fallback fires on a real VibeRunner."""
@@ -776,3 +902,24 @@ class VibeFallbackTest(VibeRunnerTest):
         self.assertEqual((stored["provider"], stored["model"]),
                          ("vibe", "mistral-large-4-0"))
         self.assertIs(stored["fallback"], True)
+
+
+class StderrStatusPatternTest(unittest.TestCase):
+    """Issue #44: an HTTP status code is matched as a status code, never as
+    the same digits buried inside a bigger number."""
+
+    def test_a_standalone_429_is_still_a_quota_signal(self):
+        for text in ("Error: 429 RESOURCE_EXHAUSTED: quota exceeded",
+                     "HTTP 429 Too Many Requests", "status 429",
+                     "upstream answered 429 and gave up"):
+            self.assertTrue(looks_provider_unavailable(text), text)
+
+    def test_429_inside_a_bigger_number_is_not_a_status_code(self):
+        for text in ("indexed 1429 files in 0.2s", "wrote 4290 lines",
+                     "scanned 1429.5 ms of it"):
+            self.assertFalse(looks_provider_unavailable(text), text)
+
+    def test_quota_and_auth_phrases_still_count(self):
+        for text in ("quota exceeded", "RESOURCE_EXHAUSTED", "please log in",
+                     "Error: permission denied"):
+            self.assertTrue(looks_provider_unavailable(text), text)
