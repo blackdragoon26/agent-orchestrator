@@ -131,6 +131,52 @@ def clean_git_env(environ=None):
     return env
 
 
+# What an acceptance command may inherit from the runner's own environment. The
+# command runs code from an unreviewed candidate patch in the worktree, so it
+# gets the standard OS, locale and toolchain variables a test or build needs and
+# nothing else: no provider keys, no queue/admin/fleet tokens, no GitHub, AWS or
+# SSH credentials, no arbitrary variable set on the runner process.
+ACCEPTANCE_ENV_ALLOWED = frozenset({
+    "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "TMP", "TEMP",
+    "TERM", "COLORTERM", "NO_COLOR", "FORCE_COLOR", "LANG", "TZ", "PWD",
+    "VIRTUAL_ENV", "GOPATH", "GOROOT", "GOMODCACHE", "GOCACHE", "CARGO_HOME",
+    "RUSTUP_HOME", "CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS",
+    "PKG_CONFIG_PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONDONTWRITEBYTECODE",
+    "PYTHONUNBUFFERED", "PYTHONUTF8", "NODE_PATH", "CI", "EDITOR", "VISUAL",
+    "HOSTNAME", "SYSTEMROOT", "COMSPEC", "USERPROFILE", "APPDATA",
+    "LOCALAPPDATA", "NUMBER_OF_PROCESSORS",
+})
+ACCEPTANCE_ENV_ALLOWED_PREFIXES = ("LC_", "XDG_")
+# Never passed, even if one of the names above ever matched by accident.
+ACCEPTANCE_ENV_DENIED_PREFIXES = ("GIT_", "FLEET_", "ORCH_", "SSH_", "AWS_",
+                                  "GH_", "GITHUB_")
+ACCEPTANCE_ENV_DENIED_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+
+
+def clean_acceptance_env(environ=None):
+    """The environment an acceptance command runs with: only the allowlisted
+    standard OS/locale/toolchain variables of ``environ`` (os.environ by
+    default), plus GIT_TERMINAL_PROMPT=0 so a git command inside a test can
+    never hang waiting for credentials. Every GIT_*, FLEET_*, ORCH_*, SSH_*,
+    AWS_*, GH_*, GITHUB_*, *_KEY, *_TOKEN, *_SECRET, *_PASSWORD and any other
+    variable — provider keys included — is left behind."""
+    src = os.environ if environ is None else environ
+    env = {}
+    for name, value in src.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        upper = name.upper()
+        if upper.startswith(ACCEPTANCE_ENV_DENIED_PREFIXES):
+            continue
+        if upper.endswith(ACCEPTANCE_ENV_DENIED_SUFFIXES):
+            continue
+        if upper in ACCEPTANCE_ENV_ALLOWED or upper.startswith(
+                ACCEPTANCE_ENV_ALLOWED_PREFIXES):
+            env[name] = value
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def is_valid_remote_url(url):
     """True when url is a valid https remote URL: starts with 'https://',
     not starting with '-', no userinfo, no '..', no query/fragment, no
@@ -3237,14 +3283,15 @@ class Runner:
                         acceptance_prefix=None, extra_env=None):
         """Run the task's acceptance command in the review worktree: 'bash -c
         <acceptance>' (prefixed with shlex.split(acceptance_prefix) when set)
-        with cwd=worktree, stdin from /dev/null, every GIT_* variable removed
-        from the environment, extra_env laid over it, its own session, and the
-        whole process group killed at work_limit. Like any adapter run, it is
-        covered by the lease: heartbeats go out while it runs, a 409 kills the
-        group and posts nothing, and {"cancel": true} kills it and the outcome
-        is still posted.
+        with cwd=worktree, stdin from /dev/null, a clean allowlisted
+        environment (clean_acceptance_env: no GIT_* except
+        GIT_TERMINAL_PROMPT=0, no runner secrets or custom variables) with
+        extra_env laid over it, its own session, and the whole process group
+        killed at work_limit. Like any adapter run, it is covered by the lease:
+        heartbeats go out while it runs, a 409 kills the group and posts
+        nothing, and {"cancel": true} kills it and the outcome is still posted.
         Returns (proc, state, exit_code, combined_output)."""
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env = clean_acceptance_env()
         if extra_env:
             env.update({k: str(v) for k, v in extra_env.items()})
         argv = ["bash", "-c", acceptance]

@@ -2445,3 +2445,92 @@ class ReviewOnlyProviderRunTest(WithQueue):
         self.assertFalse(self.rmark.exists())  # never another provider's
         self.assertTrue(self.cmark.read_text().strip().startswith(
             str(self.home / "work") + os.sep))
+
+
+class AcceptanceEnvironmentTest(unittest.TestCase):
+    """Acceptance runs code from an unreviewed candidate patch, so its command
+    must not see the runner's provider keys, queue/admin tokens, credentials or
+    any other variable set on the runner process, while the standard OS, locale
+    and toolchain variables a test or build needs still reach it."""
+
+    LEAKED = {"OPENAI_API_KEY": "sk-live-openai-123",
+              "ANTHROPIC_API_KEY": "sk-live-anthropic-123",
+              "MISTRAL_API_KEY": "sk-live-mistral-123",
+              "FLEET_TOKEN": "tok-fleet-secret-123",
+              "DUMMY_RUNNER_SECRET": "runner-secret-123",
+              "GIT_DIR": "/elsewhere/.git"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(os.path.realpath(tmp.name))
+        args = SimpleNamespace(
+            queue="http://127.0.0.1:9", token="tok", providers=["vibe"],
+            adapters={"vibe": "vibe.sh"}, reviews={"vibe": "vibe_review.sh"},
+            home=str(self.tmp), heartbeat=30.0, idle=30.0, pool=1, arch=None,
+            tags=[], opt_in_tags=[], roles=None, auth_checks={}, projects={},
+            projects_path=None, allowed_remotes=None, clone_dir=str(self.tmp),
+            _defer_auto_load=True)
+        self.runner = runner.Runner(args)
+
+    def run_output(self, command, extra_env=None):
+        proc, state, code, output = self.runner._run_acceptance(
+            "attempt_" + "1" * 12, str(self.tmp), command, 60,
+            extra_env=extra_env)
+        self.assertEqual(code, 0, output)
+        return output
+
+    def run_acceptance(self, command, extra_env=None):
+        """Run one `env` command and return its environment as a dict."""
+        env = {}
+        for line in self.run_output(command, extra_env).splitlines():
+            name, sep, value = line.partition("=")
+            if sep and name:
+                env[name] = value
+        return env
+
+    def test_no_provider_key_or_runner_variable_reaches_the_command(self):
+        with mock.patch.dict(os.environ, self.LEAKED):
+            env = self.run_acceptance("env")
+        for name in self.LEAKED:
+            self.assertNotIn(name, env)
+        # and not one byte of their values, however they were named
+        output = "\n".join("%s=%s" % item for item in env.items())
+        for value in self.LEAKED.values():
+            self.assertNotIn(value, output)
+        # every GIT_* is gone, only the non-prompting marker is left
+        self.assertEqual([name for name in env if name.startswith("GIT_")],
+                         ["GIT_TERMINAL_PROMPT"])
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        # a probe command cannot reach the credentials either
+        self.assertIn("not-set",
+                      self.run_output('echo "${DUMMY_RUNNER_SECRET:-not-set}"'))
+
+    def test_standard_variables_and_extra_env_still_get_through(self):
+        path = os.environ.get("PATH", os.defpath)
+        safe = {"PATH": path, "HOME": str(self.tmp), "LANG": "en_US.UTF-8",
+                "LC_ALL": "en_US.UTF-8", "TMPDIR": str(self.tmp),
+                "XDG_CACHE_HOME": str(self.tmp / "cache")}
+        with mock.patch.dict(os.environ, safe):
+            env = self.run_acceptance("env")
+        self.assertEqual(env["PATH"], path)
+        self.assertEqual(env["HOME"], safe["HOME"])
+        self.assertEqual(env["LANG"], "en_US.UTF-8")
+        self.assertEqual(env["LC_ALL"], "en_US.UTF-8")
+        self.assertEqual(env["TMPDIR"], safe["TMPDIR"])
+        self.assertEqual(env["XDG_CACHE_HOME"], safe["XDG_CACHE_HOME"])
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        # extra_env (the venv PATH, FLEET_REQUIRE_TEXTUAL) is laid over it
+        venv = str(self.tmp / "venv" / "bin")
+        with mock.patch.dict(os.environ, safe):
+            output = self.run_output(
+                'echo "$PATH"; echo "$FLEET_REQUIRE_TEXTUAL"',
+                extra_env={"PATH": venv + os.pathsep + path,
+                           "FLEET_REQUIRE_TEXTUAL": "1"})
+        self.assertEqual(output.splitlines(),
+                         [venv + os.pathsep + path, "1"])
+        # a normal test command still works on that environment
+        with mock.patch.dict(os.environ, safe):
+            self.assertEqual(
+                self.run_output('python3 -c "import os; print(os.getcwd())"'),
+                str(self.tmp) + "\n")
