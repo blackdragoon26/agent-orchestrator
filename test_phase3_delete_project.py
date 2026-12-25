@@ -179,11 +179,17 @@ class _Harness:
         self.qserver.shutdown()
         self.qserver.server_close()
 
-    def register_runner_heartbeat(self, name, online=True):
+    def register_runner_heartbeat(self, name, online=True, providers=None,
+                                  roles=None):
         saved = self.now
         if not online:
             self.now = saved - 600.0
-        self.qstore.report_health(name, {"ok": True})
+        advertise = {}
+        if providers is not None:
+            advertise["providers"] = list(providers)
+        if roles is not None:
+            advertise["roles"] = list(roles)
+        self.qstore.report_health(name, {"ok": True}, **advertise)
         self.now = saved
 
     def make_runner(self, name, projects=None, projects_path=None):
@@ -241,6 +247,10 @@ class TestDeleteProjectEndToEnd(unittest.TestCase):
         transcript_path = self.h.cstore.transcript_path(conv["id"])
         self.assertTrue(os.path.exists(transcript_path))
 
+        # A settings save that names vibe needs a runner that can serve it: the
+        # queue must already know one online, advertising vibe.
+        self.h.register_runner_heartbeat(
+            "node-a", online=True, providers=["vibe"], roles=["work", "review"])
         self.h.state.update_ai_settings({
             "scope": "project",
             "project": "throwaway",
@@ -993,6 +1003,10 @@ class TestDeleteProjectEndToEnd(unittest.TestCase):
             "resilient", str(repo_path), "https://github.com/test/resilient", "remote",
             fleet_owned=True,
         )
+        # A settings save naming vibe needs an online runner that advertises
+        # vibe, and it must be registered before the runner list is broken.
+        self.h.register_runner_heartbeat(
+            "node-a", online=True, providers=["vibe"], roles=["work", "review"])
         self.h.state.update_ai_settings({
             "scope": "project",
             "project": "resilient",

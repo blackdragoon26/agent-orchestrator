@@ -741,6 +741,26 @@ class CockpitClientConfirmTest(unittest.TestCase):
         self.assertIn("boss conversation", str(caught.exception))
 
 
+#: A stand-in for the Claude Code CLI, written into the sandbox: a CI machine
+#: has no real ``claude`` installed, and the settings screen refuses a save
+#: naming a provider this machine cannot run. The probe only runs a CLI's own
+#: sign-in check when the configured command is the real binary, so this stub
+#: is simply present and executable -- availability validation stays on.
+CLAUDE_STUB = '''#!/usr/bin/env python3
+"""Stand-in for the Claude Code CLI: installed, executable, signed in."""
+import json
+print(json.dumps({"loggedIn": True}))
+'''
+
+
+def write_claude_stub(tmp):
+    """A ``--claude-cmd`` this machine always has, wherever CI runs."""
+    path = Path(tmp) / "claude-stub"
+    path.write_text(CLAUDE_STUB)
+    path.chmod(0o755)
+    return path
+
+
 class CockpitClientSettingsTest(unittest.TestCase):
     """The client's AI-settings half against a real server on the shipped
     defaults: what the ``s`` screen reads, saves and is refused."""
@@ -748,8 +768,11 @@ class CockpitClientSettingsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
-        cls.srv = Cockpit(Path(cls._tmp.name) / "srv", queue_url=None, remotes=(),
-                          ai_settings=False)
+        tmp = Path(cls._tmp.name)
+        cls.srv = Cockpit(tmp / "srv", queue_url=None, remotes=(),
+                          ai_settings=False,
+                          extra_args=("--claude-cmd",
+                                      str(write_claude_stub(tmp))))
         cls.srv.wait_listening()
         status, doc = cls.srv.call("POST", "/v1/projects", token=cls.srv.chat,
                                    body={"name": "aiproj", "url": None})
@@ -809,20 +832,22 @@ class CockpitClientSettingsTest(unittest.TestCase):
         self.assertEqual(doc["defaults"]["boss"], doc["effective"]["global"]["boss"])
         self.assertEqual(doc["effective"]["global"]["boss"]["provider"],
                          "antigravity")
-        # the catalog the screen offers from: claude plans (sonnet/opus) with
-        # the CLI's own effort levels, and still reviews
+        # the catalog the screen offers from: claude serves every role now, at
+        # the CLI's own effort levels
         sonnet = doc["catalog"]["claude"]["models"]["sonnet"]
-        self.assertEqual(sonnet["roles"], ["boss", "critic"])
+        self.assertEqual(sonnet["roles"], ["boss", "worker", "critic"])
         self.assertEqual(sonnet["efforts"], ["low", "medium", "high", "max"])
         self.assertEqual(doc["catalog"]["claude"]["models"]["opus"]["roles"],
-                         ["boss", "critic"])
-        # the same save is refused for the worker: claude never writes code
-        with self.assertRaises(CockpitError) as caught:
-            self.client.put_ai_settings(
-                {"worker": {"provider": "claude", "model": "sonnet",
-                            "effort": "medium"}},
-                scope="project", project="aiproj")
-        self.assertEqual(caught.exception.status, 400)
+                         ["boss", "worker", "critic"])
+        # the same provider really can be saved for the worker, on a model of
+        # its own so the critic keeps a different one
+        doc = self.client.put_ai_settings(
+            {"worker": {"provider": "claude", "model": "haiku",
+                        "effort": "medium"}},
+            scope="project", project="aiproj")
+        self.assertEqual(doc["effective"]["aiproj"]["worker"],
+                         {"provider": "claude", "model": "haiku",
+                          "effort": "medium"})
         # and the project reset drops the planner again
         doc = self.client.put_ai_settings({"boss": None}, scope="project",
                                           project="aiproj")
@@ -836,12 +861,21 @@ class CockpitClientSettingsTest(unittest.TestCase):
         self.assertEqual(caught.exception.status, 400)
         self.assertIn("unknown provider", caught.exception.message)
         self.assertFalse(self.settings_file.exists())
-        # a critic-only model can never be the worker
+        # a worker on the critic's own model would review its own code
         with self.assertRaises(CockpitError) as caught:
             self.client.put_ai_settings(
                 {"worker": {"provider": "claude", "model": "sonnet",
                             "effort": "medium"}})
         self.assertEqual(caught.exception.status, 400)
+        self.assertIn("different model", caught.exception.message)
+        self.assertFalse(self.settings_file.exists())
+        # an unknown model of a known provider is refused the same way
+        with self.assertRaises(CockpitError) as caught:
+            self.client.put_ai_settings(
+                {"worker": {"provider": "claude", "model": "gpt-sonnet",
+                            "effort": "medium"}})
+        self.assertEqual(caught.exception.status, 400)
+        self.assertIn("unknown model", caught.exception.message)
         self.assertFalse(self.settings_file.exists())
 
     def test_the_token_is_required_and_never_echoed(self):
@@ -887,8 +921,9 @@ class CockpitClientBossAutoTest(unittest.TestCase):
         status = client.boss_auto_status()
         self.assertEqual(set(status), {"enabled", "quiet", "daily_count",
                                        "daily_cap", "day", "in_flight",
-                                       "last_summary"})
+                                       "last_summary", "updating"})
         self.assertFalse(status["quiet"])
+        self.assertFalse(status["updating"])
         self.assertEqual(status["daily_cap"], 10)
 
     def test_the_quiet_switch_needs_the_actions_role_and_round_trips(self):

@@ -622,7 +622,8 @@ class Cockpit:
     token files, projects root and runner-projects file."""
 
     def __init__(self, tmp, queue_url=None, turn_timeout=30.0, remotes=(), seed=True,
-                 request_deadline=None, extra_args=(), ai_settings=True, forks=()):
+                 request_deadline=None, extra_args=(), ai_settings=True, forks=(),
+                 env_extra=None):
         self.tmp = Path(tmp)
         self.tmp.mkdir(parents=True, exist_ok=True)
         self.stub_home = self.tmp / "stubhome"
@@ -710,9 +711,12 @@ class Cockpit:
         argv += list(extra_args)
         self._out_fh = self.out.open("w")
         self._err_fh = self.err.open("w")
+        # ``env_extra`` is how a test reproduces the environment the server is
+        # started from -- an inherited PATH with an admin-bin on it, say.
+        env = clean_env(self.fake_home, self.stub_home)
+        env.update(env_extra or {})
         self.proc = subprocess.Popen(argv, stdout=self._out_fh, stderr=self._err_fh,
-                                     stdin=subprocess.DEVNULL,
-                                     env=clean_env(self.fake_home, self.stub_home))
+                                     stdin=subprocess.DEVNULL, env=env)
         self.base = None
 
     def wait_listening(self):
@@ -5011,6 +5015,96 @@ class TestAdminBoss(unittest.TestCase):
                                   body={"confirm_id": card["id"],
                                         "decision": "cancel"})
         self.assertEqual(status, 404)
+
+
+class TestInheritedAdminBinOnPath(unittest.TestCase):
+    """A cockpit started from inside a boss session must not pass its own
+    ``admin-bin`` down to a coding conversation.
+
+    The operator's PATH is the interesting input here: start the cockpit from a
+    boss session and every turn inherits that session's ``admin-bin``. The
+    admin helper belongs to the pinned boss alone, so the server strips every
+    inherited ``admin-bin`` component at startup and the boss's own turn is the
+    only one that puts a (different) one back -- which is exactly what the two
+    turn tests below check. Without the strip, the coding turn inherits the
+    parent's directory and the first of them fails.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        # What the shell of a cockpit started from a boss session looks like.
+        cls.inherited_admin_bin = tmp / "inherited" / "admin-bin"
+        cls.inherited_admin_bin.mkdir(parents=True)
+        inherited_helper = cls.inherited_admin_bin / "fleet-admin"
+        inherited_helper.write_text("#!/bin/sh\nexit 0\n")
+        inherited_helper.chmod(0o755)
+        cls.queue = FakeQueue(tmp / "qhome")
+        parent_path = str(cls.inherited_admin_bin) + os.pathsep + os.environ.get("PATH", "")
+        cls.srv = Cockpit(tmp / "poisoned", queue_url=cls.queue.url,
+                          extra_args=("--admin-dry-run",),
+                          env_extra={"PATH": parent_path})
+        cls.srv.wait_listening()
+        cls.srv.set_stub_mode("admin")
+        cls.project = "pathproj"
+        status, _ = cls.srv.call("POST", "/v1/projects", token=cls.srv.chat,
+                                 body={"name": cls.project, "url": None})
+        assert status == 201, status
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.queue.stop()
+        cls._tmp.cleanup()
+
+    # -- the helper --------------------------------------------------------
+
+    def test_path_without_admin_bin_strips_every_admin_bin_component(self):
+        sep = os.pathsep
+        self.assertEqual(
+            cockpit_server.path_without_admin_bin(
+                sep.join(["/usr/bin", "/home/op/.vibe/admin-bin", "/bin",
+                          "/srv/admin-bin/", ""])),
+            sep.join(["/usr/bin", "/bin"]))
+        self.assertEqual(cockpit_server.path_without_admin_bin(""), "")
+        self.assertEqual(cockpit_server.path_without_admin_bin(None), "")
+        self.assertEqual(cockpit_server.path_without_admin_bin("/usr/bin"),
+                         "/usr/bin")
+
+    # -- the wiring --------------------------------------------------------
+
+    def test_a_coding_turn_never_sees_the_parent_admin_bin(self):
+        status, doc = self.srv.call("POST", "/v1/conversations", token=self.srv.chat,
+                                    body={"project": self.project, "message": None})
+        self.assertEqual(status, 201, doc)
+        conversation = doc["conversation"]
+        status, doc = self.srv.call(
+            "POST", "/v1/conversations/%s/messages" % conversation["id"],
+            token=self.srv.chat, body={"text": "write me a test"})
+        self.assertEqual(status, 200, doc)
+        record = self.srv.stub_calls()[-1]
+        self.assertEqual(record.get("admin"), {})
+        entries = (record.get("path") or "").split(os.pathsep)
+        self.assertNotIn("admin-bin", record.get("path", ""))
+        self.assertNotIn(str(self.inherited_admin_bin), entries)
+
+    def test_the_pinned_boss_gets_only_its_own_admin_bin(self):
+        status, doc = self.srv.call("POST", "/v1/conversations", token=self.srv.chat,
+                                    body={"project": self.project,
+                                          "message": "hello boss", "pinned": True})
+        self.assertEqual(status, 201, doc)
+        record = self.srv.stub_calls()[-1]
+        self.assertTrue(record.get("admin"))
+        entries = (record.get("path") or "").split(os.pathsep)
+        own = str(self.srv.vibe_home / "admin-bin")
+        self.assertEqual(os.path.realpath(entries[0]), os.path.realpath(own))
+        # the inherited directory a coding turn lost is not the boss's either
+        self.assertNotIn(os.path.realpath(str(self.inherited_admin_bin)),
+                         [os.path.realpath(entry) for entry in entries])
+        self.assertEqual(
+            [entry for entry in entries
+             if os.path.basename(os.path.normpath(entry)) == "admin-bin"], [own])
 
 
 class _AdminRouteHarness:

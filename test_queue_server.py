@@ -747,10 +747,37 @@ class AiServerTest(ServerTest):
         self.assertEqual((code, r["provider"]), (200, "claude"))
 
     def test_an_old_runner_without_the_review_list_still_leases(self):
+        # An older runner sends only ``providers``: its review half is that
+        # same list, so a review pinned to vibe is still leased to it ...
+        vibe_critic = {"worker": {"provider": "codex", "model": "deepseek-x",
+                                  "effort": "high"},
+                       "critic": {"provider": "vibe",
+                                  "model": "mistral-large-4-0", "effort": "high"}}
+        self.submit("old", ai=vibe_critic)
+        code, lease = self.srv.call("POST", "/v1/lease", self.VM,
+                                    {"providers": ["codex"]})
+        self.assertEqual((code, lease["kind"]), (200, "worker"))
+        code, _ = self.srv.call("POST",
+                                "/v1/attempts/%s/result" % lease["attempt_id"],
+                                self.VM, self.result_body())
+        self.assertEqual(code, 200)
+        self.assertEqual(self.task("old")["status"], "review_pending")
+        code, review = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                     {"providers": ["vibe"]})
+        self.assertEqual((code, review["kind"], review["provider"]),
+                         (200, "review", "vibe"))
+        self.assertEqual(review["fallback_note"], "")
+        self.assertEqual(review["ai"]["critic"], vibe_critic["critic"])
+
+        # ... while a task pinned to a claude critic is never silently handed
+        # to a runner that only offers vibe: the review is simply not leased.
         self.candidate()
-        code, r = self.srv.call("POST", "/v1/lease", self.VIVO,
-                                {"providers": ["vibe"]})
-        self.assertEqual((code, r["kind"], r["provider"]), (200, "review", "vibe"))
+        code, body = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                   {"providers": ["vibe"]})
+        self.assertEqual(code, 204, body)
+        pending = self.task("x")
+        self.assertEqual(pending["status"], "review_pending")
+        self.assertEqual(pending["fallback_note"], "")
 
     def test_a_malformed_review_list_is_refused(self):
         for bad in ("vibe", [1], {"a": 1}, [""]):
@@ -767,8 +794,9 @@ class AiServerTest(ServerTest):
 
 class SwappableAIServerTest(ServerTest):
     """The AI roles over HTTP: an idle poll keeps a review-only provider, and the
-    shipped worker=vibe + critic=claude defaults still get reviewed when Claude
-    cannot take the review."""
+    shipped worker=vibe + critic=claude defaults wait for Claude instead of
+    being silently reviewed on another provider when Claude cannot take the
+    review."""
 
     DEFAULT_AI = {"worker": {"provider": "vibe",
                              "model": "deepseek-v4-1-flash-1017",
@@ -825,7 +853,7 @@ class SwappableAIServerTest(ServerTest):
                          (200, "review", "claude"))
         self.assertEqual(review["fallback_note"], "")
 
-    def test_the_shipped_defaults_review_on_mistral_when_claude_is_offline(self):
+    def test_the_shipped_defaults_wait_for_claude_instead_of_falling_back(self):
         # vivobook's claude check failed, so its review half carries vibe alone.
         self.submit(ai=self.DEFAULT_AI)
         code, work = self.srv.call("POST", "/v1/lease", self.VM,
@@ -833,19 +861,25 @@ class SwappableAIServerTest(ServerTest):
         self.assertEqual((code, work["provider"]), (200, "vibe"))
         self.srv.call("POST", f"/v1/attempts/{work['attempt_id']}/result", self.VM,
                       self.result_body())
-        code, review = self.srv.call("POST", "/v1/lease", self.VIVO,
+        # The critic is pinned to claude: a vibe-only runner is refused the
+        # review, with no note pretending it ran somewhere else.
+        code, body = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                   {"providers": ["vibe"],
+                                    "review_providers": ["vibe"]})
+        self.assertEqual(code, 204, body)
+        pending = self.task("x")
+        self.assertEqual(pending["status"], "review_pending")
+        self.assertEqual(pending["fallback_note"], "")
+        # It waits, and is leased the moment a runner offering claude asks.
+        code, review = self.srv.call("POST", "/v1/lease", self.EDGE,
                                      {"providers": ["vibe"],
-                                      "review_providers": ["vibe"]})
+                                      "review_providers": ["claude"]})
         self.assertEqual((code, review["kind"], review["provider"]),
-                         (200, "review", "vibe"))
-        self.assertIn("claude", review["fallback_note"])
-        self.assertIn("Mistral", review["fallback_note"])
-        self.assertEqual(review["ai"]["critic"],
-                         {"provider": "vibe", "model": "mistral-large-4-0",
-                          "effort": "high"})
-        # the task left review_pending instead of stalling there
+                         (200, "review", "claude"))
+        self.assertEqual(review["fallback_note"], "")
+        self.assertEqual(review["ai"]["critic"], self.DEFAULT_AI["critic"])
         self.assertEqual(self.task("x")["status"], "reviewing")
-        self.assertIn("claude", self.task("x")["fallback_note"])
+        self.assertEqual(self.task("x")["fallback_note"], "")
 
     def test_an_agy_pin_matches_the_antigravity_runner(self):
         self.submit(ai={"worker": {"provider": "agy",
@@ -871,11 +905,24 @@ class SwappableAIServerTest(ServerTest):
         self.assertEqual(self.srv.call("POST", "/v1/actions", self.ACT,
                                        {"action": "pause_runner",
                                         "runner": "vivobook"})[0], 200)
-        # a paused runner no longer holds the claude review: it falls back
-        code, review = self.srv.call("POST", "/v1/lease", self.EDGE,
-                                     {"providers": ["vibe"]})
-        self.assertEqual((code, review["provider"]), (200, "vibe"))
-        self.assertIn("claude", review["fallback_note"])
+        # a paused runner no longer holds the claude review -- and the review is
+        # not silently given to vibe either: the task waits for claude.
+        code, body = self.srv.call("POST", "/v1/lease", self.EDGE,
+                                   {"providers": ["vibe"]})
+        self.assertEqual(code, 204, body)
+        pending = self.task("x")
+        self.assertEqual(pending["status"], "review_pending")
+        self.assertEqual(pending["fallback_note"], "")
+        # it is leased the moment a healthy, unpaused claude runner is back
+        self.assertEqual(self.srv.call("POST", "/v1/actions", self.ACT,
+                                       {"action": "resume_runner",
+                                        "runner": "vivobook"})[0], 200)
+        code, review = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                     {"providers": ["vibe"],
+                                      "review_providers": ["vibe", "claude"]})
+        self.assertEqual((code, review["kind"], review["provider"]),
+                         (200, "review", "claude"))
+        self.assertEqual(review["fallback_note"], "")
 
     def test_an_unhealthy_runner_does_not_hold_a_review(self):
         self.submit(ai=self.DEFAULT_AI)
@@ -885,10 +932,23 @@ class SwappableAIServerTest(ServerTest):
                       self.result_body())
         self.srv.call("POST", "/v1/runners/health", self.VIVO,
                       {"health": {"ok": False}, "providers": ["vibe", "claude"]})
-        code, review = self.srv.call("POST", "/v1/lease", self.EDGE,
-                                     {"providers": ["vibe"]})
-        self.assertEqual((code, review["provider"]), (200, "vibe"))
-        self.assertIn("claude", review["fallback_note"])
+        # an unhealthy runner does not hold the claude review, and nothing is
+        # silently reviewed on vibe instead: the task waits for claude.
+        code, body = self.srv.call("POST", "/v1/lease", self.EDGE,
+                                   {"providers": ["vibe"]})
+        self.assertEqual(code, 204, body)
+        pending = self.task("x")
+        self.assertEqual(pending["status"], "review_pending")
+        self.assertEqual(pending["fallback_note"], "")
+        # the review goes out as soon as the claude runner is healthy again
+        self.srv.call("POST", "/v1/runners/health", self.VIVO,
+                      {"health": {"ok": True}, "providers": ["vibe", "claude"]})
+        code, review = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                     {"providers": ["vibe"],
+                                      "review_providers": ["vibe", "claude"]})
+        self.assertEqual((code, review["kind"], review["provider"]),
+                         (200, "review", "claude"))
+        self.assertEqual(review["fallback_note"], "")
 
 
 class ConnectionResilienceTest(ServerTest):

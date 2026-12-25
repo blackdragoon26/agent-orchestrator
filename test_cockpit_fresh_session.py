@@ -573,6 +573,10 @@ class ServerHarness:
         """One ``GET /v1/conversations/{id}``, on a handler of its own."""
         handler = SimpleNamespace()
         handler.server = SimpleNamespace(state=self.state)
+        # The route reads the request line it was reached on: ``?limit=`` and
+        # ``?before=`` come from there, so the fake handler carries the path the
+        # real one would.
+        handler.path = "/v1/conversations/%s" % self.conversation_id
         handler.replies = []
         handler._reply = lambda status, doc: handler.replies.append((status, doc))
         cockpit_server.get_conversation(handler, None, "chat",

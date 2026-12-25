@@ -10,7 +10,10 @@ import fleet_queue_cli
 ROOT = Path(__file__).resolve().parent
 USAGE_PATH = ROOT / "USAGE.md"
 DAILY_HEADING = "## Daily driver: the shared queue from your laptop"
-NEXT_HEADING = "## fleet.py subcommands"
+#: What USAGE.md puts right after the Daily driver section -- the doc's own
+#: table of contents order -- and the reference section that follows later.
+NEXT_HEADING = "## fleet tui (interactive dashboard)"
+SUBCOMMANDS_HEADING = "## fleet.py subcommands"
 
 _IPV4_RE = re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])")
 _ALLOWED_IPV4 = frozenset({"127.0.0.1", "0.0.0.0"})
@@ -182,6 +185,8 @@ class TestUsageDaily(unittest.TestCase):
         self.assertEqual(headings[0], DAILY_HEADING)
         self.assertGreaterEqual(len(headings), 2)
         self.assertEqual(headings[1], NEXT_HEADING)
+        # the subcommand reference is still on the page, just below the TUI one
+        self.assertIn(SUBCOMMANDS_HEADING, headings)
         lines = self.section.splitlines()
         self.assertEqual(lines[0], DAILY_HEADING)
         self.assertLessEqual(len(lines), 90)

@@ -15,7 +15,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+import fleet_cockpit_chat
 from fleet_cockpit_chat import (
     ACTIVE_TURNS_NAME,
     ChatConfig,
@@ -1103,7 +1105,14 @@ class RoleTripleSwitchTest(EngineFixture):
 
 
 class ReadOnlyPlannerTest(unittest.TestCase):
-    """A project's planner boss, and the admin boss that never becomes one."""
+    """The header a project's boss gets, and the one the admin boss always gets.
+
+    Every AI serves every role now (``READ_ONLY_PLANNER_PROVIDERS`` is empty),
+    so a project boss on Claude is a boss like any other: it answers on Claude
+    and gets the coding header. The ``plan_preamble`` hook is still reachable
+    for a provider the catalog marks read-only, which these tests mark
+    themselves rather than relying on a shipped one.
+    """
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="planner-")
@@ -1137,14 +1146,20 @@ class ReadOnlyPlannerTest(unittest.TestCase):
     def conversation(self, project="sandbox", pinned=False):
         return self.store.create_conversation(project, "session-1", pinned=pinned)
 
-    def test_a_planner_conversation_gets_the_planner_header(self):
+    def test_a_claude_project_conversation_runs_on_claude_with_the_coding_header(
+            self):
         conversation = self.conversation()
         self.engine({"sandbox": {"provider": "claude", "model": "sonnet",
                                  "effort": "medium"}}).run(conversation["id"], "plan")
+        # Claude is no more read-only than the other two: the coding header,
+        # and Claude itself answering rather than a Mistral fallback.
         prompt = self.claude.calls[0]["prompt"]
-        self.assertIn("PLANNING sandbox", prompt)
-        self.assertNotIn("CODING", prompt)
+        self.assertIn("CODING sandbox", prompt)
+        self.assertNotIn("PLANNING", prompt)
         self.assertEqual([call["kind"] for call in self.claude.calls], ["create"])
+        self.assertEqual(self.mistral.calls, [])
+        stored = self.store.get_conversation(conversation["id"])
+        self.assertEqual((stored["provider"], stored["model"]), ("claude", "sonnet"))
 
     def test_any_other_provider_keeps_the_coding_header(self):
         conversation = self.conversation()
@@ -1154,24 +1169,31 @@ class ReadOnlyPlannerTest(unittest.TestCase):
         self.assertIn("CODING sandbox", self.mistral.calls[0]["prompt"])
         self.assertEqual(self.claude.calls, [])
 
-    def test_the_pinned_admin_boss_is_never_a_planner(self):
+    def test_the_pinned_admin_boss_follows_the_settings_onto_claude(self):
         conversation = self.conversation(project="agent-orchestrator", pinned=True)
-        planner = {"provider": "claude", "model": "opus", "effort": "high"}
-        self.engine({"agent-orchestrator": dict(planner)}).run(
+        boss = {"provider": "claude", "model": "opus", "effort": "high"}
+        self.engine({"agent-orchestrator": dict(boss)}).run(
             conversation["id"], "admin work")
-        # the admin boss answered on Neon through agy, on the coding header
-        self.assertEqual(self.claude.calls, [])
-        self.assertEqual(len(self.mistral.calls), 1)
-        self.assertIn("CODING agent-orchestrator", self.mistral.calls[0]["prompt"])
+        # the admin boss runs on what settings name, on the coding header: the
+        # admin preamble is not a planner's
+        self.assertEqual(self.mistral.calls, [])
+        self.assertEqual(len(self.claude.calls), 1)
+        self.assertIn("CODING agent-orchestrator", self.claude.calls[0]["prompt"])
         stored = self.store.get_conversation(conversation["id"])
-        self.assertEqual((stored["provider"], stored["model"]),
-                         ("antigravity", "Gemini Neon (High)"))
+        self.assertEqual((stored["provider"], stored["model"]), ("claude", "opus"))
 
     def test_the_header_chooser_ignores_the_planner_for_the_admin_boss(self):
         engine = self.engine({})
         planner = {"provider": "claude", "model": "sonnet", "effort": "medium"}
-        self.assertEqual(engine._header("p", "/repo", False, planner), "PLANNING p")
-        self.assertEqual(engine._header("p", "/repo", True, planner), "CODING p")
+        # no shipped provider is a read-only planner, so a project boss on
+        # Claude keeps the coding header
+        self.assertEqual(engine._header("p", "/repo", False, planner), "CODING p")
+        # the hook itself still frames a provider the catalog marks read-only
+        with mock.patch.object(fleet_cockpit_chat, "is_read_only_planner",
+                               lambda provider: provider == "claude"):
+            self.assertEqual(engine._header("p", "/repo", False, planner), "PLANNING p")
+            # ... and never the pinned admin boss, whose turn has admin powers
+            self.assertEqual(engine._header("p", "/repo", True, planner), "CODING p")
         self.assertEqual(engine._header("p", "/repo", False, None), "CODING p")
 
     def test_without_a_plan_header_a_planner_keeps_the_coding_one(self):
@@ -1179,7 +1201,9 @@ class ReadOnlyPlannerTest(unittest.TestCase):
                                           "effort": "medium"}})
         engine.plan_preamble = None
         conversation = self.conversation()
-        engine.run(conversation["id"], "plan")
+        with mock.patch.object(fleet_cockpit_chat, "is_read_only_planner",
+                               lambda provider: provider == "claude"):
+            engine.run(conversation["id"], "plan")
         self.assertIn("CODING sandbox", self.claude.calls[0]["prompt"])
 
 

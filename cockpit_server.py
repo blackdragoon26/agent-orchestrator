@@ -2399,6 +2399,20 @@ DEFAULT_ADMIN_REPO_ROOT = "~/agent-orchestrator"
 ADMIN_HELPER_NAME = "fleet-admin"
 
 
+def path_without_admin_bin(path):
+    """``path`` without any ``admin-bin`` directory it inherited.
+
+    A turn's environment is inherited from whoever started this server, and a
+    cockpit started from inside a boss session already carries an ``admin-bin``
+    on its own PATH. The admin helper belongs to the pinned boss alone, so no
+    inherited entry may hand it to a coding-only conversation: the boss's own
+    directory is put back by its turn's environment (see ``SessionEnvMixin``).
+    """
+    kept = [item for item in str(path or "").split(os.pathsep)
+            if item and os.path.basename(os.path.normpath(item)) != ADMIN_BIN_NAME]
+    return os.pathsep.join(kept)
+
+
 class QueueAdminOps(AdminOps):
     """The executor's queue side: read-only reads plus pause/resume.
 
@@ -6923,8 +6937,8 @@ def post_message(handler, body, role, groups):
 
 @route("GET", "/v1/conversations/{id}", r"/v1/conversations/([^/]+)", {"chat", "actions"})
 def get_conversation(handler, body, role, groups):
-    query = urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query,
-                                  keep_blank_values=True)
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(
+        getattr(handler, "path", "") or "").query, keep_blank_values=True)
     if set(query) - {"limit", "before"}:
         raise HttpError(400, "unknown query keys")
     limit = None
@@ -8258,6 +8272,10 @@ def main(argv=None):
     # must never leak into a coding-only session.
     turn_environ = {key: value for key, value in os.environ.items()
                     if not key.startswith("FLEET_ADMIN_")}
+    # Nor an inherited admin helper directory: only the pinned boss's own turn
+    # puts one back on PATH.
+    if "PATH" in turn_environ:
+        turn_environ["PATH"] = path_without_admin_bin(turn_environ["PATH"])
     submit_bin = ""
     if os.path.isdir(vibe_home):
         helper = install_fleet_submit(vibe_home)

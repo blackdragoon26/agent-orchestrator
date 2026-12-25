@@ -20,8 +20,17 @@ import fleet_cockpit_chat
 import fleet_cockpit_client
 import fleet_cockpit_store
 import fleet_cockpit_vibe
-import fleet_tui
 import fleet_tui_model
+
+#: The dashboard needs ``textual`` (and ``rich``) to be importable. Everything
+#: here except the chat-screen test is server-side, so a bare checkout without
+#: the TUI packages still imports this module and runs the rest; the acceptance
+#: run installs Textual and demands it (``FLEET_REQUIRE_TEXTUAL=1``).
+try:
+    import fleet_tui
+except ImportError:  # pragma: no cover - the acceptance run has textual
+    fleet_tui = None
+
 from test_fleet_tui import (
     HAVE_TEXTUAL,
     _FakeClient,
@@ -31,6 +40,16 @@ from test_fleet_tui import (
     _until,
     _widget_plain,
 )
+
+#: Both have to hold: ``test_fleet_tui`` knows whether the real package is
+#: installed (it stands a stub one in for a bare checkout), and this module's
+#: own import above must have worked for the chat-screen test to mean anything.
+HAVE_TEXTUAL = bool(HAVE_TEXTUAL) and fleet_tui is not None
+
+#: Set by the acceptance runner: a missing Textual must then fail loudly
+#: instead of skipping the chat-screen test.
+REQUIRE_TEXTUAL = str(os.environ.get("FLEET_REQUIRE_TEXTUAL", "")).strip().casefold() in (
+    "1", "true", "yes")
 
 
 def _init_git_repo(path):
@@ -958,6 +977,20 @@ class TestTuiServerBackedQueue(unittest.TestCase):
                                        for line in _chat_lines(app))))
 
         asyncio.run(_run())
+
+
+class TextualRequirementTest(unittest.TestCase):
+    """With ``FLEET_REQUIRE_TEXTUAL=1`` a missing Textual must fail, not skip."""
+
+    def test_textual_is_available_when_the_run_demands_it(self):
+        if not REQUIRE_TEXTUAL:
+            return
+        self.assertTrue(
+            HAVE_TEXTUAL,
+            "the run requires Textual (FLEET_REQUIRE_TEXTUAL=%r) but the "
+            "package is missing: run the suite with "
+            "$HOME/.local/share/fleet-tui-venv/bin/python"
+            % os.environ.get("FLEET_REQUIRE_TEXTUAL"))
 
 
 if __name__ == "__main__":
