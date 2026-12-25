@@ -4940,6 +4940,7 @@ class ChatScreen(Screen):
     #chat-model { width: auto; height: 1; padding: 0 2; color: $text-muted; text-style: dim; }
     #chat-badge { width: auto; height: 1; padding: 0 1; }
     #chat-badge.working { color: $warning; text-style: bold; }
+    #chat-badge.waiting { color: $warning; text-style: bold; }
     #chat-badge.idle { color: $text-muted; text-style: dim; }
     #chat-keys { width: auto; height: 1; text-align: right; color: $text-muted; }
     #chat-usage { height: 1; padding: 0 1; color: $text-muted; }
@@ -5073,6 +5074,10 @@ class ChatScreen(Screen):
         # conversation so nothing that happened during the outage is lost.
         self._disconnected = False
         self._updating = False
+        # The runners an activation that stood down for a busy one waits for:
+        # the header badge names them ("waiting for worker1") instead of saying
+        # a vague "working", and the screen keeps polling while it waits.
+        self._activation_waiting_for = []
         self._updating_from_error = False
         self._updating_error_at = 0.0
         self._updating_retry_delay = 5.0
@@ -5436,6 +5441,10 @@ class ChatScreen(Screen):
         """True while the screen must keep polling worker1 for live progress."""
         if self._updating:
             return True
+        if self._activation_waiting_for:
+            # An activation that waits for a busy runner lands by itself; the
+            # badge has to stop saying ``waiting for ...`` on its own.
+            return True
         if self._turn_running() or self._agents_active():
             return True
         if self._supports_server_queue() and (bool(self._queue) or self._job_waiting()):
@@ -5464,9 +5473,32 @@ class ChatScreen(Screen):
             return True
         return False
 
+    def _badge_text(self):
+        """The header badge's words and the class that paints them.
+
+        A turn that is really running -- or a fleet update that is swapping
+        trees -- is ``working``. An activation that merely waits for a busy
+        runner says exactly that, naming it, so the chat never looks busy when
+        it is only waiting for ``worker1`` to finish its task.
+        """
+        turn = self._turn
+        if self._sending or (isinstance(turn, dict)
+                             and bool(turn.get("thinking", True))):
+            return ("working", "working")
+        if self._updating:
+            return ("working", "working")
+        if self._activation_waiting_for:
+            label = fleet_tui_model.activation_wait_label(
+                self._activation_waiting_for)
+            if label:
+                return (label, "waiting")
+        if self._busy():
+            return ("working", "working")
+        return ("idle", "idle")
+
     def _render_badge(self) -> None:
-        """Paint ``working`` or ``idle`` in the header, calmly."""
-        text = "working" if self._busy() else "idle"
+        """Paint the header badge (``working``, ``waiting for worker1``, ``idle``)."""
+        text, css_class = self._badge_text()
         try:
             badge = self.query_one("#chat-badge", Static)
         except Exception:
@@ -5476,7 +5508,7 @@ class ChatScreen(Screen):
         except Exception:
             return
         try:
-            badge.set_classes(["working" if text == "working" else "idle"])
+            badge.set_classes([css_class])
         except Exception:
             pass
 
@@ -5506,7 +5538,7 @@ class ChatScreen(Screen):
         title_width = 0
         if width > 0:
             title_width = (width - (len(model) + 4 if model else 0)
-                           - len(keys) - len("working") - 2)
+                           - len(keys) - len(self._badge_text()[0]) - 2)
             if title_width > 0:
                 headline = _truncate(headline, title_width, ascii_only)
         try:
@@ -6393,8 +6425,42 @@ class ChatScreen(Screen):
             self._paint_queue_panel()
             self._render_badge()
 
+    def _sync_activation_waiting(self, data) -> None:
+        """Apply the server's ``activation_waiting_for`` names from one answer.
+
+        They ride on the conversation payload (top level, and inside
+        ``job_state``) and on every queue answer, exactly like ``updating``. An
+        answer that says nothing about them changes nothing, and a change
+        repaints the header, the badge and the queue strip at once.
+        """
+        if not isinstance(data, dict):
+            return
+        names = None
+        if isinstance(data.get("activation_waiting_for"), list):
+            names = data["activation_waiting_for"]
+        else:
+            job_state = data.get("job_state")
+            if isinstance(job_state, dict) and isinstance(
+                    job_state.get("activation_waiting_for"), list):
+                names = job_state["activation_waiting_for"]
+        if names is None:
+            return
+        clean = []
+        for name in names:
+            text = str(name or "").strip()
+            if text and text not in clean:
+                clean.append(text)
+        if clean == self._activation_waiting_for:
+            return
+        self._activation_waiting_for = clean
+        self._render_header()
+        self._paint_queue_panel()
+        if self._should_keep_polling():
+            self._start_polling()
+
     def _sync_updating_from_data(self, data, reconnected=False) -> bool:
         """Apply the server's ``updating`` state from a conversation payload."""
+        self._sync_activation_waiting(data)
         has_flag = False
         server_updating = False
         if isinstance(data, dict):
@@ -7547,6 +7613,7 @@ class ChatScreen(Screen):
         """Sync the visible queue and job state from worker1's response."""
         if not isinstance(data, dict):
             return
+        self._sync_activation_waiting(data)
         prev_sig = (
             [(it.get("id"), it.get("text"), bool(it.get("editing")))
              for it in self._queue if isinstance(it, dict)],

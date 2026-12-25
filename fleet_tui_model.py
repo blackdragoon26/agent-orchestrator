@@ -1596,6 +1596,25 @@ def chat_queue_remove(queue, item_id):
     return queue.pop(index)
 
 
+def activation_wait_label(waiting_for):
+    """Plain words for a fleet update that waits on busy runners, or ``""``.
+
+    ``["worker1"]`` reads ``waiting for worker1``: the chat names what it is
+    waiting for instead of a vague ``working``, and an update that waits for
+    nothing says nothing at all.
+    """
+    if isinstance(waiting_for, str):
+        waiting_for = [waiting_for]
+    names = []
+    for name in waiting_for or ():
+        text = str(name or "").strip()
+        if text and text not in names:
+            names.append(text)
+    if not names:
+        return ""
+    return "waiting for " + ", ".join(names)
+
+
 def chat_queue_wait_note(job_state):
     """Short plain-words reason a server-side queue is waiting, or ``""``."""
     if not isinstance(job_state, dict):
@@ -1611,7 +1630,7 @@ def chat_queue_wait_note(job_state):
         return "continuing current job first"
     if job_state.get("waiting_tasks"):
         return "waiting for worker task"
-    return ""
+    return activation_wait_label(job_state.get("activation_waiting_for"))
 
 
 def chat_queue_heading(queue, width=0, ascii_only=False, note=""):

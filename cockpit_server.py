@@ -58,6 +58,7 @@ from fleet_cockpit_admin import (
     AdminTokens,
     CodeReviewStore,
     ConfirmBoard,
+    blocking_runners,
     check_action,
     confirm_notifier,
     chat_notifier,
@@ -2541,8 +2542,12 @@ class QueueAdminOps(AdminOps):
         would otherwise let an activation pause nothing, restart everything and
         then "resume" nobody. ``health`` must be a dict saying ``ok: True`` --
         a missing or shapeless health is not a healthy machine.
+
+        A busy runner is named on the error (``waiting_for``), so the activation
+        the server records as ``waiting`` says which runner it waits for.
         """
         problems = []
+        waiting_for = []
         runners = self._runners()
         if not runners:
             raise AdminError(409, "pre-flight failed: the queue lists no machine")
@@ -2551,16 +2556,23 @@ class QueueAdminOps(AdminOps):
             runner = listed.get(name)
             if runner is None:
                 problems.append("%s is not listed" % name)
+                waiting_for.append(name)
                 continue
             if not runner.get("online"):
                 problems.append("%s is offline" % name)
+                waiting_for.append(name)
             health = runner.get("health")
             if not (isinstance(health, dict) and health.get("ok") is True):
                 problems.append("%s health is not ok" % name)
+                if name not in waiting_for:
+                    waiting_for.append(name)
             if runner.get("task_id"):
                 problems.append("%s still has task %s" % (name, runner["task_id"]))
+                if name not in waiting_for:
+                    waiting_for.append(name)
         if problems:
-            raise AdminError(409, "pre-flight failed: " + "; ".join(problems))
+            raise AdminError(409, "pre-flight failed: " + "; ".join(problems),
+                             waiting_for=waiting_for)
         return True
 
     # -- the activation drain ----------------------------------------------
@@ -2899,6 +2911,170 @@ def activation_waiting(state):
     return False
 
 
+def activation_waiting_for(state):
+    """The runners an activation is waiting for, or ``[]`` when it waits for none.
+
+    Only a fresh ``waiting`` marker counts: that is the one an activation left
+    behind when its pre-flight stood down because a runner was still busy. The
+    chat names those runners ("waiting for worker1") instead of the generic
+    "working". A marker older than ``ACTIVATION_STALE_AFTER`` belongs to a
+    helper that died and names nobody.
+    """
+    executor = getattr(state, "admin_executor", None)
+    if executor is None:
+        return []
+    try:
+        marker = executor.activation_marker()
+    except Exception:
+        return []
+    if not isinstance(marker, dict) or str(marker.get("state") or "") != "waiting":
+        return []
+    try:
+        updated = float(marker.get("updated") or 0.0)
+    except (TypeError, ValueError):
+        updated = 0.0
+    if updated and time.time() - updated > ACTIVATION_STALE_AFTER:
+        return []
+    names = []
+    for name in marker.get("waiting_for") or ():
+        text = str(name or "").strip()
+        if text and text not in names:
+            names.append(text)
+    return names
+
+
+#: Guards the per-state retry record below, not the retry itself.
+_ACTIVATION_RETRY_GUARD = threading.Lock()
+
+
+def _activation_retry_guard(state):
+    """The lock and the flag that keep one activation retry in flight."""
+    with _ACTIVATION_RETRY_GUARD:
+        guard = getattr(state, "_activation_retry_guard", None)
+        if not isinstance(guard, dict):
+            guard = {"lock": threading.Lock(), "running": False}
+            try:
+                state._activation_retry_guard = guard
+            except Exception:
+                return None
+        return guard
+
+
+def _release_activation_retry(guard):
+    with guard["lock"]:
+        guard["running"] = False
+
+
+def _note_waiting_runners(executor, marker, names):
+    """Refresh a waiting marker's runners, keeping its own stale clock.
+
+    A retry that keeps finding the runner busy must not keep the marker young
+    forever, so the original ``updated`` is written back untouched.
+    """
+    wanted = [name for name in (names or []) if name]
+    recorded = [str(name) for name in (marker.get("waiting_for") or [])]
+    if wanted == recorded:
+        return
+    try:
+        executor.record_activation(marker.get("sha") or "", "waiting",
+                                   waiting_for=wanted,
+                                   followup=marker.get("followup") or "",
+                                   updated=marker.get("updated") or None)
+    except Exception:
+        pass
+
+
+def maybe_retry_waiting_activation(state, async_run=True):
+    """Retry an activation that stood down for a busy runner; True when started.
+
+    A ``waiting`` marker is the only activation nobody would ever pick up: the
+    pre-flight stood down before a tree was paused or swapped, so the commit is
+    not applied and no detached helper is coming back for it. The dispatcher's
+    and the auto boss's every tick asks here, and the moment every activation
+    runner is online, healthy and idle the very same sha -- with the followup it
+    saved -- is activated.
+
+    A marker older than ``ACTIVATION_STALE_AFTER`` is forgotten instead: the
+    thing that wrote it is gone and nothing is waiting for it any more. A drain
+    or swap in progress, and a retry already running (one flag per state), both
+    stand this pass down. ``async_run`` puts the activation on a daemon thread
+    so a tick never blocks on it; tests run it inline.
+    """
+    executor = getattr(state, "admin_executor", None)
+    ops = getattr(executor, "ops", None)
+    if executor is None or ops is None:
+        return False
+    try:
+        marker = executor.activation_marker()
+    except Exception:
+        return False
+    if not isinstance(marker, dict) or str(marker.get("state") or "") != "waiting":
+        return False
+    sha = str(marker.get("sha") or "").strip()
+    if not sha:
+        return False
+    try:
+        updated = float(marker.get("updated") or 0.0)
+    except (TypeError, ValueError):
+        updated = 0.0
+    if updated and time.time() - updated > ACTIVATION_STALE_AFTER:
+        try:
+            executor.forget_activation()
+        except Exception:
+            pass
+        return False
+    if fleet_updating(state):
+        return False
+    guard = _activation_retry_guard(state)
+    if guard is None:
+        return False
+    with guard["lock"]:
+        if guard["running"]:
+            return False
+        guard["running"] = True
+    started = False
+    try:
+        try:
+            ops.preflight()
+        except AdminError as error:
+            # Still busy: only the names it waits for may change.
+            if error.status == 409:
+                _note_waiting_runners(executor, marker, blocking_runners(error))
+            return False
+        except Exception:
+            return False
+        detail = {"sha": sha}
+        followup = str(marker.get("followup") or "").strip()
+        if followup:
+            detail["followup"] = followup
+        started = True
+    finally:
+        if not started:
+            _release_activation_retry(guard)
+
+    def run():
+        try:
+            executor.run_risky("activate", dict(detail))
+        except Exception:
+            # A retry that fails again leaves its own marker behind (waiting,
+            # applied or forgotten); this pass has nothing left to add.
+            pass
+        finally:
+            _release_activation_retry(guard)
+
+    if not async_run:
+        run()
+        return True
+    thread = threading.Thread(target=run, name="cockpit-activation-retry",
+                              daemon=True)
+    try:
+        thread.start()
+    except Exception:
+        _release_activation_retry(guard)
+        return False
+    return True
+
+
 def start_boss_auto_turn(state, conversation, task_id, status, text,
                          short_name=""):
     """Start one auto turn in the pinned boss conversation; True when it ran.
@@ -3044,6 +3220,12 @@ class BossAutoWatcher:
         with self._lock:
             if self._in_flight:
                 return None
+            # Before standing down for a waiting activation, give it its chance:
+            # the runner it waits for may be free again by now.
+            try:
+                maybe_retry_waiting_activation(self.state)
+            except Exception:
+                pass
             snapshot = self._snapshot()
             if snapshot is None:
                 # An unreachable queue says nothing about a task's state: never
@@ -3603,11 +3785,19 @@ class MessageQueueDispatcher:
             "stuck_paused": stuck_paused,
             "stuck_reason": stuck_reason,
             "updating": fleet_updating(self.state),
+            "activation_waiting_for": activation_waiting_for(self.state),
             "busy": busy,
         }
 
     def tick(self):
         """Scan every conversation with pending work and advance what is ready."""
+        # An activation that only waits for a busy runner is retried from here
+        # too, and even when nothing is queued anywhere: nothing else would ever
+        # pick it up once that runner finishes.
+        try:
+            maybe_retry_waiting_activation(self.state)
+        except Exception:
+            pass
         store = self.state.store
         if not hasattr(store, "conversations_with_pending_work"):
             return []
@@ -3639,7 +3829,11 @@ class MessageQueueDispatcher:
             if (callable(getattr(self.state, "is_deleting_project", None))
                     and self.state.is_deleting_project(conversation.get("project"))):
                 return "busy"
-            if activation_waiting(self.state):
+            # Only an update that is really under way (a drain, or a swap in
+            # flight) holds a queued message back. A merely ``waiting`` marker
+            # -- a pre-flight that stood down for a busy runner, with nothing
+            # paused or swapped -- must never stop the chats from working.
+            if fleet_updating(self.state):
                 return "busy"
             if self.state.active_turns.get(conversation_id) is not None:
                 return "busy"
@@ -6999,12 +7193,16 @@ def get_conversation(handler, body, role, groups):
     queued_messages = (state.store.list_queued_messages(groups[0])
                        if hasattr(state.store, "list_queued_messages") else [])
     updating = fleet_updating(state)
+    # The runners an activation that stood down for a busy one waits for: the
+    # chat says "waiting for worker1" instead of a vague "working".
+    waiting_for = activation_waiting_for(state)
     dispatcher = getattr(state, "queue_dispatcher", None)
     job_state = (dispatcher.job_status_view(groups[0], docs=docs)
                  if dispatcher is not None else {
                      "waiting_tasks": [], "needs_continue": False,
                      "continue_reason": "", "stuck_paused": False,
                      "stuck_reason": "", "updating": updating,
+                     "activation_waiting_for": waiting_for,
                      "busy": bool(turn or confirm),
                  })
     handler._reply(200, {"conversation": conversation_view(
@@ -7031,7 +7229,8 @@ def get_conversation(handler, body, role, groups):
                          "confirm": confirm,
                          "queued_messages": queued_messages,
                          "job_state": job_state,
-                         "updating": updating})
+                         "updating": updating,
+                         "activation_waiting_for": waiting_for})
 
 
 @route("POST", "/v1/conversations/{id}/queue",
@@ -7079,6 +7278,7 @@ def post_queue_message(handler, body, role, groups):
         "started": started,
         "turn": state.active_turns.view(cid) if started else None,
         "updating": fleet_updating(state),
+        "activation_waiting_for": activation_waiting_for(state),
     })
 
 
@@ -7117,7 +7317,8 @@ def put_queue_message(handler, body, role, groups):
             if dispatcher.maybe_dispatch(cid) == "dispatched":
                 queued = state.store.list_queued_messages(cid)
     handler._reply(200, {"item": item, "queued_messages": queued,
-                         "updating": fleet_updating(state)})
+                         "updating": fleet_updating(state),
+                         "activation_waiting_for": activation_waiting_for(state)})
 
 
 @route("POST", "/v1/conversations/{id}/queue/{item_id}/cancel",
@@ -7143,7 +7344,8 @@ def post_cancel_queue_message(handler, body, role, groups):
             if dispatcher.maybe_dispatch(cid) == "dispatched":
                 queued = state.store.list_queued_messages(cid)
     handler._reply(200, {"removed": removed, "queued_messages": queued,
-                         "updating": fleet_updating(state)})
+                         "updating": fleet_updating(state),
+                         "activation_waiting_for": activation_waiting_for(state)})
 
 
 @route("GET", "/v1/conversations/{id}/agents/{agent}/log",

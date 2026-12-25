@@ -30,6 +30,7 @@ import time
 import unittest
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import cockpit_server
 import fleet_cockpit_admin as admin
@@ -3969,6 +3970,56 @@ class CheckCommitsMergePRTest(unittest.TestCase):
                 ex = admin.AdminExecutor(repo_root=repo, home=tmp.name)
                 with self.assertRaises(admin.AdminDenied):
                     ex._check_commits(repo, base_sha)
+
+
+class PreflightNamesTheBusyRunnerTest(unittest.TestCase):
+    """The real ops pre-flight names the runner it stood down for.
+
+    The name is what the server records in the waiting marker and what the chat
+    shows ("waiting for worker1"), so it must not have to be parsed back out of
+    the message.
+    """
+
+    NAMES = ("vivobook", "worker1", "oracle-main")
+
+    def ops(self, runners):
+        ops = cockpit_server.QueueAdminOps(SimpleNamespace())
+        ops._runners = lambda: [dict(runner) for runner in runners]
+        return ops
+
+    @staticmethod
+    def runner(name, task_id="", online=True, health=None):
+        return {"runner": name, "online": online,
+                "health": {"ok": True} if health is None else health,
+                "task_id": task_id}
+
+    def test_three_healthy_idle_runners_pass(self):
+        self.assertTrue(self.ops([self.runner(n) for n in self.NAMES]).preflight())
+
+    def test_a_runner_still_running_a_task_is_named(self):
+        runners = [self.runner(n) for n in self.NAMES]
+        runners[1]["task_id"] = "t_busy"
+        with self.assertRaises(cockpit_server.AdminError) as caught:
+            self.ops(runners).preflight()
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn("worker1 still has task t_busy", caught.exception.message)
+        self.assertEqual(caught.exception.waiting_for, ["worker1"])
+        self.assertEqual(admin.blocking_runners(caught.exception), ["worker1"])
+
+    def test_an_offline_or_unhealthy_runner_is_named_too(self):
+        runners = [self.runner(n) for n in self.NAMES]
+        runners[0]["online"] = False
+        runners[2]["health"] = {}
+        with self.assertRaises(cockpit_server.AdminError) as caught:
+            self.ops(runners).preflight()
+        self.assertEqual(caught.exception.waiting_for, ["vivobook", "oracle-main"])
+
+    def test_a_message_only_error_still_names_the_runner(self):
+        error = admin.AdminError(409, "pre-flight failed: worker1 still has "
+                                      "task t_busy")
+        self.assertEqual(admin.blocking_runners(error), ["worker1"])
+        self.assertEqual(admin.blocking_runners(
+            admin.AdminError(502, "the queue is unreachable")), [])
 
 
 if __name__ == "__main__":

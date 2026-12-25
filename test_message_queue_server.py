@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
@@ -703,6 +704,46 @@ class TestServerSideQueueDispatch(unittest.TestCase):
         self.assertIn("interrupted by a server restart", user_msgs[0])
         self.assertEqual(user_msgs[1], "job 2 after restart")
         self.assertEqual(restarted_store.list_queued_messages(self.cid), [])
+
+    def test_a_waiting_activation_never_holds_queued_messages_back(self):
+        state = self._make_state(_ScriptedVibe(
+            lambda *a, **kw: fleet_cockpit_vibe.TurnResult(
+                reply="ran the queued job", stopped=False, usage=None,
+                stop_reason="", steps=1)))
+        marker = {"sha": "c7dfa7312b9e", "state": "waiting",
+                  "updated": time.time(), "waiting_for": ["worker1"]}
+
+        def preflight():
+            raise cockpit_server.AdminError(502, "the queue is not configured")
+
+        state.admin_executor = SimpleNamespace(
+            activation_marker=lambda: dict(marker),
+            ops=SimpleNamespace(preflight=preflight))
+        # a merely waiting marker names the runner it waits for, and is not
+        # an update in progress
+        view = state.queue_dispatcher.job_status_view(self.cid)
+        self.assertEqual(view["activation_waiting_for"], ["worker1"])
+        self.assertFalse(view["updating"])
+        # it holds no queued message back: the chat runs it at once
+        self.store.enqueue_message(self.cid, "run after the update")
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid),
+                         "dispatched")
+        self.assertTrue(self._wait(lambda: state.active_turns.get(self.cid) is None))
+        self.assertIn("run after the update",
+                      [m["text"] for m in self.store.read_messages(self.cid)])
+        # an in-flight activation still holds them, calmly
+        marker["state"] = "in-flight"
+        self.store.enqueue_message(self.cid, "held while swapping")
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "busy")
+        self.assertEqual([item["text"] for item in
+                          self.store.list_queued_messages(self.cid)],
+                         ["held while swapping"])
+        # and so does the drain
+        marker["state"] = "applied"
+        state.set_activation_draining(True, sha=marker["sha"])
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "busy")
+        self.assertEqual(state.queue_dispatcher.job_status_view(
+            self.cid)["activation_waiting_for"], [])
 
     def test_step_in_message_preserves_in_flight_tracked_worker_tasks(self):
         queue_actions = _FakeQueueActions()

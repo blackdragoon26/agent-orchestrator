@@ -1567,5 +1567,169 @@ class TestFleetUpdatingSignals(unittest.TestCase):
             cockpit_server.start_async_turn = orig_start
 
 
+class BusyWorkerOps(DrainOps):
+    """A queue whose pre-flight names one runner that is still busy."""
+
+    def __init__(self, busy="worker1"):
+        super().__init__()
+        self.busy = str(busy or "")
+
+    def preflight(self):
+        self.calls.append(("preflight",))
+        if self.busy:
+            raise admin.AdminError(409, "pre-flight failed: %s still has task "
+                                        "t-busy" % self.busy)
+        return True
+
+
+class WaitingActivationTest(unittest.TestCase):
+    """An activation that only waits for a busy runner: named, retried, never
+    in the way of a queued chat message.
+
+    Its marker says ``waiting`` (nothing was swapped, the same sha may be tried
+    again), it names the runner it waits for and the followup it owes, it goes
+    stale like every other marker, and the server retries it by itself the
+    moment that runner is free.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        projects = root / "projects"
+        (projects / "alpha").mkdir(parents=True)
+        self.home = str(root / "admin-home")
+        self.store = CockpitStore(str(root / "cockpit"))
+        self.store.add_project("alpha", str(projects / "alpha"), None, "local")
+        self.chat = self.store.create_conversation("alpha", "sid-chat",
+                                                   title="other chat")
+        self.state = cockpit_server.CockpitState(
+            store=self.store, vibe=None, projects_root=str(projects),
+            turns_dir=str(root / "turns"), active_turns=TurnBoard(),
+            confirms=ConfirmBoard())
+
+    def executor(self, ops, spawn=None):
+        worker = admin.AdminExecutor(
+            ops=ops, run=FakeRunner(),
+            spawn=spawn if spawn is not None else FakeSpawn(),
+            home=self.home, repo_root="/repos")
+        worker.drain_poll = 0.01
+        worker.drain_timeout = 5.0
+        worker.helper_drain_timeout = 1.0
+        worker.configure_drain(
+            active_turns_path=os.path.join(self.home, admin.ACTIVATION_STATE_DIR,
+                                           "active_turns.json"),
+            notices_path=os.path.join(self.home, "activation_notices.json"),
+            cockpit_pid=os.getpid())
+        self.state.admin_executor = worker
+        return worker
+
+    def marker_path(self):
+        return os.path.join(self.home, admin.ACTIVATION_STATE_DIR,
+                            admin.ACTIVATION_STATE_FILE)
+
+    def write_marker(self, **fields):
+        os.makedirs(os.path.dirname(self.marker_path()), exist_ok=True)
+        with open(self.marker_path(), "w", encoding="utf-8") as handle:
+            json.dump(fields, handle)
+
+    def test_a_busy_runner_is_named_and_its_followup_kept(self):
+        ops, spawn = BusyWorkerOps(), FakeSpawn()
+        worker = self.executor(ops, spawn)
+        with self.assertRaises(admin.AdminError) as caught:
+            worker.run_risky("activate", {"sha": SHA,
+                                          "followup": "run the acceptance check"})
+        self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(spawn.scripts, [])
+        marker = worker.activation_marker()
+        self.assertEqual(marker["state"], "waiting")
+        self.assertEqual(marker["waiting_for"], ["worker1"])
+        self.assertEqual(marker["followup"], "run the acceptance check")
+
+    def test_activation_waiting_for_names_the_runner_and_goes_stale(self):
+        worker = self.executor(BusyWorkerOps())
+        worker.record_activation(SHA, "waiting",
+                                 waiting_for=["worker1", "worker1"],
+                                 followup="run the acceptance check")
+        self.assertEqual(cockpit_server.activation_waiting_for(self.state),
+                         ["worker1"])
+        view = self.state.queue_dispatcher.job_status_view(self.chat["id"])
+        self.assertEqual(view["activation_waiting_for"], ["worker1"])
+        # a merely waiting marker is not an update in progress
+        self.assertFalse(view["updating"])
+        # an applied marker names nobody
+        worker.record_activation(SHA, "applied")
+        self.assertEqual(cockpit_server.activation_waiting_for(self.state), [])
+        # and one older than the stale window names nobody either
+        self.write_marker(sha=SHA, state="waiting", waiting_for=["worker1"],
+                          updated=time.time()
+                          - cockpit_server.ACTIVATION_STALE_AFTER - 5)
+        self.assertEqual(cockpit_server.activation_waiting_for(self.state), [])
+
+    def test_the_waiting_activation_is_retried_once_the_runner_is_free(self):
+        ops, spawn = BusyWorkerOps(), FakeSpawn()
+        worker = self.executor(ops, spawn)
+        with self.assertRaises(admin.AdminError):
+            worker.run_risky("activate", {"sha": SHA,
+                                          "followup": "run the acceptance check"})
+        # the runner is still busy: the retry stands down and starts nothing
+        self.assertFalse(cockpit_server.maybe_retry_waiting_activation(
+            self.state, async_run=False))
+        self.assertEqual(spawn.scripts, [])
+        self.assertEqual(worker.activation_marker()["state"], "waiting")
+        # the runner is free: the very same sha and followup are activated
+        ops.busy = ""
+        self.assertTrue(cockpit_server.maybe_retry_waiting_activation(
+            self.state, async_run=False))
+        self.assertEqual(len(spawn.scripts), 1)
+        marker = worker.activation_marker()
+        self.assertEqual((marker["sha"], marker["state"]), (SHA, "applied"))
+        waits = [step for step in helper_payload(spawn.scripts[0])["steps"]
+                 if step.get("do") == "wait_idle"]
+        self.assertEqual(waits[0]["followup"], "run the acceptance check")
+        # nothing is left waiting once it landed
+        self.assertFalse(cockpit_server.maybe_retry_waiting_activation(
+            self.state, async_run=False))
+        self.assertEqual(len(spawn.scripts), 1)
+
+    def test_the_dispatcher_tick_retries_the_waiting_activation_by_itself(self):
+        ops, spawn = BusyWorkerOps(), FakeSpawn()
+        worker = self.executor(ops, spawn)
+        with self.assertRaises(admin.AdminError):
+            worker.run_risky("activate", {"sha": SHA})
+        ops.busy = ""
+        # a tick with nothing queued anywhere still retries the activation
+        self.assertEqual(self.state.queue_dispatcher.tick(), [])
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not spawn.scripts:
+            time.sleep(0.01)
+        self.assertEqual(len(spawn.scripts), 1)
+        self.assertEqual(worker.activation_marker()["state"], "applied")
+
+    def test_a_stale_waiting_marker_is_forgotten_not_retried(self):
+        ops, spawn = BusyWorkerOps(busy=""), FakeSpawn()
+        worker = self.executor(ops, spawn)
+        self.write_marker(sha=SHA, state="waiting", waiting_for=["worker1"],
+                          updated=time.time()
+                          - cockpit_server.ACTIVATION_STALE_AFTER - 5)
+        self.assertFalse(cockpit_server.maybe_retry_waiting_activation(
+            self.state, async_run=False))
+        self.assertEqual(worker.activation_marker(), {})
+        self.assertEqual(spawn.scripts, [])
+
+    def test_a_drain_in_progress_holds_the_retry_back(self):
+        ops, spawn = BusyWorkerOps(busy=""), FakeSpawn()
+        worker = self.executor(ops, spawn)
+        worker.record_activation(SHA, "waiting", waiting_for=["worker1"])
+        self.state.set_activation_draining(True, sha=SHA)
+        self.assertFalse(cockpit_server.maybe_retry_waiting_activation(
+            self.state, async_run=False))
+        self.assertEqual(spawn.scripts, [])
+        self.state.set_activation_draining(False)
+        self.assertTrue(cockpit_server.maybe_retry_waiting_activation(
+            self.state, async_run=False))
+        self.assertEqual(len(spawn.scripts), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

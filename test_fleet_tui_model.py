@@ -1765,5 +1765,39 @@ class TestReadableMachineNames(unittest.TestCase):
         self.assertEqual(bare["short_name"], "")
 
 
+class TestActivationWaitLabel(unittest.TestCase):
+    """A fleet update that only waits for a busy runner says so in the chat."""
+
+    def test_the_label_names_the_runner_the_update_waits_for(self):
+        self.assertEqual(model.activation_wait_label(["worker1"]),
+                         "waiting for worker1")
+        self.assertEqual(model.activation_wait_label(["worker1", "vivobook"]),
+                         "waiting for worker1, vivobook")
+        self.assertEqual(model.activation_wait_label([]), "")
+        self.assertEqual(model.activation_wait_label(None), "")
+        self.assertEqual(model.activation_wait_label(["", "worker1"]),
+                         "waiting for worker1")
+
+    def test_the_queue_note_says_waiting_for_the_runner(self):
+        self.assertEqual(
+            model.chat_queue_wait_note({"activation_waiting_for": ["worker1"]}),
+            "waiting for worker1")
+        self.assertEqual(model.chat_queue_wait_note({}), "")
+        self.assertEqual(
+            model.chat_queue_wait_note({"activation_waiting_for": []}), "")
+
+    def test_real_work_in_the_queue_wins_over_the_waiting_update(self):
+        waiting = {"activation_waiting_for": ["worker1"]}
+        self.assertEqual(model.chat_queue_wait_note(dict(waiting, updating=True)),
+                         "fleet is updating")
+        self.assertEqual(model.chat_queue_wait_note(dict(waiting, stuck_paused=True)),
+                         "paused - step in")
+        self.assertEqual(model.chat_queue_wait_note(dict(waiting, needs_continue=True)),
+                         "continuing current job first")
+        self.assertEqual(model.chat_queue_wait_note(dict(waiting,
+                                                         waiting_tasks=["t_1"])),
+                         "waiting for worker task")
+
+
 if __name__ == "__main__":
     unittest.main()

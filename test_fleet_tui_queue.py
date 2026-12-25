@@ -45,6 +45,24 @@ class _OrderedCockpit(_FakeCockpit):
         return super().send_message(conversation_id, text, async_=async_)
 
 
+class _WaitingCockpit(_OrderedCockpit):
+    """A cockpit whose conversation answer also reports a waiting activation.
+
+    ``activation_waiting_for`` is what the real server puts on the conversation
+    and queue payloads next to ``updating``: the runners an activation that
+    stood down for them is waiting for.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.activation_waiting_for = []
+
+    def get_conversation(self, conversation_id):
+        doc = super().get_conversation(conversation_id)
+        doc["activation_waiting_for"] = list(self.activation_waiting_for)
+        return doc
+
+
 class TestChatQueueModel(unittest.TestCase):
     """The pure queue: order, slots, the edit pause and the panel's words."""
 
@@ -517,6 +535,40 @@ class TestFleetTuiChatQueue(unittest.TestCase):
                 # no message ever went out while another turn of its own chat ran
                 self.assertEqual(cockpit.live_at_send, [False, False, False, False])
                 self.assertEqual(screen_two._queue, [])
+
+        asyncio.run(_run())
+
+
+    def test_the_badge_says_waiting_for_the_busy_runner_not_working(self):
+        async def _run():
+            cockpit = _WaitingCockpit(now=self.NOW)
+            conv = _cockpit_conversation("c1", "alpha", "chat c1", 30.0)
+            cockpit.add_conversation(conv, messages=[])
+            cockpit.activation_waiting_for = ["worker1"]
+            app = self._app(cockpit)
+            async with app.run_test(size=(110, 36)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app, conv)
+                # nothing is running, only the update waits: the badge says so
+                self.assertTrue(await _until(
+                    pilot, lambda: screen._badge_text()[0] == "waiting for worker1"))
+                self.assertEqual(screen._badge_text()[1], "waiting")
+                self.assertEqual(
+                    _widget_plain(screen.query_one("#chat-badge")).strip(),
+                    "waiting for worker1")
+                # a chat that waits for the activation keeps polling for it
+                self.assertTrue(screen._should_keep_polling())
+                # a turn that really runs still says working
+                await self._busy_chat(pilot, cockpit, screen)
+                self.assertEqual(screen._badge_text(), ("working", "working"))
+                # and with the activation landed and the turn over: idle again
+                cockpit.activation_waiting_for = []
+                cockpit.turn_gate.set()
+                self.assertTrue(await _until(
+                    pilot, lambda: screen._badge_text()[0] == "idle"))
+                self.assertEqual(screen._badge_text()[1], "idle")
+                self.assertEqual(
+                    _widget_plain(screen.query_one("#chat-badge")).strip(), "idle")
 
         asyncio.run(_run())
 

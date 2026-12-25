@@ -596,11 +596,16 @@ class AdminError(Exception):
     ``status`` is what the server answers with (400 bad request, 403 a hard
     safety rule, 404 unknown confirmation, 409 already resolved, 502 the queue
     or a command failed). The message is one line and never holds a token.
+
+    ``waiting_for`` names the runners a 409 pre-flight refused over, so that
+    whoever records the activation can say which runner it waits for instead of
+    making the human read the message.
     """
 
-    def __init__(self, status, message):
+    def __init__(self, status, message, waiting_for=None):
         self.status = int(status)
         self.message = " ".join(str(message).split())
+        self.waiting_for = list(waiting_for or ())
         super().__init__(self.message)
 
 
@@ -609,6 +614,33 @@ class AdminDenied(AdminError):
 
     def __init__(self, message):
         super().__init__(403, message)
+
+
+#: Any of the activation's own runners, as a pre-flight failure names it.
+_RUNNER_MENTION = re.compile(
+    r"\b(?:%s)\b" % "|".join(re.escape(name) for name in ACTIVATION_RUNNERS))
+
+
+def blocking_runners(error):
+    """The activation runners one pre-flight error blames, deduped.
+
+    ``AdminError.waiting_for`` is the honest answer when the ops layer filled it
+    in. A test fake (or an older ops) only raises the message, so the names of
+    the activation's own runners are read back out of it: a pre-flight that
+    stood down because a runner was busy always names that runner.
+    """
+    names = []
+    for name in getattr(error, "waiting_for", None) or ():
+        text = str(name or "").strip()
+        if text and text not in names:
+            names.append(text)
+    if names:
+        return names
+    for match in _RUNNER_MENTION.finditer(
+            str(getattr(error, "message", "") or error or "")):
+        if match.group(0) not in names:
+            names.append(match.group(0))
+    return names
 
 
 # -- hard safety rules -------------------------------------------------------
@@ -2344,15 +2376,33 @@ class AdminExecutor:
         with self._activation_lock:
             return dict(self._activation_marker)
 
-    def record_activation(self, sha, state):
-        """Record one activation as ``in-flight`` or ``applied``, best effort.
+    def record_activation(self, sha, state, waiting_for=None, followup=None,
+                          updated=None):
+        """Record one activation as ``in-flight``, ``waiting`` or ``applied``.
 
         The marker is a guard, never a reason to fail: a home directory that
         cannot be written leaves the in-process record, which still refuses
         every duplicate the running server could hear about.
+
+        A ``waiting`` marker also keeps what the retry needs: the runners the
+        pre-flight stood down for (``waiting_for``) and the follow-up prompt the
+        restarted cockpit owes the boss (``followup``). ``updated`` keeps the
+        original clock when only those two are refreshed, so a retry that keeps
+        finding the runner busy still goes stale instead of living forever.
         """
         marker = {"sha": str(sha or ""), "short": short_sha(sha),
-                  "state": str(state), "updated": time.time()}
+                  "state": str(state),
+                  "updated": time.time() if updated is None else float(updated)}
+        if str(state) == "waiting":
+            names = []
+            for name in waiting_for or ():
+                text = str(name or "").strip()
+                if text and text not in names:
+                    names.append(text)
+            marker["waiting_for"] = names
+            follow = str(followup or "").strip()
+            if follow:
+                marker["followup"] = follow
         with self._activation_lock:
             self._activation_marker = dict(marker)
         if self.dry_run:
@@ -3750,10 +3800,13 @@ class AdminExecutor:
             self.ops.set_activation_draining(False)
             if busy_preflight:
                 # Nothing was paused and nothing swapped: the commit is only
-                # waiting for that runner, so the marker says so and a retry of
-                # the same sha is allowed. The drain still ends here -- an
-                # activation that is waiting must never block the live chats.
-                self.record_activation(sha, "waiting")
+                # waiting for that runner, so the marker says so (and names it,
+                # plus the follow-up it owes) and a retry of the same sha is
+                # allowed. The drain still ends here -- an activation that is
+                # waiting must never block the live chats.
+                self.record_activation(sha, "waiting",
+                                       waiting_for=blocking_runners(error),
+                                       followup=followup)
             else:
                 self.forget_activation()
             state = "nothing was swapped"
