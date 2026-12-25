@@ -940,71 +940,420 @@ def _task_matches_runner(task_require_arch, task_require_tags,
     return True
 
 
-def _waiting_reason(db, task, now):
-    """Plain-words explanation when a queued or review_pending task is waiting
-    on a pinned machine, architecture, or provider."""
+def _apply_policy(policy, runner, opt_in_tags, roles):
+    """One runner's reported opt-in tags and roles, narrowed by the policy.
+
+    A policy entry only ever ADDS opt-in tags and REMOVES roles: a runner the
+    operator pinned to tagged tasks keeps waiting for one, and one denied a
+    role never takes it, whatever it advertises.
+    """
+    entry = (policy or {}).get(runner) or {}
+    if entry.get("opt_in_tags"):
+        merged = list(opt_in_tags or ())
+        for tag in entry["opt_in_tags"]:
+            if tag not in merged:
+                merged.append(tag)
+        opt_in_tags = merged
+    if entry.get("roles"):
+        base = roles if roles is not None else list(_ROLES)
+        allowed = set(entry["roles"])
+        roles = [role for role in base if role in allowed]
+    return opt_in_tags, roles
+
+
+def _runner_serves_project(raw_projects, project, role):
+    """True when a runner's reported projects let it take `role` on `project`.
+
+    A runner that never reported its projects serves every project, exactly as
+    the leases treat it; one that did must list the project with that role.
+    """
+    projects = _parse_projects(raw_projects)
+    if projects is None:
+        return True
+    roles = projects.get(project)
+    return isinstance(roles, list) and role in roles
+
+
+def _live_runners(db, now, role, project=None, policy=None):
+    """Every runner that could take `role` (on `project`) right now.
+
+    Online, healthy, unpaused, its own roles (narrowed by `policy`) including
+    `role`, and -- when it reported projects at all -- listing `project` for
+    that role. Yields ``(runner, providers, arch, tags, opt_in_tags)`` with the
+    effective tags and roles already applied; ``providers`` is None for a
+    runner that never advertised what it runs.
+    """
+    paused = {row["runner"] for row in db.execute("SELECT runner FROM paused_runners")}
+    for row in db.execute(
+        "SELECT runner, projects, last_seen, arch, tags, opt_in_tags, providers,"
+        " roles, health, health_ts FROM runners"
+    ):
+        runner = row["runner"]
+        if runner in paused:
+            continue
+        last_seen = row["last_seen"]
+        if last_seen is None or (now - float(last_seen)) > _ONLINE_WINDOW:
+            continue
+        if not _runner_health_ok(_parse_dict(row["health"]), row["health_ts"], now):
+            continue
+        opt_in_tags, roles = _apply_policy(
+            policy, runner, _parse_list(row["opt_in_tags"]), _parse_list(row["roles"]))
+        if role not in (roles if roles is not None else _ROLES):
+            continue
+        if project is not None and not _runner_serves_project(row["projects"], project, role):
+            continue
+        yield (runner, _parse_list(row["providers"]), row["arch"],
+               _parse_list(row["tags"]), opt_in_tags or [])
+
+
+def _placement_failed_runners(db, task_id):
+    """Every runner that already failed to place this task."""
+    return {row["runner"] for row in db.execute(
+        "SELECT runner FROM placement_failures WHERE task_id = ?", (task_id,))}
+
+
+def _task_ai(task):
+    """A task's AI attachment as a dict, however the story gave it to us."""
+    ai = task.get("ai")
+    return (_parse_ai(ai) if isinstance(ai, str) else ai) or {}
+
+
+def _task_tags(task):
+    """A task's require_tags pin, whether stored raw or already parsed."""
+    raw = task.get("require_tags")
+    if isinstance(raw, list):
+        return set(raw)
+    return set(_parse_list(raw) or ())
+
+
+def _worker_provider_ready(db, now, providers, wanted, writer):
+    """True when a runner advertises a provider this task may be written by.
+
+    ``providers is None`` is a runner that never advertised what it runs: it
+    stays compatible, as the lease has always treated it. An empty list is a
+    runner that advertised nothing, and one whose every provider is benched has
+    nothing available here either: neither can take the work.
+    """
+    if providers is None:
+        return True
+    available = [name for name in providers if not _benched(db, name, now)]
+    if not available:
+        return False
+    if wanted is not None:
+        return wanted in available
+    if writer is not None:
+        return writer in available
+    return True
+
+
+def _can_review(db, now, name, worker_provider, worker_model, ai, self_review=()):
+    """One provider may review: not benched here, matching the critic role this
+    task pinned (when pinned), and NEVER the same model that wrote the patch.
+    """
+    if _benched(db, name, now):
+        return False
+    model = _critic_target(ai, name)
+    if model is None:
+        return False
+    if name != worker_provider:
+        return True
+    if model and worker_model:
+        return model != worker_model
+    if model and not worker_model:
+        return True
+    return name in (self_review or ())
+
+
+def _review_provider_ready(db, now, providers, wanted, worker_provider,
+                           worker_model, ai, self_review=()):
+    """True when a runner advertises at least one provider that may review.
+
+    Same legacy rule as for work: a runner that never advertised its providers
+    stays compatible, an empty list never is.
+    """
+    if providers is None:
+        return True
+    for name in providers:
+        if wanted is not None and name != wanted:
+            continue
+        if _can_review(db, now, name, worker_provider, worker_model, ai, self_review):
+            return True
+    return False
+
+
+def _runner_serves_provider(db, now, runner, provider, role, policy=None):
+    """True when ``runner`` itself advertises ``provider`` for ``role`` now.
+
+    A pause, a stale or unhealthy report, or its own roles narrowed by
+    ``policy`` leave it out, exactly as they leave it out of a lease.
+    """
+    if provider is None:
+        return False
+    for name, providers, _arch, _tags, _opt_in_tags in _live_runners(
+            db, now, role, None, policy):
+        if name == runner:
+            return provider in (providers or ())
+    return False
+
+
+def _reserved_for_review(db, now, runner, critic_wanted, worker_wanted, writer,
+                         task_id, mode, require_machine, policy=None):
+    """True when `runner` must stay free to review the task it could write.
+
+    A runner that is the only online one able to run the task's pinned critic
+    takes no work for it while another online runner can write it: otherwise
+    the writer could never review its own patch. This is the rule
+    ``lease_work`` applies, kept in one place so the waiting reason tells the
+    same story as the lease.
+    """
+    if critic_wanted is None or str(mode or "code") == "report":
+        return False
+    if require_machine == runner:
+        return False
+    # The runner itself has to serve the pinned critic. A runner that cannot
+    # review with it would sit out for nothing, and while every candidate
+    # writer sat out no runner could lease the task at all (#23).
+    if not _runner_serves_provider(db, now, runner, critic_wanted, "review", policy):
+        return False
+    other_reviewers = _online_providers(db, now, exclude=(runner,), task_id=task_id,
+                                        role="review", policy=policy)
+    if critic_wanted in other_reviewers:
+        return False
+    other_workers = _online_providers(db, now, exclude=(runner,), task_id=task_id,
+                                      role="work", policy=policy)
+    if worker_wanted is not None:
+        return worker_wanted in other_workers
+    if writer is not None:
+        return writer in other_workers
+    return bool(other_workers)
+
+
+def _work_eligibility(db, task, now, policy=None):
+    """How every runner stands towards one queued task: ready, barred, reserved.
+
+    A runner lands in exactly one set, and only after passing every test at
+    once: online, healthy, unpaused, serving the task's project for work,
+    matching every pin together (``require_machine``, ``require_arch``,
+    ``require_tags`` and its own ``opt_in_tags``) and advertising a worker
+    provider the task accepts. ``barred`` holds the runners that already failed
+    to place this task, ``reserved`` the ones that must stay free to review it.
+    """
+    project = task.get("project")
+    machine = task.get("require_machine") or None
+    arch = task.get("require_arch")
+    require_tags = _task_tags(task)
+    ai = _task_ai(task)
+    wanted = (ai.get("worker") or {}).get("provider")
+    critic_wanted = (ai.get("critic") or {}).get("provider")
+    writer = task.get("writer")
+    task_id = task.get("id")
+    barred_runners = _placement_failed_runners(db, task_id)
+    ready, barred, reserved = set(), set(), set()
+    for runner, providers, runner_arch, tags, opt_in_tags in _live_runners(
+            db, now, "work", project, policy):
+        if not _task_matches_runner(
+            arch, list(require_tags), runner_arch, tags, opt_in_tags,
+            task_require_machine=machine, runner_name=runner,
+        ):
+            continue
+        if not _worker_provider_ready(db, now, providers, wanted, writer):
+            continue
+        if _reserved_for_review(db, now, runner, critic_wanted, wanted, writer,
+                                task_id, task.get("mode"), machine, policy):
+            reserved.add(runner)
+        elif runner in barred_runners:
+            barred.add(runner)
+        else:
+            ready.add(runner)
+    return ready, barred, reserved
+
+
+def _review_eligibility(db, task, now, policy=None, self_review=()):
+    """How every runner stands towards one review_pending task: ready, barred.
+
+    Mirrors ``lease_review``: online, healthy, unpaused, serving the task's
+    project for review, never the runner that wrote the latest patch, its own
+    opt-in tags covered by the task's tags, and able to run this task's critic.
+    """
+    task_id = task.get("id")
+    ai = _task_ai(task)
+    task_tags = _task_tags(task)
+    row = db.execute(
+        "SELECT a.runner AS worker_runner, a.provider AS worker_provider,"
+        " a.model AS worker_model FROM patches p"
+        " LEFT JOIN attempts a ON a.id = p.attempt_id"
+        " WHERE p.task_id = ? ORDER BY p.rowid DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    writer = row["worker_runner"] if row is not None else None
+    ready, barred = set(), set()
+    if writer is None:
+        # Never review an unknown writer: the rule cannot be checked, so the
+        # candidate is skipped for every runner, exactly as the lease does.
+        return ready, barred
+    worker_provider = row["worker_provider"]
+    worker_model = (row["worker_model"]
+                    or ((ai.get("worker") or {}).get("model")) or "")
+    wanted = (ai.get("critic") or {}).get("provider")
+    barred_runners = _placement_failed_runners(db, task_id)
+    for runner, providers, _arch, _tags, opt_in_tags in _live_runners(
+            db, now, "review", task.get("project"), policy):
+        if runner == writer:
+            continue
+        if opt_in_tags and not (set(opt_in_tags) <= task_tags):
+            continue
+        if not _review_provider_ready(db, now, providers, wanted, worker_provider,
+                                      worker_model, ai, self_review):
+            continue
+        (barred if runner in barred_runners else ready).add(runner)
+    return ready, barred
+
+
+def _placement_blocked(db, task, now, policy=None, self_review=()):
+    """True when nothing but placement failures holds this task back.
+
+    Clearing the failures would hand the task to a runner that never tried it,
+    so ``requeue`` accepts such a task as it stands. A task whose only eligible
+    runner is reserved as its sole critic is not helped by that and keeps
+    waiting.
+    """
     status = task.get("status")
+    if status == "queued":
+        ready, barred, _reserved = _work_eligibility(db, task, now, policy)
+        return not ready and bool(barred)
     if status == "review_pending":
-        ai = task.get("ai")
-        if isinstance(ai, str):
-            ai = _parse_ai(ai)
-        critic_prov = ((ai or {}).get("critic") or {}).get("provider")
-        if critic_prov:
-            if _benched(db, critic_prov, now):
-                return f"blocked: {critic_prov} critic is benched"
-            row = db.execute(
-                "SELECT a.runner AS worker_runner FROM patches p "
-                "LEFT JOIN attempts a ON a.id = p.attempt_id "
-                "WHERE p.task_id = ? ORDER BY p.rowid DESC LIMIT 1",
-                (task.get("id"),),
-            ).fetchone()
-            writer = row["worker_runner"] if row is not None else None
-            exclude = (writer,) if writer else ()
-            online = _online_providers(db, now, exclude=exclude,
-                                       task_id=task.get("id"), role="review")
-            if critic_prov not in online:
-                return f"blocked: no other online runner has {critic_prov} critic ready"
-        return ""
-    if status != "queued":
-        return ""
-    machine = task.get("require_machine")
+        ready, barred = _review_eligibility(db, task, now, policy, self_review)
+        return not ready and bool(barred)
+    return False
+
+
+def _pin_waiting_reason(db, task, now):
+    """Why the machine, architecture, or tags a task pinned is not served."""
+    machine = task.get("require_machine") or None
+    arch = task.get("require_arch")
+    require_tags = _task_tags(task)
     if machine:
         row = db.execute(
-            "SELECT last_seen, health, health_ts FROM runners WHERE runner = ?",
+            "SELECT last_seen, arch, tags, health, health_ts FROM runners WHERE runner = ?",
             (machine,),
         ).fetchone()
-        if row is None or row["last_seen"] is None or (now - row["last_seen"]) > _ONLINE_WINDOW:
+        if row is None or row["last_seen"] is None or (now - float(row["last_seen"])) > _ONLINE_WINDOW:
             return f"waiting for {machine} (offline)"
         if db.execute("SELECT 1 FROM paused_runners WHERE runner = ?", (machine,)).fetchone():
             return f"waiting for {machine} (paused)"
         if not _runner_health_ok(_parse_dict(row["health"]), row["health_ts"], now):
             return f"waiting for {machine} (unhealthy)"
+        if arch and row["arch"] != arch:
+            return f"waiting for {machine} ({arch} required)"
+        missing = require_tags - set(_parse_list(row["tags"]) or ())
+        if missing:
+            return f"waiting for {machine} (tags {' '.join(sorted(missing))} required)"
         return ""
+    if not arch:
+        return ""
+    paused = {r["runner"] for r in db.execute("SELECT runner FROM paused_runners")}
+    for row in db.execute(
+        "SELECT runner, last_seen, arch, tags, health, health_ts FROM runners"
+    ):
+        if row["runner"] in paused:
+            continue
+        if row["last_seen"] is None or (now - float(row["last_seen"])) > _ONLINE_WINDOW:
+            continue
+        if row["arch"] != arch:
+            continue
+        if not require_tags <= set(_parse_list(row["tags"]) or ()):
+            continue
+        if _runner_health_ok(_parse_dict(row["health"]), row["health_ts"], now):
+            return ""
+    return f"waiting for {arch} (offline)"
+
+
+def _provider_waiting_reason(db, task, now, policy=None):
+    """Why the provider a queued task pinned is not being served.
+
+    Only online, healthy, unpaused runners that serve this project for work and
+    match every pin (their own ``opt_in_tags`` included) can answer it: a
+    runner that could never take the task never hides a provider miss.
+    """
+    wanted = (_task_ai(task).get("worker") or {}).get("provider")
+    if not wanted:
+        return ""
+    if _benched(db, wanted, now):
+        return f"waiting for {wanted} worker (benched)"
+    machine = task.get("require_machine") or None
     arch = task.get("require_arch")
-    if arch:
-        paused = {r["runner"] for r in db.execute("SELECT runner FROM paused_runners")}
-        for row in db.execute(
-            "SELECT runner, last_seen, arch, health, health_ts FROM runners"
+    require_tags = _task_tags(task)
+    for runner, providers, runner_arch, tags, opt_in_tags in _live_runners(
+            db, now, "work", task.get("project"), policy):
+        if not _task_matches_runner(
+            arch, list(require_tags), runner_arch, tags, opt_in_tags,
+            task_require_machine=machine, runner_name=runner,
         ):
-            if row["runner"] in paused:
-                continue
-            if row["last_seen"] is None or (now - row["last_seen"]) > _ONLINE_WINDOW:
-                continue
-            if row["arch"] != arch:
-                continue
-            if _runner_health_ok(_parse_dict(row["health"]), row["health_ts"], now):
-                return ""
-        return f"waiting for {arch} (offline)"
-    ai = task.get("ai")
-    if isinstance(ai, str):
-        ai = _parse_ai(ai)
-    worker_prov = ((ai or {}).get("worker") or {}).get("provider")
-    if worker_prov:
-        if _benched(db, worker_prov, now):
-            return f"waiting for {worker_prov} worker (benched)"
-        online = _online_providers(db, now, task_id=task.get("id"), role="work")
-        if worker_prov not in online:
-            return f"waiting for {worker_prov} worker (offline)"
+            continue
+        if providers is None:
+            return ""
+        if wanted in providers:
+            return ""
+    return f"waiting for {wanted} worker (offline)"
+
+
+def _work_waiting_reason(db, task, now, policy=None):
+    """Plain-words explanation for one queued task that no runner can take."""
+    ready, barred, reserved = _work_eligibility(db, task, now, policy)
+    if ready:
+        return ""
+    if barred:
+        # Never blank: a pinned worker or critic does not make a task whose
+        # every eligible runner failed placement look free to run.
+        return ("blocked: all eligible runners failed placement for this task - "
+                "requeue it to clear the placement failures")
+    if reserved:
+        return "blocked: matching runner is reserved as sole critic"
+    reason = _pin_waiting_reason(db, task, now)
+    if reason:
+        return reason
+    return _provider_waiting_reason(db, task, now, policy)
+
+
+def _review_waiting_reason(db, task, now, policy=None, self_review=()):
+    """Plain-words explanation for one patch that no runner may review."""
+    ready, barred = _review_eligibility(db, task, now, policy, self_review)
+    if ready:
+        return ""
+    if barred:
+        return ("blocked: all eligible reviewers failed placement for this task - "
+                "requeue it to clear the placement failures")
+    critic_prov = (_task_ai(task).get("critic") or {}).get("provider")
+    if not critic_prov:
+        return ""
+    if _benched(db, critic_prov, now):
+        return f"blocked: {critic_prov} critic is benched"
+    row = db.execute(
+        "SELECT a.runner AS worker_runner FROM patches p "
+        "LEFT JOIN attempts a ON a.id = p.attempt_id "
+        "WHERE p.task_id = ? ORDER BY p.rowid DESC LIMIT 1",
+        (task.get("id"),),
+    ).fetchone()
+    writer = row["worker_runner"] if row is not None else None
+    exclude = (writer,) if writer else ()
+    online = _online_providers(db, now, exclude=exclude,
+                               task_id=task.get("id"), role="review", policy=policy)
+    if critic_prov not in online:
+        return f"blocked: no other online runner has {critic_prov} critic ready"
+    return ""
+
+
+def _waiting_reason(db, task, now, policy=None, self_review=()):
+    """Plain-words explanation when a queued or review_pending task is waiting.
+
+    One classifier per status decides, so the reason can never disagree with
+    the lease that would (or would not) hand the task over.
+    """
+    status = task.get("status")
+    if status == "review_pending":
+        return _review_waiting_reason(db, task, now, policy, self_review)
+    if status == "queued":
+        return _work_waiting_reason(db, task, now, policy)
     return ""
 
 
@@ -1266,20 +1615,8 @@ class QueueStore:
         return clean
 
     def _apply_runner_policy(self, runner, effective_opt_in_tags, effective_roles):
-        policy = self._runner_policy.get(runner)
-        if not policy:
-            return effective_opt_in_tags, effective_roles
-        if policy.get("opt_in_tags"):
-            merged = list(effective_opt_in_tags or ())
-            for tag in policy["opt_in_tags"]:
-                if tag not in merged:
-                    merged.append(tag)
-            effective_opt_in_tags = merged
-        if policy.get("roles"):
-            base_roles = effective_roles if effective_roles is not None else list(_ROLES)
-            allowed = set(policy["roles"])
-            effective_roles = [r for r in base_roles if r in allowed]
-        return effective_opt_in_tags, effective_roles
+        return _apply_policy(self._runner_policy, runner,
+                             effective_opt_in_tags, effective_roles)
 
     def _connect(self):
         db = sqlite3.connect(self._path, timeout=_TIMEOUT, isolation_level=None)
@@ -1769,29 +2106,12 @@ class QueueStore:
                     # whenever another online runner can write this code task
                     # (otherwise the writer could never review its own patch).
                     critic_wanted = (ai or {}).get("critic", {}).get("provider")
-                    if (critic_wanted is not None
-                            and str(row["mode"] or "code") != "report"
-                            and row["require_machine"] != runner):
-                        other_reviewers = _online_providers(
-                            db, now, exclude=(runner,),
-                            task_id=row["task_id"], role="review",
-                            policy=self._runner_policy)
-                        all_reviewers = _online_providers(
-                            db, now, exclude=(),
-                            task_id=row["task_id"], role="review",
-                            policy=self._runner_policy)
-                        if critic_wanted in all_reviewers and critic_wanted not in other_reviewers:
-                            other_workers = _online_providers(
-                                db, now, exclude=(runner,),
-                                task_id=row["task_id"], role="work",
-                                policy=self._runner_policy)
-                            other_can_write = (
-                                (wanted in other_workers) if wanted is not None
-                                else (row["writer"] in other_workers if row["writer"] is not None
-                                      else bool(other_workers))
-                            )
-                            if other_can_write:
-                                continue
+                    if _reserved_for_review(
+                        db, now, runner, critic_wanted, wanted, row["writer"],
+                        row["task_id"], row["mode"], row["require_machine"],
+                        self._runner_policy,
+                    ):
+                        continue
                     task = row
                     worker_role = _role_for(ai, "worker", provider)
                     critic_role = (ai or {}).get("critic") or {}
@@ -1963,22 +2283,9 @@ class QueueStore:
                 note = None
 
                 def can_review(name):
-                    """One provider may review: not benched here, matches the
-                    critic role this task pinned (when pinned), and is NEVER the
-                    same model that wrote the patch.
-                    """
-                    if _benched(db, name, now):
-                        return False
-                    model = _critic_target(ai, name)
-                    if model is None:
-                        return False
-                    if name != worker_provider:
-                        return True
-                    if model and worker_model:
-                        return model != worker_model
-                    if model and not worker_model:
-                        return True
-                    return name in self._self_review
+                    """One provider may review this patch here, or not."""
+                    return _can_review(db, now, name, worker_provider, worker_model,
+                                       ai, self._self_review)
 
                 reviewer = None
                 if wanted is not None:
@@ -2407,7 +2714,9 @@ class QueueStore:
             now = self._clock()
             task = _task_dict(_find_task(db, task_id, _TASK_FIELDS, allow_partial=True))
             canonical_id = task["id"]
-            task["waiting_reason"] = _waiting_reason(db, task, now)
+            task["waiting_reason"] = _waiting_reason(
+                db, task, now, policy=self._runner_policy,
+                self_review=self._self_review)
             task["attempts"] = [
                 _attempt_dict(row) for row in db.execute(
                     # Insertion order breaks timestamp ties.
@@ -2426,7 +2735,9 @@ class QueueStore:
                 for row in db.execute(f"SELECT {_TASK_FIELDS} FROM tasks ORDER BY created, id")
             }
             for task in tasks.values():
-                task["waiting_reason"] = _waiting_reason(db, task, now)
+                task["waiting_reason"] = _waiting_reason(
+                    db, task, now, policy=self._runner_policy,
+                    self_review=self._self_review)
             for row in db.execute("SELECT * FROM attempts ORDER BY task_id, started, rowid"):
                 tasks[row["task_id"]]["attempts"].append(_attempt_dict(row))
             return list(tasks.values())
@@ -2659,16 +2970,29 @@ class QueueStore:
         behind an old "review unusable 3x" count: the next review gets its own
         three attempts. The worker starts from a clean tree: no earlier patch
         is handed over, though all of them stay stored.
+
+        A task that is merely stuck behind placement failures can be requeued
+        as it stands, whatever its status: clearing those failures is exactly
+        what it needs (#23). Requeue is refused when clearing them would change
+        nothing -- a task whose only eligible runner is reserved as its sole
+        critic keeps waiting instead of silently losing its turn.
         """
         with self._transaction() as db:
-            row = _find_task(db, task_id, "id, status, project, created")
+            now = self._clock()
+            task = _task_dict(_find_task(db, task_id, _TASK_FIELDS))
             canonical_id, status, project, created = (
-                row["id"], row["status"], row["project"], row["created"]
+                task["id"], task["status"], task["project"], task["created"]
             )
             if _was_project_deleted(db, project, task_created=created):
                 raise ValueError(f"cannot requeue task for deleted project {project}")
             if status not in ("escalated", "rejected", "cancelled"):
-                raise ValueError(f"cannot requeue a {status} task")
+                if not _placement_blocked(db, task, now, self._runner_policy,
+                                          self._self_review):
+                    raise ValueError(f"cannot requeue a {status} task")
+                # Only the placement failures hold this task back, and its
+                # status is already the one it must come back to.
+                db.execute("DELETE FROM placement_failures WHERE task_id = ?", (canonical_id,))
+                return
             db.execute(
                 """
                 UPDATE tasks SET status = 'queued', interruptions = 0, cancel_requested = 0,

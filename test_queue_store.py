@@ -1944,3 +1944,290 @@ class DeadRunnerOnReadTest(unittest.TestCase):
         [runner] = self.reopened().list_runners()
         self.assertEqual(runner["task_id"], "live")
         self.assertEqual([a["task_id"] for a in runner["active_attempts"]], ["live"])
+
+
+class WaitingReasonTest(unittest.TestCase):
+    """What the queue says about a task no runner can take (#23, #37).
+
+    One classifier per status decides the waiting reason, so the reason can
+    never disagree with the lease that would hand the task over. A task every
+    eligible runner failed to place used to read as free to run for ever: one
+    placement failure per runner left it queued with an empty reason.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.clock = Clock()
+        self.s = QueueStore(str(Path(tmp.name) / "queue.db"), clock=self.clock)
+
+    def runner(self, name, providers, arch=None, tags=None, opt_in_tags=None,
+               roles=None, projects=None):
+        """Register one online, healthy runner and what it advertises."""
+        if projects is None:
+            self.s.report_health(name, {"ok": True}, arch=arch, tags=tags,
+                                 opt_in_tags=opt_in_tags, providers=providers,
+                                 roles=roles)
+        else:
+            # Reporting projects takes a lease call: it records the provider
+            # list as well, and the runner then serves only these projects.
+            self.s.lease_work(name, providers, arch=arch, tags=tags,
+                              opt_in_tags=opt_in_tags, roles=roles,
+                              projects=projects, health={"ok": True})
+
+    def submit(self, **kw):
+        args = dict(project="sandbox", base_sha=SHA, task="do it")
+        args.update(kw)
+        return self.s.submit(**args)
+
+    def reason(self, task_id="x"):
+        return self.s.get_task(task_id)["waiting_reason"]
+
+    def pair_pins(self, **kw):
+        """A task that wants vibe to write it and claude to review it."""
+        return self.submit(
+            task_id="x", acceptance="true", require_arch="arm64",
+            ai={"worker": {"provider": "vibe", "model": "mistral-large-4-0"},
+                "critic": {"provider": "claude", "model": "opus"}}, **kw)
+
+    # ---- placement failures, and the requeue that clears them ----
+    def test_a_task_only_a_barred_runner_could_write_says_so_and_requeues(self):
+        # A is the only claude runner, so it must stay free to review; B is the
+        # arm64 writer that failed to place the task; C is amd64 and can never
+        # take it. Nothing is ready, so the reason must never be blank.
+        self.runner("A", ["vibe", "claude"], arch="arm64")
+        self.runner("B", ["vibe"], arch="arm64")
+        self.runner("C", ["vibe"], arch="amd64")
+        self.pair_pins()
+        self.assertEqual(self.reason(), "")                    # B can take it
+        self.assertIsNone(self.s.lease_work("A", ["vibe", "claude"]))
+        work = self.s.lease_work("B", ["vibe"])
+        self.assertEqual(work["task_id"], "x")
+        self.s.report_placement_failure(work["attempt_id"], "B", "base commit missing")
+        task = self.s.get_task("x")
+        self.assertEqual(task["status"], "queued")
+        self.assertIn("blocked:", task["waiting_reason"])
+        self.assertIn("placement", task["waiting_reason"])
+        self.assertIn("placement", self.s.list_tasks()[0]["waiting_reason"])
+        self.s.requeue("x")                                    # the way out (#23)
+        self.assertEqual(self.reason(), "")
+        self.assertEqual(self.s.lease_work("B", ["vibe"])["task_id"], "x")
+
+    def test_a_sole_critic_that_also_failed_placement_keeps_waiting(self):
+        # A is the only claude runner AND it already failed to place the task.
+        # Clearing that failure would not help -- A stays reserved -- so the
+        # reason names the reservation and requeue refuses.
+        self.runner("A", ["vibe", "claude"], arch="arm64")
+        self.pair_pins()
+        work = self.s.lease_work("A", ["vibe", "claude"])      # nobody else online
+        self.assertEqual(work["task_id"], "x")
+        self.s.report_placement_failure(work["attempt_id"], "A", "base commit missing")
+        self.runner("C", ["vibe"], arch="amd64")               # a second writer appears
+        task = self.s.get_task("x")
+        self.assertEqual(task["status"], "queued")
+        self.assertIn("sole critic", task["waiting_reason"])
+        with self.assertRaises(ValueError):
+            self.s.requeue("x")
+        self.assertEqual(self.s.get_task("x")["status"], "queued")
+
+    def test_a_writer_that_cannot_review_is_no_reserved_sole_critic(self):
+        # A is the only claude runner and it already failed to place the task.
+        # R and B are arm64 vibe-only writers: neither can review with claude,
+        # so reserving them as "the sole critic" would leave nobody able to
+        # lease the task (#23). The old lease gave it to R or B.
+        self.runner("A", ["vibe", "claude"], arch="arm64")
+        self.pair_pins()
+        work = self.s.lease_work("A", ["vibe", "claude"])       # nobody else online
+        self.assertEqual(work["task_id"], "x")
+        self.s.report_placement_failure(work["attempt_id"], "A", "base commit missing")
+        self.runner("R", ["vibe"], arch="arm64")
+        self.runner("B", ["vibe"], arch="arm64")
+        task = self.s.get_task("x")
+        self.assertEqual(task["status"], "queued")
+        self.assertEqual(task["waiting_reason"], "")            # R and B can take it
+        leased = self.s.lease_work("R", ["vibe"])
+        self.assertEqual((leased["task_id"], leased["provider"]), ("x", "vibe"))
+
+    def test_a_placement_blocked_task_with_pinned_roles_is_never_blank(self):
+        self.runner("vm", ["codex", "vibe"], arch="arm64")
+        self.submit(task_id="x", acceptance="true",
+                    ai={"worker": {"provider": "codex", "model": "gpt-5"},
+                        "critic": {"provider": "vibe", "model": "mistral-large-4-0"}})
+        work = self.s.lease_work("vm", ["codex", "vibe"])
+        self.assertEqual(work["provider"], "codex")
+        self.s.report_placement_failure(work["attempt_id"], "vm", "dirty tree")
+        task = self.s.get_task("x")
+        self.assertEqual((task["status"], task["ai"]["worker"]["provider"]),
+                         ("queued", "codex"))
+        self.assertIn("blocked:", task["waiting_reason"])
+        self.assertIn("placement", task["waiting_reason"])
+        self.s.requeue("x")
+        self.assertEqual(self.reason(), "")
+
+    def test_requeue_still_refuses_a_task_that_is_under_way(self):
+        self.runner("vm", ["codex"], arch="amd64")
+        self.submit(task_id="x")
+        self.s.lease_work("vm", ["codex"])
+        with self.assertRaises(ValueError):
+            self.s.requeue("x")
+
+    # ---- pins are reported before the provider ----
+    def test_a_paused_machine_is_named_before_the_pinned_provider(self):
+        self.runner("vm", ["codex"], arch="amd64")
+        self.runner("spare", ["codex"], arch="amd64")          # hides a provider miss
+        self.submit(task_id="x", require_machine="vm",
+                    ai={"worker": {"provider": "codex", "model": "gpt-5"}})
+        self.assertEqual(self.reason(), "")
+        self.s.pause_runner("vm")
+        self.assertEqual(self.reason(), "waiting for vm (paused)")
+        self.s.resume_runner("vm")
+        self.s.report_health("vm", {"ok": False})
+        self.assertEqual(self.reason(), "waiting for vm (unhealthy)")
+        self.s.report_health("vm", {"ok": True})
+        self.assertEqual(self.reason(), "")
+
+    def test_a_machine_pinned_to_another_arch_says_what_it_needs(self):
+        self.runner("vm", ["codex"], arch="amd64")
+        self.submit(task_id="x", require_machine="vm", require_arch="arm64",
+                    ai={"worker": {"provider": "codex", "model": "gpt-5"}})
+        reason = self.reason()
+        self.assertIn("vm", reason)
+        self.assertIn("arm64", reason)
+        self.assertIsNone(self.s.lease_work("vm", ["codex"]))
+
+    def test_a_machine_serving_another_project_names_the_provider(self):
+        self.runner("vm", ["codex"], arch="amd64",
+                    projects={"other": ["work", "review"]})
+        self.submit(task_id="x", require_machine="vm",
+                    ai={"worker": {"provider": "codex", "model": "gpt-5"}})
+        self.assertEqual(self.reason(), "waiting for codex worker (offline)")
+
+    def test_arch_and_tags_pins_must_be_met_by_one_runner(self):
+        self.runner("arm-box", ["vibe"], arch="arm64")
+        self.runner("gpu-box", ["vibe"], arch="amd64", tags=["gpu"])
+        self.submit(task_id="x", require_arch="arm64", require_tags=["gpu"],
+                    ai={"worker": {"provider": "vibe", "model": "mistral-large-4-0"}})
+        # each runner satisfies one pin and neither satisfies both
+        self.assertIsNone(self.s.lease_work("arm-box", ["vibe"]))
+        self.assertEqual(self.reason(), "waiting for arm64 (offline)")
+
+    def test_an_arm64_runner_on_another_project_is_not_called_offline(self):
+        other = {"other": ["work", "review"]}
+        self.runner("arm-box", ["vibe"], arch="arm64", projects=other)
+        self.submit(task_id="x", require_arch="arm64")
+        self.assertEqual(self.reason(), "")
+        self.assertIsNone(self.s.lease_work("arm-box", ["vibe"], projects=other))
+
+    # ---- provider readiness ----
+    def test_a_tagged_runner_never_hides_a_provider_miss(self):
+        self.runner("gpu-box", ["codex"], arch="amd64", opt_in_tags=["gpu"])
+        self.submit(task_id="x", ai={"worker": {"provider": "codex", "model": "gpt-5"}})
+        self.assertEqual(self.reason(), "waiting for codex worker (offline)")
+
+    def test_a_runner_that_advertises_nothing_is_not_ready(self):
+        # an empty list is a runner that advertised nothing: unlike a runner
+        # that never advertised anything, it cannot be assumed to serve it
+        self.runner("empty", [], arch="amd64")
+        self.submit(task_id="x", ai={"worker": {"provider": "codex", "model": "gpt-5"}})
+        self.assertEqual(self.reason(), "waiting for codex worker (offline)")
+
+    def test_a_runner_that_never_advertised_stays_compatible(self):
+        # a runner seen by report_health alone advertised no providers at all:
+        # nothing says it cannot run the pinned one
+        self.runner("vm", None, arch="amd64")
+        self.submit(task_id="x", ai={"worker": {"provider": "codex", "model": "gpt-5"}})
+        self.assertEqual(self.reason(), "")
+
+    def test_a_runner_whose_only_provider_is_benched_is_not_ready(self):
+        self.runner("vm", ["codex"], arch="amd64")
+        self.submit(task_id="x", ai={"worker": {"provider": "codex", "model": "gpt-5"}})
+        work = self.s.lease_work("vm", ["codex"])
+        self.s.report_limit(work["attempt_id"], "vm", self.clock.t + 100)
+        self.assertEqual(self.s.get_task("x")["status"], "queued")
+        self.assertEqual(self.reason(), "waiting for codex worker (benched)")
+
+
+class ReviewWaitingReasonTest(unittest.TestCase):
+    """The same classifier, for a patch waiting on its review.
+
+    A review every eligible reviewer failed to place says so -- even with the
+    critic pinned -- and requeue clears the failures instead of stalling.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.clock = Clock()
+        self.s = QueueStore(str(Path(tmp.name) / "queue.db"), clock=self.clock)
+
+    def runner(self, name, providers, arch=None, **kw):
+        self.s.report_health(name, {"ok": True}, arch=arch, providers=providers, **kw)
+
+    def candidate(self, ai, task_id="x"):
+        """One task written on vm, now waiting for its review."""
+        self.s.submit(project="sandbox", base_sha=SHA, task="do it",
+                      task_id=task_id, acceptance="true", ai=ai)
+        work = self.s.lease_work("vm", ["codex"])
+        self.assertIsNotNone(work)
+        self.assertEqual(self.s.complete_work(work["attempt_id"], "vm", 0, PATCH, TREE),
+                         "review_pending")
+        return work
+
+    def reason(self, task_id="x"):
+        return self.s.get_task(task_id)["waiting_reason"]
+
+    def test_a_review_every_reviewer_failed_to_place_is_blocked_and_requeues(self):
+        self.runner("vm", ["codex"], arch="amd64")
+        self.runner("other", ["vibe"], arch="amd64")
+        self.candidate({"worker": {"provider": "codex", "model": "gpt-5"}})
+        self.assertEqual(self.reason(), "")
+        review = self.s.lease_review("other", ["vibe"])
+        self.assertEqual(review["task_id"], "x")
+        self.s.report_placement_failure(review["attempt_id"], "other", "base commit missing")
+        task = self.s.get_task("x")
+        self.assertEqual(task["status"], "review_pending")
+        self.assertIn("blocked:", task["waiting_reason"])
+        self.assertIn("placement", task["waiting_reason"])
+        self.s.requeue("x")                      # allowed: clearing is the fix
+        self.assertEqual(self.s.get_task("x")["status"], "review_pending")
+        self.assertEqual(self.reason(), "")
+        self.assertEqual(self.s.lease_review("other", ["vibe"])["task_id"], "x")
+
+    def test_a_pinned_critic_that_failed_placement_is_still_reported_blocked(self):
+        self.runner("vm", ["codex"], arch="amd64")
+        self.runner("claude-box", ["claude"], arch="amd64")
+        self.candidate({"worker": {"provider": "codex", "model": "gpt-5"},
+                        "critic": {"provider": "claude", "model": "opus"}})
+        review = self.s.lease_review("claude-box", ["claude"])
+        self.assertEqual(review["task_id"], "x")
+        self.s.report_placement_failure(review["attempt_id"], "claude-box", "gone")
+        task = self.s.get_task("x")
+        self.assertIn("blocked:", task["waiting_reason"])   # never "" behind a pin
+        self.assertIn("placement", task["waiting_reason"])
+        self.s.requeue("x")
+        self.assertEqual(self.reason(), "")
+        self.assertEqual(self.s.lease_review("claude-box", ["claude"])["task_id"], "x")
+
+    def test_an_unknown_patch_model_keeps_the_critic_leasable(self):
+        # the worker attempt carries no model: the pinned critic still decides,
+        # and a same-provider reviewer is allowed because nothing says the
+        # models match
+        self.runner("vm", ["codex"], arch="amd64")
+        self.runner("twin", ["codex"], arch="amd64")
+        self.candidate({"worker": {"provider": "codex"},
+                        "critic": {"provider": "codex", "model": "gpt-5"}})
+        self.assertIsNone(self.s.get_task("x")["attempts"][0]["model"])
+        self.assertEqual(self.reason(), "")
+        review = self.s.lease_review("twin", ["codex"])
+        self.assertIsNotNone(review)
+        self.assertEqual(review["provider"], "codex")
+
+    def test_a_reviewer_that_advertises_nothing_is_not_ready(self):
+        self.runner("vm", ["codex"], arch="amd64")
+        self.runner("empty", [], arch="amd64")
+        empty = self.s.list_runners()
+        self.assertEqual([r["providers"] for r in empty if r["runner"] == "empty"], [[]])
+        self.candidate({"worker": {"provider": "codex", "model": "gpt-5"},
+                        "critic": {"provider": "vibe", "model": "mistral-large-4-0"}})
+        self.assertIn("blocked:", self.reason())
+        self.assertIn("vibe", self.reason())
