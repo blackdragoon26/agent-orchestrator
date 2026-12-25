@@ -312,6 +312,14 @@ class QueueStoreTest(unittest.TestCase):
         with self.assertRaises(UnknownTask):
             self.s.requeue("nope")
 
+    def test_update_queued_ai_rejects_role_with_no_provider(self):
+        old_ai = {"worker": {"provider": "vibe", "model": "mistral-large-4-0"}}
+        self.submit(task_id="q", ai=old_ai)
+        with self.assertRaises(ValueError) as raised:
+            self.s.update_queued_ai("sandbox", {"worker": {}})
+        self.assertIn("provider", str(raised.exception))
+        self.assertEqual(self.s.get_task("q")["ai"], old_ai)
+
     def test_no_import_of_fleet(self):
         src = Path(queue_store.__file__).read_text()
         self.assertNotRegex(src, r"(?m)^\s*(import|from)\s+fleet\b")
