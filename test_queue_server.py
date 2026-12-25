@@ -321,6 +321,15 @@ class ActionsTest(ServerTest):
         self.assertEqual(self.act({"action": "cancel", "task_id": "nope"}), 404)
         self.assertEqual(self.act({"action": "requeue", "task_id": "x"}), 400)  # still running
 
+    def test_update_queued_ai_rejects_empty_role(self):
+        self.submit()
+        code, body = self.srv.call(
+            "POST", "/v1/actions", self.ACT,
+            {"action": "update_queued_ai", "project": "sandbox", "ai": {"worker": {}}},
+        )
+        self.assertEqual(code, 400)
+        self.assertIn("provider", body["error"])
+
 
 class ExpiryTest(ServerTest):
     LEASE = 1

@@ -2654,6 +2654,8 @@ class QueueStore:
         if not isinstance(ai, dict) or not ai:
             raise ValueError("ai must be a non-empty object")
         patch = _validate_ai(ai)
+        if patch is None:
+            raise ValueError("ai must set a provider for at least one role")
         with self._transaction() as db:
             rows = db.execute(
                 "SELECT id, ai FROM tasks WHERE status = 'queued' AND project = ?",
