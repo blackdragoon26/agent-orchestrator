@@ -546,7 +546,12 @@ def _update_projects_file(projects_file, name, target_real, force):
                 raise ValueError("project %s is already mapped to %s (use --force to replace)"
                                  % (name, raw))
             if not replaced:
-                new_entries.append({"name": name, "path": target_real})
+                # --force replaces the mapping, not the whole entry: local-only
+                # keys ('test', 'after_apply') and the rest survive a re-add.
+                replacement = dict(entry)
+                replacement["name"] = name
+                replacement["path"] = target_real
+                new_entries.append(replacement)
                 replaced = True
             continue
         new_entries.append(entry)
@@ -597,7 +602,9 @@ def wait_for_project(list_runners, project, timeout=WAIT_DEFAULT_TIMEOUT,
                      sleep=time.sleep, clock=time.time):
     """Poll list_runners() every `interval` seconds until every active,
     unpaused runner reporting a projects dict includes `project`.
-    Returns 0 when all waited-for runners are ready, 3 on timeout."""
+    Returns 0 when all waited-for runners are ready, 3 on timeout or when no
+    runner is online to serve `project` -- an empty waiting set is not
+    readiness, so it never reports success."""
     stream = sys.stdout if out is None else out
     start = None
     seen_state = {}
@@ -607,6 +614,8 @@ def wait_for_project(list_runners, project, timeout=WAIT_DEFAULT_TIMEOUT,
         if start is None:
             start = now
         missing = []
+        online = 0
+        waiting = 0
         for entry in runners:
             if not isinstance(entry, dict):
                 continue
@@ -619,9 +628,11 @@ def wait_for_project(list_runners, project, timeout=WAIT_DEFAULT_TIMEOUT,
                 continue
             if not paused and last_seen is None:
                 continue
+            online += 1
             if paused:
                 state = "paused"
             else:
+                waiting += 1
                 projects = entry.get("projects")
                 if projects is None:
                     state = "old runner, cannot tell"
@@ -635,6 +646,15 @@ def wait_for_project(list_runners, project, timeout=WAIT_DEFAULT_TIMEOUT,
             if seen_state.get(rname) != state:
                 _emit_line(stream, "%s %s" % (rname, state))
                 seen_state[rname] = state
+        if not waiting:
+            # Nothing is online to pick the project up: an empty `missing` list
+            # here means "no one to wait for", never "everyone is ready".
+            if online:
+                _emit_line(stream, "no unpaused runner online: nothing will serve %s yet"
+                           % project)
+            else:
+                _emit_line(stream, "no runners online: nothing will serve %s yet" % project)
+            return 3
         if not missing:
             return 0
         if (now - start) >= timeout:
@@ -648,6 +668,17 @@ def _cmd_project_add(args, client, projects_file, settings):
     if local_real is not None and args.clone_to is not None:
         raise ValueError("--clone-to cannot be used with a local repository path")
     name = args.name if args.name is not None else _default_project_name(url)
+    clone_abs = None
+    if local_real is None and args.clone_to is not None:
+        # Check the destination and the local mapping *before* registering: a
+        # refused --clone-to must not leave a project on the queue.  lexists on
+        # the absolute path matches _clone_project (a dangling symlink counts as
+        # occupied); realpath is only for the path-conflict comparison.
+        clone_abs = os.path.abspath(_expand(args.clone_to))
+        if os.path.lexists(clone_abs):
+            raise ValueError("clone destination already exists: %s" % args.clone_to)
+        _check_projects_conflict(projects_file, name, os.path.realpath(clone_abs),
+                                 force=args.force)
     if client is None:
         client = QueueClient(settings.url, settings.token_file)
     try:
@@ -664,12 +695,7 @@ def _cmd_project_add(args, client, projects_file, settings):
 
     if local_real is not None:
         _update_projects_file(projects_file, reg_name, local_real, force=args.force)
-    elif args.clone_to is not None:
-        clone_abs = os.path.abspath(_expand(args.clone_to))
-        if os.path.lexists(clone_abs):
-            raise ValueError("clone destination already exists: %s" % args.clone_to)
-        _check_projects_conflict(projects_file, reg_name, os.path.realpath(clone_abs),
-                                 force=args.force)
+    elif clone_abs is not None:
         cloned_real = _clone_project(reg_url, args.clone_to)
         _update_projects_file(projects_file, reg_name, cloned_real, force=args.force)
     else:

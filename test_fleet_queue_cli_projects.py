@@ -1019,6 +1019,209 @@ class FleetQueueCliProjectsTest(unittest.TestCase):
             self.assertNotIn(self.token, str(cm.exception))
             self.assertNotIn(self.token, cm.exception.message)
 
+    # -- 12. --force keeps the replaced entry's fields (issue #50) ----------
+
+    def test_12_project_add_force_preserves_existing_fields(self):
+        url = "https://example.invalid/org/keep.git"
+        repo_a = self.tmp / "keep-a"
+        make_repo(repo_a, remote_url=url, home=self.home)
+        r = self._cli("project", "add", str(repo_a), "--name", "keep", "--no-wait")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        doc = json.loads(self.projects_file.read_text(encoding="utf-8"))
+        entry = next(e for e in doc["projects"] if e["name"] == "keep")
+        entry.update({
+            "test": "python3 -m unittest test_keep",
+            "after_apply": [{"if_changed": ["*.py"], "run": "make lint"}],
+            "roles": ["work", "review"],
+            "acceptance_prefix": "nice -n 10 env KEEP=1",
+            "url": url,
+            "instance_id": "keep-instance-1",
+        })
+        self.projects_file.write_text(json.dumps(doc), encoding="utf-8")
+
+        def kept_fields(entry_doc):
+            return {
+                key: entry_doc.get(key)
+                for key in ("test", "after_apply", "roles", "acceptance_prefix",
+                            "url", "instance_id")
+            }
+
+        expected_fields = kept_fields(entry)
+
+        # --force from a second local clone of the same project: the mapping
+        # moves, every other key of the entry survives.
+        repo_b = self.tmp / "keep-b"
+        make_repo(repo_b, remote_url=url, home=self.home)
+        r = self._cli("project", "add", str(repo_b), "--name", "keep", "--force", "--no-wait")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        entries = [e for e in json.loads(
+            self.projects_file.read_text(encoding="utf-8"))["projects"]
+            if e["name"] == "keep"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["path"], os.path.realpath(repo_b))
+        self.assertEqual(kept_fields(entries[0]), expected_fields)
+
+        # --force with --clone-to keeps them too.
+        bare = self.tmp / "keep-bare.git"
+        make_bare_repo_with_commit(bare, self.tmp, home=self.home)
+        (self.home / ".gitconfig").write_text(
+            '[url "file://' + str(bare) + '"]\n'
+            '    insteadOf = ' + url + '\n',
+            encoding="utf-8",
+        )
+        clone_dir = self.tmp / "keep-clone"
+        r = self._cli("project", "add", url, "--name", "keep",
+                      "--clone-to", str(clone_dir), "--force", "--no-wait")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((clone_dir / "README.md").is_file())
+        entries = [e for e in json.loads(
+            self.projects_file.read_text(encoding="utf-8"))["projects"]
+            if e["name"] == "keep"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["path"], os.path.realpath(clone_dir))
+        self.assertEqual(kept_fields(entries[0]), expected_fields)
+
+    # -- 13. --wait with no online runner is a failure (issue #53) ----------
+
+    def test_13_project_add_wait_reports_no_online_runners(self):
+        now_t = [3000.0]
+        sleeps = []
+
+        def fake_clock():
+            return now_t[0]
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            now_t[0] += seconds
+
+        env = clean_env(self.home)
+        env["FLEET_CLIENT_CONFIG"] = str(self.config_file)
+
+        # A queue with no runner at all: registered, but never reported ready.
+        self.queue.runners_seq = [[]]
+        code, out, err = self._run_in_process(
+            ["project", "add", "https://example.invalid/org/norun.git", "--wait", "60"],
+            env,
+            fake_sleep=fake_sleep,
+            fake_clock=fake_clock,
+        )
+        self.assertIn("norun", self.queue.projects, "registration must still happen")
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("no runners online", out.splitlines()[-1])
+        self.assertEqual(sleeps, [])
+
+        # Stale-only runners are not online either.
+        self.queue.runners_seq = [[
+            {"runner": "r-stale", "last_seen": 2000.0, "paused": False, "projects": {}},
+        ]]
+        code, out, err = self._run_in_process(
+            ["project", "add", "https://example.invalid/org/staleonly.git", "--wait", "60"],
+            env,
+            fake_sleep=fake_sleep,
+            fake_clock=fake_clock,
+        )
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("no runners online", out.splitlines()[-1])
+        self.assertEqual(sleeps, [])
+
+        # Paused-only runners will never pick the project up: say so.
+        self.queue.runners_seq = [[
+            {"runner": "r-paused", "last_seen": 3000.0, "paused": True, "projects": {}},
+        ]]
+        code, out, err = self._run_in_process(
+            ["project", "add", "https://example.invalid/org/pausedonly.git", "--wait", "60"],
+            env,
+            fake_sleep=fake_sleep,
+            fake_clock=fake_clock,
+        )
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("no unpaused runner online", out.splitlines()[-1])
+        self.assertEqual(sleeps, [])
+
+        # An online runner that already serves the project still means success.
+        self.queue.runners_seq = [[
+            {
+                "runner": "r-ready",
+                "last_seen": 3000.0,
+                "paused": False,
+                "projects": {"readyproj": ["work"]},
+            },
+        ]]
+        code, out, err = self._run_in_process(
+            ["project", "add", "https://example.invalid/org/readyproj.git", "--wait", "60"],
+            env,
+            fake_sleep=fake_sleep,
+            fake_clock=fake_clock,
+        )
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("r-ready ready work", out.splitlines())
+        self.assertEqual(sleeps, [])
+
+    # -- 14. --clone-to is validated before registration (issue #54) --------
+
+    def test_14_project_add_validates_clone_to_before_registering(self):
+        # (a) --clone-to an existing path: refused, nothing registered.
+        occupied = self.tmp / "occupied"
+        occupied.mkdir()
+        (occupied / "README.md").write_text("taken\n", encoding="utf-8")
+        r = self._cli("project", "add", "https://example.invalid/org/taken.git",
+                      "--clone-to", str(occupied), "--no-wait")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("clone destination already exists", r.stderr)
+        self.assertEqual(self.queue.posts("/v1/projects"), [])
+        self.assertNotIn("taken", self.queue.projects)
+        self.assertFalse(self.projects_file.exists())
+        self.assertEqual((occupied / "README.md").read_text(encoding="utf-8"), "taken\n")
+
+        # (b) --clone-to a dangling symlink: lexists() says occupied, so the
+        # project is refused before registration instead of registering a
+        # phantom project that _clone_project then refuses to fill.
+        dangling = self.tmp / "dangling-link"
+        os.symlink(self.tmp / "missing-target", dangling)
+        self.assertTrue(os.path.lexists(dangling))
+        self.assertFalse(os.path.lexists(os.path.realpath(dangling)))
+        r = self._cli("project", "add", "https://example.invalid/org/dangling.git",
+                      "--clone-to", str(dangling), "--no-wait")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("clone destination already exists", r.stderr)
+        self.assertEqual(self.queue.posts("/v1/projects"), [])
+        self.assertNotIn("dangling", self.queue.projects)
+        self.assertFalse(self.projects_file.exists())
+
+        # (c) a valid --clone-to with a registration that fails (409 on the
+        # name): no clone on disk and no local mapping. The clone would work,
+        # so only the failed registration keeps the directory away.
+        existing_url = "https://example.invalid/org/dup.git"
+        r = self._cli("project", "add", existing_url, "--no-wait")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        other_url = "https://example.invalid/org/dup-other.git"
+        bare = self.tmp / "dup-bare.git"
+        make_bare_repo_with_commit(bare, self.tmp, home=self.home)
+        (self.home / ".gitconfig").write_text(
+            '[url "file://' + str(bare) + '"]\n'
+            '    insteadOf = ' + other_url + '\n',
+            encoding="utf-8",
+        )
+        target = self.tmp / "dup-clone"
+        self.queue.clear_requests()
+        r = self._cli("project", "add", other_url, "--name", "dup",
+                      "--clone-to", str(target), "--no-wait")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("project dup is registered with another url", r.stderr)
+        self.assertEqual(len(self.queue.posts("/v1/projects")), 1)
+        self.assertEqual(self.queue.projects.get("dup"), existing_url)
+        self.assertFalse(os.path.lexists(target))
+        self.assertFalse(self.projects_file.exists())
+
+        # The same --clone-to succeeds once the registration does.
+        r = self._cli("project", "add", other_url, "--name", "dupnew",
+                      "--clone-to", str(target), "--no-wait")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((target / "README.md").is_file())
+        entries = json.loads(self.projects_file.read_text(encoding="utf-8"))["projects"]
+        self.assertEqual(entries, [{"name": "dupnew", "path": os.path.realpath(target)}])
+
 
 if __name__ == "__main__":
     unittest.main()
