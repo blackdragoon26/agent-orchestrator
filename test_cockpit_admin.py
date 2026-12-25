@@ -3937,6 +3937,39 @@ class CheckCommitsMergePRTest(unittest.TestCase):
         with self.assertRaises(admin.AdminDenied):
             ex._check_commits(repo, base_sha)
 
+    def test_external_pr_commit_with_ai_author_or_committer_is_refused(self):
+        for bad_name, bad_email in (
+            ("Claude", "noreply@anthropic.com"),
+            ("GitHub Copilot", "copilot@github.com"),
+            ("Human Name", "user@openai.com"),
+        ):
+            with self.subTest(author=(bad_name, bad_email)):
+                tmp = tempfile.TemporaryDirectory(prefix="merge-pr-ai-id-")
+                self.addCleanup(tmp.cleanup)
+                repo = os.path.join(tmp.name, "repo")
+                os.makedirs(repo)
+                self._git(repo, "init", "-b", "main")
+                with open(os.path.join(repo, "a.txt"), "w", encoding="utf-8") as fh:
+                    fh.write("base\n")
+                self._git(repo, "add", "a.txt")
+                self._git(repo, "commit", "-s", "-m", "base commit")
+                base_sha = self._git(repo, "rev-parse", "HEAD")
+
+                self._git(repo, "checkout", "-b", "pr-branch")
+                with open(os.path.join(repo, "b.txt"), "w", encoding="utf-8") as fh:
+                    fh.write("fix\n")
+                self._git(repo, "add", "b.txt")
+                self._git(repo, "commit", "-m", "clean message without trailers",
+                          name=bad_name, email=bad_email)
+
+                self._git(repo, "checkout", "main")
+                self._git(repo, "merge", "--no-ff", "--signoff", "-m",
+                          "Merge pull request #100", "pr-branch")
+
+                ex = admin.AdminExecutor(repo_root=repo, home=tmp.name)
+                with self.assertRaises(admin.AdminDenied):
+                    ex._check_commits(repo, base_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

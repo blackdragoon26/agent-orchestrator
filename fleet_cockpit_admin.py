@@ -988,12 +988,43 @@ def scan_attribution_lines(text):
     return sorted(set(hits))
 
 
+#: AI identity names/domains refused as author or committer on merged PR commits.
+_AI_IDENTITY_NAME = re.compile(
+    r"\b(claude|copilot|chatgpt|openai|anthropic|cursor|gemini|codex|devin|"
+    r"windsurf|aider)\b", re.IGNORECASE)
+_AI_IDENTITY_DOMAINS = (
+    "anthropic.com",
+    "openai.com",
+    "mistral.ai",
+    "claude.ai",
+    "cursor.com",
+    "cursor.sh",
+    "gemini.google.com",
+    "copilot.github.com",
+)
+
+
 def check_attribution(text):
     """Refuse AI attribution anywhere in a message or a patch diff."""
     flat = _words(text)
     for marker in ATTRIBUTION:
         if marker in flat:
             raise AdminDenied("refused: AI attribution is never committed")
+
+
+def check_identity_attribution(name, email):
+    """Refuse AI identities as author or committer on merged PR commits."""
+    name_s = str(name or "").strip()
+    email_s = str(email or "").strip().lower()
+    check_attribution("%s %s" % (name_s, email_s))
+    if _AI_IDENTITY_NAME.search(name_s):
+        raise AdminDenied("refused: AI attribution is never committed")
+    domain = email_s.rsplit("@", 1)[-1] if "@" in email_s else ""
+    if domain and any(domain == d or domain.endswith("." + d)
+                      for d in _AI_IDENTITY_DOMAINS):
+        raise AdminDenied("refused: AI attribution is never committed")
+    if _AI_IDENTITY_NAME.search(email_s.split("@", 1)[0]):
+        raise AdminDenied("refused: AI attribution is never committed")
 
 
 def _scan_hits(text):
@@ -3544,9 +3575,10 @@ class AdminExecutor:
                 raise AdminError(502, "cannot read commit %s" % sha[:7])
             body = fields[4]
             check_attribution(body)
+            author_pair = (fields[0].strip(), fields[1].strip())
+            committer_pair = (fields[2].strip(), fields[3].strip())
             if sha in first_parents:
-                for pair in ((fields[0].strip(), fields[1].strip()),
-                             (fields[2].strip(), fields[3].strip())):
+                for pair in (author_pair, committer_pair):
                     if pair != (COMMIT_NAME, COMMIT_EMAIL):
                         raise AdminDenied("refused: %s is %s <%s>, not %s <%s>"
                                           % (sha[:7], pair[0], pair[1],
@@ -3554,6 +3586,9 @@ class AdminExecutor:
                 if SIGN_OFF not in [line.strip() for line in body.splitlines()]:
                     raise AdminDenied("refused: %s carries no %s trailer"
                                       % (sha[:7], "Signed-off-by"))
+            else:
+                for pair in (author_pair, committer_pair):
+                    check_identity_attribution(pair[0], pair[1])
         diff = self._require(self._local(["git", "-C", repo, "diff", rev]),
                              "git diff")
         count, names = scan_diff(diff)
