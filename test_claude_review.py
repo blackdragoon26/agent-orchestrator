@@ -167,13 +167,40 @@ class RegistryTest(AdapterFixture):
         path.write_text(json.dumps({"workers": entries}), encoding="utf-8")
         return path
 
-    def test_claude_is_a_critic_only_in_the_shipped_registry(self):
+    def test_claude_serves_work_and_review_in_the_shipped_registry(self):
         doc = json.loads((ROOT / "config" / "workers.json").read_text(encoding="utf-8"))
         entry = next(item for item in doc["workers"] if item["name"] == "claude")
-        self.assertEqual(entry["roles"], ["review"])
-        self.assertNotIn("worker", entry)
+        self.assertNotIn("roles", entry)
+        self.assertEqual(entry["worker"], "workers/claude.sh")
         self.assertEqual(entry["review"], "workers/claude_review.sh")
         self.assertEqual(entry["bin"], "claude")
+        self.assertEqual(entry["auth_check"], ["claude", "auth", "status"])
+
+    def test_claude_worker_adapter_scrubs_and_blocks_commit_and_push(self):
+        prompt = self.tmp / "prompt.txt"
+        prompt.write_text("edit file x safely", encoding="utf-8")
+        own = "sk-ant-" + "0" * 8
+        other = "".join(["gh", "p_", "1" * 20])
+        result = subprocess.run(
+            ["bash", str(WORKERS / "claude.sh"), str(self.worktree), str(prompt)],
+            capture_output=True, text=True,
+            env=self.env(ORCH_MODEL="opus", ORCH_EFFORT="high",
+                         ANTHROPIC_API_KEY=own, GH_TOKEN=other),
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = self.records()[0]
+        argv = record["argv"]
+        self.assertEqual(argv[argv.index("--model") + 1], "opus")
+        self.assertEqual(argv[argv.index("--effort") + 1], "high")
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
+        self.assertEqual(argv[argv.index("--permission-prompts") + 1], "none")
+        self.assertIn("Bash(git commit:*)", argv)
+        self.assertIn("Bash(git push:*)", argv)
+        self.assertIn("WebFetch", argv)
+        self.assertTrue(record["has_key"])
+        self.assertFalse(record["has_gh"])
+        self.assertNotIn(own, result.stdout + result.stderr)
 
     def test_a_runner_advertises_claude_only_when_it_is_installed(self):
         import runner

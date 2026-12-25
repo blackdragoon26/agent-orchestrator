@@ -32,5 +32,8 @@ TIMEOUT="$(time_limit "$AGY_TIMEOUT")s"
 EXTRA=()
 [ -n "$MODEL" ] && EXTRA+=(--model "$MODEL")
 agy_takes_effort_flag "$MODEL" && EXTRA+=(--effort "$EFFORT")
+# agy only finds its saved sign-in under a systemd service on Linux when
+# SSH_CONNECTION is set.
+export SSH_CONNECTION="${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 22}"
 run_worker agy -p "$(cat "$PROMPTFILE")" --dangerously-skip-permissions \
     --print-timeout "$TIMEOUT" "${EXTRA[@]}"

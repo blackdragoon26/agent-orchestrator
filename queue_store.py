@@ -552,9 +552,8 @@ def _role_for(ai, role, provider):
 def _critic_target(ai, name):
     """The model ``name`` would run the critic on, or None when it cannot.
 
-    A task that pinned its critic to another provider may only be reviewed by
-    that provider, or by the fallback provider the pin drops back to -- never
-    by an unrelated one, whose adapter would be handed another provider's model.
+    A task that pinned its critic to a specific provider may ONLY be reviewed
+    by that provider -- never quietly handed to another provider.
     """
     entry = (ai or {}).get("critic") or {}
     if not entry:
@@ -563,8 +562,6 @@ def _critic_target(ai, name):
     provider = _canonical_provider(entry.get("provider"))
     if provider == _canonical_provider(name):
         return entry.get("model") or ""
-    if _canonical_provider(name) == _FALLBACK_PROVIDER:
-        return _FALLBACK_MODEL
     return None
 
 
@@ -1707,27 +1704,12 @@ class QueueStore:
                     wanted = (ai or {}).get("worker", {}).get("provider")
                     note = None
                     if wanted is not None:
-                        # The task names the provider its worker runs on. When
-                        # this runner has it, use it; when another online
-                        # runner advertises it, leave the task for that runner;
-                        # otherwise fall back to Mistral and say so in words.
-                        if wanted in available:
-                            provider = wanted
-                        else:
-                            # Neither a runner that already failed to place
-                            # this task (it is never offered the task again)
-                            # nor this one asking right now keeps the task
-                            # waiting: only a runner that can really write it.
-                            online = _online_providers(
-                                db, now, exclude=(runner,),
-                                task_id=row["task_id"], role="work",
-                                policy=self._runner_policy)
-                            if wanted in online and not _benched(db, wanted, now):
-                                continue
-                            if _FALLBACK_PROVIDER not in available:
-                                continue
-                            provider = _FALLBACK_PROVIDER
-                            note = _fallback_line("worker", wanted)
+                        # The task pins the worker provider: wait for a runner
+                        # with that exact provider, never quietly give the task
+                        # to another AI.
+                        if wanted not in available:
+                            continue
+                        provider = wanted
                     elif row["writer"] is not None:
                         if row["writer"] not in available:
                             continue
@@ -1903,56 +1885,29 @@ class QueueStore:
                 note = None
 
                 def can_review(name):
-                    """One provider may review: not benched here, serves the
-                    critic role this task pinned, and is never the model that
-                    wrote the patch.
-
-                    A second model on the writer's own provider is an
-                    independent reviewer, which is what keeps the shipped
-                    worker=vibe/deepseek + critic=claude defaults alive when
-                    Claude is offline (Mistral reviews on
-                    vibe/mistral-large-4-0). Self-review stays off unless the
-                    provider is configured for it.
+                    """One provider may review: not benched here, matches the
+                    critic role this task pinned (when pinned), and is NEVER the
+                    same model that wrote the patch.
                     """
                     if _benched(db, name, now):
                         return False
                     model = _critic_target(ai, name)
                     if model is None:
                         return False
-                    if name != worker_provider or name in self._self_review:
+                    if name != worker_provider:
                         return True
-                    return bool(model) and model != worker_model
+                    if worker_model and model:
+                        return model != worker_model
+                    return name in self._self_review
 
                 reviewer = None
-                if wanted is not None and wanted in providers and can_review(wanted):
-                    reviewer = wanted
-                if reviewer is None and wanted is not None:
-                    # The named critic cannot take it here. Fall back to
-                    # Mistral -- unless the critic is served by another online
-                    # runner, in which case the task waits for that one.
-                    # The runner that wrote the patch can never review it, this
-                    # one is asking right now, and a runner that already failed
-                    # to place this task is never offered it again: none of
-                    # them counts as the runner that keeps the task waiting.
-                    online = _online_providers(
-                        db, now, exclude=(writer, runner),
-                        task_id=candidate["task_id"], role="review",
-                        policy=self._runner_policy)
-                    if wanted in online and not _benched(db, wanted, now):
-                        continue
-                    if _FALLBACK_PROVIDER in providers and can_review(_FALLBACK_PROVIDER):
-                        reviewer = _FALLBACK_PROVIDER
-                if reviewer is None:
+                if wanted is not None:
+                    # Pinned critic: ONLY lease to that exact provider, and
+                    # still never allow the writer's own model to review it.
+                    if wanted in providers and can_review(wanted):
+                        reviewer = wanted
+                else:
                     reviewer = next((name for name in providers if can_review(name)), None)
-                if reviewer is None and wanted is not None:
-                    # An operator who pinned the critic to the very model that
-                    # wrote the patch asked for that review: honour it instead
-                    # of leaving the task in review_pending for ever. The
-                    # attempt records self_review, so the overlap is visible.
-                    reviewer = next(
-                        (name for name in providers
-                         if _critic_target(ai, name) is not None
-                         and not _benched(db, name, now)), None)
                 if reviewer is None:
                     continue
                 if wanted is not None and reviewer != wanted:

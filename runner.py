@@ -970,18 +970,24 @@ class Runner:
     def __init__(self, args, *, clock=None, sleep=None, clone_fn=None, fetch_fn=None):
         self.queue = args.queue.rstrip("/")
         self.token = args.token
-        self.providers = args.providers
+        self.providers = list(args.providers)
+        self._explicit_providers = set(self.providers)
         self.adapters = args.adapters
         self.reviews = args.reviews
         # What this runner can really do: work needs a worker adapter, a review
-        # needs a review adapter (claude has only the second, by design). With
-        # no adapter map at all there is no capability information, so the
-        # registered providers are taken at their word -- as they always were.
+        # needs a review adapter. Auto-joined enabled providers (like agy and
+        # claude when installed and signed in) enter adapters/reviews alongside
+        # the explicitly passed --providers list.
         if self.adapters or self.reviews:
-            self.work_providers = [name for name in self.providers
-                                   if self.adapters.get(name) is not None]
-            self.review_providers = [name for name in self.reviews
-                                     if self.reviews.get(name) is not None]
+            order = list(self.providers)
+            for mapping in (self.adapters or {}, self.reviews or {}):
+                for name in mapping:
+                    if name not in order:
+                        order.append(name)
+            self.work_providers = [name for name in order
+                                   if (self.adapters or {}).get(name) is not None]
+            self.review_providers = [name for name in order
+                                     if (self.reviews or {}).get(name) is not None]
         else:
             self.work_providers = list(self.providers)
             self.review_providers = list(self.providers)
@@ -2377,9 +2383,7 @@ class Runner:
             "health": health,
             "tags": list(self.tags),
             "opt_in_tags": list(self.opt_in_tags),
-            "providers": list(self.work_providers) + [
-                name for name in self.review_providers
-                if name not in self.work_providers],
+            "providers": self._available_providers(),
             "roles": list(self.roles) if self.roles is not None else list(_PROJECT_ROLES),
         }
         if self.arch is not None:
@@ -2451,7 +2455,14 @@ class Runner:
                     result = {"ok": None}
                 ok = result.get("ok") if isinstance(result, dict) else True
                 self._auth_cache[provider] = (now, ok)
-            if ok is not False:
+            # Auto-joined providers must positively pass auth_check (actually
+            # signed in); explicitly configured --providers keep the soft
+            # unknown-timeout tolerance so a slow probe doesn't drop the main
+            # provider.
+            if provider in self._explicit_providers:
+                if ok is not False:
+                    available.append(provider)
+            elif ok is True:
                 available.append(provider)
         return available
 
@@ -3783,25 +3794,27 @@ def _load_adapters(providers, roles=("work", "review")):
     needs_work = "work" in roles
     adapters = {}
     reviews = {}
-    # A review-only provider (claude: the critic, never a writer) joins the
-    # review list by itself, but only on a machine where its binary really is
-    # installed -- so vivobook reviews with Claude while worker1 and
-    # oracle-main never claim a Claude review they cannot run.
+    # Any enabled provider in config/workers.json whose CLI binary is installed
+    # on this machine joins automatically (its auth_check gates whether it is
+    # advertised or leased, so only signed-in providers are actually offered).
     wanted = list(providers)
-    if "review" in roles:
-        for name, entry in entries.items():
-            if name in wanted or not isinstance(entry, dict):
-                continue
-            if entry.get("enabled") is False:
-                continue
-            if [role for role in (entry.get("roles") or [])] != ["review"]:
-                continue
-            if not isinstance(entry.get("review"), str) or not entry["review"]:
-                continue
-            binary = entry.get("bin")
-            if isinstance(binary, str) and binary and shutil.which(binary) is None:
-                continue
-            wanted.append(name)
+    for name, entry in entries.items():
+        if name in wanted or not isinstance(entry, dict):
+            continue
+        if entry.get("enabled") is False:
+            continue
+        binary = entry.get("bin")
+        if not (isinstance(binary, str) and binary):
+            continue
+        if shutil.which(binary) is None:
+            continue
+        raw_w = entry.get("worker")
+        raw_r = entry.get("review")
+        can_w = needs_work and isinstance(raw_w, str) and bool(raw_w)
+        can_r = ("review" in roles) and isinstance(raw_r, str) and bool(raw_r)
+        if not (can_w or can_r):
+            continue
+        wanted.append(name)
     for provider in wanted:
         entry = entries.get(provider)
         if entry is None:
@@ -4037,8 +4050,9 @@ def main(argv=None):
         return 2
     args.adapters, args.reviews = adapters
     args.auth_checks = _load_auth_checks(
-        sorted(set(providers) | {name for name, path in adapters[1].items()
-                                 if path is not None}))
+        sorted(set(providers)
+               | {name for name, path in adapters[0].items() if path is not None}
+               | {name for name, path in adapters[1].items() if path is not None}))
     projects_path = args.projects
     projects = _load_projects(projects_path, warn_entries=False)
     if projects is None:

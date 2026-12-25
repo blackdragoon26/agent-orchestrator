@@ -87,12 +87,12 @@ You need at least two runners and two different agents, because neither a runner
 reviews its own patch. The simplest setup is a writer signed in on one machine and a different
 agent on the other.
 
-| Agent | Writes | Reviews |
-| --- | :---: | :---: |
-| Vibe (Mistral) | yes | yes |
-| Antigravity (Gemini) | yes | yes |
-| Codex | yes | yes |
-| Claude | no | yes |
+| Agent | Boss chat | Writes | Reviews |
+| --- | :---: | :---: | :---: |
+| Vibe (Mistral) | yes | yes | yes |
+| Antigravity (Gemini) | yes | yes | yes |
+| Claude | yes | yes | yes |
+| Codex | no | yes | yes |
 
 1. **Start the queue** on a private network such as Tailscale. Only this machine has to accept
    connections for tasks.

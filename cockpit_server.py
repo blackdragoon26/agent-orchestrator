@@ -21,6 +21,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -2476,7 +2477,8 @@ class QueueAdminOps(AdminOps):
         lines = []
         for runner in self._runners():
             providers = runner.get("providers")
-            provider = (providers[0] if isinstance(providers, list) and providers
+            provider = (",".join(str(p) for p in providers if p)
+                        if isinstance(providers, list) and providers
                         else "-")
             health = runner.get("health")
             lines.append("%s %s %s provider=%s health=%s paused=%s" % (
@@ -2677,8 +2679,13 @@ class _SessionEnvVibe(SessionEnvMixin, VibeRunner):
 
 class _SessionEnvAgy(SessionEnvMixin, AgyRunner):
     """AgyRunner with the same fleet-submit wiring and boss-only admin
-    environment as the vibe runner: the Neon boss keeps full admin powers
+    environment as the vibe runner: the boss keeps full admin powers
     whichever provider is answering."""
+
+
+class _SessionEnvClaude(SessionEnvMixin, ClaudeRunner):
+    """ClaudeRunner with the exact same fleet-submit wiring and boss-only admin
+    environment as the vibe and agy runners, never more."""
 
 
 #: How long a TUI's "I am looking at this conversation" report counts. The
@@ -3826,7 +3833,8 @@ class CockpitState:
                  admins=None, admin_executor=None, ai_home=None, runners=None,
                  fallback_role=None, vibe_home=None, quota_provider=None,
                  viewers=None, chat_notify=None, boss_auto=None,
-                 boss_daily_cap=BOSS_AUTO_DEFAULT_CAP, code_reviewer=None):
+                 boss_daily_cap=BOSS_AUTO_DEFAULT_CAP, code_reviewer=None,
+                 boss_availability_probe=None):
         self.store = store
         self.vibe = vibe
         self.projects_root = projects_root
@@ -3875,7 +3883,13 @@ class CockpitState:
         self.ai_home = (self.store.home if ai_home is None
                         else os.path.abspath(os.path.expanduser(str(ai_home))))
         self.runners = dict(runners or {})
-        self.fallback_role = dict(fallback_role or fleet_ai_config.FALLBACK)
+        self.fallback_role = (None if fallback_role is False
+                              else (dict(fallback_role) if isinstance(fallback_role, dict)
+                                    else None))
+        self.boss_availability_probe = boss_availability_probe
+        self._boss_avail_lock = threading.Lock()
+        self._boss_avail_cache = {}
+        self._boss_avail_ttl = 60.0
         self.active_turns = active_turns if active_turns is not None else TurnBoard()
         # The activation drain. While a fleet update waits for the live chats
         # to finish, a new turn in a chat conversation is refused with a plain
@@ -4077,9 +4091,79 @@ class CockpitState:
             self._quota_stamp = self.quota_clock()
         return dict(quotas)
 
+    def _probe_boss_availability(self, provider):
+        """Cached local availability check for one boss provider."""
+        probe = self.boss_availability_probe
+        if not callable(probe):
+            return {"available": True, "reason": ""}
+        now = time.monotonic()
+        with self._boss_avail_lock:
+            cached = self._boss_avail_cache.get(provider)
+            if cached is not None and (now - cached[0]) < self._boss_avail_ttl:
+                return dict(cached[1])
+        try:
+            res = probe(provider)
+        except Exception:
+            res = {"available": True, "reason": ""}
+        if not isinstance(res, dict):
+            res = {"available": bool(res), "reason": ""}
+        entry = {
+            "available": bool(res.get("available", True)),
+            "reason": str(res.get("reason") or ""),
+        }
+        with self._boss_avail_lock:
+            self._boss_avail_cache[provider] = (now, entry)
+        return dict(entry)
+
+    def ai_availability(self, catalog=None):
+        """Per-role, per-provider live availability so settings warn before picking."""
+        catalog = self.ai_catalog() if catalog is None else catalog
+        avail = {role: {} for role in fleet_ai_config.ROLES}
+        for provider in fleet_ai_config.providers_for(catalog, "boss"):
+            avail["boss"][provider] = self._probe_boss_availability(provider)
+        runners = None
+        if self.queue_actions is not None and hasattr(self.queue_actions, "list_runners"):
+            try:
+                runners = self.queue_actions.list_runners()
+            except Exception:
+                runners = None
+        for role, runner_role in (("worker", "work"), ("critic", "review")):
+            for provider in fleet_ai_config.providers_for(catalog, role):
+                if runners is None:
+                    avail[role][provider] = {"available": True, "runners": [], "reason": ""}
+                    continue
+                ready = []
+                for r in runners:
+                    if not isinstance(r, dict):
+                        continue
+                    if not r.get("online") or r.get("paused"):
+                        continue
+                    r_roles = r.get("roles")
+                    if isinstance(r_roles, list) and r_roles and runner_role not in r_roles:
+                        continue
+                    r_provs = [
+                        fleet_ai_config.canonical_provider(str(p))
+                        for p in (r.get("providers") or ())
+                        if isinstance(p, str) and p
+                    ]
+                    if provider in r_provs:
+                        name = str(r.get("runner") or "")
+                        if name:
+                            ready.append(name)
+                ready = sorted(set(ready))
+                if ready:
+                    avail[role][provider] = {"available": True, "runners": ready, "reason": ""}
+                else:
+                    avail[role][provider] = {
+                        "available": False,
+                        "runners": [],
+                        "reason": "no online runner has %s ready" % provider,
+                    }
+        return avail
+
     def settings_view(self):
-        """GET /v1/settings/ai: the catalog, both scopes and every effective
-        role (global plus one block per registered or overridden project)."""
+        """GET /v1/settings/ai: the catalog, both scopes, every effective role,
+        and live per-role provider availability."""
         catalog = self.ai_catalog()
         settings = self.ai_settings()
         names = [project.get("name") for project in self.store.list_projects()]
@@ -4089,7 +4173,8 @@ class CockpitState:
             effective[name] = fleet_ai_config.effective(settings, catalog,
                                                         project=name)
         return {"catalog": catalog, "defaults": settings["defaults"],
-                "projects": settings["projects"], "effective": effective}
+                "projects": settings["projects"], "effective": effective,
+                "availability": self.ai_availability(catalog)}
 
     def queued_tasks_for_scope(self, scope="global", project=None, roles=None):
         """Count waiting (``queued``) tasks affected by a settings change."""
@@ -4172,6 +4257,64 @@ class CockpitState:
         with self.ai_settings_lock:
             return self._update_ai_settings(body)
 
+    def _check_settings_save(self, clean, prev_settings, catalog, changed_roles=None,
+                             scope="global", project=None):
+        """Refuse saving same-model worker/critic pairs or unavailable AIs."""
+        # 1. Cross-model review rule: critic must use a different model than worker.
+        scopes_to_check = [("global", fleet_ai_config.effective(clean, catalog))]
+        if scope == "project" and project:
+            scopes_to_check.append((project, fleet_ai_config.effective(
+                clean, catalog, project=project)))
+        else:
+            for pname in (clean.get("projects") or {}):
+                scopes_to_check.append((pname, fleet_ai_config.effective(
+                    clean, catalog, project=pname)))
+        for sname, eff in scopes_to_check:
+            w = eff.get("worker") or {}
+            c = eff.get("critic") or {}
+            if (w.get("provider") and w.get("provider") == c.get("provider")
+                    and w.get("model") and w.get("model") == c.get("model")):
+                raise ValueError(
+                    "critic must use a different model than worker (%s / %s)"
+                    % (w.get("provider"), w.get("model"))
+                )
+        # 2. Availability rule: tell the operator before picking an unavailable AI.
+        avail = self.ai_availability(catalog)
+        to_verify = []
+        if scope == "project" and project:
+            proj_ov = (clean.get("projects") or {}).get(project) or {}
+            prev_ov = (prev_settings.get("projects") or {}).get(project) or {}
+            for role_name in (changed_roles or tuple(proj_ov)):
+                entry = proj_ov.get(role_name)
+                if not isinstance(entry, dict):
+                    continue
+                prev_entry = prev_ov.get(role_name) if isinstance(prev_ov, dict) else None
+                if (isinstance(prev_entry, dict)
+                        and prev_entry.get("provider") == entry.get("provider")
+                        and role_name not in (changed_roles or ())):
+                    continue
+                to_verify.append((role_name, entry.get("provider")))
+        else:
+            for role_name in fleet_ai_config.ROLES:
+                entry = (clean.get("defaults") or {}).get(role_name) or {}
+                prev_entry = (prev_settings.get("defaults") or {}).get(role_name) or {}
+                if changed_roles is not None and role_name not in changed_roles:
+                    continue
+                # Allow leaving an untouched role alone when changing another role.
+                if (changed_roles is not None
+                        and prev_entry.get("provider") == entry.get("provider")
+                        and prev_entry.get("model") == entry.get("model")
+                        and prev_entry.get("effort") == entry.get("effort")
+                        and len(changed_roles) > 1):
+                    continue
+                to_verify.append((role_name, entry.get("provider")))
+        for role_name, provider in to_verify:
+            info = (avail.get(role_name) or {}).get(provider)
+            if isinstance(info, dict) and info.get("available") is False:
+                reason = info.get("reason") or "not available"
+                raise ValueError("%s is not available for %s: %s"
+                                 % (provider, role_name, reason))
+
     def _update_ai_settings(self, body):
         """``update_ai_settings`` with the settings lock already held."""
         if not isinstance(body, dict):
@@ -4185,6 +4328,17 @@ class CockpitState:
             clean = fleet_ai_config.validate_settings(
                 {"defaults": body.get("defaults", settings["defaults"]),
                  "projects": body.get("projects", settings["projects"])}, catalog)
+            changed = [r for r in fleet_ai_config.ROLES
+                       if clean["defaults"].get(r) != settings["defaults"].get(r)]
+            self._check_settings_save(clean, settings, catalog,
+                                      changed_roles=changed, scope="global")
+            for pname, ov in (clean.get("projects") or {}).items():
+                prev_ov = (settings.get("projects") or {}).get(pname) or {}
+                pchanged = [r for r in ov if ov.get(r) != prev_ov.get(r)]
+                if pchanged:
+                    self._check_settings_save(clean, settings, catalog,
+                                              changed_roles=pchanged,
+                                              scope="project", project=pname)
             self.save_ai_settings(clean)
             return self.settings_view()
         scope = body.get("scope", "global")
@@ -4199,6 +4353,8 @@ class CockpitState:
             defaults.update(roles)
             clean = fleet_ai_config.validate_settings(
                 {"defaults": defaults, "projects": settings["projects"]}, catalog)
+            self._check_settings_save(clean, settings, catalog,
+                                      changed_roles=set(roles), scope="global")
         elif scope == "project":
             name = body.get("project")
             if not isinstance(name, str) or not name.strip():
@@ -4217,6 +4373,10 @@ class CockpitState:
                 projects.pop(name, None)
             clean = fleet_ai_config.validate_settings(
                 {"defaults": settings["defaults"], "projects": projects}, catalog)
+            set_roles = {r for r, e in roles.items() if e is not None}
+            self._check_settings_save(clean, settings, catalog,
+                                      changed_roles=set_roles,
+                                      scope="project", project=name)
         else:
             raise ValueError("scope must be global or project")
         self.save_ai_settings(clean)
@@ -8182,21 +8342,56 @@ def main(argv=None):
             admin_bin=admin_bin)
 
     def claude_runner(provider, model, effort):
-        """Claude Code as a project's read-only planner.
-
-        No submit wiring and no admin environment: the adapter refuses both, so
-        a project conversation cannot queue work, edit a file or reach the
-        cockpit's admin side even if a settings row asked it to.
-        """
+        """Claude Code for boss and project chats with the exact same
+        submit/admin powers and guards as agy and vibe, never more."""
         catalog = current_catalog()
-        return ClaudeRunner(
+        return _SessionEnvClaude(
             args.claude_cmd, model or CLAUDE_DEFAULT_MODEL,
             effort=effort or CLAUDE_DEFAULT_EFFORT,
             turn_timeout=args.turn_timeout,
             supports_effort=fleet_ai_config.supports_effort_flag(
                 catalog, provider, model),
-            sessions=claude_sessions, environ=claude_environ,
-            strip_dirs=claude_strip_dirs)
+            sessions=claude_sessions, environ=turn_environ,
+            submit_env=submit_env, admin_env=admin_env_now,
+            admin_bin=admin_bin, read_only=False, preamble="")
+
+    def _boss_availability_probe(provider):
+        import preflight as _preflight
+        canon = fleet_ai_config.canonical_provider(provider)
+        cmd_map = {
+            "antigravity": args.agy_cmd,
+            "vibe": args.vibe_cmd,
+            "claude": args.claude_cmd,
+        }
+        auth_map = {
+            "antigravity": ["agy", "usage", "--json"],
+            "claude": ["claude", "auth", "status"],
+        }
+        raw_cmd = cmd_map.get(canon) or canon
+        try:
+            parts = shlex.split(raw_cmd) if isinstance(raw_cmd, str) else list(raw_cmd)
+        except ValueError:
+            parts = [str(raw_cmd)]
+        binary = parts[0] if parts else canon
+        search = os.environ.get("PATH") or ""
+        local_bin = os.path.expanduser("~/.local/bin")
+        if local_bin not in search.split(os.pathsep):
+            search = (search + os.pathsep + local_bin) if search else local_bin
+        resolved = (binary if os.path.isabs(binary) and os.access(binary, os.X_OK)
+                    else shutil.which(binary, path=search))
+        if not resolved:
+            return {"available": False,
+                    "reason": "%s is not installed on this machine" % os.path.basename(binary)}
+        auth_argv = auth_map.get(canon)
+        # Only run the CLI's real sign-in probe when the configured command is
+        # the real binary itself (not a custom stub script like `python3 stub.py`).
+        if auth_argv and len(parts) == 1 and os.path.basename(binary) == auth_argv[0]:
+            check_argv = [resolved] + auth_argv[1:]
+            res = _preflight.check_auth({"auth_check": check_argv})
+            if isinstance(res, dict) and res.get("ok") is False:
+                return {"available": False,
+                        "reason": "%s is not signed in on this machine" % canon}
+        return {"available": True, "reason": ""}
 
     # Keyed by the catalog's provider name: "antigravity" is what the catalog
     # and every runner say, "agy" is only the CLI's own name.
@@ -8241,14 +8436,15 @@ def main(argv=None):
                                                notify=confirm_ping),
                          admins=admin_tokens, admin_executor=admin_executor,
                          ai_home=ai_home, runners=runners,
-                         fallback_role=fleet_ai_config.FALLBACK,
+                         fallback_role=None,
                          # The vibe home every turn runs with: where the usage
                          # strip reads the current session's real context from.
                          vibe_home=vibe_home, chat_notify=chat_ping,
                          # The autonomous boss watcher, on the interval the
                          # operator asked for; the server starts the thread
                          # once its sockets are bound.
-                         boss_daily_cap=args.boss_daily_cap)
+                         boss_daily_cap=args.boss_daily_cap,
+                         boss_availability_probe=_boss_availability_probe)
     live_state["state"] = state
     live_code_reviewer = make_code_reviewer(state)
     live_commit_reviewer = make_commit_reviewer(state)

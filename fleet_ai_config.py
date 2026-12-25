@@ -104,7 +104,7 @@ DEFAULT_CATALOG = {
             },
             "Orchestrator (Neon)": {
                 "context_window": 1048576,
-                "roles": ["boss", "critic"],
+                "roles": ["boss", "worker", "critic"],
                 "efforts": ["high"],
                 "supports_effort_flag": False,
             },
@@ -145,28 +145,26 @@ DEFAULT_CATALOG = {
             },
         },
     },
-    # Claude Code is a planner and a critic, never a writer: ``sonnet`` and
-    # ``opus`` may serve a project's ``boss`` conversation (a read-only planner
-    # chat with the human), every Claude model reviews, and none of them is
-    # ever offered to the ``worker``.
+    # Claude Code can serve every role (boss, worker, critic) just like
+    # Antigravity and Vibe, changed only from settings with no hidden exceptions.
     "claude": {
         "label": "Claude Code (claude)",
         "models": {
             "sonnet": {
                 "context_window": 200000,
-                "roles": ["boss", "critic"],
+                "roles": ["boss", "worker", "critic"],
                 "efforts": ["low", "medium", "high", "max"],
                 "supports_effort_flag": True,
             },
             "haiku": {
                 "context_window": 200000,
-                "roles": ["critic"],
+                "roles": ["boss", "worker", "critic"],
                 "efforts": ["low", "medium", "high", "max"],
                 "supports_effort_flag": True,
             },
             "opus": {
                 "context_window": 200000,
-                "roles": ["boss", "critic"],
+                "roles": ["boss", "worker", "critic"],
                 "efforts": ["low", "medium", "high", "max"],
                 "supports_effort_flag": True,
             },
@@ -208,13 +206,10 @@ def short_provider(name):
     return canonical
 
 
-# The providers that only ever plan and read in the cockpit: they may answer a
-# *project's* boss conversation (the human talks a design through with them),
-# and they never run the pinned admin boss, which keeps its admin powers on
-# Neon through agy (see ``admin_boss_role``).
-READ_ONLY_PLANNER_PROVIDERS = ("claude",)
-#: The pinned admin boss conversation's own role. A per-project override that
-#: selects a read-only planner for the boss role never moves it.
+# No provider is restricted to read-only planner mode: every AI can serve
+# boss, worker and critic, changed only from settings with no hidden exceptions.
+READ_ONLY_PLANNER_PROVIDERS = ()
+#: Kept for backwards-compatible imports; pinned boss follows settings directly.
 ADMIN_BOSS = {"provider": "antigravity", "model": "Gemini Neon (High)",
               "effort": "high"}
 
@@ -225,22 +220,11 @@ def is_read_only_planner(provider):
 
 
 def admin_boss_role(role, catalog=None):
-    """The boss triple the pinned admin conversation runs, from any resolved one.
-
-    A project override may put the boss role on a read-only planner (Claude),
-    which is what a project's planner conversation wants. The pinned admin boss
-    -- the ``★`` conversation in ``agent-orchestrator`` -- keeps its admin
-    powers, and those live on Neon through ``agy``: a planner there would be a
-    boss that cannot act at all. Every role that can act is returned unchanged,
-    so this is a no-op for the providers the admin boss normally runs on.
-    """
-    if not isinstance(role, dict) or not is_read_only_planner(role.get("provider")):
+    """The boss triple the pinned admin conversation runs: follows settings
+    directly with no hidden provider exceptions."""
+    if not isinstance(role, dict):
         return role
-    catalog = load_catalog() if catalog is None else catalog
-    try:
-        return validate_role(ADMIN_BOSS, "boss", catalog)
-    except SettingsError:
-        return dict(ADMIN_BOSS)
+    return role
 
 
 def default_settings():

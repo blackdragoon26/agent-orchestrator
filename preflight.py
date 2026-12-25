@@ -367,11 +367,15 @@ def check_auth(entry):
             and all(isinstance(part, str) and part for part in argv)):
         return {"ok": True, "checked": False, "reason": "no auth_check"}
     timeout = _auth_timeout()
+    run_env = None
+    if os.path.basename(argv[0]) == "agy" and "SSH_CONNECTION" not in os.environ:
+        run_env = dict(os.environ)
+        run_env["SSH_CONNECTION"] = "127.0.0.1 0 127.0.0.1 22"
     with tempfile.TemporaryDirectory(prefix="fleet-auth-") as cwd:
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    cwd=cwd, start_new_session=True)
+                                    cwd=cwd, env=run_env, start_new_session=True)
         except OSError:
             return {"ok": False, "checked": True,
                     "reason": f"auth check could not be started: {argv[0]}"}

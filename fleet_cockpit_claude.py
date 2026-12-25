@@ -434,14 +434,14 @@ class ClaudeRunner:
     """
 
     provider = PROVIDER
-    #: The chat engine reads this: a read-only planner conversation is framed
-    #: by the planner preamble, not by the coding/queue-submission one.
-    read_only = True
+    #: Default is full chat capability (same powers/guards as agy and vibe via
+    #: SessionEnvMixin); pass ``read_only=True`` to restrict to read-only plan mode.
+    read_only = False
 
     def __init__(self, cmd, model=DEFAULT_MODEL, effort=DEFAULT_EFFORT,
                  turn_timeout=300.0, supports_effort=True, sessions=None,
                  environ=None, strip_dirs=None,
-                 preamble=READ_ONLY_PREAMBLE):
+                 preamble="", read_only=False):
         self.cmd = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
         if not self.cmd:
             raise ValueError("empty claude command")
@@ -453,20 +453,17 @@ class ClaudeRunner:
             raise ValueError("turn timeout must be positive")
         self.sessions = sessions if sessions is not None else ClaudeSessions()
         self._environ = os.environ if environ is None else environ
+        self.read_only = bool(read_only)
         self.strip_dirs = [str(item) for item in (strip_dirs or ()) if item]
-        self.preamble = str(preamble or "")
+        if preamble is None:
+            self.preamble = READ_ONLY_PREAMBLE if self.read_only else ""
+        else:
+            self.preamble = str(preamble)
 
     # -- argv ---------------------------------------------------------------
 
     def _read_only_args(self):
-        """The planner's own flags: plan mode plus a read-only tool set.
-
-        Both halves are passed. ``--permission-mode plan`` makes the CLI itself
-        refuse to act, and the explicit allow/deny tool lists make it refuse
-        again if a profile or settings file would have widened them; a headless
-        run has no human to answer a prompt, so ``--permission-prompts none``
-        denies instead of waiting.
-        """
+        """The planner's own flags: plan mode plus a read-only tool set."""
         return [
             "--permission-mode", "plan",
             "--permission-prompts", "none",
@@ -474,11 +471,18 @@ class ClaudeRunner:
             "--disallowedTools", *DENIED_TOOLS,
         ]
 
+    def _agent_args(self):
+        """Full headless agent flags: same non-interactive permissions as agy/vibe."""
+        return [
+            "--permission-mode", "bypassPermissions",
+            "--permission-prompts", "none",
+        ]
+
     def _common_args(self):
         argv = self.cmd + ["--output-format", "json", "--model", self.model]
         if self.supports_effort:
             argv += ["--effort", self.effort]
-        argv += self._read_only_args()
+        argv += self._read_only_args() if self.read_only else self._agent_args()
         if self.preamble:
             argv += ["--append-system-prompt", self.preamble]
         return argv
@@ -501,8 +505,15 @@ class ClaudeRunner:
     # -- the turn -----------------------------------------------------------
 
     def _env(self):
-        """The child's environment: the operator's own, minus the cockpit's
-        admin/submit wiring and the helpers that would act on it."""
+        """The child's environment.
+
+        In read-only mode, strips admin/submit wiring and helper PATH entries.
+        In normal boss/project mode, passes the base environment through so
+        SessionEnvMixin controls submit_env and boss-only admin_env identically
+        to agy and vibe.
+        """
+        if not self.read_only:
+            return dict(self._environ)
         env = {}
         for key, value in self._environ.items():
             if key.startswith(STRIPPED_ENV_PREFIXES):

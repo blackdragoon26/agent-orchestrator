@@ -1374,66 +1374,49 @@ class AiRoutingTest(unittest.TestCase):
         lease = s.lease_work("gpu", ["antigravity"])
         self.assertEqual(lease["provider"], "antigravity")
 
-    def test_a_benched_provider_falls_back_to_mistral_with_a_note(self):
+    def test_a_benched_provider_does_not_quietly_fall_back_to_mistral(self):
         s = self.make()
         self.submit(s, task_id="x", ai=self.ai(worker="antigravity", critic="claude"))
         self.bench(s, "antigravity")
-        lease = s.lease_work("vm", ["vibe", "antigravity"])
-        self.assertEqual(lease["provider"], "vibe")
-        self.assertIn("antigravity", lease["fallback_note"])
-        self.assertIn("Mistral", lease["fallback_note"])
-        self.assertEqual(lease["ai"]["worker"],
-                         {"provider": "vibe", "model": "mistral-large-4-0",
-                          "effort": "high"})
-        self.assertEqual(s.get_task("x")["fallback_note"], lease["fallback_note"])
+        self.assertIsNone(s.lease_work("vm", ["vibe", "antigravity"]))
+        self.assertEqual(s.get_task("x")["status"], "queued")
+        self.assertEqual(s.get_task("x")["fallback_note"], "")
 
-    def test_without_the_fallback_available_the_task_waits(self):
+    def test_without_the_pinned_provider_the_task_waits(self):
         s = self.make()
         self.submit(s, task_id="x", ai=self.ai(worker="antigravity"))
         self.bench(s, "antigravity")
         self.assertIsNone(s.lease_work("vm", ["codex"]))
         self.assertEqual(s.get_task("x")["status"], "queued")
 
-    def test_a_placement_failed_runner_does_not_block_the_worker_fallback(self):
+    def test_a_placement_failed_runner_does_not_cause_silent_fallback(self):
         s = self.make()
         self.submit(s, task_id="x", ai=self.ai(worker="antigravity"))
-        # gpu advertises the pin but cannot place this task; it is never offered
-        # that task again, so it must not keep the others waiting either.
         gpu = s.lease_work("gpu", ["antigravity"])
         self.assertEqual(gpu["provider"], "antigravity")
         s.report_placement_failure(gpu["attempt_id"], "gpu", "base commit missing")
-        lease = s.lease_work("vm", ["vibe"])
-        self.assertIsNotNone(lease, "a placement-failed runner stalled the task")
-        self.assertEqual(lease["provider"], "vibe")
-        self.assertIn("antigravity", lease["fallback_note"])
-        self.assertIn("Mistral", lease["fallback_note"])
-        self.assertEqual(lease["ai"]["worker"],
-                         {"provider": "vibe", "model": "mistral-large-4-0",
-                          "effort": "high"})
-        self.assertEqual(s.get_task("x")["fallback_note"], lease["fallback_note"])
+        # Another runner with only vibe never quietly steals an antigravity task.
+        self.assertIsNone(s.lease_work("vm", ["vibe"]))
+        # Another runner that DOES have antigravity takes it cleanly.
+        lease = s.lease_work("worker1", ["antigravity"])
+        self.assertIsNotNone(lease)
+        self.assertEqual(lease["provider"], "antigravity")
 
-    def test_the_asking_runner_does_not_wait_for_itself(self):
+    def test_a_runner_lacking_pinned_worker_never_steals_it(self):
         s = self.make()
         self.submit(s, task_id="x", ai=self.ai(worker="claude"))
-        # This runner can review on claude but never write with it, and it
-        # advertises both halves: its own advertisement must not hold the task.
-        lease = s.lease_work("vivo", ["vibe"], advertise=["vibe", "claude"])
-        self.assertIsNotNone(lease, "the asking runner stalled its own fallback")
-        self.assertEqual(lease["provider"], "vibe")
-        self.assertIn("claude", lease["fallback_note"])
-        self.assertIn("Mistral", lease["fallback_note"])
+        self.assertIsNone(s.lease_work("vivo", ["vibe"], advertise=["vibe"]))
+        lease = s.lease_work("worker1", ["claude"])
+        self.assertIsNotNone(lease)
+        self.assertEqual(lease["provider"], "claude")
 
-    def test_a_work_only_runner_does_not_hold_a_pinned_work_task(self):
+    def test_a_review_only_runner_does_not_cause_silent_worker_fallback(self):
         s = self.make()
         self.submit(s, task_id="x", ai=self.ai(worker="antigravity"))
-        # "edge" advertises antigravity but is registered for reviews alone: it
-        # will never take a work lease, so the task does not wait for it.
         s.report_health("edge", {"ok": True}, providers=["antigravity"],
                         roles=["review"])
-        lease = s.lease_work("vm", ["vibe"])
-        self.assertIsNotNone(lease)
-        self.assertEqual(lease["provider"], "vibe")
-        self.assertIn("antigravity", lease["fallback_note"])
+        self.assertIsNone(s.lease_work("vm", ["vibe"]))
+        self.assertEqual(s.get_task("x")["status"], "queued")
 
     def test_the_critic_pin_decides_the_reviewer(self):
         s = self.make()
@@ -1447,16 +1430,14 @@ class AiRoutingTest(unittest.TestCase):
                           "effort": "medium"})
         self.assertEqual(review["fallback_note"], "")
 
-    def test_a_critic_pin_this_runner_lacks_falls_back_to_mistral(self):
+    def test_a_critic_pin_this_runner_lacks_never_quietly_falls_back_to_mistral(self):
         s = self.make()
         self.submit(s, task_id="x", ai=self.ai(worker="codex", critic="claude"))
         work = s.lease_work("vm", ["codex"])
         s.complete_work(work["attempt_id"], "vm", 0, PATCH, TREE)
-        review = s.lease_review("vivo", ["vibe"])
-        self.assertEqual(review["provider"], "vibe")
-        self.assertIn("claude", review["fallback_note"])
-        self.assertIn("Mistral", review["fallback_note"])
-        self.assertEqual(review["ai"]["critic"]["model"], "mistral-large-4-0")
+        self.assertIsNone(s.lease_review("vivo", ["vibe"]))
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
+        self.assertEqual(s.get_task("x")["fallback_note"], "")
 
     def test_a_critic_pin_served_by_another_online_runner_is_left_alone(self):
         s = self.make()
@@ -1519,23 +1500,14 @@ class DefaultCriticFallbackTest(unittest.TestCase):
                          "review_pending")
         return work
 
-    def test_mistral_reviews_when_claude_is_offline_on_the_shipped_defaults(self):
+    def test_pinned_claude_critic_never_quietly_falls_back_to_mistral(self):
         s = self.make()
         self.candidate(s, {"worker": dict(self.WORKER), "critic": dict(self.CRITIC)})
-        # vivobook can only review on vibe: its claude check failed, so that half
-        # of the payload carries vibe alone.
-        review = s.lease_review("vivo", ["vibe"])
-        self.assertIsNotNone(review, "the shipped defaults deadlocked in review_pending")
-        self.assertEqual(review["provider"], "vibe")
-        self.assertIn("claude", review["fallback_note"])
-        self.assertIn("Mistral", review["fallback_note"])
-        self.assertEqual(review["ai"]["critic"],
-                         {"provider": "vibe", "model": "mistral-large-4-0",
-                          "effort": "high"})
-        self.assertEqual(review["worker_provider"], "vibe")
-        self.assertEqual(s.get_task("x")["status"], "reviewing")
+        self.assertIsNone(s.lease_review("vivo", ["vibe"]))
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
+        self.assertEqual(s.get_task("x")["fallback_note"], "")
 
-    def test_mistral_reviews_when_claude_is_benched(self):
+    def test_benched_claude_critic_waits_without_quietly_falling_back(self):
         s = self.make()
         self.candidate(s, {"worker": dict(self.WORKER), "critic": dict(self.CRITIC)})
         s.submit(project="sandbox", base_sha=SHA, task="victim", task_id="victim",
@@ -1543,47 +1515,34 @@ class DefaultCriticFallbackTest(unittest.TestCase):
         victim = s.lease_work("vm", ["claude"])
         s.report_limit(victim["attempt_id"], "vm", self.clock.t + 3600)
         s.cancel("victim")
-        review = s.lease_review("vivo", ["vibe", "claude"])
-        self.assertEqual(review["provider"], "vibe")
-        self.assertIn("claude", review["fallback_note"])
+        self.assertIsNone(s.lease_review("vivo", ["vibe", "claude"]))
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
 
-    def test_mistral_reviews_when_the_only_claude_runner_failed_placement(self):
+    def test_placement_failed_claude_runner_never_falls_back_to_vibe(self):
         s = self.make()
         self.candidate(s, {"worker": dict(self.WORKER), "critic": dict(self.CRITIC)})
-        # "claude-box" is online and advertises claude, so it takes the review --
-        # and cannot place it (an unsigned-in Claude, say). It is never offered
-        # this task again, so the next reviewer must not wait for it.
         s.report_health("claude-box", {"ok": True}, providers=["claude"])
         first = s.lease_review("claude-box", ["claude"])
         self.assertEqual(first["provider"], "claude")
         s.report_placement_failure(first["attempt_id"], "claude-box",
                                    "claude is not signed in")
         self.assertEqual(s.get_task("x")["status"], "review_pending")
-        review = s.lease_review("vivo", ["vibe"])
-        self.assertIsNotNone(review, "a placement-failed runner deadlocked the review")
-        self.assertEqual(review["provider"], "vibe")
-        self.assertIn("claude", review["fallback_note"])
-        self.assertIn("Mistral", review["fallback_note"])
-        self.assertEqual(review["ai"]["critic"],
-                         {"provider": "vibe", "model": "mistral-large-4-0",
-                          "effort": "high"})
-        self.assertEqual(s.get_task("x")["status"], "reviewing")
-        self.assertEqual(s.get_task("x")["fallback_note"], review["fallback_note"])
+        self.assertIsNone(s.lease_review("vivo", ["vibe"]))
+        # Another runner with claude takes the review cleanly.
+        review = s.lease_review("worker1", ["claude"])
+        self.assertIsNotNone(review)
+        self.assertEqual(review["provider"], "claude")
 
-    def test_a_work_only_runner_does_not_hold_a_pinned_review(self):
+    def test_a_work_only_runner_never_causes_silent_critic_fallback(self):
         s = self.make()
         self.candidate(s, {"worker": dict(self.WORKER), "critic": dict(self.CRITIC)})
-        # "worker-box" advertises claude but is registered for work alone: it
-        # will never take a review, so the task does not wait for it.
         s.report_health("worker-box", {"ok": True}, providers=["claude"],
                         roles=["work"])
-        review = s.lease_review("vivo", ["vibe"])
-        self.assertIsNotNone(review)
-        self.assertEqual(review["provider"], "vibe")
-        self.assertIn("claude", review["fallback_note"])
+        self.assertIsNone(s.lease_review("vivo", ["vibe"]))
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
 
     def test_a_second_vibe_model_reviews_a_vibe_patch(self):
-        # worker and critic both on vibe, on different models: no deadlock.
+        # worker and critic both on vibe, on different models: allowed!
         s = self.make()
         self.candidate(s, {"worker": dict(self.WORKER),
                            "critic": {"provider": "vibe",
@@ -1598,23 +1557,20 @@ class DefaultCriticFallbackTest(unittest.TestCase):
                           "effort": "medium"})
 
     def test_an_unrelated_provider_never_reviews_a_pinned_critic(self):
-        # codex has no business reviewing a task whose critic is claude: its
-        # adapter would be handed ORCH_MODEL=mistral-large-4-0 and fail.
         s = self.make()
         self.candidate(s, {"worker": dict(self.WORKER), "critic": dict(self.CRITIC)})
         self.assertIsNone(s.lease_review("other", ["codex"]))
         self.assertEqual(s.get_task("x")["status"], "review_pending")
         self.assertEqual(s.get_task("x")["fallback_note"], "")
 
-    def test_the_same_model_reviewing_its_own_patch_still_happens_rather_than_stalling(self):
-        # An operator who pinned the critic to the very model that wrote the
-        # patch asked for it: honour the pin and record the overlap.
+    def test_the_same_model_never_reviews_its_own_patch(self):
+        # Even if a task somehow pinned critic to the exact same model that
+        # wrote the patch, the reviewer must still be a different model.
         s = self.make()
         same = {"provider": "vibe", "model": "mistral-large-4-0", "effort": "high"}
         self.candidate(s, {"worker": dict(same), "critic": dict(same)})
-        review = s.lease_review("vivo", ["vibe"])
-        self.assertIsNotNone(review)
-        self.assertIs(review["self_review"], True)
+        self.assertIsNone(s.lease_review("vivo", ["vibe"]))
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
 
 
 class ProviderAliasTest(unittest.TestCase):
@@ -1679,33 +1635,27 @@ class LeaseAdvertisementTest(unittest.TestCase):
         # and it takes the review itself.
         self.assertEqual(s.lease_review("vivo", ["claude"])["provider"], "claude")
 
-    def test_a_work_only_poll_without_advertise_still_erases_it(self):
-        # The old behaviour, kept as the documented default of the call itself:
-        # callers that know better pass advertise=.
+    def test_a_work_only_poll_without_advertise_never_causes_silent_fallback(self):
         s = self.make()
         self.claude_candidate(s)
         self.assertIsNone(s.lease_work("vivo", ["vibe"]))
-        review = s.lease_review("other", ["vibe"])
-        self.assertEqual(review["provider"], "vibe")
-        self.assertIn("claude", review["fallback_note"])
+        self.assertIsNone(s.lease_review("other", ["vibe"]))
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
 
-    def test_a_paused_runner_is_not_online(self):
+    def test_a_paused_runner_does_not_cause_silent_fallback(self):
         s = self.make()
         self.claude_candidate(s)
         s.report_health("paused-one", {"ok": True}, providers=["claude"])
         s.pause_runner("paused-one")
-        # The task is not held back for a runner that is paused.
-        review = s.lease_review("vivo", ["vibe"])
-        self.assertEqual(review["provider"], "vibe")
-        self.assertIn("claude", review["fallback_note"])
+        self.assertIsNone(s.lease_review("vivo", ["vibe"]))
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
 
-    def test_an_unhealthy_runner_is_not_online(self):
+    def test_an_unhealthy_runner_does_not_cause_silent_fallback(self):
         s = self.make()
         self.claude_candidate(s)
         s.report_health("sick-one", {"ok": False}, providers=["claude"])
-        review = s.lease_review("vivo", ["vibe"])
-        self.assertEqual(review["provider"], "vibe")
-        self.assertIn("claude", review["fallback_note"])
+        self.assertIsNone(s.lease_review("vivo", ["vibe"]))
+        self.assertEqual(s.get_task("x")["status"], "review_pending")
 
     def test_a_healthy_online_runner_keeps_its_pinned_review(self):
         s = self.make()
@@ -1715,9 +1665,9 @@ class LeaseAdvertisementTest(unittest.TestCase):
 
 
 class FallbackNoteTest(unittest.TestCase):
-    """A worker fallback and a critic fallback both stay on the task."""
+    """Pinned providers wait rather than silently falling back."""
 
-    def test_both_fallbacks_are_recorded(self):
+    def test_pinned_worker_and_critic_wait_for_matching_runners(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         clock = Clock()
@@ -1727,19 +1677,13 @@ class FallbackNoteTest(unittest.TestCase):
                  ai={"worker": {"provider": "antigravity",
                                 "model": "Gemini Neon (High)"},
                      "critic": {"provider": "claude", "model": "sonnet"}})
-        # bench antigravity so the worker falls back to Mistral
-        s.submit(project="sandbox", base_sha=SHA, task="victim", task_id="victim",
-                 acceptance="true")
-        victim = s.lease_work("vm", ["antigravity"])
-        s.report_limit(victim["attempt_id"], "vm", clock.t + 3600)
-        s.cancel("victim")
-        work = s.lease_work("vm", ["vibe"])
-        self.assertEqual(work["provider"], "vibe")
-        self.assertIn("Worker", work["fallback_note"])
+        self.assertIsNone(s.lease_work("vm", ["vibe"]))
+        work = s.lease_work("vm", ["antigravity"])
+        self.assertEqual(work["provider"], "antigravity")
+        self.assertEqual(work["fallback_note"], "")
         s.complete_work(work["attempt_id"], "vm", 0, PATCH, TREE)
-        review = s.lease_review("vivo", ["vibe"])
-        self.assertEqual(review["provider"], "vibe")
-        self.assertIn("Critic", review["fallback_note"])
-        note = s.get_task("x")["fallback_note"]
-        self.assertIn("Worker", note)
-        self.assertIn("Critic", note)
+        self.assertIsNone(s.lease_review("vivo", ["vibe"]))
+        review = s.lease_review("vivo", ["claude"])
+        self.assertEqual(review["provider"], "claude")
+        self.assertEqual(review["fallback_note"], "")
+        self.assertEqual(s.get_task("x")["fallback_note"], "")

@@ -172,35 +172,29 @@ class ClaudeFixture(unittest.TestCase):
 
 
 class ArgvTest(ClaudeFixture):
-    def test_a_create_run_is_headless_read_only_and_planner_framed(self):
+    def test_a_create_run_uses_full_headless_flags_by_default_and_supports_read_only(self):
         argv = self.runner().build_create_argv("hello")
         self.assertIn("-p", argv)
         self.assertEqual(argv[argv.index("-p") + 1], "hello")
         self.assertEqual(argv[argv.index("--output-format") + 1], "json")
         self.assertEqual(argv[argv.index("--model") + 1], "sonnet")
         self.assertEqual(argv[argv.index("--effort") + 1], "medium")
-        # plan mode, and the read-only tool set spelled out both ways
-        self.assertEqual(argv[argv.index("--permission-mode") + 1], "plan")
-        allowed = argv[argv.index("--allowedTools") + 1:]
-        allowed = allowed[:allowed.index("--disallowedTools")]
-        self.assertEqual(tuple(allowed), READ_ONLY_TOOLS)
-        denied = argv[argv.index("--disallowedTools") + 1:]
-        denied = denied[:denied.index("--append-system-prompt")]
-        self.assertEqual(tuple(denied), DENIED_TOOLS)
-        for tool in ("Edit", "Write", "NotebookEdit", "Bash"):
-            self.assertIn(tool, denied)
-        # never the agy escape hatch, never a write-enabling flag
-        self.assertNotIn("--dangerously-skip-permissions", argv)
-        self.assertNotIn("--allow-dangerously-skip-permissions", argv)
-        # our own session id, and the planner system prompt
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
+        self.assertEqual(argv[argv.index("--permission-prompts") + 1], "none")
         self.assertIn("--session-id", argv)
         self.assertNotIn("--resume", argv)
-        prompt = argv[argv.index("--append-system-prompt") + 1]
-        self.assertEqual(prompt, READ_ONLY_PREAMBLE)
-        self.assertIn("read-only", prompt)
-        # the queue-submission preamble is not the planner's
-        self.assertNotIn("fleet-submit", " ".join(argv))
-        self.assertNotIn("fleet-admin", " ".join(argv))
+        self.assertNotIn("--append-system-prompt", argv)
+
+        # Opt-in read_only=True keeps the strict read-only planner flags.
+        ro = self.runner(read_only=True, preamble=READ_ONLY_PREAMBLE).build_create_argv("hello")
+        self.assertEqual(ro[ro.index("--permission-mode") + 1], "plan")
+        allowed = ro[ro.index("--allowedTools") + 1:]
+        allowed = allowed[:allowed.index("--disallowedTools")]
+        self.assertEqual(tuple(allowed), READ_ONLY_TOOLS)
+        denied = ro[ro.index("--disallowedTools") + 1:]
+        denied = denied[:denied.index("--append-system-prompt")]
+        self.assertEqual(tuple(denied), DENIED_TOOLS)
+        self.assertEqual(ro[ro.index("--append-system-prompt") + 1], READ_ONLY_PREAMBLE)
 
     def test_the_model_and_effort_are_the_roles_own(self):
         argv = self.runner(model="opus", effort="high").build_create_argv("hi")
@@ -211,13 +205,15 @@ class ArgvTest(ClaudeFixture):
         argv = self.runner(supports_effort=False).build_create_argv("hi")
         self.assertNotIn("--effort", argv)
 
-    def test_resume_passes_the_session_and_keeps_the_read_only_set(self):
+    def test_resume_passes_the_session_and_keeps_the_mode_flags(self):
         argv = self.runner(model="opus").build_resume_argv("more", "sess-9")
         self.assertEqual(argv[argv.index("--resume") + 1], "sess-9")
         self.assertNotIn("--session-id", argv)
-        self.assertEqual(argv[argv.index("--permission-mode") + 1], "plan")
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
         self.assertEqual(argv[argv.index("--model") + 1], "opus")
         self.assertEqual(argv[argv.index("-p") + 1], "more")
+        ro = self.runner(model="opus", read_only=True).build_resume_argv("more", "sess-9")
+        self.assertEqual(ro[ro.index("--permission-mode") + 1], "plan")
 
     def test_the_defaults_are_the_planner_defaults(self):
         self.assertEqual((DEFAULT_MODEL, DEFAULT_EFFORT), ("sonnet", "medium"))
@@ -225,8 +221,8 @@ class ArgvTest(ClaudeFixture):
 
 
 class ReadOnlyTest(ClaudeFixture):
-    def test_the_child_never_sees_the_admin_or_submit_wiring(self):
-        runner = self.runner(env={
+    def test_the_child_never_sees_the_admin_or_submit_wiring_when_read_only(self):
+        runner = self.runner(read_only=True, env={
             "FLEET_ADMIN_URL": "http://127.0.0.1:9",
             "FLEET_ADMIN_TOKEN": "admin-secret-token",
             "FLEET_ADMIN_CONVERSATION": "conv-1",
@@ -240,25 +236,22 @@ class ReadOnlyTest(ClaudeFixture):
                     "FLEET_SUBMIT_ANYTHING"):
             self.assertNotIn(key, env)
 
-    def test_fleet_submit_and_admin_bin_are_not_on_the_childs_path(self):
-        runner = self.runner()
+    def test_fleet_submit_and_admin_bin_are_not_on_the_childs_path_when_read_only(self):
+        runner = self.runner(read_only=True)
         runner.create("sess-1", str(self.workdir), "plan it", str(self.output))
         path = self.last()["env"]["PATH"].split(os.pathsep)
         self.assertNotIn(str(self.submit_bin), path)
         self.assertNotIn(str(self.admin_bin), path)
-        # the rest of PATH survives: the CLI itself is still reachable
         self.assertIn(str(self.bin), path)
         self.assertIn("/usr/bin", path)
 
     def test_the_users_own_credentials_pass_through_and_none_is_invented(self):
-        # Logged in on the box: the operator's own variables are the CLI's.
         runner = self.runner(env={"ANTHROPIC_API_KEY": "own-key",
                                   "CLAUDE_CODE_OAUTH_TOKEN": "own-token"})
         runner.create("sess-1", str(self.workdir), "plan it", str(self.output))
         env = self.last()["env"]
         self.assertEqual(env["ANTHROPIC_API_KEY"], "own-key")
         self.assertEqual(env["CLAUDE_CODE_OAUTH_TOKEN"], "own-token")
-        # Nothing to pass through: nothing is invented (no forced key).
         self.log.unlink()
         runner = self.runner()
         runner.create("sess-2", str(self.workdir), "plan it", str(self.output))
@@ -266,8 +259,8 @@ class ReadOnlyTest(ClaudeFixture):
         self.assertNotIn("ANTHROPIC_API_KEY", env)
         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
 
-    def test_the_env_sanitizer_alone_is_enough(self):
-        runner = ClaudeRunner(str(self.claude), environ={
+    def test_the_env_sanitizer_alone_is_enough_when_read_only(self):
+        runner = ClaudeRunner(str(self.claude), read_only=True, environ={
             "PATH": os.pathsep.join([str(self.bin), str(self.submit_bin),
                                      str(self.admin_bin)]),
             "FLEET_ADMIN_TOKEN": "t", "FLEET_SUBMIT_TOKEN": "s",
@@ -640,16 +633,15 @@ class EngineTest(unittest.TestCase):
     def conversation(self, project="sandbox", pinned=False, session="session-1"):
         return self.store.create_conversation(project, session, pinned=pinned)
 
-    def test_a_project_conversation_is_framed_as_a_read_only_planner(self):
+    def test_a_project_conversation_on_claude_gets_the_standard_preamble(self):
         conversation = self.conversation()
         engine = self.engine(role={"provider": "claude", "model": "sonnet",
                                    "effort": "medium"})
-        engine.run(conversation["id"], "let us design it")
+        engine.run(conversation["id"], "let us build it")
         self.assertEqual(self.planner.calls[0]["kind"], "create")
         prompt = self.planner.calls[0]["prompt"]
-        self.assertIn("PLANNING PREAMBLE sandbox", prompt)
-        self.assertNotIn("CODING PREAMBLE", prompt)
-        self.assertNotIn("fleet-submit", prompt)
+        self.assertIn("CODING PREAMBLE sandbox", prompt)
+        self.assertNotIn("PLANNING PREAMBLE", prompt)
 
     def test_another_provider_keeps_the_coding_preamble(self):
         conversation = self.conversation()
@@ -659,21 +651,19 @@ class EngineTest(unittest.TestCase):
         engine.run(conversation["id"], "queue it")
         self.assertIn("CODING PREAMBLE sandbox", self.mistral.calls[0]["prompt"])
 
-    def test_the_pinned_admin_boss_stays_on_neon(self):
+    def test_the_pinned_admin_boss_runs_on_claude_when_settings_pick_claude(self):
         conversation = self.conversation(project="agent-orchestrator", pinned=True)
-        # The project override (and even a global default) says Claude...
-        engine = self.engine(role={"provider": "claude", "model": "sonnet",
-                                   "effort": "medium"},
-                             boss_role={"provider": "claude", "model": "sonnet",
-                                        "effort": "medium"})
+        engine = self.engine(role={"provider": "claude", "model": "opus",
+                                   "effort": "high"},
+                             boss_role={"provider": "claude", "model": "opus",
+                                        "effort": "high"})
         engine.run(conversation["id"], "admin work")
-        # ...the admin boss still runs on Neon through agy, never the planner
-        self.assertEqual(self.planner.calls, [])
-        self.assertEqual(len(self.mistral.calls), 1)
+        self.assertEqual(len(self.planner.calls), 1)
+        self.assertEqual(self.mistral.calls, [])
         self.assertIn("CODING PREAMBLE agent-orchestrator",
-                      self.mistral.calls[0]["prompt"])
+                      self.planner.calls[0]["prompt"])
         stored = self.store.get_conversation(conversation["id"])
-        self.assertEqual(stored["provider"], "antigravity")
+        self.assertEqual(stored["provider"], "claude")
 
     def test_switching_a_project_to_claude_starts_a_fresh_session(self):
         conversation = self.conversation()

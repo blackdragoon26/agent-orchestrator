@@ -27,5 +27,6 @@ EFFORT="${ORCH_EFFORT:-${ORCH_AGY_EFFORT:-high}}"
 EXTRA=()
 [ -n "$MODEL" ] && EXTRA+=(--model "$MODEL")
 agy_takes_effort_flag "$MODEL" && EXTRA+=(--effort "$EFFORT")
+export SSH_CONNECTION="${SSH_CONNECTION:-127.0.0.1 0 127.0.0.1 22}"
 run_worker agy -p "$PROMPT" --dangerously-skip-permissions \
     --print-timeout "$TIMEOUT" "${EXTRA[@]}"

@@ -10509,9 +10509,11 @@ class TestSettingsScreen(unittest.TestCase):
                 self.assertEqual(screen._draft["boss"]["provider"], "claude")
                 self.assertEqual(screen._draft["boss"]["model"], "sonnet")
                 self.assertIn("claude", screen.body_text())
-                # the model column offers Claude's planner models: sonnet, opus
+                # the model column offers all Claude models: sonnet, haiku, opus
                 await pilot.press("tab")
                 self.assertEqual(screen.selection(), ("boss", "model"))
+                await pilot.press("right")
+                self.assertEqual(screen._draft["boss"]["model"], "haiku")
                 await pilot.press("right")
                 self.assertEqual(screen._draft["boss"]["model"], "opus")
                 # the effort column offers the levels the CLI really takes
@@ -10582,9 +10584,25 @@ class TestSettingsScreen(unittest.TestCase):
 
         asyncio.run(_run())
 
-    def test_a_role_is_only_offered_models_that_declare_it(self):
+    def test_every_provider_is_offered_for_worker_and_unavailable_warns_before_save(self):
         async def _run():
             cockpit = _FakeCockpit(now=2000.0)
+            orig_get = cockpit.get_ai_settings
+
+            def get_with_avail():
+                doc = orig_get()
+                doc["availability"] = {
+                    "boss": {"antigravity": {"available": True}, "vibe": {"available": True}, "claude": {"available": True}},
+                    "worker": {
+                        "antigravity": {"available": True, "runners": ["worker1"]},
+                        "vibe": {"available": True, "runners": ["worker1"]},
+                        "claude": {"available": False, "runners": [], "reason": "no online runner has claude ready"},
+                    },
+                    "critic": {"antigravity": {"available": True}, "vibe": {"available": True}, "claude": {"available": True}},
+                }
+                return doc
+
+            cockpit.get_ai_settings = get_with_avail
             app = self._app(cockpit)
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
@@ -10592,21 +10610,16 @@ class TestSettingsScreen(unittest.TestCase):
                 await pilot.press("down")  # worker row
                 self.assertEqual(screen.selection(), ("worker", "provider"))
                 providers = fleet_ai_config.providers_for(cockpit.ai_catalog, "worker")
-                seen = set()
-                for _ in range(len(providers)):
-                    await pilot.press("right")
-                    seen.add(screen._draft["worker"]["provider"])
-                # claude writes no code: the worker never sees it
-                self.assertNotIn("claude", seen)
-                await pilot.press("tab")  # model column
-                self.assertEqual(screen.selection(), ("worker", "model"))
-                models = set()
-                for _ in range(8):
-                    await pilot.press("right")
-                    models.add(screen._draft["worker"]["model"])
-                self.assertNotIn("sonnet", models)
-                self.assertNotIn("opus", models)
-                self.assertIn("mistral-large-4-0", models)
+                self.assertEqual(providers, ["antigravity", "vibe", "claude"])
+                # Cycle from vibe -> claude: warning appears BEFORE pressing Enter.
+                await pilot.press("right")
+                self.assertEqual(screen._draft["worker"]["provider"], "claude")
+                self.assertIn("not available for worker", screen.status_text())
+                # Pressing Enter refuses to save an unavailable AI.
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                self.assertEqual(cockpit.calls_of("put_ai_settings"), [])
+                self.assertIn("not available for worker", screen.status_text())
 
         asyncio.run(_run())
 

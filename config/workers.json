@@ -47,23 +47,23 @@
     {
       "name": "claude",
       "enabled": true,
-      "roles": [
-        "review"
-      ],
       "bin": "claude",
       "auth_check": [
         "claude",
-        "--version"
+        "auth",
+        "status"
       ],
+      "weight": 1.0,
+      "worker": "workers/claude.sh",
       "review": "workers/claude_review.sh",
       "reset": {
         "type": "plan",
-        "note": "Claude Code, critic only (read-only tools, no worker adapter)."
+        "note": "Claude Code (claude), worker and critic. Signed in."
       }
     }
   ],
   "claude": {
     "cmd": "claude",
-    "note": "The critic: registered above, never a worker."
+    "note": "Claude Code: registered above for both work and review."
   }
 }

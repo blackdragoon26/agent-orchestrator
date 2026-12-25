@@ -9176,6 +9176,28 @@ class SettingsScreen(Screen):
                 self._status = SETTINGS_UNCHANGED
                 self._repaint()
                 return
+            # Refuse saving an unavailable AI or same-model worker/critic up front.
+            w = (self._draft or {}).get("worker") or {}
+            c = (self._draft or {}).get("critic") or {}
+            if (w.get("provider") and w.get("provider") == c.get("provider")
+                    and w.get("model") and w.get("model") == c.get("model")):
+                self._error = ("critic must use a different model than worker (%s / %s)"
+                               % (w.get("provider"), w.get("model")))
+                self._repaint()
+                return
+            prev_defaults = self._draft_for(self._scope) if self._view else {}
+            for role_name, entry in roles.items():
+                if not isinstance(entry, dict):
+                    continue
+                prov = str(entry.get("provider") or "")
+                prev_entry = prev_defaults.get(role_name) or {}
+                if (len(roles) > 1 and prev_entry == entry):
+                    continue
+                reason = self._provider_unavailable_reason(role_name, prov)
+                if reason:
+                    self._error = "%s is not available for %s: %s" % (prov, role_name, reason)
+                    self._repaint()
+                    return
         # The wire calls the two scopes "global" and "project": the project's
         # name travels beside it, never as the scope.
         scope = "global" if self._scope == "global" else "project"
@@ -9291,6 +9313,46 @@ class SettingsScreen(Screen):
     # The catalog (one source: the server's answer)
     # ------------------------------------------------------------------
 
+    def _availability(self):
+        avail = (self._view or {}).get("availability")
+        return avail if isinstance(avail, dict) else {}
+
+    def _provider_unavailable_reason(self, role, provider):
+        """Plain-words reason ``provider`` is unavailable for ``role``, or ''."""
+        role_map = self._availability().get(role)
+        if not isinstance(role_map, dict):
+            return ""
+        info = role_map.get(str(provider or ""))
+        if isinstance(info, dict) and info.get("available") is False:
+            return str(info.get("reason") or "not available")
+        return ""
+
+    def _draft_warning(self):
+        """Warn before picking an unavailable AI or same-model worker+critic."""
+        if not self._draft:
+            return ""
+        # Check the row the cursor is on first so cycling onto an unavailable
+        # AI warns immediately.
+        role = SETTINGS_ROLES[self._cursor[0]]
+        triple = self._draft.get(role) or {}
+        prov = str(triple.get("provider") or "")
+        reason = self._provider_unavailable_reason(role, prov)
+        if reason:
+            return "%s is not available for %s: %s" % (prov, role, reason)
+        w = self._draft.get("worker") or {}
+        c = self._draft.get("critic") or {}
+        if (w.get("provider") and w.get("provider") == c.get("provider")
+                and w.get("model") and w.get("model") == c.get("model")):
+            return ("critic must use a different model than worker (%s / %s)"
+                    % (w.get("provider"), w.get("model")))
+        for other in SETTINGS_ROLES:
+            ot = self._draft.get(other) or {}
+            op = str(ot.get("provider") or "")
+            or_reason = self._provider_unavailable_reason(other, op)
+            if or_reason:
+                return "%s is not available for %s: %s" % (op, other, or_reason)
+        return ""
+
     def _catalog(self):
         catalog = (self._view or {}).get("catalog")
         return catalog if isinstance(catalog, dict) else {}
@@ -9356,7 +9418,7 @@ class SettingsScreen(Screen):
                 roles[role] = triple
         return roles
 
-    def _settle(self, role, triple):
+    def _settle(self, role, triple, changed_column=None):
         """One row made valid for ``role``: a provider that serves it, then a
         model it has, then an effort that model takes."""
         catalog = self._catalog()
@@ -9368,7 +9430,18 @@ class SettingsScreen(Screen):
             provider = providers[0]
         models = fleet_ai_config.models_for(catalog, provider, role)
         if models and model not in models:
-            model = models[0]
+            # When switching provider on critic/worker, prefer a model that
+            # differs from the paired role if the provider offers one.
+            picked = models[0]
+            if changed_column == "provider" and role in ("worker", "critic"):
+                other = (self._draft or {}).get("worker" if role == "critic" else "critic") or {}
+                if other.get("provider") == provider:
+                    other_model = str(other.get("model") or "")
+                    for candidate in models:
+                        if candidate != other_model:
+                            picked = candidate
+                            break
+            model = picked
         efforts = fleet_ai_config.efforts_for(catalog, provider, model)
         if efforts and effort not in efforts:
             effort = efforts[0]
@@ -9404,7 +9477,7 @@ class SettingsScreen(Screen):
         current = str(triple.get(column) or "")
         index = values.index(current) if current in values else -1
         triple[column] = values[(index + step) % len(values)]
-        self._draft[role] = self._settle(role, triple)
+        self._draft[role] = self._settle(role, triple, changed_column=column)
         self._edited.add(role)
         self._pending_switch = None
         self._status = ""
@@ -9556,13 +9629,19 @@ class SettingsScreen(Screen):
             marker = "> " if index == self._cursor[0] else "  "
             rows.append(marker)
             rows.append(role.ljust(role_width))
+            unavail = bool(self._provider_unavailable_reason(
+                role, triple.get("provider")))
             for column_index, column in enumerate(SETTINGS_COLUMNS):
                 cell_width = (provider_width, model_width, effort_width)[column_index]
-                value = _truncate(str(triple.get(column) or "-"), cell_width,
+                raw_val = str(triple.get(column) or "-")
+                if column == "effort" and unavail and cell_width >= 6:
+                    raw_val = raw_val + "!"
+                value = _truncate(raw_val, cell_width,
                                   ascii_only).ljust(cell_width)
                 selected = (index == self._cursor[0]
                             and column_index == self._cursor[1])
-                rows.append(value, style="reverse" if selected else "")
+                cell_style = "reverse" if selected else ("yellow" if unavail else "")
+                rows.append(value, style=cell_style)
                 rows.append(" ")
         hint = ("up/down  left/right  tab: column  enter: save  t: scope"
                 "  esc: close")
@@ -9570,7 +9649,9 @@ class SettingsScreen(Screen):
             # The project extra goes last, so the keys every scope shares stay
             # on screen at 80 cells.
             hint += "  R: reset"
-        status = self._error or self._status
+        warning = self._draft_warning()
+        status = self._error or self._status or warning
+        is_error_style = bool(self._error or (not self._status and warning))
         if not status and self._loading:
             # Nothing to report yet and nothing read yet: the one word that
             # tells "still loading" apart from "there is nothing here".
@@ -9584,10 +9665,10 @@ class SettingsScreen(Screen):
         self._paint("#settings-hint", _truncate(hint, inner, ascii_only),
                     style="dim")
         self._paint("#settings-status", _truncate(status, inner, ascii_only),
-                    style="bold" if self._error else "")
+                    style="bold" if is_error_style else "")
         try:
             self.query_one("#settings-status", Static).set_class(
-                bool(self._error), "error"
+                is_error_style, "error"
             )
         except Exception:
             pass
