@@ -29,24 +29,215 @@ or importable::
 
 import argparse
 import json
+import math
 import os
+import re
+import shutil
 import socket
 import sqlite3
 import sys
 import time
 import urllib.parse
 
+import fleet_ai_config
+import redact
+
 KIND = "agent-fleets"
+ACTIVE_TURNS_NAME = "active_turns.json"
+ACTIVE_TURN_STALE_SECONDS = 8 * 3600
+SHORT_NAME_LIMIT = 120
+
+_MACHINE_NAMES = {
+    "openclaw-server": "worker1",
+    "oracle-worker-1": "worker1",
+    "oracle-main-fleet": "oracle-main",
+    "vivobook": "vivobook",
+}
+
+_PROVIDER_BINS = {
+    "antigravity": "agy",
+    "vibe": "vibe",
+    "claude": "claude",
+}
 
 
-def snapshot(home, name="shared", max_tasks=50):
+def _readable_machine(name):
+    text = " ".join(str(name or "").split())
+    if not text:
+        return ""
+    return _MACHINE_NAMES.get(text.casefold(), text)
+
+
+def _default_cockpit_home():
+    env_home = (os.environ.get("FLEET_COCKPIT_HOME") or "").strip()
+    if env_home:
+        return os.path.expanduser(env_home)
+    return os.path.expanduser("~/.fleet-cockpit")
+
+
+def _pid_alive(pid):
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _chat_providers(catalog, search_path=None):
+    """Providers serving ``boss`` whose CLI binary is ready on this machine."""
+    if search_path is None:
+        raw_path = os.environ.get("PATH") or ""
+        parts = [p for p in raw_path.split(os.pathsep) if p]
+        local_bin = os.path.expanduser("~/.local/bin")
+        if local_bin not in parts:
+            parts.append(local_bin)
+        effective_path = os.pathsep.join(parts)
+    else:
+        effective_path = str(search_path)
+    ready = []
+    for provider in fleet_ai_config.providers_for(catalog, "boss"):
+        binary = _PROVIDER_BINS.get(provider, provider)
+        if binary and shutil.which(binary, path=effective_path):
+            ready.append(provider)
+    return ready
+
+
+def _active_chat_turns(cockpit_home, now):
+    """Read live chat turns strictly read-only, exposing only provider and model."""
+    if not cockpit_home:
+        return []
+    path = os.path.join(os.fspath(cockpit_home), ACTIVE_TURNS_NAME)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return []
+    turns = doc.get("turns") if isinstance(doc, dict) else None
+    if not isinstance(turns, dict):
+        return []
+    rows = []
+    for entry in turns.values():
+        if not isinstance(entry, dict):
+            continue
+        if not entry.get("thinking", True):
+            continue
+        if entry.get("finished_at") is not None:
+            continue
+        pid = entry.get("pid")
+        if pid is not None and not _pid_alive(pid):
+            continue
+        updated = entry.get("updated")
+        if updated is not None:
+            try:
+                updated_val = float(updated)
+            except (TypeError, ValueError):
+                updated_val = None
+            if (updated_val is not None and math.isfinite(updated_val)
+                    and (now - updated_val) > ACTIVE_TURN_STALE_SECONDS):
+                continue
+        raw_provider = str(entry.get("provider") or "").strip()
+        provider = (fleet_ai_config.canonical_provider(raw_provider)
+                    if raw_provider else None)
+        raw_model = str(entry.get("model") or "").strip()
+        model = redact.sanitize_line(raw_model, limit=120).strip() or None if raw_model else None
+        if not provider and not model:
+            continue
+        try:
+            started_at = float(entry.get("started_at") or 0.0)
+        except (TypeError, ValueError):
+            started_at = 0.0
+        rows.append((started_at, provider or "", model or "",
+                     {"provider": provider, "model": model}))
+    rows.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [item[3] for item in rows]
+
+
+def _ai_block(cockpit_home=None, chat_runner=None, now=None,
+              chat_providers=None, search_path=None):
+    """Top-level ``ai`` block read fresh from disk: catalog, defaults, projects, chat."""
+    now = time.time() if now is None else float(now)
+    resolved_home = (_default_cockpit_home() if cockpit_home is None
+                     else os.fspath(cockpit_home))
+    catalog = fleet_ai_config.load_catalog(resolved_home)
+    settings = fleet_ai_config.load_settings(resolved_home, catalog)
+    runner_name = _readable_machine(
+        chat_runner if chat_runner is not None else socket.gethostname()
+    )
+    providers = (list(chat_providers) if chat_providers is not None
+                 else _chat_providers(catalog, search_path=search_path))
+    return {
+        "catalog": catalog,
+        "defaults": settings["defaults"],
+        "projects": settings["projects"],
+        "chat": {
+            "role": "boss",
+            "runner": runner_name,
+            "providers": providers,
+            "active": _active_chat_turns(resolved_home, now),
+        },
+    }
+
+
+_BARE_BEARER_RE = re.compile(r"\bBearer\s+\S+", re.IGNORECASE)
+
+
+def _sanitize_short_name(value):
+    """One safe short task name (no control chars, keys or tokens), or None."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    scrubbed = _BARE_BEARER_RE.sub("[REDACTED:bearer-token]", value)
+    cleaned = redact.sanitize_line(scrubbed, limit=SHORT_NAME_LIMIT).strip()
+    return cleaned or None
+
+
+def _resolve_attempt_model(raw_model, task_ai_raw, kind, provider):
+    """Best-known model for an active attempt: stored column, else task AI config."""
+    if isinstance(raw_model, str) and raw_model.strip():
+        return raw_model.strip()
+    if isinstance(task_ai_raw, str) and task_ai_raw.strip():
+        try:
+            parsed = json.loads(task_ai_raw)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            role = "critic" if kind == "review" else "worker"
+            entry = parsed.get(role)
+            if isinstance(entry, dict):
+                canon_attempt = fleet_ai_config.canonical_provider(provider)
+                canon_wanted = fleet_ai_config.canonical_provider(entry.get("provider"))
+                if canon_wanted and canon_wanted == canon_attempt:
+                    model = entry.get("model")
+                    if isinstance(model, str) and model.strip():
+                        return model.strip()
+                elif (canon_wanted
+                      and canon_attempt == fleet_ai_config.FALLBACK["provider"]):
+                    return fleet_ai_config.FALLBACK["model"]
+    return None
+
+
+def snapshot(home, name="shared", max_tasks=50, cockpit_home=None,
+             chat_runner=None, chat_providers=None, search_path=None):
     """Build the snapshot document for the queue stored in ``home``."""
     now = time.time()
+    hostname = socket.gethostname()
     return {
         "kind": KIND,
-        "hostname": socket.gethostname(),
+        "hostname": hostname,
         "generated_at": now,
         "fleets": [_fleet(os.fspath(home), name, max_tasks, now)],
+        "ai": _ai_block(
+            cockpit_home=cockpit_home,
+            chat_runner=chat_runner if chat_runner is not None else hostname,
+            now=now,
+            chat_providers=chat_providers,
+            search_path=search_path,
+        ),
     }
 
 
@@ -120,13 +311,14 @@ def _available(conn, name, max_tasks, now):
 
     task_cols = _table_columns(conn, "tasks")
     project_expr = "project" if "project" in task_cols else "NULL"
+    short_name_expr = "short_name" if "short_name" in task_cols else "NULL"
     rows = conn.execute(
-        "SELECT id, status, revisions, created, %s FROM tasks "
-        "ORDER BY created DESC, id DESC LIMIT ?" % project_expr,
+        "SELECT id, status, revisions, created, %s, %s FROM tasks "
+        "ORDER BY created DESC, id DESC LIMIT ?" % (project_expr, short_name_expr),
         (max(0, int(max_tasks)),),
     ).fetchall()
     tasks = []
-    for task_id, status, revisions, created, project in rows:
+    for task_id, status, revisions, created, project, short_name in rows:
         created_at = float(created)
         seen = activity.get(task_id)
         last_activity = created_at if seen is None else max(created_at, seen)
@@ -135,6 +327,7 @@ def _available(conn, name, max_tasks, now):
         tasks.append({
             "id": task_id,
             "project": project,
+            "short_name": _sanitize_short_name(short_name),
             "status": status,
             "revisions": int(revisions),
             "created": created_at,
@@ -252,15 +445,32 @@ def _runners(conn, tables, now):
             paused.add(runner)
     active_by_runner = {}
     if "attempts" in tables:
-        for row_runner, row_id, row_task_id, row_kind, row_provider, row_started in conn.execute(
-            "SELECT runner, id, task_id, kind, provider, started FROM attempts "
-            "WHERE status = 'launching' ORDER BY started DESC, rowid DESC"
-        ):
+        attempt_cols = _table_columns(conn, "attempts")
+        model_expr = "a.model" if "model" in attempt_cols else "NULL"
+        task_cols = _table_columns(conn, "tasks") if "tasks" in tables else set()
+        if "tasks" in tables and "ai" in task_cols:
+            query = (
+                "SELECT a.runner, a.id, a.task_id, a.kind, a.provider, %s, t.ai, a.started "
+                "FROM attempts a LEFT JOIN tasks t ON t.id = a.task_id "
+                "WHERE a.status = 'launching' ORDER BY a.started DESC, a.rowid DESC"
+                % model_expr
+            )
+        else:
+            query = (
+                "SELECT a.runner, a.id, a.task_id, a.kind, a.provider, %s, NULL, a.started "
+                "FROM attempts a WHERE a.status = 'launching' "
+                "ORDER BY a.started DESC, a.rowid DESC" % model_expr
+            )
+        for (row_runner, row_id, row_task_id, row_kind, row_provider,
+             row_model, row_task_ai, row_started) in conn.execute(query):
             active_by_runner.setdefault(row_runner, []).append({
                 "attempt_id": row_id,
                 "task_id": row_task_id,
                 "kind": row_kind,
                 "provider": row_provider,
+                "model": _resolve_attempt_model(
+                    row_model, row_task_ai, row_kind, row_provider
+                ),
                 "started": None if row_started is None else float(row_started),
             })
     runners = []
@@ -317,8 +527,14 @@ def main(argv=None):
                         help="fleet name in the document (default shared)")
     parser.add_argument("--max-tasks", type=int, default=50,
                         help="maximum tasks in the snapshot (default 50)")
+    parser.add_argument("--cockpit-home", default=None,
+                        help="directory holding ai_settings.json and active_turns.json (read-only)")
+    parser.add_argument("--chat-runner", default=None,
+                        help="runner name of the machine hosting the chat")
     args = parser.parse_args(argv)
-    document = snapshot(args.home, name=args.name, max_tasks=args.max_tasks)
+    document = snapshot(args.home, name=args.name, max_tasks=args.max_tasks,
+                        cockpit_home=args.cockpit_home,
+                        chat_runner=args.chat_runner)
     sys.stdout.write(json.dumps(document) + "\n")
     sys.stdout.flush()
     return 0

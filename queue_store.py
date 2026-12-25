@@ -79,6 +79,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     kind TEXT NOT NULL,
     runner TEXT NOT NULL,
     provider TEXT NOT NULL,
+    model TEXT,
     status TEXT NOT NULL,
     started REAL NOT NULL,
     ended REAL,
@@ -1144,6 +1145,8 @@ class QueueStore:
                     db.execute("ALTER TABLE attempts ADD COLUMN tags_mismatch INTEGER")
                 if "dropped_files" not in columns:
                     db.execute("ALTER TABLE attempts ADD COLUMN dropped_files TEXT")
+                if "model" not in columns:
+                    db.execute("ALTER TABLE attempts ADD COLUMN model TEXT")
                 task_columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
                 if "cancel_confirmed" not in task_columns:
                     db.execute(
@@ -1739,16 +1742,17 @@ class QueueStore:
             if task is None:
                 return None
             lease_expires = _finite_number(now + lease_seconds, "lease expiry")
+            worker_model = (worker_role.get("model") or None) if isinstance(worker_role, dict) else None
             while True:
                 attempt_id = "worker_" + secrets.token_hex(6)
                 inserted = db.execute(
                     """
-                    INSERT INTO attempts (id, task_id, kind, runner, provider,
+                    INSERT INTO attempts (id, task_id, kind, runner, provider, model,
                                           status, started, lease_expires)
-                    VALUES (?, ?, 'worker', ?, ?, 'launching', ?, ?)
+                    VALUES (?, ?, 'worker', ?, ?, ?, 'launching', ?, ?)
                     ON CONFLICT(id) DO NOTHING
                     """,
-                    (attempt_id, task["task_id"], runner, provider, now, lease_expires),
+                    (attempt_id, task["task_id"], runner, provider, worker_model, now, lease_expires),
                 )
                 if inserted.rowcount:
                     break
@@ -1955,17 +1959,19 @@ class QueueStore:
                     note = _fallback_line("critic", wanted)
                 self_review = 1 if reviewer == worker_provider else 0
                 lease_expires = _finite_number(now + lease_seconds, "lease expiry")
+                critic_role = _role_for(ai, "critic", reviewer)
+                critic_model = (critic_role.get("model") or None) if isinstance(critic_role, dict) else None
                 while True:
                     attempt_id = "review_" + secrets.token_hex(6)
                     inserted = db.execute(
                         """
-                        INSERT INTO attempts (id, task_id, kind, runner, provider,
+                        INSERT INTO attempts (id, task_id, kind, runner, provider, model,
                                               status, started, lease_expires, self_review,
                                               arch_mismatch, require_arch, tags_mismatch)
-                        VALUES (?, ?, 'review', ?, ?, 'launching', ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, 'review', ?, ?, ?, 'launching', ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(id) DO NOTHING
                         """,
-                        (attempt_id, candidate["task_id"], runner, reviewer, now,
+                        (attempt_id, candidate["task_id"], runner, reviewer, critic_model, now,
                          lease_expires, self_review,
                          1 if arch_mismatch else 0,
                          pin_arch if arch_mismatch else None,
@@ -1998,7 +2004,7 @@ class QueueStore:
                     "tree_id": candidate["tree_id"],
                     "worker_provider": worker_provider,
                     "ai": {"worker": (ai or {}).get("worker") or {},
-                           "critic": _role_for(ai, "critic", reviewer)},
+                           "critic": critic_role},
                     "fallback_note": note or "",
                     "self_review": bool(self_review),
                     "arch_mismatch": arch_mismatch,
@@ -2458,7 +2464,7 @@ class QueueStore:
                 last_seen = row["last_seen"] if row is not None else None
                 active_rows = db.execute(
                     """
-                    SELECT id, task_id, kind, provider, started FROM attempts
+                    SELECT id, task_id, kind, provider, model, started FROM attempts
                     WHERE runner = ? AND status = 'launching'
                     ORDER BY started DESC, rowid DESC
                     """,
@@ -2478,6 +2484,7 @@ class QueueStore:
                             "task_id": active["task_id"],
                             "kind": active["kind"],
                             "provider": active["provider"],
+                            "model": active["model"],
                             "started": active["started"],
                         }
                         for active in active_rows

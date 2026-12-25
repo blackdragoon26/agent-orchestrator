@@ -22,13 +22,18 @@ class TestQueueSnapshotGraph(unittest.TestCase):
             store.report_health(
                 "vivobook", {"ok": True}, arch="amd64", providers=["antigravity"], roles=["work", "review"]
             )
-            store.submit("agent-orchestrator", SHA, "Secret task text never leaked", task_id="t1")
+            store.submit(
+                "agent-orchestrator", SHA, "Secret task text never leaked",
+                task_id="t1", short_name="agent-orchestrator: graph check",
+                ai={"worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017", "effort": "high"},
+                    "critic": {"provider": "antigravity", "model": "Gemini Neon (High)", "effort": "high"}},
+            )
             w = store.lease_work("worker1", ["vibe"], arch="arm64")
             store.complete_work(w["attempt_id"], "worker1", 0, patch=PATCH, tree_id=TREE)
             rev = store.lease_review("vivobook", ["antigravity"], arch="amd64")
             self.assertIsNotNone(rev)
 
-            snap = queue_snapshot.snapshot(tmp, name="shared")
+            snap = queue_snapshot.snapshot(tmp, name="shared", cockpit_home=tmp)
             fleet = snap["fleets"][0]
             self.assertTrue(fleet["available"])
 
@@ -39,10 +44,12 @@ class TestQueueSnapshotGraph(unittest.TestCase):
             self.assertEqual(runners["vivobook"]["kind"], "review")
             self.assertEqual(runners["vivobook"]["provider"], "antigravity")
             self.assertEqual(runners["vivobook"]["task_id"], "t1")
+            self.assertEqual(runners["vivobook"]["active_attempts"][0]["model"], "Gemini Neon (High)")
 
             tasks = {t["id"]: t for t in fleet["tasks"]}
             t1 = tasks["t1"]
             self.assertEqual(t1["project"], "agent-orchestrator")
+            self.assertEqual(t1["short_name"], "agent-orchestrator: graph check")
             self.assertEqual(t1["worker_runner"], "worker1")
             self.assertEqual(t1["worker_provider"], "vibe")
             self.assertEqual(t1["reviewer_runner"], "vivobook")

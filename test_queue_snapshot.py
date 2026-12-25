@@ -32,12 +32,17 @@ class SnapshotTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name) / "home"
+        self.tmp = Path(tmp.name)
+        self.home = self.tmp / "home"
         self.home.mkdir()
+        self.cockpit_home = self.tmp / "cockpit"
+        self.cockpit_home.mkdir()
 
     def run_snapshot(self, *extra):
+        env = dict(os.environ)
+        env["FLEET_COCKPIT_HOME"] = str(self.cockpit_home)
         r = subprocess.run([sys.executable, str(ROOT / "queue_snapshot.py"), "--home", str(self.home), *extra],
-                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout, json.loads(r.stdout)
 
@@ -45,7 +50,8 @@ class SnapshotTest(unittest.TestCase):
         s = QueueStore(str(self.home / "queue.db"))
         for i in range(3):
             s.submit(project="sandbox", base_sha=SHA, task=f"{SECRET} number {i}", task_id=f"t{i}",
-                     acceptance=f"echo {SECRET}")
+                     acceptance=f"echo {SECRET}", short_name=f"sandbox: job {i}",
+                     ai={"worker": {"provider": "codex", "model": "gpt-5.4", "effort": "high"}})
             time.sleep(0.01)
         a = s.lease_work("vm", ["codex"])
         s.cancel("t2")
@@ -63,14 +69,19 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(doc["kind"], "agent-fleets")
         self.assertIsInstance(doc["hostname"], str)
         self.assertIsInstance(doc["generated_at"], float)
+        self.assertIn("ai", doc)
+        self.assertEqual(set(doc["ai"]), {"catalog", "defaults", "projects", "chat"})
+        self.assertEqual(doc["ai"]["chat"]["role"], "boss")
+        self.assertEqual(doc["ai"]["chat"]["active"], [])
         [fleet] = doc["fleets"]
         self.assertEqual((fleet["name"], fleet["available"], fleet["total_tasks"]), ("shared", True, 3))
         self.assertEqual(fleet["counts"], {"running": 1, "queued": 1, "cancelled": 1})
         self.assertEqual([t["id"] for t in fleet["tasks"]], ["t2", "t1", "t0"])  # newest first
-        for t in fleet["tasks"]:
+        for idx, t in zip((2, 1, 0), fleet["tasks"]):
             self.assertEqual(set(t), {"id", "status", "revisions", "created", "last_activity", "summary",
-                                      "self_reviewed", "project", "worker_runner", "worker_provider",
+                                      "self_reviewed", "project", "short_name", "worker_runner", "worker_provider",
                                       "reviewer_runner", "reviewer_provider"})
+            self.assertEqual(t["short_name"], f"sandbox: job {idx}")
             self.assertIsNone(t["self_reviewed"])  # nothing reviewed yet
             self.assertEqual(t["summary"], "")
             self.assertGreaterEqual(t["last_activity"], t["created"])
@@ -78,6 +89,7 @@ class SnapshotTest(unittest.TestCase):
         runners = {r["runner"]: r for r in fleet["runners"]}
         self.assertEqual(sorted(runners), ["mac", "vivo", "vm"])
         self.assertEqual((runners["vm"]["attempt_id"], runners["vm"]["task_id"]), (a["attempt_id"], "t0"))
+        self.assertEqual(runners["vm"]["active_attempts"][0]["model"], "gpt-5.4")
         self.assertTrue(runners["mac"]["paused"])
         self.assertEqual([b["provider"] for b in fleet["benches"]], ["codex"])
 
@@ -85,13 +97,15 @@ class SnapshotTest(unittest.TestCase):
         s = QueueStore(str(self.home / "queue.db"), self_review=("vibe",))
         digest = hashlib.sha256(b"diff\n").hexdigest()
         for task_id, worker in (("self", "vibe"), ("cross", "codex")):
-            s.submit(project="sandbox", base_sha=SHA, task=SECRET, task_id=task_id)
+            s.submit(project="sandbox", base_sha=SHA, task=SECRET, task_id=task_id,
+                     short_name=f"sandbox: {task_id}")
             w = s.lease_work("vm", [worker])
             s.complete_work(w["attempt_id"], "vm", 0, b"diff\n", "b" * 40)
             r = s.lease_review("vivo", ["vibe"])
             self.assertEqual(r["task_id"], task_id)
             s.complete_review(r["attempt_id"], "vivo", "pass", "", "b" * 40, digest)
-        s.submit(project="sandbox", base_sha=SHA, task=SECRET, task_id="none")
+        s.submit(project="sandbox", base_sha=SHA, task=SECRET, task_id="none",
+                 short_name="sandbox: none")
         raw, doc = self.run_snapshot()
         self.assertNotIn(SECRET, raw)
         flags = {t["id"]: t["self_reviewed"] for t in doc["fleets"][0]["tasks"]}
@@ -156,6 +170,147 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(
             (vm["mem_available_mb"], vm["mem_total_mb"], vm["load1"], vm["cpu_count"]),
             (None, None, None, None),
+        )
+
+    def test_ai_block_chat_turns_and_model_fallback_on_legacy_attempts(self):
+        import queue_snapshot
+        s = QueueStore(str(self.home / "queue.db"))
+        s.submit(
+            project="sandbox", base_sha=SHA, task="secret body text",
+            task_id="t_ai", short_name="sandbox: fix parser",
+            ai={
+                "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017", "effort": "high"},
+                "critic": {"provider": "claude", "model": "opus", "effort": "high"},
+            },
+        )
+        w = s.lease_work("worker1", ["vibe"])
+        s.complete_work(w["attempt_id"], "worker1", 0, b"diff\n", "b" * 40)
+        rev = s.lease_review("vivobook", ["claude"])
+        self.assertIsNotNone(rev)
+
+        # Write fresh ai_settings.json + active_turns.json (one live, one dead PID, one finished)
+        (self.cockpit_home / "ai_settings.json").write_text(json.dumps({
+            "defaults": {
+                "boss": {"provider": "antigravity", "model": "Gemini Neon (High)", "effort": "high"},
+                "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017", "effort": "high"},
+                "critic": {"provider": "claude", "model": "opus", "effort": "high"},
+            },
+            "projects": {
+                "sandbox": {
+                    "worker": {"provider": "vibe", "model": "mistral-large-4-0", "effort": "high"},
+                },
+            },
+        }))
+        chat_secret = "SUPER-PRIVATE-CHAT-TEXT-999"
+        (self.cockpit_home / "active_turns.json").write_text(json.dumps({
+            "turns": {
+                "live1": {
+                    "thinking": True, "finished_at": None, "pid": os.getpid(),
+                    "started_at": time.time() - 5, "updated": time.time(),
+                    "provider": "agy", "model": "Gemini Neon (High)",
+                    "short_name": chat_secret, "activity": chat_secret,
+                },
+                "dead1": {
+                    "thinking": True, "finished_at": None, "pid": 999999999,
+                    "started_at": time.time() - 5, "updated": time.time(),
+                    "provider": "vibe", "model": "mistral-large-4-0",
+                },
+                "done1": {
+                    "thinking": False, "finished_at": time.time(), "pid": os.getpid(),
+                    "started_at": time.time() - 10, "updated": time.time(),
+                    "provider": "claude", "model": "opus",
+                },
+            }
+        }))
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        for name in ("agy", "vibe"):
+            p = fake_bin / name
+            p.write_text("#!/bin/sh\nexit 0\n")
+            os.chmod(p, 0o755)
+
+        doc = queue_snapshot.snapshot(
+            str(self.home), cockpit_home=str(self.cockpit_home),
+            chat_runner="oracle-worker-1", search_path=str(fake_bin),
+        )
+        raw = json.dumps(doc)
+        self.assertNotIn(chat_secret, raw)
+        self.assertNotIn("secret body text", raw)
+        self.assertEqual(doc["ai"]["chat"], {
+            "role": "boss",
+            "runner": "worker1",
+            "providers": ["antigravity", "vibe"],
+            "active": [{"provider": "antigravity", "model": "Gemini Neon (High)"}],
+        })
+        self.assertEqual(doc["ai"]["defaults"]["critic"]["model"], "opus")
+        self.assertEqual(doc["ai"]["projects"]["sandbox"]["worker"]["model"], "mistral-large-4-0")
+        runners = {r["runner"]: r for r in doc["fleets"][0]["runners"]}
+        self.assertEqual(runners["vivobook"]["active_attempts"][0]["model"], "opus")
+        self.assertEqual(doc["fleets"][0]["tasks"][0]["short_name"], "sandbox: fix parser")
+
+        # Update ai_settings.json on disk and confirm next snapshot reads fresh.
+        (self.cockpit_home / "ai_settings.json").write_text(json.dumps({
+            "defaults": {
+                "boss": {"provider": "vibe", "model": "mistral-large-4-0", "effort": "high"},
+                "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017", "effort": "high"},
+                "critic": {"provider": "claude", "model": "sonnet", "effort": "high"},
+            },
+            "projects": {},
+        }))
+        doc2 = queue_snapshot.snapshot(
+            str(self.home), cockpit_home=str(self.cockpit_home),
+            chat_runner="oracle-worker-1", search_path=str(fake_bin),
+        )
+        self.assertEqual(doc2["ai"]["defaults"]["boss"]["provider"], "vibe")
+        self.assertEqual(doc2["ai"]["defaults"]["critic"]["model"], "sonnet")
+        self.assertEqual(doc2["ai"]["projects"], {})
+
+    def test_short_name_redacts_tokens_and_legacy_attempts_fall_back_to_task_ai(self):
+        import queue_snapshot
+        db = sqlite3.connect(str(self.home / "queue.db"))
+        db.execute(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY NOT NULL, project TEXT NOT NULL,"
+            " base_sha TEXT NOT NULL, task TEXT NOT NULL, paths TEXT NOT NULL,"
+            " acceptance TEXT NOT NULL, work_limit INTEGER NOT NULL,"
+            " status TEXT NOT NULL DEFAULT 'running', revisions INTEGER NOT NULL DEFAULT 0,"
+            " priority BLOB NOT NULL, created REAL NOT NULL,"
+            " last_feedback TEXT NOT NULL DEFAULT '', cancel_requested INTEGER NOT NULL DEFAULT 0,"
+            " interruptions INTEGER NOT NULL DEFAULT 0, cancel_confirmed INTEGER NOT NULL DEFAULT 0,"
+            " ai TEXT, short_name TEXT)"
+        )
+        db.execute(
+            "CREATE TABLE attempts (id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL,"
+            " kind TEXT NOT NULL, runner TEXT NOT NULL, provider TEXT NOT NULL,"
+            " status TEXT NOT NULL, started REAL NOT NULL, ended REAL,"
+            " lease_expires REAL NOT NULL, verdict TEXT, self_review INTEGER)"
+        )
+        db.execute("CREATE TABLE runners (runner TEXT PRIMARY KEY NOT NULL, last_seen REAL)")
+        task_ai = json.dumps({
+            "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017", "effort": "high"},
+        })
+        secret_tok = "tok_super_secret_1234567890"
+        db.execute(
+            "INSERT INTO tasks (id, project, base_sha, task, paths, acceptance, work_limit,"
+            " status, priority, created, ai, short_name)"
+            " VALUES ('t_old', 'sandbox', ?, 'body', '', '', 1800, 'running', X'00', 10.0, ?, ?)",
+            (SHA, task_ai, f"fix auth Bearer {secret_tok}"),
+        )
+        db.execute(
+            "INSERT INTO attempts (id, task_id, kind, runner, provider, status, started, lease_expires)"
+            " VALUES ('worker_1', 't_old', 'worker', 'worker1', 'vibe', 'launching', 11.0, 9999.0)"
+        )
+        db.execute("INSERT INTO runners (runner, last_seen) VALUES ('worker1', ?)", (time.time(),))
+        db.commit()
+        db.close()
+
+        doc = queue_snapshot.snapshot(str(self.home), cockpit_home=str(self.cockpit_home))
+        raw = json.dumps(doc)
+        self.assertNotIn(secret_tok, raw)
+        self.assertIn("[REDACTED:bearer-token]", doc["fleets"][0]["tasks"][0]["short_name"])
+        runners = {r["runner"]: r for r in doc["fleets"][0]["runners"]}
+        self.assertEqual(
+            runners["worker1"]["active_attempts"][0]["model"],
+            "deepseek-v4-1-flash-1017",
         )
 
 

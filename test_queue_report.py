@@ -103,6 +103,8 @@ class QueueReportTest(unittest.TestCase):
         self.tmp = Path(tmp.name)
         self.home = self.tmp / "home"
         self.home.mkdir()
+        self.cockpit_home = self.tmp / "cockpit"
+        self.cockpit_home.mkdir()
         self.token = "tok-" + secrets.token_hex(16)
         self.token_file = self.tmp / "report.token"
         self.token_file.write_text(self.token + "\n")
@@ -114,16 +116,19 @@ class QueueReportTest(unittest.TestCase):
     def seed(self):
         store = QueueStore(str(self.home / "queue.db"))
         store.submit(project="sandbox", base_sha=SHA, task=self.markers[0],
-                     paths=self.markers[2], acceptance=self.markers[1], task_id="t1")
+                     paths=self.markers[2], acceptance=self.markers[1], task_id="t1",
+                     short_name="sandbox: seeded check")
 
     def db_bytes(self):
         return (self.home / "queue.db").read_bytes()
 
     def run_report(self, *extra):
+        env = child_env()
+        env["FLEET_COCKPIT_HOME"] = str(self.cockpit_home)
         return subprocess.run(
             [sys.executable, str(SCRIPT), "--home", str(self.home), *extra],
             cwd=str(ROOT), capture_output=True, text=True, timeout=RUN_TIMEOUT,
-            stdin=subprocess.DEVNULL, env=child_env())
+            stdin=subprocess.DEVNULL, env=env)
 
     def start_collector(self, status=200, location=None):
         collector = Collector(status=status, location=location)
@@ -141,15 +146,22 @@ class QueueReportTest(unittest.TestCase):
         lines = r.stdout.splitlines()
         self.assertEqual(len(lines), 1, "exactly one JSON document on stdout")
         doc = json.loads(lines[0])
-        self.assertEqual(set(doc), {"kind", "hostname", "generated_at", "fleets"})
+        self.assertEqual(set(doc), {"kind", "hostname", "generated_at", "fleets", "ai"})
         self.assertEqual((doc["kind"], doc["hostname"]), ("agent-fleets", "report-host-1"))
         self.assertIsInstance(doc["generated_at"], float)
+        self.assertEqual(set(doc["ai"]), {"catalog", "defaults", "projects", "chat"})
+        self.assertEqual(doc["ai"]["chat"]["role"], "boss")
+        self.assertEqual(doc["ai"]["chat"]["runner"], "report-host-1")
         [fleet] = doc["fleets"]
         self.assertEqual((fleet["name"], fleet["available"], fleet["total_tasks"]),
                          ("fleet-x", True, 1))
         self.assertEqual([t["id"] for t in fleet["tasks"]], ["t1"])
+        self.assertEqual(fleet["tasks"][0]["short_name"], "sandbox: seeded check")
         # the document is exactly the snapshot, nothing else added
-        expected = queue_snapshot.snapshot(str(self.home), name="fleet-x", max_tasks=3)
+        expected = queue_snapshot.snapshot(
+            str(self.home), name="fleet-x", max_tasks=3,
+            cockpit_home=str(self.cockpit_home), chat_runner="report-host-1",
+        )
         expected["hostname"] = "report-host-1"
         self.assertEqual({k: v for k, v in doc.items() if k != "generated_at"},
                          {k: v for k, v in expected.items() if k != "generated_at"})
@@ -292,6 +304,65 @@ class QueueReportTest(unittest.TestCase):
                            stdin=subprocess.DEVNULL, env=child_env())
         self.assertEqual(r.returncode, 0,
                          "queue_report must not import fleet: " + r.stdout + r.stderr)
+
+    def test_once_reports_fresh_ai_block_and_never_leaks_chat_or_tokens(self):
+        self.seed()
+        (self.cockpit_home / "ai_settings.json").write_text(json.dumps({
+            "defaults": {
+                "boss": {"provider": "antigravity", "model": "Gemini Neon (High)", "effort": "high"},
+                "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017", "effort": "high"},
+                "critic": {"provider": "claude", "model": "opus", "effort": "high"},
+            },
+            "projects": {
+                "sandbox": {
+                    "critic": {"provider": "claude", "model": "sonnet", "effort": "high"},
+                },
+            },
+        }))
+        chat_secret = "PRIVATE-CHAT-CONTENT-DO-NOT-SEND"
+        (self.cockpit_home / "active_turns.json").write_text(json.dumps({
+            "turns": {
+                "conv1": {
+                    "thinking": True, "finished_at": None, "pid": os.getpid(),
+                    "started_at": 100.0, "updated": 9999999999.0,
+                    "provider": "antigravity", "model": "Gemini Neon (High)",
+                    "short_name": chat_secret, "activity": chat_secret,
+                },
+            }
+        }))
+        collector = self.start_collector(status=200)
+        r = self.run_report("--once", "--hostname", "oracle-worker-1",
+                            "--cockpit-home", str(self.cockpit_home),
+                            "--collector-url", collector.url,
+                            "--token-file", str(self.token_file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        body = collector.requests[0]["body"].decode("utf-8")
+        self.assertNotIn(chat_secret, body)
+        self.assertNotIn(self.token, body)
+        doc = json.loads(body)
+        self.assertEqual(doc["ai"]["chat"]["role"], "boss")
+        self.assertEqual(doc["ai"]["chat"]["runner"], "worker1")
+        self.assertEqual(doc["ai"]["chat"]["active"], [
+            {"provider": "antigravity", "model": "Gemini Neon (High)"},
+        ])
+        self.assertEqual(doc["ai"]["projects"]["sandbox"]["critic"]["model"], "sonnet")
+        # Updating ai_settings.json is picked up fresh on the next call.
+        (self.cockpit_home / "ai_settings.json").write_text(json.dumps({
+            "defaults": {
+                "boss": {"provider": "vibe", "model": "mistral-large-4-0", "effort": "high"},
+                "worker": {"provider": "vibe", "model": "deepseek-v4-1-flash-1017", "effort": "high"},
+                "critic": {"provider": "claude", "model": "opus", "effort": "high"},
+            },
+            "projects": {},
+        }))
+        r2 = self.run_report("--once", "--hostname", "oracle-worker-1",
+                             "--cockpit-home", str(self.cockpit_home),
+                             "--collector-url", collector.url,
+                             "--token-file", str(self.token_file))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        doc2 = json.loads(collector.requests[1]["body"].decode("utf-8"))
+        self.assertEqual(doc2["ai"]["defaults"]["boss"]["provider"], "vibe")
+        self.assertEqual(doc2["ai"]["projects"], {})
 
 
 if __name__ == "__main__":

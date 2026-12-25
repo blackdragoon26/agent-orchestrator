@@ -107,9 +107,13 @@ def _post_url(collector_url, path):
     return urllib.parse.urlunsplit((split.scheme, netloc, clean_path, "", ""))
 
 
-def _document(home, name, max_tasks, hostname):
-    """The snapshot document with "hostname" replaced; nothing else is added."""
-    document = queue_snapshot.snapshot(home, name=name, max_tasks=max_tasks)
+def _document(home, name, max_tasks, hostname, cockpit_home=None, chat_runner=None):
+    """The snapshot document read fresh every call, with ``hostname`` set."""
+    document = queue_snapshot.snapshot(
+        home, name=name, max_tasks=max_tasks,
+        cockpit_home=cockpit_home,
+        chat_runner=chat_runner if chat_runner is not None else hostname,
+    )
     document["hostname"] = hostname
     return document
 
@@ -161,6 +165,10 @@ def main(argv=None):
                         help="fleet name in the document (default shared)")
     parser.add_argument("--max-tasks", type=int, default=50,
                         help="maximum tasks in the snapshot (default 50)")
+    parser.add_argument("--cockpit-home", default=None,
+                        help="directory holding ai_settings.json and active_turns.json (read-only)")
+    parser.add_argument("--chat-runner", default=None,
+                        help="runner name of the machine hosting the chat")
     parser.add_argument("--path", default=DEFAULT_PATH,
                         help="collector path to POST to (default %s)" % DEFAULT_PATH)
     parser.add_argument("--interval", type=float, default=15.0,
@@ -174,7 +182,9 @@ def main(argv=None):
     hostname = args.hostname if args.hostname is not None else socket.gethostname()
 
     if args.print_doc:
-        document = _document(args.home, args.name, args.max_tasks, hostname)
+        document = _document(args.home, args.name, args.max_tasks, hostname,
+                             cockpit_home=args.cockpit_home,
+                             chat_runner=args.chat_runner)
         sys.stdout.write(json.dumps(document) + "\n")
         sys.stdout.flush()
         return 0
@@ -197,7 +207,9 @@ def main(argv=None):
 
     if args.once:
         reason = _post(opener, url, token,
-                       _document(args.home, args.name, args.max_tasks, hostname))
+                       _document(args.home, args.name, args.max_tasks, hostname,
+                                 cockpit_home=args.cockpit_home,
+                                 chat_runner=args.chat_runner))
         if reason is not None:
             _log_failure(reason)
             return 1
@@ -207,7 +219,9 @@ def main(argv=None):
     try:
         while True:
             reason = _post(opener, url, token,
-                           _document(args.home, args.name, args.max_tasks, hostname))
+                           _document(args.home, args.name, args.max_tasks, hostname,
+                                     cockpit_home=args.cockpit_home,
+                                     chat_runner=args.chat_runner))
             if reason is not None:
                 _log_failure(reason)
             time.sleep(interval)
