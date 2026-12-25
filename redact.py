@@ -23,21 +23,36 @@ _MIN_VALUE = 8
 
 # The label is optional: PKCS#8 uses 'BEGIN PRIVATE KEY' with no label. The
 # body stays bounded so an unterminated block still costs bounded work per
-# start position.
+# start position. The header alone is a finding for a caller that only reports
+# what it sees; redacting a key needs the whole block.
+_PEM_HEADER = r"-----BEGIN (?P<label>[A-Z0-9 ]*)PRIVATE KEY-----"
 _PEM = re.compile(
-    r"-----BEGIN (?P<label>[A-Z0-9 ]*)PRIVATE KEY-----"
-    r"[A-Za-z0-9+/=\s]{0,16384}"
-    r"-----END (?P=label)PRIVATE KEY-----"
+    _PEM_HEADER
+    + r"[A-Za-z0-9+/=\s]{0,16384}"
+    + r"-----END (?P=label)PRIVATE KEY-----"
 )
 # A real JWT header starts with '{"', so the 4th base64 char after 'eyJ' is
 # always alphanumeric; requiring one keeps 'eyJ-' repeated input from ever
-# entering the bounded segment quantifiers.
-_JWT = re.compile(r"eyJ[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.[A-Za-z0-9_-]{1,1024}\.[A-Za-z0-9_-]{1,256}")
+# entering the bounded segment quantifiers. The caps are sized by the longest
+# segment a real token carries, not the shortest: an RS256 header with a 'kid'
+# runs to about 100 base64 characters and a claim set passes 1024, so a tighter
+# cap stops matching in the middle of the token and leaves the token itself in
+# the text. Bounded they stay, so each start position still costs bounded work.
+_JWT = re.compile(
+    r"eyJ[A-Za-z0-9][A-Za-z0-9_-]{0,1023}"
+    r"\.[A-Za-z0-9_-]{1,4095}"
+    r"\.[A-Za-z0-9_-]{1,1023}"
+)
 _ANTHROPIC_KEY = re.compile(r"sk-ant-[A-Za-z0-9_-]{16,256}")
 # 'sk-' must not be preceded by a letter, digit, '_' or '-', so ordinary words
-# like 'task-2026-...' or 'risk-...' are not mistaken for a key.
-_OPENAI_KEY = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,256}")
-_GITHUB_TOKEN = re.compile(r"gh[pousr]_[A-Za-z0-9]{30,100}")
+# like 'task-2026-...' or 'risk-...' are not mistaken for a key. The body floor
+# stays at 16 characters: these are the patterns the cockpit's apply and push
+# scans refuse (see SECRET_PATTERNS), so every character of floor a pattern
+# gains is a token those scans stop refusing.
+_OPENAI_KEY = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,255}")
+# Same 16-character floor, for the same reason: 'ghp_short' is not a token, but
+# a 16 to 29 character body is one the older diff scan already refused.
+_GITHUB_TOKEN = re.compile(r"gh[pousr]_[A-Za-z0-9]{16,255}")
 _GITHUB_PAT = re.compile(r"github_pat_[A-Za-z0-9_]{20,100}")
 _AWS_KEY_ID = re.compile(r"\bAKIA[A-Z0-9]{16}\b")
 _GOOGLE_API_KEY = re.compile(r"\bAIza[A-Za-z0-9_-]{35}\b")
@@ -67,6 +82,21 @@ _SIMPLE = (
     (_AWS_KEY_ID, "aws-access-key-id"),
     (_GOOGLE_API_KEY, "google-api-key"),
     (_SLACK_TOKEN, "slack-token"),
+)
+
+#: The shapes a secret is recognizable by on its own, as ``(kind, pattern)``
+#: pairs: ``_SIMPLE`` reordered, plus the bare PEM header -- a caller that only
+#: reports what it sees flags a key still being pasted, before its block is
+#: complete. A caller that must *refuse* text rather than rewrite it (the
+#: cockpit's apply and push diff scans) matches these same patterns, so a shape
+#: added here can never be caught by the redactor and missed by the scan. The
+#: contextual forms are deliberately absent: without :func:`_assignment_repl`'s
+#: code check, an ordinary ``api_key = settings.api_key`` line would read as a
+#: secret. Every floor and cap above is therefore part of that scan's coverage
+#: too: tightening one narrows what a push is allowed to land, not only what a
+#: log line shows.
+SECRET_PATTERNS = tuple((kind, pattern) for pattern, kind in _SIMPLE) + (
+    ("private-key", re.compile(_PEM_HEADER)),
 )
 
 

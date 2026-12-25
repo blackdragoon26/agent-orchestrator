@@ -34,6 +34,7 @@ from types import SimpleNamespace
 
 import cockpit_server
 import fleet_cockpit_admin as admin
+import redact
 from fleet_cockpit_vibe import ConfirmWaits
 
 SHA = "c7dfa73315f2b3871ef9e39362a4c333a451e2ec"
@@ -45,6 +46,67 @@ TREE = "4e6f742d612d7265616c2d747265652d6964"
 FAKE_OPENAI_KEY = "sk" + "-" + "abcdefghijklmnopqrstuvwx"
 FAKE_AWS_KEY_ID = "AKIA" + "ABCDEFGHIJKLMNOP"
 FAKE_GITHUB_TOKEN = "ghp" + "_" + "abcdefghijklmnopqrstu"
+
+
+def _b64url(claims):
+    """One JWT segment, encoded the way a real token carries it."""
+    raw = json.dumps(claims, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+#: An RS256 token's header names its signing key, so its first segment is far
+#: longer than a bare HS256 one -- long enough that a header cap sized for the
+#: short form stops matching inside the token and lets the whole token through.
+LONG_HEADER_JWT = ".".join((
+    _b64url({"alg": "RS256", "typ": "JWT",
+             "kid": "2026-07-key-rotation-4f2b9c1e"}),
+    _b64url({"iss": "https://auth.fleet.example", "sub": "admin-7f2c",
+             "exp": 1893456000, "scope": "cockpit:apply"}),
+    "sT9Yq2LmXp7Rk4VnJ8Wc3Bd6Fg1Hj5Kc0Lp2Qr8SvuE4Wm7Za1Bc3De5Fg7Hi9Jk",
+))
+
+#: A token body of the shortest length the scan has always refused. A raised
+#: floor here would be a key format the diff scan stops refusing.
+SHORT_OPENAI_KEY = "sk-" + "A1b2C3d4E5f6G7h8"
+
+#: Secret shapes ``redact`` recognizes, each assembled from pieces: the diff
+#: scan must count every one of them, and only count it in an added line. The
+#: long-header JWT and the short token bodies pin coverage the scan already had.
+DIFF_SECRETS = (
+    ("anthropic", "sk-ant-" + "api03-" + "Zz9Yy8Xx7Ww6Vv5Uu4Tt" * 2),
+    ("openai-project", "sk-proj-" + "A1b2C3d4E5f6G7h8I9j0" * 2),
+    ("openai-short", SHORT_OPENAI_KEY),
+    ("google-api", "AIza" + "SyD-abcdefghijklmnopqrstuvwxyz12345"),
+    ("github-refresh", "ghr_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"),
+    ("github-oauth", "gho_" + "q" * 36),
+    ("github-short", FAKE_GITHUB_TOKEN),
+    ("github-pat", "github_pat_" + "11ABCDEFG0" + "x" * 40),
+    ("aws", "AKIA" + "IOSFODNN7EXAMPLE"),
+    ("slack", "xox" + "b-123456789012-1234567890123-"
+              + "AbCdEfGhIjKlMnOpQrStUvWx"),
+    ("jwt", "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+            + ".dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"),
+    ("jwt-rs256-kid", LONG_HEADER_JWT),
+)
+
+#: A private key's header alone: the scan refuses a key that is still being
+#: pasted, while ``redact`` needs the whole block to mask it.
+PEM_HEADER = "-----BEGIN " + "RSA PRIVATE KEY-----"
+
+#: Added lines of ordinary code: an identifier that merely starts like a
+#: prefix, a task slug, a commit sha, a value read from the environment.
+DIFF_BENIGN = (
+    "+import sklearn  # scikit-learn naming, not a key",
+    "+slug = 'task-2026-12-07-secrets-audit'",
+    "+risk = 'risk-assessment-for-the-quarterly-planning-cycle'",
+    "+sha = '3f786850e387550fdab836ed7e6dc881de23001b'",
+    "+note = 'AKIA is a prefix but AKIA123 is too short'",
+    "+short = 'ghp_short'",
+    "+token = os.environ.get('FLEET_TOKEN', '')",
+    "+api_key = settings.api_key",
+    "+password = getpass.getpass('pass: ')",
+    "+    self.assertEqual(scan_diff(diff), (0, []))",
+)
 FLEET_HOME = os.path.join(os.sep, "home", "fleet")
 
 
@@ -2052,6 +2114,112 @@ class TestPushExecution(unittest.TestCase):
             self.push(run)
         self.assertEqual(caught.exception.status, 502)
         self.assertIn("privacy scan", caught.exception.message)
+
+
+class TestDiffSecretScan(unittest.TestCase):
+    """The apply and push scans read ``redact``'s patterns, not a shorter copy.
+
+    A key format the redactor knows must be refused by the diff scan too: an
+    ``sk-ant-``, ``sk-proj-``, ``AIza`` or ``ghr_`` token that reached a log as
+    ``[REDACTED:...]`` must never reach a pushed commit, and ordinary code that
+    merely looks like a prefix must still pass.
+    """
+
+    def scan(self, *added):
+        diff = "".join("+%s\n" % line for line in added)
+        return admin.scan_diff("--- a/notes.md\n+++ b/notes.md\n" + diff)
+
+    def test_the_scan_reads_the_redactors_own_patterns(self):
+        self.assertEqual(tuple(admin.SECRET_PATTERNS),
+                         tuple(redact.SECRET_PATTERNS))
+
+    def test_every_shape_the_redactor_masks_is_counted_in_a_diff(self):
+        for kind, secret in DIFF_SECRETS:
+            with self.subTest(kind=kind):
+                # the fixture really is a shape the redactor recognizes
+                self.assertNotIn(secret, redact.redact("x " + secret + " y"))
+                self.assertEqual(self.scan("key = " + secret), (1, ["notes.md"]))
+
+    def test_the_count_and_the_file_names_are_all_that_leave_the_scan(self):
+        for kind, secret in DIFF_SECRETS:
+            with self.subTest(kind=kind):
+                count, names = self.scan("key = " + secret)
+                self.assertEqual(count, 1)
+                self.assertEqual(names, ["notes.md"])
+                self.assertNotIn(secret, repr((count, names)))
+
+    def test_an_unfinished_private_key_header_is_refused(self):
+        self.assertEqual(self.scan("key = " + PEM_HEADER), (1, ["notes.md"]))
+        # the redactor needs the whole block; the scan refuses the header alone
+        self.assertIn(PEM_HEADER, redact.redact(PEM_HEADER))
+
+    def test_a_jwt_header_longer_than_an_hs256_one_is_still_a_finding(self):
+        header = LONG_HEADER_JWT.split(".")[0]
+        # a header carrying a 'kid' is the ordinary RS256 case: its first
+        # segment alone is longer than the HS256 token above, whole
+        self.assertGreater(len(header), 80)
+        self.assertEqual(self.scan(LONG_HEADER_JWT), (1, ["notes.md"]))
+        self.assertNotIn(LONG_HEADER_JWT, redact.redact(LONG_HEADER_JWT))
+
+    def test_token_bodies_shorter_than_thirty_characters_are_still_findings(self):
+        for kind, secret in (("github", FAKE_GITHUB_TOKEN),
+                             ("openai", SHORT_OPENAI_KEY)):
+            with self.subTest(kind=kind):
+                # no assignment on the line: only the token's own shape can match
+                self.assertEqual(self.scan(secret), (1, ["notes.md"]))
+                self.assertNotIn(secret, redact.redact(secret))
+
+    def test_ordinary_code_is_not_a_secret(self):
+        diff = "--- a/notes.md\n+++ b/notes.md\n" + "\n".join(DIFF_BENIGN) + "\n"
+        self.assertEqual(admin.scan_diff(diff), (0, []))
+
+    def test_only_added_lines_are_scanned(self):
+        secret = DIFF_SECRETS[0][1]
+        head = "--- a/notes.md\n+++ b/notes.md\n"
+        self.assertEqual(admin.scan_diff(head + "-key = %s\n" % secret), (0, []))
+        self.assertEqual(admin.scan_diff(head + " key = %s\n" % secret), (0, []))
+        self.assertEqual(admin.scan_diff(head + "+key = %s\n" % secret),
+                         (1, ["notes.md"]))
+
+    def test_apply_refuses_the_shapes_the_scan_used_to_miss(self):
+        for kind, secret in self.missed_shapes():
+            with self.subTest(kind=kind):
+                fixture = ReadyTask(self)
+                patch = ("--- a/notes.txt\n+++ b/notes.txt\n+key = %s\n"
+                         % secret).encode("utf-8")
+                worker = admin.AdminExecutor(ops=fixture.ops(patch=patch),
+                                            repo_root=fixture.root)
+                with self.assertRaises(admin.AdminDenied) as caught:
+                    worker.run_risky("apply", {"task": "t-ready"})
+                self.assertIn("secret-shaped", caught.exception.message)
+                self.assertIn("notes.txt", caught.exception.message)
+                self.assertNotIn(secret, caught.exception.message)
+                self.assertEqual(fixture.head(), fixture.base)
+
+    def test_push_refuses_the_shapes_the_scan_used_to_miss(self):
+        for kind, secret in self.missed_shapes():
+            with self.subTest(kind=kind):
+                run = PushFake(diff="--- a/x\n+++ b/notes.md\n+key = %s\n"
+                                    % secret)
+                with self.assertRaises(admin.AdminDenied) as caught:
+                    executor(run=run, privacy_scan="/scan.sh").run_risky(
+                        "push", {})
+                self.assertIn("notes.md", caught.exception.message)
+                self.assertNotIn(secret, caught.exception.message)
+
+    @staticmethod
+    def missed_shapes():
+        """The shapes the scan used to miss: the issue's four, plus a PEM header."""
+        named = ("anthropic", "openai-project", "google-api", "github-refresh")
+        shapes = [(kind, secret) for kind, secret in DIFF_SECRETS
+                  if kind in named]
+        return shapes + [("private-key", PEM_HEADER)]
+
+    def test_a_push_of_ordinary_code_is_not_refused(self):
+        run = PushFake(diff="--- a/x\n+++ b/notes.md\n"
+                            + "\n".join(DIFF_BENIGN) + "\n")
+        out = executor(run=run, privacy_scan="/scan.sh").run_risky("push", {})
+        self.assertIn("push: %s -> main" % SHA[:7], out)
 
 
 class TestPushOnTheCockpitHost(unittest.TestCase):

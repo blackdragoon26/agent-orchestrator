@@ -31,9 +31,9 @@ A prepared card is also announced on the operator's phone through ntfy (see
 alert is best effort and off-thread, and its url, topic and credentials never
 reach a log line, an answer or a transcript.
 
-Stdlib only. No secret is ever logged: the per-conversation admin token is
-generated here, compared by digest, and never written to a file, a message or
-a log line.
+Stdlib and this repository's own ``redact`` only. No secret is ever logged: the
+per-conversation admin token is generated here, compared by digest, and never
+written to a file, a message or a log line.
 """
 
 import base64
@@ -53,6 +53,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+import redact
 
 # The two action classes. Anything not listed is refused outright.
 SAFE_ACTIONS = ("status", "runners", "machines", "logs", "review")
@@ -180,18 +182,13 @@ ATTRIBUTION = (
 DEFAULT_CONFIRM_TTL = 3600.0
 DEFAULT_POLL_INTERVAL = 0.5
 
-#: Secret shapes the apply and push scans refuse to see in a diff. A match is
-#: counted and named by file only: the matched line itself never leaves
-#: :func:`scan_diff`, so no secret can reach a message, a log or a transcript.
-SECRET_PATTERNS = (
-    ("openai", re.compile(r"sk-[A-Za-z0-9]{16,}")),
-    ("github", re.compile(r"gh[pous]_[A-Za-z0-9]{16,}")),
-    ("github-pat", re.compile(r"github_pat_[A-Za-z0-9_]{20,}")),
-    ("aws", re.compile(r"AKIA[0-9A-Z]{16}")),
-    ("slack", re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}")),
-    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
-    ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.")),
-)
+#: Secret shapes the apply and push scans refuse to see in a diff: ``redact``'s
+#: own definitions, imported rather than restated, so a format the redactor
+#: knows (``sk-ant-``, ``sk-proj-``, ``AIza``, ``ghr_`` ...) can never be caught
+#: there and missed here. A match is counted and named by file only: the
+#: matched line itself never leaves :func:`scan_diff`, so no secret can reach a
+#: message, a log or a transcript.
+SECRET_PATTERNS = redact.SECRET_PATTERNS
 
 #: The exact trailer every commit to land carries.
 SIGN_OFF = "Signed-off-by: %s <%s>" % (COMMIT_NAME, COMMIT_EMAIL)
@@ -974,11 +971,14 @@ def _deletable(target):
 
 
 def scan_diff(text):
-    """(hit count, sorted file names) of secret-shaped lines in a diff.
+    """(hit count, sorted file names) of secret-shaped added lines in a diff.
 
-    Only the file names leave this function; the matched line itself never
-    does, so a refused push or apply can never echo a secret back through an
-    HTTP answer or a transcript.
+    The patterns are ``redact``'s own (see :data:`SECRET_PATTERNS`), so every
+    shape the redactor masks is refused here too. Only added lines are read:
+    what a diff removes is already in history and lands nowhere. Only the file
+    names leave this function; the matched line itself never does, so a refused
+    push or apply can never echo a secret back through an HTTP answer or a
+    transcript.
     """
     hits = []
     path = ""
@@ -988,12 +988,10 @@ def scan_diff(text):
             if path.startswith("b/"):
                 path = path[2:]
             continue
-        if line.startswith(("---", "+++")) or not line.strip():
+        if not line.startswith("+"):
             continue
-        for _label, pattern in SECRET_PATTERNS:
-            if pattern.search(line):
-                hits.append(path or "?")
-                break
+        if any(pattern.search(line) for _kind, pattern in SECRET_PATTERNS):
+            hits.append(path or "?")
     return len(hits), sorted(set(hits))
 
 
