@@ -199,6 +199,13 @@ if mode == "slowstream":
     time.sleep(30)
     sys.exit(0)
 
+if mode == "badbytes":
+    # A tool that prints binary or Latin-1 bytes must not kill the turn.
+    sys.stdout.buffer.write(b"\x81\x8d\n")
+    sys.stdout.buffer.flush()
+    sys.stderr.buffer.write(b"binary \x81\x8d output\n")
+    sys.stderr.buffer.flush()
+
 sys.stdout.write(json.dumps(entries) + "\n")
 if mode != "nousage":
     write_export()
@@ -400,6 +407,16 @@ class VibeRunnerTest(unittest.TestCase):
         self.set_mode("nousage")
         result = self.runner.create("sid", str(self.workdir), "go", str(self.out))
         self.assertIsNone(result.usage)
+
+    def test_invalid_utf8_bytes_are_replaced(self):
+        """A tool that prints binary or Latin-1 bytes must not kill the turn."""
+        self.set_mode("badbytes")
+        # Run the stub through this interpreter so the test works off POSIX too.
+        runner = VibeRunner([sys.executable, str(self.stub)], self.vibe_home,
+                            "test-model", 6, 60000, 180, 5.0, environ=self.env)
+        result = runner.create("sid", str(self.workdir), "go", str(self.out))
+        self.assertEqual(result.reply, "Hello world")
+        self.assertFalse(result.stopped)
 
     def test_streaming_stdout_is_parsed_live_with_a_step_per_entry(self):
         """--output streaming: one JSON entry per line; the step callback sees
