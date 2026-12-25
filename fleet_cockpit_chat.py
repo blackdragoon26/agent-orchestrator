@@ -2761,8 +2761,14 @@ class ChatEngine:
                 )
                 notice = ("Not done yet — code review did not pass (%s) and "
                           "the fix round could not start." % details)
-                self.store.append_message(conversation_id, "system", notice)
                 reply = (notice + "\n\n" + reply.strip()) if reply.strip() else notice
+                try:
+                    # A store that fails on the notice must never hide the
+                    # provider's own failure, nor stop the answer below from
+                    # being saved: the notice is already folded into it.
+                    self.store.append_message(conversation_id, "system", notice)
+                except Exception:
+                    pass
                 try:
                     self._store_answer(conversation_id, reply, run)
                 except Exception:

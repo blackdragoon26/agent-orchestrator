@@ -1433,6 +1433,41 @@ class ReviewFixRoundFailureTest(unittest.TestCase):
         self.assertEqual(
             self.store.get_conversation(conversation["id"])["total_tokens"], 200)
 
+    def test_a_store_error_on_notice_never_hides_fix_round_failure(self):
+        conversation = self.conversation()
+        error = ProviderUnavailableError("antigravity", "signed out")
+        engine, _vibe = self.engine(
+            [editing_run("x = 2\n", "Updated app.py, all done."),
+             failing_run(error)],
+            lambda **kwargs: {"verdict": "reject",
+                              "reason": "missing bounds check",
+                              "reviewer": "claude/sonnet"})
+
+        real_append = self.store.append_message
+
+        def append(conversation_id, role, text, *args, **kwargs):
+            if role == "system":
+                raise OSError("disk full")
+            return real_append(conversation_id, role, text, *args, **kwargs)
+
+        self.store.append_message = append
+
+        # The store blowing up on the notice cannot swallow the provider's
+        # failure, which is the error the human has to see.
+        with self.assertRaises(ProviderUnavailableError) as caught:
+            engine.run(conversation["id"], "change x to 2")
+        self.assertEqual(caught.exception.provider, "antigravity")
+
+        # Nor can it cost the first answer: the notice is folded into it, so
+        # the transcript has one user row and one assistant row carrying both.
+        messages = self.messages(conversation)
+        self.assertEqual([message["role"] for message in messages],
+                         ["user", "assistant"])
+        self.assertIn("Not done yet", messages[1]["text"])
+        self.assertIn("Updated app.py, all done.", messages[1]["text"])
+        self.assertEqual(
+            self.store.get_conversation(conversation["id"])["total_tokens"], 120)
+
 
 class RepoCodeSignatureTest(unittest.TestCase):
     """The review gate's snapshot sees an edit anywhere in an untracked file.
