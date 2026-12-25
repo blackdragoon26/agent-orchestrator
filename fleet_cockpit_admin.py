@@ -3516,7 +3516,9 @@ class AdminExecutor:
         return path
 
     def _check_commits(self, repo, base=""):
-        """Every commit to push: the human's exact identity, ``-s``, no AI.
+        """Every first-parent commit to push: the human's exact identity and
+        ``-s``; every commit in the range (including merged PR branches): no
+        AI attribution.
 
         Both halves are scanned: each message for attribution, and the range
         diff for secret-shaped lines and for attribution lines a patch would
@@ -3527,6 +3529,12 @@ class AdminExecutor:
                              "git rev-list").split()
         if not shas:
             raise AdminDenied("refused: there is nothing new to push")
+        if len(shas) > 1:
+            first_parents = set(self._require(
+                self._local(["git", "-C", repo, "rev-list", "--first-parent", rev]),
+                "git rev-list --first-parent").split())
+        else:
+            first_parents = set(shas)
         for sha in shas:
             meta = self._require(self._local([
                 "git", "-C", repo, "show", "-s",
@@ -3534,17 +3542,18 @@ class AdminExecutor:
             fields = meta.split("\x00", 4)
             if len(fields) < 5:
                 raise AdminError(502, "cannot read commit %s" % sha[:7])
-            for pair in ((fields[0].strip(), fields[1].strip()),
-                         (fields[2].strip(), fields[3].strip())):
-                if pair != (COMMIT_NAME, COMMIT_EMAIL):
-                    raise AdminDenied("refused: %s is %s <%s>, not %s <%s>"
-                                      % (sha[:7], pair[0], pair[1],
-                                         COMMIT_NAME, COMMIT_EMAIL))
             body = fields[4]
             check_attribution(body)
-            if SIGN_OFF not in [line.strip() for line in body.splitlines()]:
-                raise AdminDenied("refused: %s carries no %s trailer"
-                                  % (sha[:7], "Signed-off-by"))
+            if sha in first_parents:
+                for pair in ((fields[0].strip(), fields[1].strip()),
+                             (fields[2].strip(), fields[3].strip())):
+                    if pair != (COMMIT_NAME, COMMIT_EMAIL):
+                        raise AdminDenied("refused: %s is %s <%s>, not %s <%s>"
+                                          % (sha[:7], pair[0], pair[1],
+                                             COMMIT_NAME, COMMIT_EMAIL))
+                if SIGN_OFF not in [line.strip() for line in body.splitlines()]:
+                    raise AdminDenied("refused: %s carries no %s trailer"
+                                      % (sha[:7], "Signed-off-by"))
         diff = self._require(self._local(["git", "-C", repo, "diff", rev]),
                              "git diff")
         count, names = scan_diff(diff)

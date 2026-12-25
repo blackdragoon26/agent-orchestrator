@@ -3865,5 +3865,78 @@ class ExtractTaskReviewersTest(unittest.TestCase):
             self.assertEqual(reviewer, "", verdict)
 
 
+class CheckCommitsMergePRTest(unittest.TestCase):
+    """_check_commits allows signed-off merge commits of external contributor PRs
+    while still enforcing identity on first-parent commits and no AI lines anywhere."""
+
+    def _git(self, repo, *args, name=None, email=None):
+        env = dict(os.environ)
+        env["GIT_AUTHOR_NAME"] = name or admin.COMMIT_NAME
+        env["GIT_AUTHOR_EMAIL"] = email or admin.COMMIT_EMAIL
+        env["GIT_COMMITTER_NAME"] = name or admin.COMMIT_NAME
+        env["GIT_COMMITTER_EMAIL"] = email or admin.COMMIT_EMAIL
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        proc = subprocess.run(["git", "-C", str(repo), *args],
+                              env=env, capture_output=True, text=True, check=True)
+        return proc.stdout.strip()
+
+    def test_real_merge_of_external_contributor_pr_passes_check_commits(self):
+        tmp = tempfile.TemporaryDirectory(prefix="merge-pr-")
+        self.addCleanup(tmp.cleanup)
+        repo = os.path.join(tmp.name, "repo")
+        os.makedirs(repo)
+        self._git(repo, "init", "-b", "main")
+        with open(os.path.join(repo, "a.txt"), "w", encoding="utf-8") as fh:
+            fh.write("base\n")
+        self._git(repo, "add", "a.txt")
+        self._git(repo, "commit", "-s", "-m", "base commit")
+        base_sha = self._git(repo, "rev-parse", "HEAD")
+
+        # External contributor PR commit without blackdragoon26 sign-off
+        self._git(repo, "checkout", "-b", "pr-branch")
+        with open(os.path.join(repo, "b.txt"), "w", encoding="utf-8") as fh:
+            fh.write("contrib fix\n")
+        self._git(repo, "add", "b.txt")
+        self._git(repo, "commit", "-m", "contributor fix",
+                  name="osamaPY", email="contrib@example.com")
+
+        # Real --no-ff merge commit signed off by the repo owner
+        self._git(repo, "checkout", "main")
+        self._git(repo, "merge", "--no-ff", "--signoff", "-m",
+                  "Merge pull request #58 from osamaPY/fix", "pr-branch")
+
+        ex = admin.AdminExecutor(repo_root=repo, home=tmp.name)
+        ex._check_commits(repo, base_sha)
+
+    def test_external_pr_commit_with_ai_attribution_is_still_refused(self):
+        tmp = tempfile.TemporaryDirectory(prefix="merge-pr-ai-")
+        self.addCleanup(tmp.cleanup)
+        repo = os.path.join(tmp.name, "repo")
+        os.makedirs(repo)
+        self._git(repo, "init", "-b", "main")
+        with open(os.path.join(repo, "a.txt"), "w", encoding="utf-8") as fh:
+            fh.write("base\n")
+        self._git(repo, "add", "a.txt")
+        self._git(repo, "commit", "-s", "-m", "base commit")
+        base_sha = self._git(repo, "rev-parse", "HEAD")
+
+        self._git(repo, "checkout", "-b", "pr-branch")
+        with open(os.path.join(repo, "b.txt"), "w", encoding="utf-8") as fh:
+            fh.write("contrib fix\n")
+        self._git(repo, "add", "b.txt")
+        self._git(repo, "commit", "-m",
+                  "contributor fix\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+                  name="osamaPY", email="contrib@example.com")
+
+        self._git(repo, "checkout", "main")
+        self._git(repo, "merge", "--no-ff", "--signoff", "-m",
+                  "Merge pull request #99", "pr-branch")
+
+        ex = admin.AdminExecutor(repo_root=repo, home=tmp.name)
+        with self.assertRaises(admin.AdminDenied):
+            ex._check_commits(repo, base_sha)
+
+
 if __name__ == "__main__":
     unittest.main()
