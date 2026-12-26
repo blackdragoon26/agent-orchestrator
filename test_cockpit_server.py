@@ -22,6 +22,7 @@ import threading
 import time
 import unittest
 import http.client
+import io
 import urllib.error
 import urllib.request
 from types import SimpleNamespace
@@ -1073,12 +1074,17 @@ class CockpitServerTest(unittest.TestCase):
         self.assertEqual(calls[0]["path"], "/v1/projects")
         self.assertEqual(calls[0]["authorization"], "Bearer " + s.queue_token)
         self.assertEqual(json.loads(calls[0]["body"]), {"name": "remoteproj", "url": url})
-        # same name + url again → 200, no re-registration
+        # same name + url again → 200, no re-clone, but the registration is
+        # retried: the queue may have been down when the project was stored
         status, doc = s.call("POST", "/v1/projects", token=s.chat,
                              body={"name": "remoteproj", "url": url})
         self.assertEqual(status, 200)
         self.assertEqual(doc["project"]["name"], "remoteproj")
-        self.assertEqual(len(self.fake_queue.calls()[before:]), 1)
+        self.assertTrue(doc["project"]["registered"])
+        retried = self.fake_queue.calls()[before:]
+        self.assertEqual(len(retried), 2)
+        self.assertEqual(retried[1]["path"], "/v1/projects")
+        self.assertEqual(json.loads(retried[1]["body"]), {"name": "remoteproj", "url": url})
         # same name, different url → 409
         status, _ = s.call("POST", "/v1/projects", token=s.chat,
                            body={"name": "remoteproj", "url": ALLOWED_PREFIX + "other"})
@@ -2399,6 +2405,7 @@ class MultiRepoProjectTest(unittest.TestCase):
 
     def test_a_multi_repo_project_sets_origin_and_upstream(self):
         s = self.srv
+        before = len(self.fake_queue.calls())
         urls = [ALLOWED_PREFIX + "p4c", ALLOWED_PREFIX + "behavioral-model"]
         status, doc = s.call("POST", "/v1/projects", token=s.chat,
                              body={"name": "multiproj", "url": urls})
@@ -2420,15 +2427,21 @@ class MultiRepoProjectTest(unittest.TestCase):
             self.assertTrue(os.path.isdir(os.path.join(path, ".git")))
         # every repository is registered on the queue under its own name with
         # its fork (origin) URL so workers can fetch fork-only PR branches
-        registered = [json.loads(call["body"]) for call in self.fake_queue.calls()]
+        registered = [json.loads(call["body"]) for call in self.fake_queue.calls()[before:]]
         self.assertEqual([(body["name"], body["url"]) for body in registered],
                          [("multiproj-p4c", FORK_PREFIX + "p4c"),
                           ("multiproj-behavioral-model", FORK_PREFIX + "behavioral-model")])
-        # the same name and the same urls again: 200, no second clone
+        # the same name and the same urls again: 200, no second clone, and both
+        # registrations are retried (the queue may have been down on the add)
         status, again = s.call("POST", "/v1/projects", token=s.chat,
                                body={"name": "multiproj", "url": urls})
         self.assertEqual(status, 200)
-        self.assertEqual(len(self.fake_queue.calls()), 2)
+        self.assertTrue(again["project"]["registered"])
+        retried = [json.loads(call["body"])
+                   for call in self.fake_queue.calls()[before + 2:]]
+        self.assertEqual([(body["name"], body["url"]) for body in retried],
+                         [("multiproj-p4c", FORK_PREFIX + "p4c"),
+                          ("multiproj-behavioral-model", FORK_PREFIX + "behavioral-model")])
         # the same name with another repository: 409
         status, _ = s.call("POST", "/v1/projects", token=s.chat,
                            body={"name": "multiproj", "url": [ALLOWED_PREFIX + "extra"]})
@@ -2461,11 +2474,12 @@ class MultiRepoProjectTest(unittest.TestCase):
         added = s.projects_root / "growing-p4c"
         self.assertTrue((added / ".git").is_dir())
         # the same url again answers with the repository it already holds,
-        # without cloning it twice
+        # without cloning it twice, and retries that one registration so a repo
+        # added while the queue was down is caught up
         status, doc = s.call("POST", "/v1/projects/growing/repos", token=s.chat,
                              body={"url": ALLOWED_PREFIX + "p4c"})
         self.assertEqual(status, 201, doc)
-        self.assertFalse(doc["registered"])
+        self.assertTrue(doc["registered"])
         self.assertEqual([repo["name"] for repo in doc["project"]["repos"]],
                          ["growing", "growing-p4c"])
         # removing it unlinks the repository and keeps the folder
@@ -6696,6 +6710,340 @@ class MultiRepoUnreachableQueueTest(unittest.TestCase):
         # the clones run locally; only the second registration is missing
         self.assertTrue(os.path.exists(s.projects_root / "halfway-alpha"))
         self.assertIn("queue unreachable", s.logs())
+
+
+class _QueueLosingOneRepository:
+    """A client for the real queue that cannot reach it under one name.
+
+    The registration itself is the real Store's: only one repository answers
+    like a queue that went away, so a partial registration is the real thing
+    and not a mock of it.
+    """
+
+    def __init__(self, queue, missing):
+        self.queue = queue
+        self.missing = missing
+        self.registered = []
+
+    def register(self, name, url):
+        if name == self.missing:
+            raise cockpit_server.QueueUnreachable("connection refused")
+        self.registered.append(name)
+        return self.queue.register(name, url)
+
+    def list_projects(self):
+        return self.queue.projects()
+
+
+_DEFAULT_QUEUE = object()
+
+
+class StoredProjectMixin:
+    """A real store, a real queue behind a real queue server, and the helpers
+    that build the state a project added while the queue was down leaves
+    behind: the local rows, none of the queue rows."""
+
+    def queue_setup(self, tmp):
+        self.tmp = Path(tmp)
+        self.submit_token = "qsubmit-" + secrets.token_hex(16)
+        self.actions_token = "qactions-" + secrets.token_hex(16)
+        self.queue = RealQueue(self.tmp / "queue", self.submit_token,
+                               self.actions_token)
+        self.addCleanup(self.queue.stop)
+        self.home = self.tmp / "home"
+        self.store = CockpitStore(self.home)
+        self.projects_root = self.tmp / "projects"
+        self.projects_root.mkdir()
+        self.registrar = cockpit_server.QueueRegistrar(self.queue.url,
+                                                       self.submit_token)
+
+    def state(self, queue=_DEFAULT_QUEUE):
+        return cockpit_server.CockpitState(
+            store=self.store, vibe=None, projects_root=str(self.projects_root),
+            turns_dir=str(self.tmp / "turns"),
+            allowed_prefixes=(ALLOWED_PREFIX,),
+            queue=self.registrar if queue is _DEFAULT_QUEUE else queue)
+
+    def stored(self, name, *folders, registered=()):
+        """One project on disk exactly like one added while the queue was down.
+
+        ``folders`` become its remote repositories (``name-folder``, each with
+        its own url); ``registered`` names the rows the queue does hold.
+        """
+        repos = []
+        for folder in folders:
+            path = self.projects_root / ("%s-%s" % (name, folder))
+            path.mkdir()
+            repos.append({"name": "%s-%s" % (name, folder), "path": str(path),
+                          "url": ALLOWED_PREFIX + folder,
+                          "origin": None, "upstream": None})
+        self.store.add_project(name, repos[0]["path"], repos[0]["url"],
+                               "remote", repos=repos, fleet_owned=True)
+        for folder in registered:
+            self.assertTrue(self.queue.register("%s-%s" % (name, folder),
+                                                ALLOWED_PREFIX + folder))
+        return repos
+
+    def stored_local(self, name):
+        path = self.projects_root / name
+        path.mkdir()
+        (path / "README.md").write_text("# %s\n" % name)
+        self.store.add_project(name, str(path), None, "local")
+
+    def quiet_stderr(self):
+        stream = io.StringIO()
+        patcher = mock.patch.object(sys, "stderr", stream)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return stream
+
+    def count_queue_registrations(self):
+        """Record the names the queue's store registers from now on."""
+        calls = []
+        original = self.queue.store.register_project
+
+        def counting(name, url):
+            calls.append(name)
+            return original(name, url)
+
+        self.queue.store.register_project = counting
+        self.addCleanup(setattr, self.queue.store, "register_project", original)
+        return calls
+
+
+class ProjectCatchUpAddTest(StoredProjectMixin, unittest.TestCase):
+    """A repeat project add catches up on a registration the queue never got
+    (issue #49).
+
+    The operator's retry of the same name and urls is the natural moment: the
+    repositories are registered again (no second clone), a repository added
+    twice retries only itself, and ``registered`` tells the truth about a row
+    the queue already held.
+    """
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.queue_setup(tmp)
+        self.srv = Cockpit(self.tmp / "cockpit", queue_url=self.queue.url,
+                           remotes=("alpha", "beta"), seed=False,
+                           queue_submit_token=self.submit_token,
+                           queue_actions_token=self.actions_token)
+        self.addCleanup(self.srv.stop)
+        self.srv.wait_listening()
+
+    def add(self, name, *folders):
+        return self.srv.call("POST", "/v1/projects", token=self.srv.chat,
+                             body={"name": name,
+                                   "url": [ALLOWED_PREFIX + f for f in folders]})
+
+    def test_a_repeat_add_registers_a_project_stored_while_the_queue_was_down(self):
+        s = self.srv
+        status, doc = self.add("stored", "alpha")
+        self.assertEqual(status, 201, doc)
+        self.assertTrue(doc["project"]["registered"])
+        # the shape of an add made while the queue was away: the project and
+        # its clone are on disk and the queue holds no row for them
+        self.assertTrue(self.queue.store.unregister_unused_project("stored")["unregistered"])
+        self.assertEqual(self.queue.projects(), [])
+        folder = s.projects_root / "stored"
+        before = os.stat(folder)
+        status, doc = self.add("stored", "alpha")
+        self.assertEqual(status, 200, doc)
+        self.assertTrue(doc["project"]["registered"])
+        self.assertEqual(self.queue.projects(), ["stored"])
+        # no duplicate clone: the same folder, untouched, and one project row
+        after = os.stat(folder)
+        self.assertEqual((after.st_ino, after.st_ctime_ns),
+                         (before.st_ino, before.st_ctime_ns))
+        self.assertEqual([entry.name for entry in s.projects_root.iterdir()], ["stored"])
+        self.assertEqual([p["name"] for p in
+                          s.call("GET", "/v1/projects", token=s.chat)[1]["projects"]],
+                         ["stored"])
+
+    def test_a_repeat_repo_add_registers_only_the_matching_repository(self):
+        s = self.srv
+        status, doc = self.add("growing", "alpha", "beta")
+        self.assertEqual(status, 201, doc)
+        self.assertEqual(self.queue.projects(), ["growing-alpha", "growing-beta"])
+        # the queue lost beta alone: it was down when beta was registered
+        self.assertTrue(self.queue.store.unregister_unused_project("growing-beta")["unregistered"])
+        calls = self.count_queue_registrations()
+        status, doc = s.call("POST", "/v1/projects/growing/repos", token=s.chat,
+                             body={"url": ALLOWED_PREFIX + "beta"})
+        self.assertEqual(status, 201, doc)
+        self.assertTrue(doc["registered"])
+        self.assertEqual(doc["repo"]["name"], "growing-beta")
+        # only the matching repository was retried, never its sibling
+        self.assertEqual(calls, ["growing-beta"])
+        self.assertEqual(self.queue.projects(), ["growing-alpha", "growing-beta"])
+
+    def test_registered_is_true_for_a_row_the_queue_already_held(self):
+        s = self.srv
+        status, doc = self.add("shared", "alpha")
+        self.assertEqual(status, 201, doc)
+        self.assertTrue(doc["project"]["registered"])
+        # the repeat add finds the row on the queue (200, not 201): the queue
+        # holds the project, so registered is true
+        status, doc = self.add("shared", "alpha")
+        self.assertEqual(status, 200, doc)
+        self.assertTrue(doc["project"]["registered"])
+        self.assertEqual(self.queue.projects(), ["shared"])
+
+
+class PartialRegistrationReportTest(StoredProjectMixin, unittest.TestCase):
+    """``registered`` on a repeat add: true when the queue holds every
+    repository, false as soon as one of them cannot be reached."""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.queue_setup(tmp)
+
+    def test_registered_is_true_when_the_queue_already_held_the_rows(self):
+        self.stored("held", "alpha", registered=("alpha",))
+        project, created, registered, warning = cockpit_server.add_remote_project(
+            self.state(), "held", [ALLOWED_PREFIX + "alpha"])
+        self.assertFalse(created)
+        self.assertTrue(registered)
+        self.assertIsNone(warning)
+        self.assertEqual(self.queue.projects(), ["held-alpha"])
+
+    def test_registered_is_false_when_one_repository_cannot_be_reached(self):
+        self.stored("half", "alpha", "beta")
+        self.quiet_stderr()
+        state = self.state(_QueueLosingOneRepository(self.queue, "half-beta"))
+        project, created, registered, warning = cockpit_server.add_remote_project(
+            state, "half", [ALLOWED_PREFIX + "alpha", ALLOWED_PREFIX + "beta"])
+        # the first repository registered (201), the second could not be
+        # reached: the project is not fully registered, so registered is false
+        self.assertFalse(created)
+        self.assertFalse(registered)
+        self.assertEqual(self.queue.projects(), ["half-alpha"])
+
+
+class UnregisteredProjectSyncTest(StoredProjectMixin, unittest.TestCase):
+    """The periodic catch-up: ``sync_unregistered_projects`` registers the
+    stored remote repositories the queue does not hold, and keeps going past a
+    repository the queue refuses (issue #49)."""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.queue_setup(tmp)
+
+    def test_it_registers_missing_remote_repositories_and_skips_local_projects(self):
+        self.stored("dropped", "alpha", "beta", registered=("alpha",))
+        self.stored_local("mine")
+        registered = cockpit_server.sync_unregistered_projects(self.state())
+        self.assertEqual(sorted(registered), ["dropped-beta"])
+        self.assertEqual(self.queue.projects(), ["dropped-alpha", "dropped-beta"])
+
+    def test_a_second_pass_registers_nothing(self):
+        self.stored("dropped", "alpha")
+        self.assertEqual(cockpit_server.sync_unregistered_projects(self.state()),
+                         ["dropped-alpha"])
+        calls = self.count_queue_registrations()
+        self.assertEqual(cockpit_server.sync_unregistered_projects(self.state()), [])
+        self.assertEqual(calls, [])
+        self.assertEqual(self.queue.projects(), ["dropped-alpha"])
+
+    def test_it_holds_the_projects_lock_across_the_whole_pass(self):
+        self.stored("dropped", "alpha")
+        state = self.state()
+        held = []
+
+        def check():
+            locked = state.projects_lock.acquire(blocking=False)
+            if locked:
+                state.projects_lock.release()
+            held.append(locked)
+
+        real = self.registrar
+
+        class Probe:
+            def list_projects(inner):
+                check()
+                return real.list_projects()
+
+            def register(inner, name, url):
+                check()
+                return real.register(name, url)
+
+        state.queue = Probe()
+        self.assertEqual(cockpit_server.sync_unregistered_projects(state),
+                         ["dropped-alpha"])
+        # neither the compare nor the registration ran outside the lock
+        self.assertEqual(held, [False, False])
+
+    def test_one_refused_repository_never_blocks_the_others(self):
+        self.stored("refused", "gamma")
+        self.stored("later", "delta")
+        # a deletion tombstone for an offline machine: the queue answers 409 for
+        # refused-gamma until that machine acks it
+        self.queue.store.delete_project("refused", repo_names=["refused-gamma"])
+        deletions = self.queue.deletions()
+        self.assertEqual(len(deletions), 1)
+        err = self.quiet_stderr()
+        self.assertEqual(cockpit_server.sync_unregistered_projects(self.state()),
+                         ["later-delta"])
+        self.assertEqual(self.queue.projects(), ["later-delta"])
+        self.assertIn("refused-gamma", err.getvalue())
+        # once the tombstone is acked, the refused repository registers too
+        self.queue.store.ack_project_deletion(deletions[0]["id"], self.queue.runner)
+        self.assertEqual(cockpit_server.sync_unregistered_projects(self.state()),
+                         ["refused-gamma"])
+        self.assertEqual(self.queue.projects(), ["later-delta", "refused-gamma"])
+
+    def test_it_is_a_no_op_when_the_queue_is_unreachable(self):
+        self.stored("dropped", "alpha")
+        err = self.quiet_stderr()
+        state = self.state(cockpit_server.QueueRegistrar(
+            "http://127.0.0.1:1", self.submit_token, timeout=1.0))
+        self.assertEqual(cockpit_server.sync_unregistered_projects(state), [])
+        self.assertIn("queue unreachable", err.getvalue())
+        self.assertEqual(self.queue.projects(), [])
+
+    def test_it_is_a_no_op_without_a_queue_that_can_list_projects(self):
+        self.stored("dropped", "alpha")
+        self.assertEqual(cockpit_server.sync_unregistered_projects(
+            self.state(SimpleNamespace())), [])
+        self.assertEqual(cockpit_server.sync_unregistered_projects(
+            self.state(None)), [])
+        self.assertEqual(self.queue.projects(), [])
+
+
+class BossWatcherProjectSyncTest(StoredProjectMixin, unittest.TestCase):
+    """The boss watcher's tick is the periodic catch-up: a reachable queue has
+    its missing projects registered, an unreachable one changes nothing."""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.queue_setup(tmp)
+        self.tasks = SimpleNamespace(list_tasks=lambda: [])
+
+    def state(self):
+        state = super().state()
+        state.queue_actions = self.tasks
+        return state
+
+    def test_a_tick_registers_missing_projects_when_the_queue_is_reachable(self):
+        self.stored("dropped", "alpha")
+        watcher = cockpit_server.BossAutoWatcher(self.state(), interval=60.0)
+        self.assertIsNone(watcher.tick())
+        self.assertEqual(self.queue.projects(), ["dropped-alpha"])
+
+    def test_a_tick_changes_nothing_when_the_queue_is_unreachable(self):
+        self.stored("dropped", "alpha")
+        err = self.quiet_stderr()
+        state = self.state()
+        state.queue = cockpit_server.QueueRegistrar(
+            "http://127.0.0.1:1", self.submit_token, timeout=1.0)
+        watcher = cockpit_server.BossAutoWatcher(state, interval=60.0)
+        self.assertIsNone(watcher.tick())
+        self.assertIn("queue unreachable", err.getvalue())
+        self.assertEqual(self.queue.projects(), [])
 
 
 if __name__ == "__main__":

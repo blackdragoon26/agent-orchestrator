@@ -947,6 +947,22 @@ class QueueRegistrar:
                                   {"name": name, "url": url})
         return status == 201
 
+    def list_projects(self):
+        """The project rows the queue holds (``GET /v1/projects``).
+
+        Used to catch up on projects this cockpit stored while the queue was
+        away: a malformed answer is as useless as an unreachable queue, so it
+        raises QueueUnreachable instead of returning a guess.
+        """
+        _, raw = self._request("GET", "/v1/projects")
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise QueueUnreachable("queue sent an unreadable project list") from None
+        if not isinstance(doc, dict) or not isinstance(doc.get("projects"), list):
+            raise QueueUnreachable("queue sent no project list")
+        return [entry for entry in doc["projects"] if isinstance(entry, dict)]
+
     def unregister(self, name):
         """Drop a project row this client created; returns the queue's
         ``{"name", "unregistered"}`` answer."""
@@ -3289,6 +3305,13 @@ class BossAutoWatcher:
                 # An unreachable queue says nothing about a task's state: never
                 # seed and never fire on a guess.
                 return None
+            # The queue is reachable: catch up on projects stored while it was
+            # away. A sync failure is a log line, never a broken watcher.
+            try:
+                sync_unregistered_projects(self.state)
+            except Exception:
+                sys.stderr.write("cockpit_server: project sync failed\n")
+                sys.stderr.flush()
             doc = self._doc_or_none()
             if doc is None:
                 self._seed(snapshot)
@@ -5315,6 +5338,82 @@ def register_project_repo(state, repo):
     return True, bool(created)
 
 
+def retry_project_registration(state, project):
+    """Register every remote repository of an already stored project again.
+
+    A project added while the queue was down is stored locally but never
+    registered; the operator's repeat add is the natural moment to catch up,
+    so the same name and urls are retried instead of answered with nothing
+    done. Returns True only when the queue accepted every remote repository
+    (a row it already held counts); a local project with no remote repository,
+    or a queue that is gone, is not a success.
+    """
+    seen_remote = False
+    every_accepted = True
+    for repo in project_repos(project):
+        if not (repo.get("origin") or repo.get("url")):
+            continue
+        seen_remote = True
+        accepted, _created = register_project_repo(state, repo)
+        every_accepted = every_accepted and bool(accepted)
+    return bool(seen_remote and every_accepted)
+
+
+def sync_unregistered_projects(state):
+    """Register the stored remote repositories the queue does not hold yet.
+
+    The periodic catch-up for a project stored while the queue was down
+    (issue #49): the local row exists and the queue never heard of it. Runs as
+    a compare-and-register pass under ``state.projects_lock``, so a deletion
+    running at the same time cannot slip between the read and the
+    registration and have its row created again by us.
+
+    Best effort against the queue: an unreachable queue or an unreadable
+    project list ends the pass with nothing registered, and one refused
+    repository (a 409 deletion tombstone on an offline machine, say) is
+    logged and skipped so it never blocks the repositories after it. Returns
+    the names of the repositories this pass registered.
+    """
+    queue = getattr(state, "queue", None)
+    if queue is None or not hasattr(queue, "list_projects"):
+        return []
+    with state.projects_lock:
+        try:
+            rows = queue.list_projects()
+        except QueueRejected as error:
+            sys.stderr.write("cockpit_server: queue rejected listing the "
+                             "projects: %s\n" % error.message)
+            sys.stderr.flush()
+            return []
+        except QueueUnreachable:
+            sys.stderr.write("cockpit_server: queue unreachable; projects "
+                             "stay locally unregistered\n")
+            sys.stderr.flush()
+            return []
+        known = {entry.get("name") for entry in rows if isinstance(entry, dict)}
+        registered = []
+        for project in state.store.list_projects():
+            for repo in project_repos(project):
+                if not (repo.get("origin") or repo.get("url")):
+                    continue
+                name = repo.get("name")
+                if name in known:
+                    continue
+                try:
+                    accepted, _created = register_project_repo(state, repo)
+                except HttpError as error:
+                    # One refused row is that row's problem: the rest of the
+                    # projects still get their chance on this pass.
+                    sys.stderr.write("cockpit_server: project sync could not "
+                                     "register %s: %s\n" % (name, error.message))
+                    sys.stderr.flush()
+                    continue
+                if accepted:
+                    registered.append(name)
+                    known.add(name)
+        return registered
+
+
 def unregister_created_repos(state, names):
     """Drop the queue rows this add created (and only those) after it failed.
 
@@ -5350,7 +5449,9 @@ def add_remote_project(state, name, urls):
 
     ``registered`` is True when every repository is on the queue afterwards.
     When the add fails after registering, only the rows this add created (201)
-    are unregistered again: a row the queue already held stays untouched.
+    are unregistered again: a row the queue already held stays untouched. A
+    repeat add is a retry of that registration, so it answers with the same
+    ``registered`` figure instead of nothing.
     """
     check_project_urls(state, urls)
     with state.projects_lock:
@@ -5360,7 +5461,11 @@ def add_remote_project(state, name, urls):
             existing = None
         if existing is not None:
             if [repo.get("url") for repo in project_repos(existing)] == list(urls):
-                return existing, False, None, None
+                # Same name, same urls: no second clone, but the queue may have
+                # been down when this project was stored, so register its
+                # repositories again and report what the queue holds now.
+                registered = retry_project_registration(state, existing)
+                return existing, False, registered, None
             raise HttpError(409, "project conflict")
         repos = []
         missing_forks = []
@@ -5539,7 +5644,11 @@ def add_project_repository(state, name, url):
         repos = project_repos(existing)
         for repo in repos:
             if repo.get("url") == url:
-                return existing, repo, False, None
+                # The project already holds this repository: no clone, but the
+                # registration may never have reached the queue, so retry this
+                # one repository -- and never its unrelated siblings.
+                accepted, _created = register_project_repo(state, repo)
+                return existing, repo, accepted, None
         repo, missing_fork = clone_project_repo(state, name, url, repos)
         created = False
         try:
@@ -6961,6 +7070,12 @@ def create_project(handler, body, role, groups):
             reply["warning"] = warning
         handler._reply(201, reply)
     else:
+        if registered is not None and urls:
+            # A repeat add of a remote project: ``registered`` is True when the
+            # queue holds every one of its repositories (rows it already held
+            # count), and False when the queue was unreachable. A local project
+            # has nothing to register and keeps its old answer.
+            view["registered"] = bool(registered)
         handler._reply(200, {"project": view})
 
 
