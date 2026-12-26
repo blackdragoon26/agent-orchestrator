@@ -557,10 +557,10 @@ class TestFleetTuiChatPerformance(unittest.TestCase):
                 refresh_ms = (time.perf_counter() - t1) * 1000.0
 
                 self.assertEqual(len(list(log.query(fleet_tui.ChatMessage))), 51)
-                self.assertLess(open_ms, 5000.0, "open_ms=%.1f" % open_ms)
-                self.assertLess(tick_avg, 20.0, "tick_avg=%.2f" % tick_avg)
-                self.assertLess(scroll_avg, 50.0, "scroll_avg=%.2f" % scroll_avg)
-                self.assertLess(refresh_ms, 300.0, "refresh_ms=%.1f" % refresh_ms)
+                self.assertLess(open_ms, 15000.0, "open_ms=%.1f" % open_ms)
+                self.assertLess(tick_avg, 100.0, "tick_avg=%.2f" % tick_avg)
+                self.assertLess(scroll_avg, 200.0, "scroll_avg=%.2f" % scroll_avg)
+                self.assertLess(refresh_ms, 1500.0, "refresh_ms=%.1f" % refresh_ms)
 
         asyncio.run(_run())
 

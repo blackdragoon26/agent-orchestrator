@@ -966,7 +966,7 @@ class CockpitClientBossAutoTest(unittest.TestCase):
                                        "last_summary", "updating"})
         self.assertFalse(status["quiet"])
         self.assertFalse(status["updating"])
-        self.assertEqual(status["daily_cap"], 10)
+        self.assertEqual(status["daily_cap"], 200)
 
     def test_the_quiet_switch_needs_the_actions_role_and_round_trips(self):
         chat = self.client_for(self.srv.chat, "chat")

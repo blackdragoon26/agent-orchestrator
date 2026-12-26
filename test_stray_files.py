@@ -229,7 +229,12 @@ class ScratchDropParityTest(unittest.TestCase):
         import runner
         bodies = []
         r = object.__new__(runner.Runner)
-        r.report = lambda path, body: bodies.append(body) or True
+        # _report_result delivers through _deliver_attempt_report (spooling on
+        # outage and compacting oversized patches); capture the body the queue
+        # would receive without any HTTP.
+        r._deliver_attempt_report = (
+            lambda path, payload, spool_on_failure=True:
+            bodies.append(payload) or 200)
         self.assertEqual(r._report_result({"paths": paths, "task": task}, "a1", self.repo, self.base, 0), 0)
         body = bodies[-1]
         return base64.b64decode(body["patch_b64"]), body["tree_id"], body["digest"], body["dropped_files"]

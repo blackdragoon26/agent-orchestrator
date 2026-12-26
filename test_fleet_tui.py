@@ -7338,11 +7338,20 @@ class TestP2TuiBatch(unittest.TestCase):
     def _pool_client(self):
         return _pooled_client(self.NOW)
 
+    async def _first_fetch_painted(self, pilot, app):
+        """Wait until the first fetch has painted its rows and released the
+        paint lock, instead of guessing at a fixed pause."""
+        canvas = app.query_one("#graph")
+        return await _wait_until(
+            pilot,
+            lambda: "worker1" in canvas._boxes and not app._paint_lock.locked(),
+        )
+
     def test_pooled_runner_shows_one_row_per_live_attempt(self):
         async def _run():
             app = self._app(self._pool_client())
             async with app.run_test(size=(140, 44)) as pilot:
-                await pilot.pause(0.15)
+                self.assertTrue(await self._first_fetch_painted(pilot, app))
                 canvas = app.query_one("#graph")
                 lines = [
                     "".join(ch for ch, _style in line["cells"])
@@ -7387,7 +7396,7 @@ class TestP2TuiBatch(unittest.TestCase):
         async def _run():
             app = self._app(self._pool_client())
             async with app.run_test(size=(140, 44)) as pilot:
-                await pilot.pause(0.15)
+                self.assertTrue(await self._first_fetch_painted(pilot, app))
                 canvas = app.query_one("#graph")
                 ports = canvas._boxes["worker1"]["ports"]
                 self.assertEqual(
@@ -7457,7 +7466,7 @@ class TestP2TuiBatch(unittest.TestCase):
             client._projects = client._projects + [{"name": "myprod"}]
             app = self._app(client)
             async with app.run_test(size=(140, 44)) as pilot:
-                await pilot.pause(0.15)
+                self.assertTrue(await self._first_fetch_painted(pilot, app))
                 await app.set_project("agent-orchestrator")
                 await pilot.pause(0.05)
                 canvas = app.query_one("#graph")
