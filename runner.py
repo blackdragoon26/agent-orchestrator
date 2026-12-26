@@ -365,6 +365,50 @@ def _non_dumpable():
                 _set_dumpable(previous)
 
 
+# A non-dumpable parent still leaves every other same-uid process on the host
+# readable: /proc/<sibling>/environ of another child the runner spawned, of a
+# provider CLI, of anything that happened to be started with a secret in its
+# environment. A user+PID namespace closes that door too: the acceptance command
+# gets its own PID namespace with a fresh /proc, so no pid outside it -- and so
+# no environ outside it -- is visible at all. The answer depends on the host
+# (containers often refuse user namespaces), so it is probed once per process; on
+# a host without them the non-dumpable flag is the whole defense.
+_acceptance_isolation_candidates = (
+    ("--kill-child", "--"),
+    ("--",),
+)
+_acceptance_isolation_guard = threading.Lock()
+_acceptance_isolation_cache = None  # [] until a probe finds a working prefix
+
+
+def _acceptance_isolation_prefix():
+    """argv prefix that runs an acceptance command in its own PID namespace and
+    /proc view, or [] when this host cannot give it one. Probed at most once per
+    process, under a lock, so parallel acceptance runs pay for it once."""
+    global _acceptance_isolation_cache
+    with _acceptance_isolation_guard:
+        if _acceptance_isolation_cache is not None:
+            return _acceptance_isolation_cache
+        prefix = []
+        unshare_bin = shutil.which("unshare") if sys.platform.startswith("linux") else None
+        if unshare_bin is not None:
+            base = [unshare_bin, "--user", "--map-current-user", "--pid", "--fork",
+                    "--mount-proc"]
+            for tail in _acceptance_isolation_candidates:
+                candidate = base + list(tail)
+                try:
+                    probe = subprocess.run(candidate + ["true"],
+                                           stdin=subprocess.DEVNULL,
+                                           capture_output=True, timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    continue
+                if probe.returncode == 0:
+                    prefix = candidate
+                    break
+        _acceptance_isolation_cache = prefix
+        return _acceptance_isolation_cache
+
+
 def is_valid_remote_url(url):
     """True when url is a valid https remote URL: starts with 'https://',
     not starting with '-', no userinfo, no '..', no query/fragment, no
@@ -3967,15 +4011,19 @@ class Runner:
         killed at work_limit. Like any adapter run, it is covered by the lease:
         heartbeats go out while it runs, a 409 kills the group and posts
         nothing, and {"cancel": true} kills it and the outcome is still posted.
-        While it runs, this process is non-dumpable, so the command can never
-        read the runner's environment back through /proc/$PPID/environ;
-        execve resets the flag in the child, which keeps
-        /proc/self/environ readable for the command itself.
+        The shell runs inside a PID namespace of its own when the host allows
+        one (_acceptance_isolation_prefix), so /proc holds nothing but that run;
+        acceptance_prefix stays outside it, so a host-level wrapper such as
+        systemd-run --user or nice still applies. While it runs, this process is
+        also non-dumpable, so the command can never read the runner's
+        environment back through /proc/$PPID/environ -- which is the whole
+        defense on a host without namespaces; execve resets that flag in the
+        child, which keeps /proc/self/environ readable for the command itself.
         Returns (proc, state, exit_code, combined_output)."""
         env = clean_acceptance_env()
         if extra_env:
             env.update({k: str(v) for k, v in extra_env.items()})
-        argv = ["bash", "-c", acceptance]
+        argv = list(_acceptance_isolation_prefix()) + ["bash", "-c", acceptance]
         if acceptance_prefix:
             argv = shlex.split(acceptance_prefix) + argv
         with _non_dumpable():

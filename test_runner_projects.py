@@ -894,7 +894,8 @@ class RunnerProjectsTest(unittest.TestCase):
         )
         with mock.patch("runner.subprocess.Popen", side_effect=spy_popen):
             self.assertEqual(r2.handle(lease2), 0)
-        self.assertIn(["bash", "-c", 'test -z "${FLEET_TEST_MARK:-}"'], seen_argv)
+        self.assertIn(list(runner._acceptance_isolation_prefix())
+                      + ["bash", "-c", 'test -z "${FLEET_TEST_MARK:-}"'], seen_argv)
         reviews2 = [b for p, b in q2.posts() if p.endswith("/review")]
         self.assertEqual(reviews2[0]["verdict"], "pass", reviews2[0])
 

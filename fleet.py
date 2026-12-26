@@ -29,6 +29,7 @@ Env:
   FLEET_AUTH_BENCH   seconds a signed-out provider is benched (default 1800)
 """
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -61,6 +62,27 @@ USAGE_PATH = HOME / "usage.json"
 LIMIT_COOLDOWN = int(os.environ.get("FLEET_COOLDOWN", "1200"))
 MISMATCH_EXIT = 86                              # an adapter exits 86 when Vibe ran the wrong model
 MISMATCH_BENCH = int(os.environ.get("FLEET_MISMATCH_BENCH", "21600"))
+# A long-running process hands its environment to every process it spawns
+# through /proc/<pid>/environ while it is dumpable, and this one holds tokens
+# (queue token, provider credentials) that no adapter run may read back.
+# PR_SET_DUMPABLE 0 closes that door for the whole life of the process; execve
+# resets the flag in the child, so adapters still read their own environment.
+PR_SET_DUMPABLE = 4
+
+
+def _harden_process_procfs():
+    """Best effort prctl(PR_SET_DUMPABLE, 0) for this process: True when it is
+    non-dumpable afterwards. False -- never an exception -- on a platform without
+    prctl or a libc without the symbol, so startup cannot be broken by it."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc.prctl(PR_SET_DUMPABLE, ctypes.c_ulong(0), 0, 0, 0) >= 0
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
 # The wordings that name a real provider limit. A bare number (a traceback's
 # "line 429"), a bare "quota", "rate limit" or "usage limit" is NOT one: prose
 # mentions those, so each wording needs its provider phrase around it.
@@ -2270,6 +2292,9 @@ def _shared_queue_hook(cmd, argv):
 
 
 def main():
+    # Before anything else: a dumpable process hands its own environment to
+    # every child it spawns, through /proc/<pid>/environ.
+    _harden_process_procfs()
     ap = argparse.ArgumentParser(prog="fleet.py")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("submit"); s.add_argument("--repo", required=True)

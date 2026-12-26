@@ -82,6 +82,75 @@ print(json.dumps({"made": made, "dumpable": runner._get_dumpable(),
                   "code": mine.returncode, "output": mine.stdout + mine.stderr,
                   "self_code": own.returncode, "self_output": own.stdout}))
 '''
+# The namespaced case: with a PID namespace of its own the acceptance command
+# gets a fresh /proc, so a sibling process the runner spawned outside the run is
+# not in it at all -- its environment is unreachable even though that sibling is
+# dumpable and readable from outside. The command keeps its own /proc/self/environ.
+ISOLATION_PROBE = r'''
+import json, os, subprocess, sys, time
+from types import SimpleNamespace
+sys.path.insert(0, __ROOT__)
+import runner
+home = os.environ["PROBE_HOME"]
+sibling = subprocess.Popen(["sleep", "60"],
+                           env=dict(os.environ, SIBLING_MARK="sibling-secret-value"),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+try:
+    # Outside the acceptance run the sibling's environ IS readable: the marker is
+    # there to be found, so only the namespace can be what hides it.
+    readable, deadline = False, time.time() + 10
+    while not readable and time.time() < deadline:
+        outside = subprocess.run(["cat", "/proc/%d/environ" % sibling.pid],
+                                 capture_output=True)
+        readable = b"sibling-secret-value" in outside.stdout
+        if not readable:
+            time.sleep(0.05)
+    args = SimpleNamespace(
+        queue="http://127.0.0.1:9", token="tok", providers=["vibe"],
+        adapters={"vibe": "vibe.sh"}, reviews={}, home=home, heartbeat=30.0,
+        idle=1.0, pool=1, arch=None, tags=[], opt_in_tags=[], roles=None,
+        auth_checks={}, projects={}, projects_path=None, allowed_remotes=None,
+        clone_dir=home, _defer_auto_load=True)
+    r = runner.Runner(args)
+    out = {"prefix": runner._acceptance_isolation_prefix(),
+           "sibling_readable": readable}
+    for name, command in (("direct", "cat /proc/%d/environ" % sibling.pid),
+                          ("scan", "cat /proc/[0-9]*/environ"),
+                          ("self", "cat /proc/self/environ")):
+        _proc, _state, code, output = r._run_acceptance(
+            "worker_" + "1" * 12, home, command, 60)
+        out[name] = {"code": code, "output": output}
+    print(json.dumps(out))
+finally:
+    sibling.kill()
+    sibling.wait(timeout=10)
+'''
+# A host without user/PID namespaces: the prefix is empty, and the run must still
+# succeed with _non_dumpable() alone hiding the runner's environ from the command.
+FALLBACK_PROBE = r'''
+import json, os, sys
+from types import SimpleNamespace
+sys.path.insert(0, __ROOT__)
+import runner
+runner._acceptance_isolation_prefix = lambda: []
+home = os.environ["PROBE_HOME"]
+args = SimpleNamespace(
+    queue="http://127.0.0.1:9", token="tok", providers=["vibe"],
+    adapters={"vibe": "vibe.sh"}, reviews={}, home=home, heartbeat=30.0,
+    idle=1.0, pool=1, arch=None, tags=[], opt_in_tags=[], roles=None,
+    auth_checks={}, projects={}, projects_path=None, allowed_remotes=None,
+    clone_dir=home, _defer_auto_load=True)
+r = runner.Runner(args)
+out = {"prefix": runner._acceptance_isolation_prefix(), "before": runner._get_dumpable()}
+for name, command in (("ok", 'echo FALLBACK_OK && test -n "$PATH"'),
+                      ("ppid", "cat /proc/$PPID/environ"),
+                      ("self", "cat /proc/self/environ")):
+    _proc, _state, code, output = r._run_acceptance(
+        "worker_" + "1" * 12, home, command, 60)
+    out[name] = {"code": code, "output": output}
+out["after"] = runner._get_dumpable()
+print(json.dumps(out))
+'''
 
 
 class AdapterEnvTest(unittest.TestCase):
@@ -188,10 +257,13 @@ class AdapterEnvTest(unittest.TestCase):
 class AcceptanceProcfsTest(unittest.TestCase):
     """The acceptance command runs code from an unreviewed patch as the same
     user as the runner, so an allowlisted environment is not enough: procfs
-    would still hand it /proc/$PPID/environ. The runner is non-dumpable while
-    the command runs, which makes that file unreadable, and the command keeps a
-    readable /proc/self/environ of its own because execve resets the flag in
-    the child."""
+    would still hand it /proc/$PPID/environ, and the environ of any other
+    same-uid process on the host. The runner is non-dumpable while the command
+    runs, which makes the runner's own files unreadable, and on a Linux host
+    that allows user namespaces the command also gets a PID namespace of its own,
+    which is what hides every other process. Either way the command keeps a
+    readable /proc/self/environ of its own because execve resets the flag in the
+    child."""
 
     def run_probe(self, script):
         tmp = tempfile.TemporaryDirectory(prefix="procfs-")
@@ -228,6 +300,35 @@ class AcceptanceProcfsTest(unittest.TestCase):
         self.assertEqual(out["self_code"], 0,
                          "hardening broke the child's own /proc/self/environ")
         self.assertIn("super-secret-value", out["self_output"])
+
+    def test_acceptance_namespace_hides_a_sibling_environment(self):
+        import runner
+        if not runner._acceptance_isolation_prefix():
+            self.skipTest("this host cannot give an acceptance run its own PID namespace")
+        out = self.run_probe(ISOLATION_PROBE)
+        self.assertTrue(out["sibling_readable"],
+                        "the probe's sibling was not readable even from outside")
+        self.assertNotIn("sibling-secret-value", out["direct"]["output"],
+                         "the acceptance command read a sibling's /proc/<pid>/environ")
+        self.assertNotIn("sibling-secret-value", out["scan"]["output"],
+                         "scanning /proc/<pid>/environ found a sibling")
+        self.assertEqual(out["self"]["code"], 0, out["self"]["output"])
+        self.assertIn("PATH=", out["self"]["output"],
+                      "the acceptance command lost its own environment")
+
+    def test_fallback_without_namespaces_still_hides_the_runner_environment(self):
+        out = self.run_probe(FALLBACK_PROBE)
+        self.assertEqual(out["prefix"], [])
+        self.assertEqual(out["ok"]["code"], 0, out["ok"]["output"])
+        self.assertIn("FALLBACK_OK", out["ok"]["output"])
+        self.assertNotEqual(out["ppid"]["code"], 0,
+                            "the acceptance command read /proc/$PPID/environ")
+        self.assertNotIn("super-secret-value", out["ppid"]["output"])
+        self.assertEqual(out["self"]["code"], 0, out["self"]["output"])
+        self.assertIn("PATH=", out["self"]["output"],
+                      "the acceptance command lost its own environment")
+        self.assertEqual(out["after"], 1,
+                         "the fallback run left the runner non-dumpable")
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import argparse
 import base64
 import binascii
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import hmac
@@ -174,6 +175,25 @@ _GIT_REPO_OVERRIDE_VARS = (
 )
 _IDENTITY = re.compile(r"(.+?)\s*<([^<>\s]+@[^<>\s]+)>")
 DEFAULT_GIT_IDENTITY = "blackdragoon26 <sankalp.jha9643@gmail.com>"
+# A long-running server hands its environment to every process it spawns
+# through /proc/<pid>/environ while it is dumpable, and this one holds queue
+# tokens and provider credentials no chat subprocess may read back.
+# PR_SET_DUMPABLE 0 closes that door for the whole life of the process; execve
+# resets the flag in the child, so subprocesses keep their own environment.
+PR_SET_DUMPABLE = 4
+
+
+def _harden_process_procfs():
+    """Best effort prctl(PR_SET_DUMPABLE, 0) for this process: True when it is
+    non-dumpable afterwards. False -- never an exception -- on a platform without
+    prctl or a libc without the symbol, so startup cannot be broken by it."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc.prctl(PR_SET_DUMPABLE, ctypes.c_ulong(0), 0, 0, 0) >= 0
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
 
 
 class HttpError(Exception):
@@ -8946,6 +8966,9 @@ def make_commit_reviewer(state, run_cmd=None):
 
 
 def main(argv=None):
+    # Before anything else: a dumpable server hands its own environment to every
+    # chat subprocess it spawns, through /proc/<pid>/environ.
+    _harden_process_procfs()
     parser = build_parser()
     args = parser.parse_args(argv)
 

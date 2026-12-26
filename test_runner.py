@@ -3,6 +3,7 @@ Run from the repo root: python3 -m unittest -v test_runner
 """
 import base64
 import builtins
+import fcntl
 import hashlib
 import io
 import json
@@ -1665,23 +1666,55 @@ class ReviewAcceptanceLeaseTest(WithQueue):
         self.assertTrue(self.rmark.exists())
 
     def test_cancel_during_acceptance(self):
-        pidfile = self.tmp / "acceptance.pid"
-        self.slow_candidate(acceptance=f'echo $$ > "{pidfile}"; sleep 30 & sleep 30')
+        # Inside a PID namespace the acceptance shell is pid 1, so a pidfile
+        # would prove nothing about the host. Liveness is a flock instead: the
+        # acceptance command holds LOCK_EX on it -- and so does a background
+        # child it leaves behind -- and the lock is only free once the whole
+        # process group is dead.
+        lock = self.tmp / "acceptance.lock"
+        ready = self.tmp / "acceptance.ready"
+        holder = self.tmp / "hold-lock.py"
+        holder.write_text(
+            "import fcntl, pathlib, subprocess, sys\n"
+            "fd = open(sys.argv[1], 'w')\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "# pass_fds keeps the locked descriptor open in the child: it would be\n"
+            "# closed on exec otherwise, and the lock has to outlive the acceptance\n"
+            "# command itself for the check to cover the whole process group.\n"
+            "child = subprocess.Popen(['sleep', '30'], pass_fds=(fd.fileno(),))\n"
+            "pathlib.Path(sys.argv[2]).write_text('ready')\n"
+            "child.wait()\n")
+        self.slow_candidate(acceptance=f'{sys.executable} "{holder}" "{lock}" "{ready}"')
         runner = subprocess.Popen(self.runner_argv(self.url, "vibe", ["--once", "--heartbeat", "0.5"],
                                                    token_file=self.reviewer_token_file),
                                   env=self.env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: runner.poll() is None and runner.kill())
         deadline = time.time() + 30
-        while not pidfile.exists() and time.time() < deadline:
+        while not ready.exists() and time.time() < deadline:
             time.sleep(0.1)
-        self.assertTrue(pidfile.exists())
-        self.call("POST", "/v1/actions", self.SUB, {"action": "cancel", "task_id": "x"})
-        self.assertEqual(runner.wait(timeout=20), 0)
-        t = self.store().get_task("x")
-        self.assertEqual(t["status"], "cancelled")
-        self.assertFalse(self.rmark.exists())  # the reviewer never ran
-        self.assertFalse(pid_alive(int(pidfile.read_text())))
+        self.assertTrue(ready.exists(), "the acceptance command never started")
+        fd = os.open(lock, os.O_RDWR)
+        try:
+            with self.assertRaises(BlockingIOError, msg="the lock was not held"):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.call("POST", "/v1/actions", self.SUB, {"action": "cancel", "task_id": "x"})
+            self.assertEqual(runner.wait(timeout=20), 0)
+            t = self.store().get_task("x")
+            self.assertEqual(t["status"], "cancelled")
+            self.assertFalse(self.rmark.exists())  # the reviewer never ran
+            # Both the acceptance command and its background child are gone.
+            deadline = time.time() + 10
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.time() > deadline:
+                        self.fail("the lock is still held: a process survived the cancel")
+                    time.sleep(0.1)
+        finally:
+            os.close(fd)
 
 
 class ReviewExclusionTest(WithQueue):
