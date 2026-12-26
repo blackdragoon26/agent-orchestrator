@@ -521,6 +521,31 @@ def fork_url(url, fork_owner):
     return None if candidate == url else candidate
 
 
+def _normalize_remote_url(url):
+    """One comparable spelling of a remote url for identity checks.
+
+    Whitespace goes, a trailing ``/`` and ``.git`` go, and the scheme and
+    hostname are lowercased while the path stays exactly as written: the same
+    remote written as ``.../p4c``, ``.../p4c.git`` or ``.../p4c/`` compares
+    equal, while a different owner or repository never does.
+    """
+    text = str(url or "").strip()
+    while text.endswith("/"):
+        text = text[:-1]
+    if text.endswith(".git"):
+        text = text[:-4]
+    while text.endswith("/"):
+        text = text[:-1]
+    parts = urllib.parse.urlsplit(text)
+    if not parts.scheme and not parts.netloc:
+        return text
+    netloc = parts.netloc
+    userinfo, at, host = netloc.rpartition("@")
+    netloc = (userinfo + at if at else "") + host.lower()
+    return urllib.parse.urlunsplit(
+        (parts.scheme.lower(), netloc, parts.path, parts.query, parts.fragment))
+
+
 def git_remote_exists(url, timeout=GIT_TIMEOUT):
     """True when ``git ls-remote`` reaches ``url`` cleanly without prompting."""
     if not is_valid_remote_url(url):
@@ -5267,6 +5292,103 @@ def _no_fork_warning(missing_forks):
             "until you fork them" % ", ".join(missing))
 
 
+def _project_folder_conflict(dest):
+    """The 409 that names the folder already standing in the way."""
+    return HttpError(409, "project directory already exists: %s" % dest)
+
+
+def _stored_repo_paths(state):
+    """Every repository path the store already binds, realpath'd.
+
+    A folder another project is bound to is never adopted by a second project:
+    two owners would later race over the same work tree.
+    """
+    lister = getattr(getattr(state, "store", None), "list_projects", None)
+    if lister is None:
+        return set()
+    paths = set()
+    for project in lister() or ():
+        for repo in project_repos(project):
+            path = str(repo.get("path") or "")
+            if path:
+                paths.add(os.path.realpath(path))
+    return paths
+
+
+def _git_config_value(dest, key):
+    """One value configured at ``dest``, or None when unset/unreadable.
+
+    ``git config --get`` reports the url as it was configured, so an
+    ``url.*.insteadOf`` rewrite (a test fixture, a mirror) can never make an
+    existing folder look like it came from another repository.
+    """
+    try:
+        proc = run_git(["git", "-C", dest, "config", "--get", key])
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _decode(proc.stdout).strip() or None
+
+
+def _git_rev_parse(dest, *args):
+    """``git -C dest rev-parse <args>``, or None when git cannot run at all."""
+    try:
+        return run_git(["git", "-C", dest, "rev-parse", *args])
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _try_relink_existing_repo(state, dest, repo_name, url):
+    """Adopt ``dest``, a folder already on disk, as the repository ``url`` names.
+
+    Removing a repository from a project keeps its folder -- unpushed work stays
+    on disk -- so adding the same URL again finds that folder instead of
+    cloning it. It is adopted only when it *is* what the clone would have made:
+    a standalone work tree rooted exactly at ``dest``, with a commit at HEAD and
+    its ``origin`` on that URL (or on the operator's fork of it, with
+    ``upstream`` on the URL). Anything else is a 409 naming the folder. Nothing
+    inside ``dest`` is touched: no remote is added or renamed, no file
+    rewritten, nothing fetched.
+
+    Returns ``(repo_record, missing_fork_url)``.
+    """
+    if os.path.islink(dest) or not os.path.isdir(dest):
+        raise _project_folder_conflict(dest)
+    real_dest = os.path.realpath(dest)
+    if real_dest in _stored_repo_paths(state):
+        raise _project_folder_conflict(dest)
+    toplevel = _git_rev_parse(dest, "--show-toplevel")
+    if toplevel is None or toplevel.returncode != 0:
+        raise _project_folder_conflict(dest)
+    if os.path.realpath(_decode(toplevel.stdout).strip()) != real_dest:
+        # A directory inside somebody else's work tree is not a repository of
+        # its own: adopting it would hand the parent's history to a project.
+        raise _project_folder_conflict(dest)
+    head = _git_rev_parse(dest, "--verify", "HEAD")
+    if head is None or head.returncode != 0:
+        # An empty or aborted clone has nothing to work on and nothing to push.
+        raise _project_folder_conflict(dest)
+    origin_url = _git_config_value(dest, "remote.origin.url")
+    if not origin_url:
+        raise _project_folder_conflict(dest)
+    upstream_url = _git_config_value(dest, "remote.upstream.url")
+    if upstream_url and _normalize_remote_url(upstream_url) != _normalize_remote_url(url):
+        raise _project_folder_conflict(dest)
+    fork = fork_url(url, getattr(state, "fork_owner", None))
+    if fork and _normalize_remote_url(origin_url) == _normalize_remote_url(fork):
+        # The operator cloned the fork and upstream is the original: the pair a
+        # worker expects, so nothing is missing and no fork notice is due.
+        return {"name": repo_name, "path": real_dest, "url": url,
+                "origin": origin_url, "upstream": upstream_url or url,
+                "fleet_owned": False}, None
+    if _normalize_remote_url(origin_url) == _normalize_remote_url(url):
+        return {"name": repo_name, "path": real_dest, "url": url,
+                "origin": origin_url, "upstream": None,
+                "fleet_owned": False}, (fork or None)
+    raise _project_folder_conflict(dest)
+
+
 def clone_project_repo(state, project_name, url, repos, own=None):
     """Clone one allowed url under projects_root and point its remotes.
 
@@ -5285,7 +5407,7 @@ def clone_project_repo(state, project_name, url, repos, own=None):
                               own=own)
     dest = os.path.join(state.projects_root, repo_name)
     if os.path.lexists(dest):
-        raise HttpError(409, "project directory already exists")
+        raise _project_folder_conflict(dest)
     fork = fork_url(url, state.fork_owner)
     missing_fork = None
     if fork and git_remote_exists(fork):
@@ -5307,6 +5429,24 @@ def clone_project_repo(state, project_name, url, repos, own=None):
         origin, upstream = str(url or ""), None
     return {"name": repo_name, "path": path, "url": url,
             "origin": origin, "upstream": upstream, "fleet_owned": True}, missing_fork
+
+
+def _clone_or_relink_project_repo(state, project_name, url, repos, own=None):
+    """``clone_project_repo``, but a folder that already exists under
+    ``projects_root`` is re-linked instead of refused.
+
+    Returns ``(repo_record, missing_fork_url, cloned_fresh)``. ``cloned_fresh``
+    is False for a re-linked folder: it belongs to work the operator already
+    had, so no rollback may ever delete it.
+    """
+    repo_name = repo_name_for(project_name, url, [repo["name"] for repo in repos],
+                              own=own)
+    dest = os.path.join(state.projects_root, repo_name)
+    if os.path.lexists(dest):
+        repo, missing_fork = _try_relink_existing_repo(state, dest, repo_name, url)
+        return repo, missing_fork, False
+    repo, missing_fork = clone_project_repo(state, project_name, url, repos, own=own)
+    return repo, missing_fork, True
 
 
 def register_project_repo(state, repo):
@@ -5445,7 +5585,10 @@ def add_remote_project(state, name, urls):
     One url gives the project its own repository (``projects_root/<name>``,
     registered under the project's name, exactly as before); several give one
     repository per folder, each registered under its own name so a worker can
-    pick one with ``fleet-submit --repo <name>``.
+    pick one with ``fleet-submit --repo <name>``. A folder already on disk is
+    re-linked to its url when it is that repository (see
+    ``_try_relink_existing_repo``), which is what removing a repository from a
+    project and adding it back does.
 
     ``registered`` is True when every repository is on the queue afterwards.
     When the add fails after registering, only the rows this add created (201)
@@ -5470,12 +5613,15 @@ def add_remote_project(state, name, urls):
         repos = []
         missing_forks = []
         created_names = []
+        cloned_paths = []
         own = len(urls) == 1
         try:
             for url in urls:
-                repo, missing_fork = clone_project_repo(
+                repo, missing_fork, cloned_fresh = _clone_or_relink_project_repo(
                     state, name, url, repos, own=own)
                 repos.append(repo)
+                if cloned_fresh:
+                    cloned_paths.append(repo["path"])
                 if missing_fork:
                     missing_forks.append(missing_fork)
             registered = True
@@ -5487,20 +5633,23 @@ def add_remote_project(state, name, urls):
             if isinstance(state.store, CockpitStore):
                 project, created = state.store.add_project(
                     name, repos[0]["path"], repos[0]["url"], "remote",
-                    repos=repos, fleet_owned=True)
+                    repos=repos,
+                    fleet_owned=any(bool(r.get("fleet_owned")) for r in repos))
             else:
                 project, created = state.store.add_project(
                     name, repos[0]["path"], repos[0]["url"], "remote", repos=repos)
         except ProjectConflict:
-            for repo in repos:
-                remove_tree(repo["path"])
+            for path in cloned_paths:
+                remove_tree(path)
             unregister_created_repos(state, created_names)
             raise HttpError(409, "project conflict")
         except BaseException:
             # Never leave a clone behind that makes the name unwaddable later,
             # nor a queue row this add made that would answer 200 next time.
-            for repo in repos:
-                remove_tree(repo["path"])
+            # A re-linked folder is never removed: its unpushed work was here
+            # before this add and stays after it.
+            for path in cloned_paths:
+                remove_tree(path)
             unregister_created_repos(state, created_names)
             raise
         return project, created, registered, _no_fork_warning(missing_forks)
@@ -5555,7 +5704,7 @@ def add_local_project(state, name):
                 return existing, False
             raise HttpError(409, "project conflict")
         if os.path.lexists(dest):
-            raise HttpError(409, "project directory already exists")
+            raise _project_folder_conflict(dest)
         pending_names = _load_pending_local_deletions(state)
         queue = getattr(state, "queue_actions", None)
         if queue is not None and hasattr(queue, "project_deletions"):
@@ -5630,10 +5779,12 @@ def add_project_repository(state, name, url):
 
     Returns ``(project, repo record, registered, warning)``, where
     ``registered`` is True when the queue accepted the repository (a row it
-    already held counts). Nothing is ever copied over an existing folder: a
-    name or folder the project already uses is a 409, every failure after a
-    clone removes only that clone, and the queue row is unregistered again
-    only when this call made it.
+    already held counts). A folder already under ``projects_root`` is re-linked
+    when it is that very repository (see ``_try_relink_existing_repo``) and
+    refused with a 409 naming it otherwise: a name or folder the project
+    already uses is never copied over. Every failure after a clone removes only
+    that clone -- never a re-linked folder -- and the queue row is unregistered
+    again only when this call made it.
     """
     check_project_urls(state, [url])
     with state.projects_lock:
@@ -5649,20 +5800,25 @@ def add_project_repository(state, name, url):
                 # one repository -- and never its unrelated siblings.
                 accepted, _created = register_project_repo(state, repo)
                 return existing, repo, accepted, None
-        repo, missing_fork = clone_project_repo(state, name, url, repos)
+        repo, missing_fork, cloned_fresh = _clone_or_relink_project_repo(
+            state, name, url, repos)
         created = False
         try:
             accepted, created = register_project_repo(state, repo)
             if isinstance(state.store, CockpitStore):
                 project, record = state.store.add_project_repo(
                     name, repo["path"], url, repo["origin"], repo["upstream"],
-                    repo_name=repo["name"], fleet_owned=True)
+                    repo_name=repo["name"],
+                    fleet_owned=bool(repo.get("fleet_owned")))
             else:
                 project, record = state.store.add_project_repo(
                     name, repo["path"], url, repo["origin"], repo["upstream"],
                     repo_name=repo["name"])
         except BaseException:
-            remove_tree(repo["path"])
+            # A re-linked folder holds work that predates this add: it is never
+            # removed here, only a clone this call made itself.
+            if cloned_fresh:
+                remove_tree(repo["path"])
             if created:
                 unregister_created_repos(state, [repo["name"]])
             raise

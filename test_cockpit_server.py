@@ -7046,5 +7046,406 @@ class BossWatcherProjectSyncTest(StoredProjectMixin, unittest.TestCase):
         self.assertEqual(self.queue.projects(), [])
 
 
+class RelinkRemovedRepositoryTest(unittest.TestCase):
+    """A repository removed from a project keeps its folder (its unpushed
+    commits stay on disk), so adding the same URL again must re-link that
+    folder instead of refusing a name the operator's own add created (#51)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.fake_queue = FakeQueue(tmp / "qhome")
+        cls.srv = Cockpit(tmp / "relink", queue_url=cls.fake_queue.url,
+                          remotes=("alpha",), seed=False)
+        cls.srv.wait_listening()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.fake_queue.stop()
+        cls._tmp.cleanup()
+
+    def head(self, path):
+        return subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"],
+                              capture_output=True, env=git_env()).stdout.decode().strip()
+
+    def stored(self):
+        doc = json.loads((self.srv.home / "projects.json").read_text())
+        return [p for p in doc["projects"] if p["name"] == "relink"][0]
+
+    def test_a_removed_repository_is_relinked_with_its_unpushed_commit(self):
+        s = self.srv
+        url = ALLOWED_PREFIX + "alpha"
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "relink", "url": url})
+        self.assertEqual(status, 201, doc)
+        folder = s.projects_root / "relink"
+        self.assertTrue((folder / ".git").is_dir())
+        # a fresh clone is fleet-owned: deleting the project may delete it
+        cloned = self.stored()
+        self.assertTrue(cockpit_server._is_repo_fleet_owned(
+            s.projects_root, cloned, cockpit_server.project_repos(cloned)[0]))
+        # a commit that exists nowhere but this folder
+        (folder / "local.txt").write_text("unpushed\n")
+        git(folder, "add", "local.txt")
+        git(folder, "commit", "-qm", "unpushed work")
+        sha = self.head(folder)
+        status, removed = s.call("POST", "/v1/projects/relink/repos/relink/remove",
+                                 token=s.chat, body={})
+        self.assertEqual(status, 200, removed)
+        self.assertEqual(self.head(folder), sha)
+        before = len(self.fake_queue.calls())
+        status, added = s.call("POST", "/v1/projects/relink/repos", token=s.chat,
+                               body={"url": url})
+        self.assertEqual(status, 201, added)
+        self.assertEqual(added["repo"]["name"], "relink")
+        self.assertEqual(added["repo"]["path"], os.path.realpath(str(folder)))
+        self.assertTrue(added["registered"], added)
+        # re-linked, never re-cloned: the unpushed commit and its file survive
+        self.assertEqual(self.head(folder), sha)
+        self.assertEqual((folder / "local.txt").read_text(), "unpushed\n")
+        self.assertEqual((folder / "README.md").read_text(), "remote alpha\n")
+        # the same repository goes back on the queue under the same name
+        registrations = [json.loads(call["body"])
+                         for call in self.fake_queue.calls()[before:]]
+        self.assertEqual(registrations, [{"name": "relink", "url": url}])
+        # and it is no longer fleet-owned: the work in it is the operator's
+        stored = self.stored()
+        repo = cockpit_server.project_repos(stored)[0]
+        self.assertIs(repo["fleet_owned"], False)
+        self.assertFalse(cockpit_server._is_repo_fleet_owned(s.projects_root, stored, repo))
+
+
+_REGISTRAR = object()
+
+
+class RelinkHarness(unittest.TestCase):
+    """A real store, a real queue server and a projects root of real work trees.
+
+    ``HOME`` points at a temp dir whose gitconfig maps both allowed prefixes onto
+    local bare repositories (``url.*.insteadOf``), so a clone reaches a fixture
+    without a network while ``git config --get`` still reports the URL that was
+    configured.
+    """
+
+    REMOTES = ("alpha", "beta", "gamma")
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.remotes_dir = self.tmp / "remotes"
+        self.remotes_dir.mkdir()
+        self.forks_dir = self.tmp / "forks"
+        self.forks_dir.mkdir()
+        for name in self.REMOTES:
+            make_bare(self.remotes_dir / name, name)
+            make_bare(self.forks_dir / name, "fork-" + name)
+        self.git_home = self.tmp / "githome"
+        self.git_home.mkdir()
+        (self.git_home / ".gitconfig").write_text(
+            '[url "%s/"]\n\tinsteadOf = %s\n[url "%s/"]\n\tinsteadOf = %s\n'
+            % (self.remotes_dir, ALLOWED_PREFIX, self.forks_dir, FORK_PREFIX))
+        env = mock.patch.dict(os.environ, {"HOME": str(self.git_home)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.submit_token = "qsubmit-" + secrets.token_hex(16)
+        self.queue = RealQueue(self.tmp / "queue", self.submit_token,
+                               "qactions-" + secrets.token_hex(16))
+        self.addCleanup(self.queue.stop)
+        self.store = CockpitStore(self.tmp / "home")
+        self.projects_root = self.tmp / "projects"
+        self.projects_root.mkdir()
+        self.registrar = cockpit_server.QueueRegistrar(self.queue.url,
+                                                       self.submit_token)
+
+    def state(self, fork_owner=None, queue=_REGISTRAR):
+        return SimpleNamespace(
+            store=self.store, projects_root=str(self.projects_root),
+            projects_lock=threading.Lock(),
+            allowed_prefixes=(ALLOWED_PREFIX,), fork_owner=fork_owner,
+            queue=self.registrar if queue is _REGISTRAR else queue)
+
+    def work_tree(self, folder, remotes=(), commit=True, root=None):
+        """A work tree already on disk, like one an operator removed from a
+        project: its own commits and, optionally, its own remotes."""
+        path = (root or self.projects_root) / folder
+        path.mkdir()
+        git(path, "init", "-q", "-b", "main")
+        if commit:
+            (path / "work.txt").write_text("work in %s\n" % folder)
+            git(path, "add", "-A")
+            git(path, "commit", "-qm", "init")
+        for name, url in remotes:
+            git(path, "remote", "add", name, url)
+        return path
+
+    def unpushed_commit(self, path, note="unpushed work"):
+        """A commit that exists nowhere but this folder; returns its sha."""
+        (path / "local.txt").write_text(note + "\n")
+        git(path, "add", "local.txt")
+        git(path, "commit", "-qm", note)
+        return self.head(path)
+
+    def head(self, path):
+        return subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"],
+                              capture_output=True, env=git_env()).stdout.decode().strip()
+
+    def remotes(self, path):
+        """The remotes as they are *configured*: ``git remote -v`` would report
+        them rewritten by ``url.*.insteadOf``."""
+        out = subprocess.run(["git", "-C", str(path), "config", "--get-regexp",
+                              r"^remote\..*\.url$"],
+                             capture_output=True, env=git_env()).stdout.decode()
+        found = {}
+        for line in out.splitlines():
+            key, _, url = line.partition(" ")
+            found[key.split(".", 2)[1]] = url.strip()
+        return found
+
+    def stored_project(self, name, repos=()):
+        """A project holding no repository yet: the next add names its own
+        folder after the project."""
+        self.store.add_project(name, None, None, "remote",
+                               repos=[dict(repo) for repo in repos], fleet_owned=True)
+        return name
+
+
+class RelinkFormsTest(RelinkHarness):
+    """Re-linking accepts exactly the two remote shapes a clone leaves behind,
+    and never asks the network whether a remote exists."""
+
+    def no_ls_remote(self):
+        patcher = mock.patch.object(
+            cockpit_server, "git_remote_exists",
+            side_effect=AssertionError("ls-remote during a re-link"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_plain_origin_relinks_across_dot_git_and_trailing_slash(self):
+        self.no_ls_remote()
+        folder = self.work_tree("plain", (("origin", ALLOWED_PREFIX + "alpha.git/"),))
+        sha = self.unpushed_commit(folder)
+        self.stored_project("plain")
+        project, repo, registered, warning = cockpit_server.add_project_repository(
+            self.state(), "plain", ALLOWED_PREFIX + "alpha")
+        self.assertEqual(repo["path"], os.path.realpath(str(folder)))
+        self.assertEqual(repo["name"], "plain")
+        self.assertEqual(repo["origin"], ALLOWED_PREFIX + "alpha.git/")
+        self.assertIsNone(repo["upstream"])
+        self.assertIsNone(warning)
+        self.assertTrue(registered)
+        self.assertEqual(self.queue.projects(), ["plain"])
+        # the folder is untouched: same commit, same single remote
+        self.assertEqual(self.head(folder), sha)
+        self.assertEqual((folder / "local.txt").read_text(), "unpushed work\n")
+        self.assertEqual(self.remotes(folder),
+                         {"origin": ALLOWED_PREFIX + "alpha.git/"})
+        stored = cockpit_server.project_repos(self.store.get_project("plain"))[0]
+        self.assertIs(stored["fleet_owned"], False)
+
+    def test_fork_origin_with_upstream_relinks_and_reports_no_missing_fork(self):
+        self.no_ls_remote()
+        folder = self.work_tree("forked", (("origin", FORK_PREFIX + "alpha"),
+                                           ("upstream", ALLOWED_PREFIX + "alpha")))
+        sha = self.unpushed_commit(folder)
+        self.stored_project("forked")
+        project, repo, registered, warning = cockpit_server.add_project_repository(
+            self.state(fork_owner=FORK_OWNER), "forked", ALLOWED_PREFIX + "alpha")
+        self.assertEqual(repo["path"], os.path.realpath(str(folder)))
+        self.assertEqual(repo["origin"], FORK_PREFIX + "alpha")
+        self.assertEqual(repo["upstream"], ALLOWED_PREFIX + "alpha")
+        self.assertIsNone(warning)
+        self.assertTrue(registered)
+        self.assertEqual(self.queue.projects(), ["forked"])
+        self.assertEqual(self.head(folder), sha)
+        self.assertEqual(self.remotes(folder), {"origin": FORK_PREFIX + "alpha",
+                                                "upstream": ALLOWED_PREFIX + "alpha"})
+
+    def test_a_plain_origin_relinks_with_the_fork_missing_and_warns(self):
+        """Without a fork configured the operator's clone is the original, so
+        the add re-links it and still says the fork is missing."""
+        self.no_ls_remote()
+        folder = self.work_tree("nofork", (("origin", ALLOWED_PREFIX + "beta"),))
+        self.stored_project("nofork")
+        project, repo, registered, warning = cockpit_server.add_project_repository(
+            self.state(fork_owner=FORK_OWNER), "nofork", ALLOWED_PREFIX + "beta")
+        self.assertEqual(repo["path"], os.path.realpath(str(folder)))
+        self.assertIn(FORK_PREFIX + "beta", warning)
+        self.assertIn("no fork yet", warning)
+
+
+class RelinkConflictTest(RelinkHarness):
+    """A folder that is not that repository is refused with a 409 naming it,
+    and is left exactly as it was."""
+
+    def assert_conflict(self, state, name, url, dest):
+        with self.assertRaises(cockpit_server.HttpError) as caught:
+            cockpit_server.add_project_repository(state, name, url)
+        self.assertEqual(caught.exception.status, 409)
+        self.assertIn(str(dest), caught.exception.message)
+        self.assertIn("project directory already exists", caught.exception.message)
+        self.assertTrue(os.path.lexists(str(dest)))
+        return caught.exception
+
+    def test_a_plain_folder_is_refused(self):
+        dest = self.projects_root / "notgit"
+        dest.mkdir()
+        (dest / "keep.txt").write_text("mine\n")
+        self.stored_project("notgit")
+        self.assert_conflict(self.state(), "notgit", ALLOWED_PREFIX + "alpha", dest)
+        self.assertEqual(os.listdir(str(dest)), ["keep.txt"])
+
+    def test_a_symlink_to_a_matching_repository_is_refused_and_left_alone(self):
+        # the target is a genuine work tree of that very url: only the
+        # symlink guard stops it from being adopted through the link
+        target = self.work_tree("elsewhere", (("origin", ALLOWED_PREFIX + "alpha"),),
+                                root=self.tmp)
+        sha = self.unpushed_commit(target)
+        dest = self.projects_root / "linked"
+        os.symlink(str(target), str(dest))
+        self.stored_project("linked")
+        self.assert_conflict(self.state(), "linked", ALLOWED_PREFIX + "alpha", dest)
+        self.assertTrue(os.path.islink(str(dest)))
+        # the work tree behind the link is untouched and nothing was stored
+        self.assertEqual(self.head(target), sha)
+        self.assertEqual((target / "local.txt").read_text(), "unpushed work\n")
+        self.assertEqual(self.remotes(target), {"origin": ALLOWED_PREFIX + "alpha"})
+        self.assertEqual(
+            cockpit_server.project_repos(self.store.get_project("linked")), [])
+
+    def test_a_subdirectory_of_a_parent_repository_is_refused(self):
+        outer = self.tmp / "outer"
+        outer.mkdir()
+        git(outer, "init", "-q", "-b", "main")
+        (outer / "README.md").write_text("outer\n")
+        git(outer, "add", "-A")
+        git(outer, "commit", "-qm", "init")
+        # the parent is a clone of that very url, so only the work-tree-root
+        # guard keeps its subdirectory (which inherits the parent's history and
+        # its origin) from being adopted
+        git(outer, "remote", "add", "origin", ALLOWED_PREFIX + "alpha")
+        outer_head = self.head(outer)
+        inner_root = outer / "projects"
+        inner_root.mkdir()
+        # a plain directory inside the parent work tree: it has the parent's
+        # history, not a repository of its own
+        dest = inner_root / "inner"
+        dest.mkdir()
+        (dest / "keep.txt").write_text("sub\n")
+        self.stored_project("inner")
+        state = self.state()
+        state.projects_root = str(inner_root)
+        self.assert_conflict(state, "inner", ALLOWED_PREFIX + "alpha", dest)
+        self.assertFalse(os.path.exists(str(dest / ".git")))
+        self.assertEqual(os.listdir(str(dest)), ["keep.txt"])
+        # the parent work tree is untouched and nothing was stored
+        self.assertEqual(self.head(outer), outer_head)
+        self.assertEqual(self.remotes(outer), {"origin": ALLOWED_PREFIX + "alpha"})
+        self.assertEqual(
+            cockpit_server.project_repos(self.store.get_project("inner")), [])
+
+    def test_a_git_init_directory_without_a_commit_is_refused(self):
+        dest = self.work_tree("empty", (("origin", ALLOWED_PREFIX + "alpha"),),
+                              commit=False)
+        self.stored_project("empty")
+        self.assert_conflict(self.state(), "empty", ALLOWED_PREFIX + "alpha", dest)
+        self.assertEqual(self.remotes(dest), {"origin": ALLOWED_PREFIX + "alpha"})
+
+    def test_a_different_origin_is_refused(self):
+        dest = self.work_tree("other", (("origin", ALLOWED_PREFIX + "gamma"),))
+        self.stored_project("other")
+        self.assert_conflict(self.state(), "other", ALLOWED_PREFIX + "alpha", dest)
+        self.assertEqual(self.remotes(dest), {"origin": ALLOWED_PREFIX + "gamma"})
+
+    def test_a_mismatched_upstream_is_refused(self):
+        dest = self.work_tree("mismatch", (("origin", FORK_PREFIX + "alpha"),
+                                           ("upstream", ALLOWED_PREFIX + "gamma")))
+        self.stored_project("mismatch")
+        self.assert_conflict(self.state(fork_owner=FORK_OWNER), "mismatch",
+                             ALLOWED_PREFIX + "alpha", dest)
+        self.assertEqual(self.remotes(dest), {"origin": FORK_PREFIX + "alpha",
+                                              "upstream": ALLOWED_PREFIX + "gamma"})
+
+    def test_a_folder_another_project_owns_is_refused(self):
+        dest = self.work_tree("taken", (("origin", ALLOWED_PREFIX + "alpha"),))
+        self.store.add_project(
+            "owner", str(dest), ALLOWED_PREFIX + "alpha", "remote",
+            repos=[{"name": "owner", "path": str(dest),
+                    "url": ALLOWED_PREFIX + "alpha"}], fleet_owned=True)
+        self.stored_project("taken")
+        self.assert_conflict(self.state(), "taken", ALLOWED_PREFIX + "alpha", dest)
+        owner = cockpit_server.project_repos(self.store.get_project("owner"))[0]
+        self.assertEqual(owner["path"], os.path.realpath(str(dest)))
+
+
+class RelinkRollbackTest(RelinkHarness):
+    """A rollback removes the clones this add made and never a re-linked folder:
+    the work in it was here before the add and stays after it."""
+
+    def test_adding_a_repository_keeps_the_relinked_folder_when_the_queue_refuses(self):
+        sibling = self.work_tree("grow-alpha", (("origin", ALLOWED_PREFIX + "alpha"),))
+        self.store.add_project(
+            "grow", str(sibling), ALLOWED_PREFIX + "alpha", "remote",
+            repos=[{"name": "grow-alpha", "path": str(sibling),
+                    "url": ALLOWED_PREFIX + "alpha"}], fleet_owned=True)
+        folder = self.work_tree("grow-beta", (("origin", ALLOWED_PREFIX + "beta"),))
+        sha = self.unpushed_commit(folder)
+        self.queue.store.refuse_once.append("grow-beta")
+        with self.assertRaises(cockpit_server.HttpError) as caught:
+            cockpit_server.add_project_repository(
+                self.state(), "grow", ALLOWED_PREFIX + "beta")
+        # the 409 came from the queue, not from the folder: the add got as far
+        # as registering the re-linked repository, and its one-shot refusal was
+        # consumed to refuse it there
+        self.assertEqual(self.queue.store.refuse_once, [])
+        self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(caught.exception.message, "project conflict")
+        self.assertNotIn("directory already exists", caught.exception.message)
+        # the re-linked folder and its unpushed commit are still here
+        self.assertEqual(self.head(folder), sha)
+        self.assertEqual((folder / "local.txt").read_text(), "unpushed work\n")
+        self.assertEqual(self.remotes(folder), {"origin": ALLOWED_PREFIX + "beta"})
+        # and the project holds exactly what it held before the failed add
+        self.assertEqual([repo["name"] for repo in
+                          cockpit_server.project_repos(self.store.get_project("grow"))],
+                         ["grow-alpha"])
+        self.assertEqual(self.queue.projects(), [])
+
+    def test_a_multi_url_add_removes_its_own_clone_and_keeps_the_relinked_folder(self):
+        existing = self.work_tree("link-alpha", (("origin", ALLOWED_PREFIX + "alpha"),))
+        sha = self.unpushed_commit(existing)
+        clones = []
+        real_clone = cockpit_server.git_clone
+
+        def recording_clone(url, dest, *args, **kwargs):
+            clones.append(os.path.realpath(str(dest)))
+            return real_clone(url, dest, *args, **kwargs)
+
+        patcher = mock.patch.object(cockpit_server, "git_clone", recording_clone)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # URL 1 re-links the folder already on disk, URL 2 clones a new one and
+        # is then refused by the queue
+        self.queue.store.refuse_once.append("link-beta")
+        with self.assertRaises(cockpit_server.HttpError) as caught:
+            cockpit_server.add_remote_project(
+                self.state(), "link", [ALLOWED_PREFIX + "alpha",
+                                       ALLOWED_PREFIX + "beta"])
+        self.assertEqual(caught.exception.status, 409)
+        beta = os.path.realpath(str(self.projects_root / "link-beta"))
+        # URL 2 really was cloned before the rollback took it away again
+        self.assertIn(beta, clones)
+        self.assertFalse(os.path.exists(beta))
+        # URL 1's folder, its commit and its remote are untouched
+        self.assertTrue((existing / ".git").is_dir())
+        self.assertEqual(self.head(existing), sha)
+        self.assertEqual((existing / "local.txt").read_text(), "unpushed work\n")
+        self.assertEqual(self.remotes(existing), {"origin": ALLOWED_PREFIX + "alpha"})
+        # the row this add made is gone and nothing was stored
+        self.assertEqual(self.queue.projects(), [])
+        self.assertEqual(self.store.list_projects(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
