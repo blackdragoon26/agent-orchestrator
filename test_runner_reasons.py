@@ -1,5 +1,6 @@
 """Tests for runner.acceptance_excerpt and no-test prompt lines."""
 import base64
+import calendar
 import hashlib
 import json
 import os
@@ -110,6 +111,19 @@ def _resource_warning_noise(min_bytes=42000):
     )
     repeats = (min_bytes // len(chunk)) + 1
     return chunk * repeats
+
+
+def next_nine_thirty_one_utc():
+    """Epoch of the next 9:31 PM UTC.
+
+    The reset lines in these tests name their zone ("(UTC)"), so the expected
+    time is computed in UTC as well (time.gmtime + calendar.timegm): the host's
+    own zone must play no part, or an Asia/Kolkata host is 19800 s off.
+    """
+    now = time.time()
+    today = time.gmtime(now)
+    target = calendar.timegm((today.tm_year, today.tm_mon, today.tm_mday, 21, 31, 0))
+    return target if target > now else target + 86400
 
 
 class RunnerReasonsTest(unittest.TestCase):
@@ -553,6 +567,97 @@ class RunnerReasonsTest(unittest.TestCase):
             text = (ROOT / rel).read_text(encoding="utf-8")
             self.assertIn("_review_prompt.sh", text, rel)
             self.assertNotIn(NO_TEST_LINE, text, rel)
+
+
+    def _runner_with(self, worker_body=None, review_body=None):
+        """A runner whose adapters are the given bash bodies, so a test makes
+        the adapter print exactly what it needs."""
+        for path, body in ((self.worker_adapter, worker_body),
+                           (self.review_adapter, review_body)):
+            if body is None:
+                continue
+            path.write_text("#!/usr/bin/env bash\nset -u\n" + body, encoding="utf-8")
+            path.chmod(0o755)
+        return self._make_runner()
+
+    def _posted(self, attempt_id, tail):
+        return [body for path, body in self.queue.requests
+                if path == "/v1/attempts/%s/%s" % (attempt_id, tail)]
+
+    def test_7_review_timeout_with_a_verdict_is_not_benched(self):
+        """state.timed_out (exit 124) with a verdict on stdout and a limit
+        wording on stderr: the verdict wins, so the provider is not benched."""
+        r = self._make_runner()
+        attempt_id = "review_" + "4" * 12
+        # No acceptance command: the reviewer adapter is the only run stubbed.
+        lease = self._review_lease(attempt_id, acceptance="")
+        stdout = b'{"verdict": "pass", "reason": "reads correctly"}\n'
+        stderr = b"openai.RateLimitError: Rate limit exceeded\n"
+
+        def fake_run_adapter(proc, work_limit, state):
+            # Reap the stub adapter and close its pipes (the real collector
+            # does both), then report the timeout the test is about.
+            proc.wait(timeout=30)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            state.timed_out = True
+            return stdout, stderr, 124
+
+        r._run_adapter = fake_run_adapter
+        self.assertEqual(r.handle(lease), 0)
+        self.assertEqual(self._posted(attempt_id, "limit"), [])
+        posted = self._posted(attempt_id, "review")
+        self.assertEqual(len(posted), 1)
+        self.assertEqual((posted[0]["verdict"], posted[0]["reason"]),
+                         ("retry", "review timeout"))
+
+    def test_8_review_failure_with_limit_stderr_benches_the_printed_reset(self):
+        """The other side of the gate: a failed review with no verdict whose
+        provider error line names a reset benches until that time."""
+        expected = next_nine_thirty_one_utc()
+        r = self._runner_with(
+            review_body='echo "429 Too Many Requests. try again at 9:31 PM (UTC)" >&2\nexit 1\n')
+        attempt_id = "review_" + "5" * 12
+        lease = self._review_lease(attempt_id, acceptance="true")
+        self.assertEqual(r.handle(lease), 0)
+        limits = self._posted(attempt_id, "limit")
+        self.assertEqual(len(limits), 1)
+        self.assertLess(
+            abs(limits[0]["until"] - (expected + 60)), 120,
+            "benched until %s UTC, expected about %s UTC"
+            % (time.strftime("%Y-%m-%d %H:%M", time.gmtime(limits[0]["until"])),
+               time.strftime("%Y-%m-%d %H:%M", time.gmtime(expected + 60))))
+        self.assertEqual(self._posted(attempt_id, "review"), [])
+
+    def test_9_worker_prose_about_limits_does_not_bench(self):
+        """A worker that merely writes about rate limits is not a usage limit
+        (issue #24): no bench, the run is reported instead."""
+        body = ('echo \'The mock returns {"error": "rate limit exceeded"} in api.py\'\n'
+                'echo "Rate limit handling is missing"\n'
+                'echo "Rate limiter tests failed"\n'
+                'echo \'  File "x.py", line 429, in f\' >&2\n'
+                'exit 1\n')
+        r = self._runner_with(worker_body=body)
+        attempt_id = "worker_" + "c" * 12
+        lease = {
+            "attempt_id": attempt_id,
+            "task_id": "t9",
+            "kind": "worker",
+            "provider": "codex",
+            "project": "sandbox",
+            "base_sha": self.base_sha,
+            "task": "Update README",
+            "paths": "README.md",
+            "acceptance": "",
+            "work_limit": 60,
+            "revisions": 0,
+            "last_feedback": None,
+            "lease_expires": time.time() + 60,
+        }
+        self.assertEqual(r.handle(lease), 0)
+        self.assertEqual(self._posted(attempt_id, "limit"), [])
+        self.assertEqual(len(self._posted(attempt_id, "result")), 1)
 
 
 if __name__ == "__main__":

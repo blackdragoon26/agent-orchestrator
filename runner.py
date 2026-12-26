@@ -53,12 +53,32 @@ _PROJECT = re.compile(r"[A-Za-z0-9._-]+")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _MISSING = object()
 
-# Copied verbatim from fleet.py.
-_LIMIT_RE = re.compile(
-    r"usage limit reached|hit your (?:usage|weekly|5-?hour|rate) limit|"
-    r"rate limit exceeded|rate.?limited|429 too many requests|too many requests|"
-    r"quota exceeded|you'?ve reached your (?:usage|rate|plan) limit|"
-    r"limit will reset|please try again in \d",
+# Copied verbatim from fleet.py: the wordings that name a real provider limit.
+# A bare number (a traceback's "line 429"), a bare "quota", "rate limit" or
+# "usage limit" is NOT one: prose mentions those, so each wording needs its
+# provider phrase around it.
+_LIMIT_WORDING_RE = re.compile(
+    r"429\s+too many requests"
+    r"|(?:status|http|code|error)[:\s]+429\b"
+    r"|too many requests"
+    r"|rate[- ]?limit(?:ed| exceeded| reached|error)\b"
+    r"|quota\s+(?:exceeded|exhausted|reached|limit)"
+    r"|(?:you['’]ve\s+)?hit your\s+[\w -]{1,30}\s+limit\b"
+    r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
+    r"|usage limit\s+(?:reached|exceeded)\b"
+    r"|overloaded_error"
+    r"|please try again in \d",
+    re.I)
+# Copied verbatim from fleet.py: the two shapes a provider limit takes on
+# STDOUT -- the CLI's own error prefix and its own line-start notice. Anything
+# else on stdout is model prose, which can talk about rate limits without ever
+# hitting one (issue #24).
+_STDOUT_ERROR_PREFIX_RE = re.compile(r"^\s*(?:ERROR|Error|API Error|FATAL|Exception):\s*")
+_STDOUT_NOTICE_RE = re.compile(
+    r"^\s*(?:(?:you['’]ve\s+)?hit your\s+[\w -]{1,30}\s+limit\b"
+    r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
+    r"|(?:429\s+too many requests|too many requests|rate[- ]?limit\s+(?:exceeded|reached))"
+    r"\s*(?:[:.\-·(].*)?$)",
     re.I)
 
 # An adapter that hit the hidden runaway guard (workers/_vibe_loop.py prints
@@ -615,6 +635,47 @@ def _parse_csv(raw):
             seen.add(item)
             out.append(item)
     return out
+
+
+def _stdout_limit_line(line):
+    """Copied verbatim from fleet.py: whether one trimmed stdout line is the
+    provider's own limit error rather than model prose that mentions one. Fail
+    closed: the CLI's error prefix, a line-start notice the CLI prints, or a
+    whole line of JSON carrying an error. A JSON object quoted inside a sentence
+    stays prose, so it never counts."""
+    if not _LIMIT_WORDING_RE.search(line):
+        return False
+    if _STDOUT_ERROR_PREFIX_RE.match(line) or _STDOUT_NOTICE_RE.match(line):
+        return True
+    try:
+        parsed = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(parsed, dict) and (parsed.get("type") == "error" or "error" in parsed)
+
+
+def limit_error_lines(out_text, err_text):
+    """Copied verbatim from fleet.py: the lines that name a real provider limit.
+    Every matching stderr line (a CLI writes its own errors there) comes first,
+    then only the stdout lines that are the provider's own error notice. Empty
+    when nothing real was printed."""
+    lines = [line.strip() for line in (err_text or "").splitlines()
+             if _LIMIT_WORDING_RE.search(line)]
+    for line in (out_text or "").splitlines():
+        stripped = line.strip()
+        if stripped and _stdout_limit_line(stripped):
+            lines.append(stripped)
+    return lines
+
+
+def _reset_text(out_text, err_text):
+    """Copied verbatim from fleet.py: the text the reset is parsed from, the
+    matched provider error lines (stderr first, then stdout) plus the rest of
+    stderr. Never the unmatched stdout prose, which is model text and may print
+    any clock time."""
+    stderr = [line.strip() for line in (err_text or "").splitlines() if line.strip()]
+    matched = limit_error_lines(out_text, err_text)
+    return "\n".join(matched + [line for line in stderr if line not in matched])
 
 
 def _parse_reset(text, now):
@@ -3390,11 +3451,11 @@ class Runner:
         return "; ".join(reasons) or None
 
     def _bench_limit(self, attempt_id, out_s, err_s):
-        """A FAILED adapter run whose raw output matches _LIMIT_RE: bench the
-        provider until 60 s after the reset the CLI printed (fleet.parse_reset
-        on the raw output), else for FLEET_COOLDOWN seconds."""
+        """A FAILED adapter run whose output names a real provider limit: bench
+        the provider until 60 s after the reset it printed (fleet.parse_reset on
+        the provider's own error lines), else for FLEET_COOLDOWN seconds."""
         now = time.time()
-        reset = _parse_reset(out_s + "\n" + err_s, now)
+        reset = _parse_reset(_reset_text(out_s, err_s), now)
         until = reset + 60 if reset is not None else now + _env_int("FLEET_COOLDOWN", 3600)
         ok = self.report("/v1/attempts/%s/limit" % attempt_id, {"until": until})
         return 0 if ok else 1
@@ -3610,7 +3671,8 @@ class Runner:
                 # patch is captured or posted) and the provider is benched.
                 return self._bench_mismatch(attempt_id, lease["provider"], out_s, err_s)
 
-            if not state.cancel and code != 0 and _LIMIT_RE.search(out_s + "\n" + err_s):
+            if (not state.cancel and code != 0
+                    and limit_error_lines(out_s, err_s)):
                 return self._bench_limit(attempt_id, out_s, err_s)
 
             # On cancel the group was killed, but the outcome is still
@@ -4209,7 +4271,13 @@ class Runner:
                 # verdict is posted, even if stdout holds one).
                 return self._bench_mismatch(attempt_id, lease["provider"], out_s, err_s)
 
-            if not state.cancel and code != 0 and _LIMIT_RE.search(out_s + "\n" + err_s):
+            # A review that printed a real verdict is never a usage limit, even
+            # when the run failed (a timeout kills the group with exit 124 after
+            # the verdict was printed) and stderr also names one (issue #24).
+            if (not state.cancel and code != 0
+                    and limit_error_lines(out_s, err_s)
+                    and self._parse_review_output(out_s)[0]
+                    not in ("pass", "reject", "escalate")):
                 return self._bench_limit(attempt_id, out_s, err_s)
 
             # On cancel the group was killed, but the outcome is still

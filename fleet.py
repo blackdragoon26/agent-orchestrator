@@ -61,11 +61,30 @@ USAGE_PATH = HOME / "usage.json"
 LIMIT_COOLDOWN = int(os.environ.get("FLEET_COOLDOWN", "1200"))
 MISMATCH_EXIT = 86                              # an adapter exits 86 when Vibe ran the wrong model
 MISMATCH_BENCH = int(os.environ.get("FLEET_MISMATCH_BENCH", "21600"))
-_LIMIT_RE = re.compile(
-    r"usage limit reached|hit your (?:usage|weekly|5-?hour|rate) limit|"
-    r"rate limit exceeded|rate.?limited|429 too many requests|too many requests|"
-    r"quota exceeded|you'?ve reached your (?:usage|rate|plan) limit|"
-    r"limit will reset|please try again in \d",
+# The wordings that name a real provider limit. A bare number (a traceback's
+# "line 429"), a bare "quota", "rate limit" or "usage limit" is NOT one: prose
+# mentions those, so each wording needs its provider phrase around it.
+_LIMIT_WORDING_RE = re.compile(
+    r"429\s+too many requests"
+    r"|(?:status|http|code|error)[:\s]+429\b"
+    r"|too many requests"
+    r"|rate[- ]?limit(?:ed| exceeded| reached|error)\b"
+    r"|quota\s+(?:exceeded|exhausted|reached|limit)"
+    r"|(?:you['’]ve\s+)?hit your\s+[\w -]{1,30}\s+limit\b"
+    r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
+    r"|usage limit\s+(?:reached|exceeded)\b"
+    r"|overloaded_error"
+    r"|please try again in \d",
+    re.I)
+# The two shapes a provider limit takes on STDOUT: the CLI's own error prefix,
+# and the CLI's own line-start notice. Anything else on stdout is model prose,
+# which can talk about rate limits without ever hitting one (issue #24).
+_STDOUT_ERROR_PREFIX_RE = re.compile(r"^\s*(?:ERROR|Error|API Error|FATAL|Exception):\s*")
+_STDOUT_NOTICE_RE = re.compile(
+    r"^\s*(?:(?:you['’]ve\s+)?hit your\s+[\w -]{1,30}\s+limit\b"
+    r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
+    r"|(?:429\s+too many requests|too many requests|rate[- ]?limit\s+(?:exceeded|reached))"
+    r"\s*(?:[:.\-·(].*)?$)",
     re.I)
 _MAX_RESET_DELAY = 8 * 24 * 60 * 60
 _DURATION_PART = (r"([0-9]+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)"
@@ -75,79 +94,135 @@ _MONTH_NUM = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
               "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
 _MONTH_PART = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
                r"aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?")
-_CLOCK_PART = r"(?P<hour>[0-9]{1,2}):(?P<minute>[0-9]{2})(?![0-9])(?:\s*(?P<period>[ap]m))?"
-# "try again at 9:31 PM", "resets at 07:26", and dated forms like
-# "try again at Dec 8th, 2026 2:46 AM" or "try again at Dec 9th 9:05 PM"
-# (no year: the next such date not in the past).
+# A clock time. The minutes may be left out only when am/pm is printed
+# ("resets 7:30pm", "resets 7pm"), so a bare number ("reset 3 amounts") is never
+# read as an hour; the word boundary keeps "9:31 PMX" out.
+_CLOCK_PART = (r"(?P<hour>[0-9]{1,2})(?::(?P<minute>[0-9]{2})(?![0-9]))?"
+               r"(?:\s*(?P<period>[ap]m)\b)?")
+# "(Asia/Calcutta)" after the clock: the zone the reset time is printed in.
+_ZONE_PART = r"\s*\((?P<zone>[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*)\)"
+# "try again at 9:31 PM", "resets 7:30pm (Asia/Calcutta)", "resets at 07:26",
+# and dated forms like "try again at Dec 8th, 2026 2:46 AM" or "try again at
+# Dec 9th 9:05 PM" (no year: the next such date not in the past).
 _RESET_AT_RE = re.compile(
-    r"\b(?:(?:try\s+again|resets?)\s+at\s+"
+    r"\b(?:(?:try\s+again|resets?)\s+(?:at\s+)?"
     rf"(?:(?P<mon>{_MONTH_PART})\s+(?P<day>[0-9]{{1,2}})(?:st|nd|rd|th)?\s*,?\s*"
     rf"(?:(?P<year>[0-9]{{4}})\s*,?\s*)?)?"
-    rf"{_CLOCK_PART})",
+    rf"{_CLOCK_PART})"
+    rf"(?:{_ZONE_PART})?",
     re.I)
 _RESET_IN_RE = re.compile(
     rf"\b(?:(?:try\s+again|resets?)\s+in\s+(?P<duration>(?:{_DURATION_PART}\s*)+))",
     re.I)
 
 
-def _is_limit(text):
-    return bool(text and _LIMIT_RE.search(text))
+def _stdout_limit_line(line):
+    """Whether one trimmed stdout line is the provider's own limit error rather
+    than model prose that mentions one. Fail closed: the CLI's error prefix, a
+    line-start notice the CLI prints, or a whole line of JSON carrying an error.
+    A JSON object quoted inside a sentence stays prose, so it never counts."""
+    if not _LIMIT_WORDING_RE.search(line):
+        return False
+    if _STDOUT_ERROR_PREFIX_RE.match(line) or _STDOUT_NOTICE_RE.match(line):
+        return True
+    try:
+        parsed = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(parsed, dict) and (parsed.get("type") == "error" or "error" in parsed)
 
 
-def _clock_epoch(clock, now, deadline):
-    """Epoch of the local date-time clock=(y, m, d, H, M, S) when it lies in
-    (now, deadline]. Rejects nonexistent times and picks the first future
-    time when a clock time repeats across a DST fall-back."""
+def limit_error_lines(out_text, err_text):
+    """The lines that name a real provider limit: every matching stderr line
+    (a CLI writes its own errors there) first, then only the stdout lines that
+    are the provider's own error notice. Empty when nothing real was printed."""
+    lines = [line.strip() for line in (err_text or "").splitlines()
+             if _LIMIT_WORDING_RE.search(line)]
+    for line in (out_text or "").splitlines():
+        stripped = line.strip()
+        if stripped and _stdout_limit_line(stripped):
+            lines.append(stripped)
+    return lines
+
+
+def _reset_text(out_text, err_text):
+    """The text parse_reset reads for a usage limit: the matched provider error
+    lines (stderr first, then stdout), plus the rest of stderr. Never the
+    unmatched stdout prose, which is model text and may print any clock time."""
+    stderr = [line.strip() for line in (err_text or "").splitlines() if line.strip()]
+    matched = limit_error_lines(out_text, err_text)
+    return "\n".join(matched + [line for line in stderr if line not in matched])
+
+
+def _zone(name):
+    """The zoneinfo.ZoneInfo a printed "(Asia/Calcutta)" names; None for no zone
+    and for a name this host cannot load (the clock is then this host's)."""
+    if not name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:
+        return None
+
+
+def _clock_epoch(clock, now, deadline, tz=None):
+    """Epoch of the wall-clock time clock=(y, m, d, H, M, S) when it lies in
+    (now, deadline]; tz=None means this host's local zone. Rejects nonexistent
+    times and picks the first future time when a clock time repeats across a
+    DST fall-back."""
     candidates = []
     for fold in (0, 1):
         try:
-            t = datetime(*clock, fold=fold).timestamp()
-            if now < t <= deadline and time.localtime(t)[:6] == clock:
+            t = datetime(*clock, tzinfo=tz, fold=fold).timestamp()
+            wall = (time.localtime(t)[:6] if tz is None
+                    else datetime.fromtimestamp(t, tz).timetuple()[:6])
+            if now < t <= deadline and tuple(wall) == clock:
                 candidates.append(t)
         except (OverflowError, ValueError, OSError):
             continue
     return min(candidates, default=None)
 
 
-def parse_reset(text, now=None) -> float | None:
-    """Return the first printed reset as an epoch in the next eight days."""
-    if now is None:
-        now = time.time()
-    at = _RESET_AT_RE.search(text)
-    rel = _RESET_IN_RE.search(text)
-    if rel is not None and (at is None or rel.start() < at.start()):
-        match = rel
-    else:
-        match = at
-    if match is None:
+def _day(epoch, tz=None):
+    """The calendar date of epoch in tz (this host's zone when tz is None)."""
+    if tz is None:
+        return date(*time.localtime(epoch)[:3])
+    return datetime.fromtimestamp(epoch, tz).date()
+
+
+def _duration(match):
+    """The seconds a "try again in 2 hours 5 minutes" match prints."""
+    unit_seconds = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    try:
+        return sum(int(count) * unit_seconds[unit[0].lower()]
+                   for count, unit in _DURATION_RE.findall(match["duration"]))
+    except ValueError:
         return None
 
-    if match.re is _RESET_IN_RE:
-        duration = match["duration"]
-        unit_seconds = {"d": 86400, "h": 3600, "m": 60, "s": 1}
-        try:
-            delay = sum(int(count) * unit_seconds[unit[0].lower()]
-                        for count, unit in _DURATION_RE.findall(duration))
-        except ValueError:
-            return None
-        return float(now + delay) if 0 < delay <= _MAX_RESET_DELAY else None
 
-    hour, minute = int(match["hour"]), int(match["minute"])
+def _at_reset(match, now, deadline):
+    """The epoch a "try again at ..." match prints, or None when it is not a
+    clock time at all or lies outside (now, deadline]."""
+    hour, minute_text = int(match["hour"]), match["minute"]
     period = match["period"]
-    if period and not text[match.end():match.end() + 1].isalpha():
+    if minute_text is None and period is None:
+        return None                     # a bare number ("reset 3 amounts")
+    minute = int(minute_text or 0)
+    if period is not None:
         if not 1 <= hour <= 12:
             return None
         hour = hour % 12 + (12 if period.lower() == "pm" else 0)
     if hour > 23 or minute > 59:
         return None
 
-    deadline = now + _MAX_RESET_DELAY
+    tz = _zone(match["zone"])
     mon = match["mon"]
     if mon is None:
-        day = date(*time.localtime(now)[:3])
-        last_day = date(*time.localtime(deadline)[:3])
+        day, last_day = _day(now, tz), _day(deadline, tz)
         while day <= last_day:
-            reset = _clock_epoch((day.year, day.month, day.day, hour, minute, 0), now, deadline)
+            reset = _clock_epoch((day.year, day.month, day.day, hour, minute, 0),
+                                 now, deadline, tz)
             if reset is not None:
                 return reset
             day += timedelta(days=1)
@@ -160,12 +235,34 @@ def parse_reset(text, now=None) -> float | None:
     if match["year"] is not None:
         years = (int(match["year"]),)
     else:
-        years = (time.localtime(now).tm_year, time.localtime(now).tm_year + 1)
+        years = (_day(now, tz).year, _day(now, tz).year + 1)
     for year in years:
-        reset = _clock_epoch((year, month, day_num, hour, minute, 0), now, deadline)
+        reset = _clock_epoch((year, month, day_num, hour, minute, 0), now, deadline, tz)
         if reset is not None:
             return reset
     return None
+
+
+def parse_reset(text, now=None) -> float | None:
+    """Return the first printed reset as an epoch in the next eight days.
+
+    Every match is tried in printed order and one that is not a clock time at
+    all (a bare "reset 3 amounts") is skipped, so it neither parses as 03:00
+    nor hides a later "try again at 9:31 PM".
+    """
+    if now is None:
+        now = time.time()
+    deadline = now + _MAX_RESET_DELAY
+    found = []
+    for match in _RESET_AT_RE.finditer(text or ""):
+        reset = _at_reset(match, now, deadline)
+        if reset is not None:
+            found.append((match.start(), reset))
+    for match in _RESET_IN_RE.finditer(text or ""):
+        delay = _duration(match)
+        if delay is not None and 0 < delay <= _MAX_RESET_DELAY:
+            found.append((match.start(), float(now + delay)))
+    return min(found)[1] if found else None
 
 
 # Verdicts a reviewer may return; anything else is unparseable.
@@ -638,9 +735,13 @@ def _write_limit_flag(name, new_until, new_source):
         return kept
 
 
-def _set_limited(name, output):
+def _set_limited(name, output, err=None):
+    """Bench a provider until 60 s after the reset it printed, else for
+    FLEET_COOLDOWN. ``output`` is the run's stdout and ``err`` its stderr when
+    they are still separate: only the provider's own error lines are read for a
+    reset time, never stdout prose that mentions some clock."""
     now = time.time()
-    reset = parse_reset(output, now)
+    reset = parse_reset(output if err is None else _reset_text(output, err), now)
     if reset is None:
         new_until, new_source = now + LIMIT_COOLDOWN, "cooldown"
     else:
@@ -1438,12 +1539,11 @@ def _do_review(conn, task, patch_bytes, tree_id, pool, worker_name=None):
     except SystemExit:
         conn.execute("UPDATE tasks SET status='running' WHERE id=?", (task["id"],))
         raise
-    review_output = rout + "\n" + rerr
     if not verdict.get("acceptance_failed") and verdict.get("review_ran") is not False:
         record_use(rev["name"])  # a gated attempt never launched the reviewer adapter
     v = verdict.get("verdict")
     if v == "limit":
-        _set_limited(rev["name"], review_output)
+        _set_limited(rev["name"], rout, rerr)
         conn.execute("UPDATE tasks SET status='review_pending' WHERE id=?", (task["id"],))
         print(f"{task['id']}: {rev['name']} usage limit (review) -> review_pending (patch kept)")
     elif v == "mismatch":
@@ -1576,9 +1676,10 @@ def process_claimed(task, conn):
             conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
             print(f"{task['id']}: {w['name']} wrong model (worker) -> requeued (no patch captured)")
             return
-        wout = wout + "\n" + werr
-        if code != 0 and _is_limit(wout):  # only a FAILED run can be a usage limit
-            _set_limited(w["name"], wout)
+        # A worker's own prose can mention rate limits (issue #24): only the
+        # provider's own error lines count, and only a FAILED run can be one.
+        if code != 0 and limit_error_lines(wout, werr):
+            _set_limited(w["name"], wout, werr)
             conn.execute("UPDATE tasks SET status='queued' WHERE id=?", (task["id"],))
             print(f"{task['id']}: {w['name']} usage limit (worker) -> requeued")
             return
@@ -1825,17 +1926,19 @@ def _review(conn, task, patch_bytes, tree_id, review_cmd, provider):
                     ["bash", review_cmd, str(wt), str(spec)], task["work_limit"],
                     _live_path(review_cmd, task["id"], "review"), provider, "review")
                 _check_shutdown()
-                review_output = rout + "\n" + rerr
                 if rcode == MISMATCH_EXIT:
                     # wrong model: the verdict is ignored upstream, the candidate kept
                     verdict = {"verdict": "mismatch"}
-                elif rcode != 0 and _is_limit(review_output):
-                    verdict = {"verdict": "limit"}
                 else:
+                    # The verdict is read BEFORE any limit wording: a reviewer
+                    # that printed one did its job, whatever it also wrote on
+                    # stderr and whatever it exited with (issue #24).
                     raw = rout.strip()
                     verdict = parse_verdict(rout)
                     if verdict is not None:
                         _breaker_reset(provider)  # the provider answered with a verdict
+                    elif rcode != 0 and limit_error_lines(rout, rerr):
+                        verdict = {"verdict": "limit"}
                     elif rcode != 0:
                         # nonzero exit without a parseable verdict: the reviewer
                         # itself failed, which is a provider problem, not a retry

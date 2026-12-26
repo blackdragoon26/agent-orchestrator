@@ -2,6 +2,7 @@
 reset time it prints, falling back to FLEET_COOLDOWN when no time can be parsed.
 Run from the repo root: python3 -m unittest -v test_bench_reset
 """
+import calendar
 import importlib
 import json
 import os
@@ -25,6 +26,19 @@ H, M = 3600, 60
 
 def at(day, hh, mm):
     return datetime(2026, 12, day, hh, mm, tzinfo=timezone.utc).timestamp()
+
+
+def next_nine_thirty_one():
+    """Epoch of the next 9:31 PM in UTC.
+
+    BenchTest launches fleet.py with TZ=UTC, so the expected time must be
+    computed in UTC too (time.gmtime + calendar.timegm). Computing it in the
+    host zone would be 19800 s off on an Asia/Kolkata host.
+    """
+    now = time.time()
+    today = time.gmtime(now)
+    target = calendar.timegm((today.tm_year, today.tm_mon, today.tm_mday, 21, 31, 0))
+    return target if target > now else target + 24 * H
 
 
 class ParseResetTest(unittest.TestCase):
@@ -96,6 +110,27 @@ class ParseResetTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNone(self.p(text))
 
+    def test_provider_zone_in_parentheses(self):
+        # 2026-12-07 18:28 UTC is 23:58 in Calcutta, so 7:30 PM there is the
+        # next day; the zone the CLI prints wins over the host's zone.
+        cases = {
+            "You've hit your session limit \u00b7 resets 7:30pm (Asia/Calcutta)": at(8, 14, 0),
+            "Claude session limit reached, resets 9:00am (Asia/Calcutta)": at(8, 3, 30),
+            "resets 7pm (UTC)": at(7, 19, 0),
+            "resets at 7:30 pm": at(7, 19, 30),
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.p(text), want)
+
+    def test_bare_numbers_are_not_clock_times_and_hide_no_reset(self):
+        # "reset 3 amounts" is not 03:00, and the skipped match must not stop
+        # the scan before the real "try again at 9:31 PM" that follows it.
+        for text in ("reset 3 amounts", "reset 3 counters"):
+            with self.subTest(text=text):
+                self.assertIsNone(self.p(text))
+                self.assertEqual(self.p(text + ", try again at 9:31 PM"), at(7, 21, 31))
+
     def test_clock_times_across_timezones_and_dst(self):
         saved_tz = os.environ.get("TZ")
         try:
@@ -122,6 +157,81 @@ class ParseResetTest(unittest.TestCase):
             else:
                 os.environ["TZ"] = saved_tz
             time.tzset()
+
+
+class LimitWordingTest(unittest.TestCase):
+    """The wordings that name a real provider limit, and the prose that does
+    not: a worker's or a reviewer's own words must never bench a provider."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT))
+        import fleet
+        cls.f = fleet
+
+    def test_stderr_wordings_bench(self):
+        cases = (
+            "stream error: exceeded retry limit, last status: 429 Too Many Requests",
+            "openai.RateLimitError: Rate limit exceeded",
+            "Rate limited. Please try again in 2 hours",
+            "HTTP 429 Too Many Requests",
+            "quota exhausted",
+            "You have hit your weekly limit.",
+            "You've hit your session limit",
+            "You\u2019ve hit your 5-hour limit",
+            "Claude usage limit reached",
+            "Claude opus limit reached",
+            "Claude sonnet limit exceeded",
+            "usage limit reached",
+            "overloaded_error",
+            "please try again in 5 minutes",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.f.limit_error_lines("", text), [text])
+
+    def test_stdout_provider_notices_bench(self):
+        cases = (
+            "ERROR: You've hit your usage limit. try again at 9:31 PM",
+            "You've hit your session limit \u00b7 resets 7:30pm (Asia/Calcutta)",
+            "429 Too Many Requests",
+            "429 too many requests: please wait",
+            '{"type": "error", "error": "rate limit exceeded"}',
+            '{"error": "quota exceeded"}',
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.f.limit_error_lines(text, ""), [text])
+
+    def test_stdout_prose_never_benches(self):
+        # Model text that merely mentions a limit, on stdout. The JSON here is
+        # quoted inside a sentence, so it is prose, not an error object.
+        cases = (
+            'The mock returns {"error": "rate limit exceeded"} in api.py',
+            "Rate limit handling is missing",
+            "Rate limiter tests failed",
+            "the usage limit constant",
+            "quota tests pass",
+            "rate limit",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.f.limit_error_lines(text, ""), [])
+
+    def test_bare_words_are_not_a_limit_on_either_stream(self):
+        # These name no provider limit at all, so not even stderr (whose every
+        # matching line counts) reads them as one.
+        cases = (
+            "Rate limit handling is missing",
+            "Rate limiter tests failed",
+            '  File "x.py", line 429, in f',
+            "the usage limit constant",
+            "quota tests pass",
+            "rate limit",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.f.limit_error_lines("", text), [])
 
 
 class BenchTest(unittest.TestCase):
@@ -231,6 +341,58 @@ class BenchTest(unittest.TestCase):
         self.submit("a", env)
         self.fleet("run", "--once", env=env)
         self.assertEqual(self.runs(marker), 0)
+
+    def test_stderr_limit_benches_to_its_clock_time_not_stdout_prose(self):
+        # Two stderr lines name the limit and print the reset; the stdout prose
+        # ("please try again in 5 minutes") is model text and must not win.
+        expected = next_nine_thirty_one()
+        marker = self.t / "worker_runs"
+        env = {**self.env, "ORCH_WORKER_CMD": self.adapter(
+            "w.sh",
+            f'echo run >> "{marker}"\n'
+            'echo "openai.RateLimitError: Rate limit exceeded" >&2\n'
+            'echo "429 Too Many Requests. try again at 9:31 PM" >&2\n'
+            'echo "please try again in 5 minutes"\n'
+            'exit 1')}
+        self.submit("a", env)
+        out = self.fleet("run", "--once", env=env)
+        self.assertEqual(self.status("a"), "queued", out.stdout + out.stderr)
+        until = json.loads((self.home / "limit.single.flag").read_text())["until"]
+        self.assertLess(abs(until - (expected + 60)), 120,
+                        "benched until %s UTC, expected about %s UTC"
+                        % (time.strftime("%Y-%m-%d %H:%M", time.gmtime(until)),
+                           time.strftime("%Y-%m-%d %H:%M", time.gmtime(expected + 60))))
+
+    def test_review_verdict_beats_limit_stderr(self):
+        # A reviewer that printed its verdict did its job: the non-zero exit and
+        # the limit wording on stderr must not bench the provider (issue #24).
+        marker = self.t / "review_runs"
+        env = {**self.env, "ORCH_REVIEW_CMD": self.adapter(
+            "r.sh",
+            f'echo run >> "{marker}"\n'
+            'echo \'{"verdict": "pass", "reason": "reads correctly"}\'\n'
+            'echo "openai.RateLimitError: Rate limit exceeded" >&2\n'
+            'exit 1')}
+        self.submit("a", env)
+        out = self.fleet("run", "--once", env=env)
+        self.assertFalse((self.home / "limit.single.flag").exists(),
+                         out.stdout + out.stderr)
+        self.assertEqual(self.status("a"), "ready", out.stdout + out.stderr)
+        self.assertEqual(self.runs(marker), 1)
+
+    def test_worker_prose_about_limits_is_not_a_limit(self):
+        env = {**self.env, "ORCH_WORKER_CMD": self.adapter(
+            "w.sh",
+            'echo \'The mock returns {"error": "rate limit exceeded"} in api.py\'\n'
+            'echo "Rate limit handling is missing"\n'
+            'echo "Rate limiter tests failed"\n'
+            'echo \'  File "x.py", line 429, in f\' >&2\n'
+            'exit 1')}
+        self.submit("a", env)
+        out = self.fleet("run", "--once", env=env)
+        self.assertFalse((self.home / "limit.single.flag").exists(),
+                         out.stdout + out.stderr)
+        self.assertEqual(self.status("a"), "queued", out.stdout + out.stderr)
 
     def test_limit_still_recorded_in_ledger(self):
         env = {**self.env, "ORCH_WORKER_CMD": self.adapter(
