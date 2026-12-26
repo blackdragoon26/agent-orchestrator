@@ -5,10 +5,12 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import types
@@ -17,6 +19,7 @@ from pathlib import Path
 from unittest import mock
 
 import fleet_gpu
+import fleet_gpu_linux as linux
 import fleet_testenv
 import runner
 from test_runner import ROOT, WithQueue, git
@@ -35,6 +38,7 @@ def clone(url, dest):
 runner._default_clone = clone
 runner._default_fetch = lambda repo: subprocess.run(
     ["git", "-C", repo, "fetch", "-q", src], check=True)
+runner.SYNC_INTERVAL = 0.2
 sys.exit(fleet_gpu.main())
 """
 
@@ -357,11 +361,39 @@ cd "$FAKE_LAPTOP" || exit 255
 [ -e off ] && { echo "ssh: connect to host laptop port 22: Operation timed out" >&2; exit 255; }
 [ -e ssh-error ] && { cat ssh-error >&2; exit 255; }
 case "$cmd" in
-    "where /q nvidia-smi || exit 44 & nvidia-smi "*" || exit 45")
+    "where /q nvidia-smi || exit 44 & nvidia-smi "*" || exit 45 & if exist .fleet-gpu-linux\\by-hand exit 46")
         [ -e no-smi ] && exit 44
-        cmd="${cmd#*& }"; ${cmd%% ||*} || exit 45 ;;
+        cmd="${cmd#*& }"; ${cmd%% ||*} || exit 45
+        [ -e by-hand ] && exit 46
+        exit 0 ;;
+    'if exist "C:\Program Files\WSL\wsl.exe" (exit 0) else exit 1') [ -e base ] ;;
+    'set "PATH=" & "C:\Program Files\WSL\wsl.exe" -d fleet-job --cd / -u root --exec '*' || if not errorlevel 0 exit 1')
+        cmd="${cmd#*--exec }"; cmd="${cmd% || if*}"
+        [ -d linux ] || exit 1
+        case "$cmd" in
+            "bash -s") cat > setup.sh ;;
+            "tar -xf - -C /") tar -xf - -C linux ;;
+            "bash /job/run.sh")
+                sed "s#/job/#$PWD/linux/job/#g" linux/job/run.sh > linux/run.sh
+                JOB="$PWD/linux/job" PATH="$FAKE_DOCKER:$PATH" bash linux/run.sh; code=$?
+                [ -e off ] && exit 255
+                exit $code ;;
+            "tar -C /job/out -cf - .") tar -C linux/job/out -cf - .
+                [ ! -e cut-off ] || exit "$(cat cut-off)" ;;
+            *) exit 1 ;;
+        esac ;;
     powershell*) script="$(echo "${cmd##* }" | base64 -d | tr -d '\000')"
+        case "$script" in
+            *import-in-place*) echo "$script" > prepare.ps1; [ -s base ] || exit 48
+                mkdir linux; exit ;;
+            *base.tgz*) mkdir linux; exit ;;
+            *new.vhdx*) echo ready >> base; rm -rf linux; exit ;;
+            *"-l --running"*) [ -d linux ] && exit 46; [ -e stuck ] && exit 1; touch by-hand; exit 0 ;;
+            *.fleet-gpu-lock*) [ -e by-hand ] && exit 46 ;;&
+            *.fleet-gpu-lock*'Force $job'*) [ -e stuck ] && exit 1; rm -rf linux; exit 0 ;;
+        esac
         if [[ "$script" != *run.cmd* ]]; then
+            rm -rf linux by-hand
             [ -e stuck ] && exit 1
             touch cleaned; rm -rf .fleet-gpu-run; mkdir .fleet-gpu-run; exit
         fi
@@ -369,8 +401,26 @@ case "$cmd" in
         (cd .fleet-gpu-run/src && bash -c "$line"); code=$?
         [ -e off ] && exit 255
         exit $code ;;
+    "mkdir .fleet-gpu-asked/"* | "rmdir .fleet-gpu-asked/"*) cd "$HOME"; exec $cmd ;;
+    "tar -C .fleet-gpu-asked/"*" -xf -") [ -e no-upload ] && exit 1; cd "$HOME"; exec $cmd ;;
+    "tar -C .fleet-gpu-asked/"*) cd "$HOME"; exec $cmd ;;  # the machine a job was sent from
     tar*) [ -e full ] && exit 1; exec $cmd ;;
     *) exit 1 ;;
+esac
+"""
+
+
+# Stands in for docker in the job's Linux. "Containers" are plain processes in /work.
+FAKE_DOCKER = r"""#!/usr/bin/env bash
+echo "$*" >> "$JOB/docker.txt"
+case "$1" in
+    info | kill) ;;
+    pull) [ "$3" != missing/image ] && echo "$3" ;;
+    build) [ -f "${@: -2:1}" ] && echo built ;;
+    create) printf '%s' "${@: -1}" > "$JOB/command" ;;
+    start) cd "$JOB/work" && sh -c "$(cat "$JOB/command")"; echo $? > "$JOB/code" ;;
+    inspect) [[ "$3" == *OOM* ]] && echo false || cat "$JOB/code" ;;
+    cp) cp -R "$JOB${3#job:}" "$4" ;;
 esac
 """
 
@@ -378,6 +428,14 @@ esac
 class SshTest(Machine):
     def setUp(self):
         super().setUp()
+        docker = self.tmp / "docker"
+        docker.mkdir()
+        for name, text in (("docker", FAKE_DOCKER), ("dockerd", "#!/bin/sh\n"),
+                           ("awk", "#!/bin/sh\necho 16000000\n"),
+                           ("timeout", '#!/bin/sh\nshift 2\nexec "$@"\n')):
+            (docker / name).write_text(text)
+            (docker / name).chmod(0o755)
+        self.gpu_env["FAKE_DOCKER"] = str(docker)
         self.laptop = self.tmp / "laptop"
         self.laptop.mkdir()
         ssh = self.bin / "ssh"
@@ -510,6 +568,21 @@ class SshTest(Machine):
                 (self.bin / "nvidia-smi").write_text("#!/bin/sh\nexec sleep 5\n")
                 self.assertIn("nvidia-smi does not finish", reason())
 
+    def test_links_become_files_that_windows_can_create(self):
+        """A user who is no administrator cannot make links there: the copy failed."""
+        (self.repo / "folder").mkdir()
+        (self.repo / "folder" / "real.txt").write_text("real\n")
+        (self.repo / "link.txt").symlink_to("folder/real.txt")
+        (self.repo / "linked").symlink_to("folder")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "links")
+        self.plug("--ssh", "me@laptop")
+        self.submit("x", base=git(self.repo, "rev-parse", "HEAD").strip(), require_tags=["gpu"],
+                    task="gpu-run: find . -type l | wc -l; cat link.txt; echo; cat linked; echo; cat folder/real.txt")
+        self.until(lambda: self.status("x") == "review_pending")
+        self.assertRegex(self.store().get_patch("x").decode(),
+                         r"\+ *0\n\+folder/real\.txt\n\+folder\n\+real\n")
+
     def test_a_copy_that_fails_is_a_result_and_not_a_loop(self):
         (self.laptop / "full").touch()
         self.submit("x", require_tags=["gpu"], paths="gpu-result.txt", task="gpu-run: echo hi")
@@ -521,6 +594,440 @@ class SshTest(Machine):
         text = fleet_gpu._run_cmd()
         for code in ("255", "75"):
             self.assertIn("if %%low%%==%s set rc=1" % code, text)
+
+
+    # -- container jobs --
+
+    def with_linux(self):
+        """The laptop has WSL. An empty base means that its Linux is not set up yet."""
+        (self.laptop / "base").touch()
+
+    def docker_calls(self):
+        """Keeps what docker was told, since the job's Linux is deleted."""
+        kept = self.tmp / "docker.txt"
+        text = Path(self.gpu_env["FAKE_DOCKER"], "docker")
+        text.write_text(text.read_text().replace('"$JOB/docker.txt"', '"%s"' % kept))
+        return lambda: kept.read_text().splitlines()
+
+    def job(self, *extra, out="out"):
+        return subprocess.run(
+            self.command("job", "--ssh", "me@laptop", "--out", str(self.tmp / out), *extra),
+            env=self.gpu_env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+
+    def test_a_container_task_brings_back_its_result_and_files(self):
+        self.with_linux()
+        calls = self.docker_calls()
+        self.plug("--ssh", "me@laptop")
+        self.assertIn("linux-container", self.seen()["tags"])
+        for name in ("x", "y"):
+            self.submit(name, require_tags=["gpu", "nvidia", "linux-container"],
+                        paths="gpu-result.txt gpu-files",
+                        # its code comes from here: nothing could be had from example.com
+                        task="gpu-image: acme/tool:1\n"
+                             "gpu-files: out/a.txt, gone.txt\ngpu-mode: lowkey\n"
+                             "gpu-run: mkdir out; echo %s > out/a.txt; echo hello; cat README.md; exit 4" % name)
+            self.until(lambda: self.status(name) == "review_pending")
+            patch = self.store().get_patch(name).decode()
+            for text in ("+gpu-image: acme/tool:1", "+hello", "+sandbox", "+exit code: 4", "+" + name,
+                         "b/gpu-files/out/a.txt", "b/gpu-files/log.txt", "+fleet: no such file: gone.txt"):
+                self.assertIn(text, patch)
+            self.assertFalse((self.laptop / "linux").exists())  # nothing stays behind
+        self.assertEqual((self.laptop / "base").read_text(), "ready\n")  # set up only once
+        self.assertIn("0.25", (self.laptop / "prepare.ps1").read_text())
+        created = [line for line in calls() if line.startswith("create")]
+        self.assertEqual(len(created), 2)
+        for line in created:
+            self.assertIn("--security-opt no-new-privileges", line)
+            self.assertNotIn("--privileged", line)
+            self.assertNotIn("gpu-driver", line)
+
+    def test_a_laptop_lost_during_a_container_task_gives_it_back(self):
+        self.with_linux()
+        (self.laptop / "base").write_text("ready\n")
+        self.plug("--ssh", "me@laptop")
+        self.submit("x", require_tags=["gpu", "linux-container"],
+                    task='gpu-image: a\ngpu-repo: \ngpu-commit: \ngpu-run: touch "%s"'
+                         % (self.laptop / "off"))
+        self.until(lambda: [a["status"] for a in self.store().get_task("x")["attempts"]]
+                   == ["released"])
+
+    def test_a_laptop_without_wsl_gets_no_container_tasks(self):
+        self.plug("--ssh", "me@laptop")
+        self.assertNotIn("linux-container", self.seen()["tags"])
+
+    def allow(self, code, answer, *extra):
+        """What a person pastes and types."""
+        args = types.SimpleNamespace(ssh="me@laptop", code=code, asked_on=None)
+        vars(args).update(extra)
+        with mock.patch.dict(os.environ, self.gpu_env), contextlib.redirect_stdout(io.StringIO()) as shown:
+            before = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
+            try:
+                return fleet_gpu.cmd_allow(args, lambda _: answer), shown.getvalue()
+            finally:
+                for sig, handler in before.items():
+                    signal.signal(sig, handler)
+
+    def test_a_privileged_job_runs_only_when_a_person_starts_it(self):
+        self.with_linux()
+        calls = self.docker_calls()
+        args = ("--image", "a", "--run", "echo ran; echo x > r; exit 3", "--file", "r", "--privileged")
+        asked = self.job(*args)
+        self.assertEqual(asked.returncode, 1)
+        code = re.search(r"bin/fleet gpu allow --ssh me@laptop ([0-9a-f]{12})\n", asked.stderr)[1]
+        no_person = subprocess.run(self.command("allow", "--ssh", "me@laptop", code), text=True,
+                                   env=self.gpu_env, capture_output=True, input="yes\n")
+        self.assertIn("only a person at a terminal", no_person.stderr)
+        with self.assertRaisesRegex(fleet_gpu.GpuError, "not started"):
+            self.allow(code, "y")
+        with self.assertRaisesRegex(fleet_gpu.GpuError, "no job with that code"):
+            self.allow("0" * 12, "yes")
+        self.assertEqual(self.job(*args).returncode, 1)
+        self.assertFalse((self.tmp / "docker.txt").exists())
+        self.assertIn("echo ran", self.allow(code, "yes")[1])
+        self.assertIn("--privileged", [c for c in calls() if c.startswith("create")][0])
+        with self.assertRaisesRegex(fleet_gpu.GpuError, "ran already"):
+            self.allow(code, "yes")
+        done = self.job(*args)  # the same job again gets the result, and does not run again
+        self.assertEqual((done.returncode, "ran\n" in done.stdout), (3, True), done.stderr)
+        self.assertEqual((self.tmp / "out/files/r").read_text(), "x\n")
+        self.assertEqual(len([c for c in calls() if c.startswith("create")]), 1)
+        self.assertEqual(self.job(*args, out="again").returncode, 1)  # the yes was for one run
+
+    def test_a_task_asks_for_a_privileged_job_and_gets_its_result(self):
+        self.with_linux()
+        self.docker_calls()
+        self.plug("--ssh", "me@laptop", "--allow-with", "fleet gpu allow --ssh me@laptop --from box")
+
+        def submit(name):
+            self.submit(name, require_tags=["gpu", "linux-container"], paths="gpu-result.txt gpu-files",
+                        task="gpu-image: a\ngpu-privileged: yes\ngpu-files: r\n"
+                             "gpu-run: cat README.md > r; echo ran; exit 3")
+            self.until(lambda: self.status(name) == "review_pending")
+            return self.store().get_patch(name).decode()
+        code = re.search(r"\+    fleet gpu allow --ssh me@laptop --from box ([0-9a-f]{12})\n",
+                         submit("first"))[1]
+        self.assertFalse((self.tmp / "docker.txt").exists())
+        folder = self.user / ".fleet-gpu-asked" / code
+        job = (folder / "job.json").read_text()
+        (folder / "job.json").write_text(job.replace("echo ran", "echo other"))
+        with self.assertRaisesRegex(fleet_gpu.GpuError, "not the one with this code"):
+            self.allow(code, "yes", ("asked_on", "box"))
+        (folder / "job.json").write_text(job)
+        self.allow(code, "yes", ("asked_on", "box"))
+        patch = submit("second")
+        for text in ("+ran", "+exit code: 3", "b/gpu-files/r", "+sandbox"):
+            self.assertIn(text, patch)
+        self.assertFalse(folder.exists())
+
+    def asked(self, run):
+        """A privileged job that waits for a person: its code."""
+        self.with_linux()
+        said = self.job("--image", "a", "--run", run, "--privileged").stderr
+        return re.search(r"--ssh me@laptop ([0-9a-f]{12})\n", said)[1]
+
+    def test_one_yes_never_runs_a_job_twice(self):
+        calls = self.docker_calls()
+        code = self.asked("echo ran")
+
+        class Slow(str):  # a second terminal is done before this one gets its yes
+            def strip(slow):
+                self.allow(code, "yes")
+                return "yes"
+        with self.assertRaisesRegex(fleet_gpu.GpuError, "started already"):
+            self.allow(code, Slow())
+        self.assertEqual(len([c for c in calls() if c.startswith("create")]), 1)
+
+    def test_a_result_that_cannot_be_sent_does_not_run_the_job_again(self):
+        calls = self.docker_calls()
+        code = self.asked("echo ran")
+        (self.laptop / "no-upload").touch()
+        with self.assertRaisesRegex(fleet_gpu.GpuError, "Send it with: scp -r (.*)/") as sent:
+            self.allow(code, "yes", ("asked_on", "box"))
+        kept = Path(re.search(r"scp -r (\S+)/\*", str(sent.exception))[1])
+        self.addCleanup(shutil.rmtree, kept)
+        self.assertEqual((kept / "exit-code").read_text(), "0\n")
+        (self.laptop / "no-upload").unlink()
+        with self.assertRaisesRegex(fleet_gpu.GpuError, "started already"):
+            self.allow(code, "yes", ("asked_on", "box"))
+        self.assertEqual(len([c for c in calls() if c.startswith("create")]), 1)
+
+    def test_a_cut_off_privileged_run_can_start_again(self):
+        self.docker_calls()
+        code = self.asked("echo ran")
+        (self.laptop / "off").touch()
+        with self.assertRaises(fleet_gpu.GpuError):
+            self.allow(code, "yes")
+        (self.laptop / "off").unlink()
+        self.assertIn("echo ran", self.allow(code, "yes")[1])
+
+    def run_linux(self, by_hand=False, **spec):
+        """linux.run() in this process: (exit code, what it said)."""
+        spec = linux.make_spec(**{"run": "echo hi > a", "image": "a", "files": ["a"], **spec})
+        out = self.tmp / "direct.txt"
+        with mock.patch.dict(os.environ, self.gpu_env), out.open("w") as log:
+            with contextlib.redirect_stdout(log):
+                code = linux.run("me@laptop", spec, self.tmp / "direct", 60, 9999, by_hand)
+        return code, out.read_text()
+
+    def test_a_queued_job_never_stops_one_started_by_hand(self):
+        self.with_linux()
+        self.docker_calls()
+        (self.laptop / "by-hand").touch()  # it came after the queue's last look
+        (self.laptop / "linux").mkdir()
+        self.assertEqual(self.run_linux()[0], fleet_gpu.LOST)
+        self.assertTrue((self.laptop / "linux").exists() and (self.laptop / "by-hand").exists())
+
+    def test_files_that_did_not_all_arrive_are_no_success(self):
+        self.with_linux()
+        self.docker_calls()
+        (self.laptop / "cut-off").write_text("3")
+        code, said = self.run_linux()
+        self.assertEqual((code, "could not get all files back (exit 3)" in said), (1, True))
+        (self.laptop / "cut-off").write_text("255")
+        self.assertEqual(self.run_linux()[0], fleet_gpu.LOST)
+
+    def test_a_cleanup_that_fails_is_said_and_is_no_lost_connection(self):
+        self.with_linux()
+        self.docker_calls()
+        code, said = self.run_linux(run="echo hi > a; touch '%s'" % (self.laptop / "stuck"))
+        self.assertEqual((code, "could not be deleted" in said), (0, True))
+        code, said = self.run_linux()
+        self.assertEqual((code, "could not clean up after the last job" in said), (1, True))
+
+    def test_without_allow_with_a_task_gets_no_privileged_container(self):
+        self.with_linux()
+        self.plug("--ssh", "me@laptop")
+        self.submit("x", require_tags=["gpu"], task="gpu-image: a\ngpu-privileged: yes\ngpu-run: id")
+        self.until(lambda: self.status("x") == "review_pending")
+        self.assertIn("privileged jobs are off here", self.store().get_patch("x").decode())
+
+    def test_a_commit_that_is_on_no_server_is_sent(self):
+        self.with_linux()
+        local = self.tmp / "local"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(local)], check=True)
+        git(local, "remote", "set-url", "origin", URL)
+        git(local, "config", "user.name", "t")
+        git(local, "config", "user.email", "t@example.com")
+        (local / "new.txt").write_text("only here\n")
+        git(local, "add", "-A")
+        git(local, "commit", "-qm", "new")
+        (local / "new.txt").write_text("not committed\n")
+        done = self.job("--image", "a", "--repo", str(local), "--run",
+                        "cat new.txt; git remote get-url origin; git rev-list --count HEAD")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("only here\n%s\n1\n" % URL, done.stdout)
+        self.assertIn("uncommitted changes", done.stderr)
+        gone = self.job("--image", "a", "--repo", str(local), "--commit", "nope", "--run", "true",
+                        out="gone")
+        self.assertIn("no such commit", gone.stderr)
+
+    def test_one_connection_serves_every_project(self):
+        allowed = self.tmp / "allowed.json"
+        allowed.write_text(json.dumps({"prefixes": ["https://example.com/acme/"]}))
+        store = self.store()
+        store.register_project("first", "https://example.com/acme/first")
+        store.register_project("foreign", "https://example.org/other/foreign")
+        self.plug("--ssh", "me@laptop", "--all-projects", "--allowed-remotes", str(allowed))
+
+        def runs(project):
+            self.submit("t-" + project, project=project, require_tags=["gpu"], task="gpu-run: echo hi")
+            self.until(lambda: self.status("t-" + project) == "review_pending")
+        runs("sandbox")  # the one given by hand
+        runs("first")
+        off = self.laptop / "off"
+        off.touch()
+        clones = self.user / ".fleet-gpu" / "clones"
+        store.delete_project("first")  # both also work while the laptop is off
+        store.register_project("late", "https://example.com/acme/late")
+        self.until(lambda: not (clones / "first").exists() and (clones / "late").exists())
+        self.until(lambda: store.list_project_deletions()[0]["machines"]["vm"]["status"] == "done")
+        self.submit("t-late", project="late", require_tags=["gpu"], task="gpu-run: echo hi")
+        time.sleep(0.5)
+        self.assertEqual(self.status("t-late"), "queued")
+        off.unlink()  # the icon goes on
+        self.until(lambda: self.status("t-late") == "review_pending")
+        self.assertEqual(set(self.seen()["projects"]), {"sandbox", "late"})
+
+    def test_a_job_by_hand(self):
+        self.with_linux()
+        done = self.job("--image", "a", "--file", "r.bin", "--run",
+                        "printf 'a\\000b' > r.bin; test -e ../../../by-hand && echo marked; exit 3")
+        self.assertEqual(done.returncode, 3, done.stderr)
+        self.assertEqual((self.tmp / "out/files/r.bin").read_bytes(), b"a\0b")
+        self.assertIn("marked", (self.tmp / "out/log.txt").read_text())
+        self.assertFalse((self.laptop / "linux").exists() or (self.laptop / "by-hand").exists())
+        self.assertIn("is not empty", self.job("--image", "a", "--run", "true").stderr)
+        (self.laptop / "linux").mkdir()  # the queue's job is running there
+        busy = self.job("--image", "a", "--run", "true", out="busy")
+        self.assertIn("busy with another job", busy.stderr)
+        self.assertTrue((self.laptop / "linux").exists())
+        (self.laptop / "by-hand").touch()  # and the queue waits for a job by hand
+        with mock.patch.dict(os.environ, self.gpu_env), \
+                self.assertRaisesRegex(fleet_gpu.GpuError, "started by hand"):
+            fleet_gpu.detect("me@laptop")
+
+    def test_an_image_that_cannot_be_had_is_a_result(self):
+        self.with_linux()
+        done = self.job("--image", "missing/image", "--run", "true")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("could not pull the image", done.stdout)
+
+
+class ContainerJobTest(unittest.TestCase):
+    SHA = "a" * 40
+
+    def test_a_task_names_its_job(self):
+        self.assertIsNone(linux.parse_task("gpu-run: dir\ngpu-files: x"))
+        spec = linux.parse_task("Task: gpu-dockerfile: docker/Dockerfile\ngpu-files: a.txt, out\n"
+                                "gpu-mode: all in\ngpu-run: make test\ngpu-run: other", URL, self.SHA)
+        self.assertEqual(spec, {
+            "run": "make test", "image": "", "dockerfile": "docker/Dockerfile", "repo": URL,
+            "commit": self.SHA, "files": ["a.txt", "out"], "mode": "all-in", "privileged": False,
+            "sent": True})
+        other = linux.parse_task("gpu-image: a\ngpu-repo: https://example.com/b/c\n"
+                                 "gpu-commit: %s\ngpu-run: x" % ("b" * 40), URL, self.SHA)
+        self.assertEqual((other["repo"], other["commit"], other["sent"]),
+                         ("https://example.com/b/c", "b" * 40, False))
+        with self.assertRaises(linux.GpuError):  # never another repo at this task's commit
+            linux.parse_task("gpu-image: a\ngpu-repo: https://example.com/b/c\ngpu-run: x",
+                             URL, self.SHA)
+
+    def test_bad_jobs_are_refused(self):
+        good = {"run": "x", "dockerfile": "Dockerfile", "repo": URL, "commit": self.SHA}
+        linux.make_spec(**good)
+        for bad in ({"run": ""}, {"image": "a"}, {"dockerfile": ""}, {"dockerfile": "../x"},
+                    {"dockerfile": "/x"}, {"dockerfile": "--x"}, {"commit": "main"}, {"commit": ""},
+                    {"repo": "http://example.com/a"}, {"repo": "https://me:pw@example.com/a"},
+                    {"repo": "--upload-pack=x"}, {"files": ["../x"]}, {"files": ["-x"]},
+                    {"files": ["a\nb"]}, {"mode": "fast"},
+                    {"dockerfile": "", "image": "--privileged"}):
+            with self.subTest(bad=bad), self.assertRaises(linux.GpuError):
+                linux.make_spec(**{**good, **bad})
+
+    def test_unpack_takes_only_plain_files_inside_the_folder(self):
+        packed = io.BytesIO()
+        with tarfile.open(fileobj=packed, mode="w") as tar:
+            for name, kind, size in (("./ok/a", tarfile.REGTYPE, 3), ("../out", tarfile.REGTYPE, 3),
+                                     ("/abs", tarfile.REGTYPE, 3), ("link", tarfile.SYMTYPE, 0),
+                                     ("big", tarfile.REGTYPE, 9), ("b", tarfile.REGTYPE, 3)):
+                entry = tarfile.TarInfo(name)
+                entry.type, entry.size, entry.linkname = kind, size, "/etc/passwd"
+                tar.addfile(entry, io.BytesIO(b"x" * size))
+        packed.seek(0)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as said:
+            linux.unpack(packed, Path(tmp, "files"), 6)
+            found = sorted(str(p.relative_to(tmp)) for p in Path(tmp).rglob("*") if p.is_file())
+        self.assertEqual(found, ["files/b", "files/ok/a"])
+        self.assertEqual(said.getvalue().count("left out"), 4)
+
+    def test_what_the_job_says_cannot_leave_its_quotes(self):
+        spec = linux.make_spec("echo 'a' \"$(touch bad)\"; exit", image="a")
+        packed = io.BytesIO()
+        linux._payload(spec, 5, packed)
+        with tarfile.open(fileobj=packed) as tar:
+            env = tar.extractfile("job/env").read().decode()
+        shown = subprocess.run(["bash", "-c", env + 'printf %s "$JOB_RUN"'],
+                               capture_output=True, text=True).stdout
+        self.assertEqual(shown, spec["run"])
+
+    def test_every_script_fits_into_one_windows_command(self):
+        # cmd.exe takes 8191 characters. The filled-in values make them only a little longer.
+        for script in (linux.LOCK + linux.NOT_BY_HAND + fleet_gpu._STOP, linux._CLAIM, linux._CLAIM_BY_HAND, linux._PREPARE, linux._BASE, linux._KEEP_BASE):
+            self.assertLess(len(linux.encoded(script)), 7000)
+
+    def test_linux_gets_no_windows_drives(self):
+        self.assertIn("hostFileSystemAccess=false", linux._PREPARE)
+        self.assertIn("Set-Content .wslconfig -Encoding ascii -ErrorAction Stop", linux._PREPARE)
+
+
+class InstallerTest(unittest.TestCase):
+    def test_window_lock_is_held_by_a_user_who_may_write(self):
+        """Windows does not honour an exclusive lock of a user with read rights only:
+        "on" then saw no open window and turned everything off again."""
+        text = (Path(__file__).parent / "deploy" / "windows-gpu" / "install.ps1").read_text(encoding="utf-8")
+        self.assertRegex(text, r'icacls "\$dir\\window\.lock".*"\*\$\{me\}:M"')
+        self.assertIn("""$lock = [IO.File]::Open("$PSScriptRoot\\window.lock", 'Open', 'ReadWrite', 'None')""",
+                      text)
+
+    def test_a_wsl_that_was_there_before_is_not_taken_over(self):
+        """The mark that lets -Remove take WSL away was also set for a WSL of someone else."""
+        text = (Path(__file__).parent / "deploy" / "windows-gpu" / "install.ps1").read_text(encoding="utf-8")
+        self.assertRegex(text, r"""(?s)wslservice\.exe"\) -and -not \(Test-Path "\$dir\\linux\.txt"\)\)\) \{\s+throw""")
+        self.assertEqual(text.count("""Set-Content "$dir\\linux.txt\""""), 1)
+        self.assertRegex(text, r"""Set-Content "\$dir\\linux\.txt" .*\n\s+\$code = \(Start-Process msiexec\.exe "/i """)
+
+    def test_removing_linux_takes_its_network_away(self):
+        """WSL's uninstaller left its virtual switch and network adapter on the machine."""
+        text = (Path(__file__).parent / "deploy" / "windows-gpu" / "install.ps1").read_text(encoding="utf-8")
+        removal = text.split("function Remove-Linux {")[1].split("\n}\n")[0]
+        self.assertRegex(removal, r"Get-HnsNetwork .*Name -like 'WSL\*' \| Remove-HnsNetwork")
+
+
+class RunnerTest(unittest.TestCase):
+    def runner(self, **values):
+        machine = object.__new__(fleet_gpu.GpuRunner)
+        vars(machine).update(host="h", idle=0, sleep=None, base_tags=["gpu"], tags=["gpu"], **values)
+        return machine
+
+    def test_linux_that_comes_or_goes_unnoticed_is_found(self):
+        now, answers = [0], iter([None, True, False])
+        machine = self.runner(clock=lambda: now[0])
+        seen = []
+        with mock.patch.object(fleet_gpu, "wait_for", lambda *_: ("nvidia", [("Card", 1)])), \
+                mock.patch.object(fleet_gpu, "_has_linux", lambda _: next(answers)), \
+                mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()):
+            for now[0] in (0, 1, 2, 70):  # no answer, asked again, not yet, a minute later
+                machine.connect()
+                seen.append("linux-container" in machine.tags)
+        self.assertEqual(seen, [False, True, True, False])
+
+    def test_clones_are_fetched_only_from_where_they_may_come(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, url in (("clones/ok", "https://example.com/a/ok"),
+                              ("clones/old", "https://example.org/b/old"),
+                              ("by-hand", "https://example.org/b/by-hand")):
+                subprocess.run(["git", "init", "-q", tmp + "/" + name], check=True)
+                git(tmp + "/" + name, "remote", "add", "origin", url)
+            fetched = []
+            machine = self.runner(allowed_remotes=["https://example.com/a/"], clone_dir=tmp + "/clones",
+                                  fetch_fn=lambda repo: fetched.append(os.path.basename(repo)))
+            for name in ("clones/ok", "clones/old", "by-hand"):
+                machine._maybe_fetch_origin(tmp + "/" + name)
+        self.assertEqual(fetched, ["ok", "by-hand"])
+
+
+class WorkerScriptTest(unittest.TestCase):
+    def work(self, task, ssh=False):
+        """gpu_run.sh on that task: the files of its result."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tree = Path(tmp.name, "tree")
+        subprocess.run(["git", "init", "-q", str(tree)], check=True)
+        git(tree, "commit", "-q", "--allow-empty", "-m", "x")
+        Path(tmp.name, "task").write_text(task)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "FLEET_"))}
+        if ssh:  # stands in for the job there
+            Path(tmp.name, "python3").write_text(
+                '#!/bin/sh\ncase "$*" in *run-there*) echo said; echo mine > "$FLEET_GPU_OUT/log.txt" ;;'
+                ' *) exec "%s" "$@" ;; esac\n' % sys.executable)
+            Path(tmp.name, "python3").chmod(0o755)
+            env.update(FLEET_GPU_SSH="h", PATH=tmp.name + os.pathsep + env["PATH"])
+        subprocess.run(["bash", str(ROOT / "workers" / "gpu_run.sh"), str(tree), tmp.name + "/task"],
+                       env=env, check=True, capture_output=True)
+        return {str(p.relative_to(tree)): p.read_text() for p in tree.rglob("*")
+                if p.is_file() and ".git" not in p.parts}
+
+    def test_a_container_job_never_runs_on_the_machine_itself(self):
+        many = "".join("gpu-files: f%d\n" % n for n in range(30))
+        for line in ("gpu-image:ubuntu", "gpu-image:\tubuntu", "Task: gpu-dockerfile:D", many + "gpu-image: a"):
+            with self.subTest(line=line[-20:]):
+                said = self.work(line + "\ngpu-run: echo ran-$((1+1))")["gpu-result.txt"]
+                self.assertIn("runs no container jobs", said)
+                self.assertNotIn("ran-2", said)
+
+    def test_the_jobs_own_log_file_is_kept(self):
+        files = self.work("gpu-image:a\ngpu-files: log.txt\ngpu-run: x", ssh=True)
+        self.assertEqual((files["gpu-files/log.txt"], files["gpu-files/fleet-log.txt"]), ("mine\n", "said\n"))
 
 
 class LostMachineTest(Machine):
