@@ -365,12 +365,16 @@ _REVIEW_VERDICTS = ("pass", "reject")
 _VERDICT_MAX_CANDIDATES = 4096
 
 
-# Any of these outside the one object a pass came from means the reviewer said
-# something else about the verdict too, so the answer is not an unambiguous pass.
+# Any of these outside the parsed verdict object(s) means the reviewer said
+# something else about the verdict too, so the answer is not an unambiguous
+# pass. An agreeing marker -- "verdict": "pass", verdict: pass, **Verdict:**
+# pass -- is not one of them: only a rejected, failed, escalated, retried,
+# errored, negated or otherwise non-pass verdict counts.
 _VERDICT_MARKER_RE = re.compile(
-    r"""["']verdict["']\s*:"""
-    r"""|\bverdict\s*[:=]\s*["']?(?:reject(?:ed)?|fail(?:ed)?|escalate|retry|error|no|pass)\b""",
-    re.IGNORECASE)
+    r"""["']verdict["']\s*:(?!\s*["']pass["'](?![A-Za-z0-9_-]))"""
+    r"""|\bverdict[\*_]{0,2}\s*[:=][\*_]{0,2}\s*["'`\*_]?(?:reject(?:ed)?|fail(?:ed)?|escalate(?:d)?|retry|error|no|not\s+pass)\b""",
+    re.IGNORECASE,
+)
 
 
 class _VerdictObject(dict):
@@ -404,10 +408,24 @@ def _verdict_pairs_hook(pairs):
     return obj
 
 
-def _sole_verdict(obj, start, end, text):
-    """Whether the object at text[start:end] is the only verdict in the text."""
-    return (not obj.duplicate_verdict and not obj.nested_verdict
-            and not _VERDICT_MARKER_RE.search(text[:start] + "\n" + text[end:]))
+def _all_passes_clean(found, text):
+    """Whether every object in ``found`` is a clean pass with nothing but
+    agreement around them.
+
+    ``found`` holds the top-level verdict objects of ``text`` as
+    ``(obj, start, end)``. Two agreeing passes say what one says, so repeats
+    are fine; a pass that carries a duplicated or nested 'verdict' key, or any
+    non-pass verdict marker outside every one of those objects, is not.
+    """
+    if any(obj.duplicate_verdict or obj.nested_verdict for obj, _start, _end in found):
+        return False
+    outside = []
+    cursor = 0
+    for _obj, start, end in found:
+        outside.append(text[cursor:start])
+        cursor = end
+    outside.append(text[cursor:])
+    return not _VERDICT_MARKER_RE.search("\n".join(outside))
 
 
 def parse_verdict(text) -> dict | None:
@@ -422,11 +440,14 @@ def parse_verdict(text) -> dict | None:
     resumes past its end, so a 'verdict' nested inside an outer object or array
     is never read as the reviewer's verdict.
 
-    A reject always wins over a pass. A pass is returned only when it is the
-    sole verdict in the whole output: one top-level verdict object, no
-    duplicated 'verdict' key, no 'verdict' nested inside it, and no
-    verdict-like marker anywhere outside its own JSON. Anything else is None,
-    so a broken or conflicting answer is never read as a pass.
+    A reject always wins over a pass. A pass is returned only when every
+    top-level verdict object is a clean pass -- one or more agreeing
+    {"verdict": "pass"} objects, none with a duplicated 'verdict' key and none
+    with a 'verdict' nested inside it -- and nothing but agreement about the
+    verdict sits outside them: an agreeing 'verdict: pass' in the prose is
+    fine, a rejected, failed, escalated, errored, negated or otherwise non-pass
+    marker is not. Anything else is None, so a broken or conflicting answer is
+    never read as a pass.
     """
     if not text:
         return None
@@ -452,9 +473,8 @@ def parse_verdict(text) -> dict | None:
     rejects = [obj for obj, _start, _end in found if obj.get("verdict") == "reject"]
     if rejects:
         return rejects[-1]
-    obj, start, end = found[-1]
-    if len(found) == 1 and _sole_verdict(obj, start, end, text):
-        return obj
+    if _all_passes_clean(found, text):
+        return found[-1][0]
     return None
 
 

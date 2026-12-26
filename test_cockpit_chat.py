@@ -1262,6 +1262,35 @@ NESTED_PASS_OBJECTS = (
     '{"verdict":"pass","x":[[{"verdict":"reject"}]]}',
     '{"verdict":"pass","findings":{"verdict":"reject"},"findings":[]}',
 )
+# An agreeing marker in the prose says exactly what the JSON says, so it must
+# not stop a pass -- in every shape a reviewer writes one.
+AGREEING_MARKERS_WITH_PASS = (
+    'Verdict: pass\n{"verdict": "pass", "reason": "ok"}',
+    '**Verdict:** pass\n{"verdict": "pass"}',
+    'verdict = "pass"\n{"verdict": "pass"}',
+    'Summary: "verdict": "pass"\n{"verdict": "pass"}',
+    'Verdict: **pass**\n{"verdict": "pass"}',
+    'Verdict: pass\n{"verdict": "pass"}\n{"verdict": "pass"}',
+)
+# A negative or non-pass marker outside the JSON still means the reviewer did
+# not simply pass, however clean the JSON object is.
+NEGATIVE_MARKERS_WITH_PASS = (
+    'Verdict: reject\n{"verdict": "pass"}',
+    '**Verdict:** reject\n{"verdict": "pass"}',
+    'Verdict: fail\n{"verdict": "pass"}',
+    'Verdict: no\n{"verdict": "pass"}',
+    'Verdict: not pass\n{"verdict": "pass"}',
+    'Verdict: escalate\n{"verdict": "pass"}',
+    '"verdict": "reject"\n{"verdict": "pass"}',
+    "{'verdict': 'reject'}\n{\"verdict\": \"pass\"}",
+    '"verdict": "rejected"\n{"verdict": "pass"}',
+    '"verdict": "fail"\n{"verdict": "pass"}',
+    '"verdict": "maybe"\n{"verdict": "pass"}',
+    '"verdict": "escalate"\n{"verdict": "pass"}',
+    '"verdict": "retry"\n{"verdict": "pass"}',
+    '"verdict": "error"\n{"verdict": "pass"}',
+    '"verdict": "no"\n{"verdict": "pass"}',
+)
 
 
 class ReviewVerdictParseTest(unittest.TestCase):
@@ -1353,10 +1382,22 @@ class ReviewVerdictParseTest(unittest.TestCase):
                 verdict, _reason = fleet_cockpit_chat._parse_review_verdict(text)
                 self.assertEqual(verdict, "error")
 
-    def test_two_passes_are_an_error(self):
+    def test_two_agreeing_passes_still_pass(self):
         verdict, _reason = fleet_cockpit_chat._parse_review_verdict(
             '{"verdict": "pass"}\n{"verdict": "pass"}')
-        self.assertEqual(verdict, "error")
+        self.assertEqual(verdict, "pass")
+
+    def test_an_agreeing_marker_outside_the_json_still_passes(self):
+        for text in AGREEING_MARKERS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                verdict, _reason = fleet_cockpit_chat._parse_review_verdict(text)
+                self.assertEqual(verdict, "pass")
+
+    def test_a_non_pass_marker_outside_the_json_is_an_error(self):
+        for text in NEGATIVE_MARKERS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                verdict, _reason = fleet_cockpit_chat._parse_review_verdict(text)
+                self.assertEqual(verdict, "error")
 
     def test_a_clean_lone_pass_keeps_parsing(self):
         for text in ('thinking...\n{"verdict":"pass"}\nDone.\n',

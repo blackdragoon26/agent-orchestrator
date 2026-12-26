@@ -1974,12 +1974,16 @@ def pick_other_reviewer(writer_role, critic_role=None, catalog=None):
     return {"provider": "claude", "model": "opus"}
 
 
-# Any of these outside the one object a pass came from means the reviewer said
-# something else about the verdict too, so the answer is not an unambiguous pass.
+# Any of these outside the parsed verdict object(s) means the reviewer said
+# something else about the verdict too, so the answer is not an unambiguous
+# pass. An agreeing marker -- "verdict": "pass", verdict: pass, **Verdict:**
+# pass -- is not one of them: only a rejected, failed, escalated, retried,
+# errored, negated or otherwise non-pass verdict counts.
 _VERDICT_MARKER_RE = re.compile(
-    r"""["']verdict["']\s*:"""
-    r"""|\bverdict\s*[:=]\s*["']?(?:reject(?:ed)?|fail(?:ed)?|escalate|retry|error|no|pass)\b""",
-    re.IGNORECASE)
+    r"""["']verdict["']\s*:(?!\s*["']pass["'](?![A-Za-z0-9_-]))"""
+    r"""|\bverdict[\*_]{0,2}\s*[:=][\*_]{0,2}\s*["'`\*_]?(?:reject(?:ed)?|fail(?:ed)?|escalate(?:d)?|retry|error|no|not\s+pass)\b""",
+    re.IGNORECASE,
+)
 
 
 class _VerdictObject(dict):
@@ -2013,10 +2017,24 @@ def _verdict_pairs_hook(pairs):
     return obj
 
 
-def _sole_verdict(obj, start, end, text):
-    """Whether the object at text[start:end] is the only verdict in the text."""
-    return (not obj.duplicate_verdict and not obj.nested_verdict
-            and not _VERDICT_MARKER_RE.search(text[:start] + "\n" + text[end:]))
+def _all_passes_clean(found, text):
+    """Whether every object in ``found`` is a clean pass with nothing but
+    agreement around them.
+
+    ``found`` holds the top-level verdict objects of ``text`` as
+    ``(obj, start, end)``. Two agreeing passes say what one says, so repeats
+    are fine; a pass that carries a duplicated or nested 'verdict' key, or any
+    non-pass verdict marker outside every one of those objects, is not.
+    """
+    if any(obj.duplicate_verdict or obj.nested_verdict for obj, _start, _end in found):
+        return False
+    outside = []
+    cursor = 0
+    for _obj, start, end in found:
+        outside.append(text[cursor:start])
+        cursor = end
+    outside.append(text[cursor:])
+    return not _VERDICT_MARKER_RE.search("\n".join(outside))
 
 
 def _parse_review_verdict_full(text):
@@ -2030,9 +2048,10 @@ def _parse_review_verdict_full(text):
     resumes past its end, so a ``{"verdict": "pass"}`` nested inside an outer
     object or array can never override it. Conflicting top-level verdicts fail
     closed -- a reject always wins over a pass -- and so does every unclear
-    answer: a pass counts only when it is the single verdict in the whole
-    output, with no duplicated or nested 'verdict' key and no verdict-like
-    marker anywhere outside its own JSON.
+    answer: a pass counts only when every top-level verdict object is a clean
+    pass, with no duplicated or nested 'verdict' key, and nothing but agreement
+    about the verdict outside them. Repeating ``{"verdict": "pass"}`` is
+    agreement; a non-pass verdict marker in the prose around the JSON is not.
     """
     raw = str(text or "").strip()
     if not raw:
@@ -2072,11 +2091,11 @@ def _parse_review_verdict_full(text):
             str(reject.get("summary") or "").strip(),
         )
     if "pass" in kinds:
-        obj, start, end = found[-1]
-        if not (len(found) == 1 and _sole_verdict(obj, start, end, cleaned)):
+        obj = found[-1][0]
+        if not _all_passes_clean(found, cleaned):
             return ("error",
                     "ambiguous reviewer verdict output (nested, duplicated or "
-                    "multiple verdicts)", "")
+                    "conflicting verdicts)", "")
         return (
             "pass",
             str(obj.get("reason") or "").strip(),
