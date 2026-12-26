@@ -743,6 +743,16 @@ class ContainerJobTest(unittest.TestCase):
         self.assertIn("hostFileSystemAccess=false", linux._PREPARE)
 
 
+class InstallerTest(unittest.TestCase):
+    def test_window_lock_is_held_by_a_user_who_may_write(self):
+        """Windows does not honour an exclusive lock of a user with read rights only:
+        "on" then saw no open window and turned everything off again."""
+        text = (Path(__file__).parent / "deploy" / "windows-gpu" / "install.ps1").read_text(encoding="utf-8")
+        self.assertRegex(text, r'icacls "\$dir\\window\.lock".*"\*\$\{me\}:M"')
+        self.assertIn("""$lock = [IO.File]::Open("$PSScriptRoot\\window.lock", 'Open', 'ReadWrite', 'None')""",
+                      text)
+
+
 class LostMachineTest(Machine):
     LEASE = 2
 

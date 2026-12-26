@@ -80,11 +80,12 @@ if (-not (Test-Path "$PSScriptRoot\gpu-share.exe") -and -not (Test-Path "$dir\gp
 New-Item -ItemType Directory -Force $dir, "$dir\tailnet" | Out-Null
 # Locks (see switch.ps1). The user that runs tasks may not open them, or a task could
 # pretend that the window is open. "OpenOrCreate" fails while the window holds its lock.
+# The icon's owner needs to write: Windows lets others read past the lock of a mere reader.
 try { foreach ($f in 'window', 'switch') { [IO.File]::Open("$dir\$f.lock", 'OpenOrCreate', 'ReadWrite', 'None').Dispose() } }
 catch { throw "Close the window 'GPU for $Name' first" }
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 icacls "$dir\switch.lock" /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F' | Out-Null
-icacls "$dir\window.lock" /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F' "*${me}:R" | Out-Null
+icacls "$dir\window.lock" /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F' "*${me}:M" | Out-Null
 # The tailnet login is kept here, for administrators only.
 icacls "$dir\tailnet" /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
 Get-Process gpu-share -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -236,7 +237,7 @@ Set-Content "$dir\window.ps1" -Encoding UTF8 @'
 param([string]$Name)
 $lock = $null   # tried for two seconds: "on" and "off" look at it for a moment
 for ($i = 0; -not $lock -and $i -lt 20; $i++) {
-    try { $lock = [IO.File]::Open("$PSScriptRoot\window.lock", 'Open', 'Read', 'None') } catch { Start-Sleep -Milliseconds 100 }
+    try { $lock = [IO.File]::Open("$PSScriptRoot\window.lock", 'Open', 'ReadWrite', 'None') } catch { Start-Sleep -Milliseconds 100 }
 }
 if (-not $lock) { exit }   # already open
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -288,7 +289,8 @@ $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnB
 $tasks = New-Object -ComObject Schedule.Service
 $tasks.Connect()
 foreach ($t in 'on', 'off') {
-    $run = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$dir\$t.ps1`""
+    # SYSTEM has no screen, so nothing needs hiding.
+    $run = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$dir\$t.ps1`""
     Register-ScheduledTask -TaskName "gpu-share-$t" -Action $run -Principal $who -Settings $set -Force | Out-Null
     # The person with the icon may start it, and nothing more.
     $task = $tasks.GetFolder('\').GetTask("gpu-share-$t")
