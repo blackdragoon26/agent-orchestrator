@@ -35,7 +35,7 @@ UBUNTU = ("https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/"
           "e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86")
 MODES = ("all-in", "lowkey")
 # What _PREPARE and _BASE exit with.
-_BUSY, _NO_WSL, _NO_BASE, _NO_ROOM = 46, 47, 48, 49
+BUSY, _NO_WSL, _NO_BASE, _NO_ROOM = 46, 47, 48, 49
 
 
 class GpuError(Exception):
@@ -88,7 +88,8 @@ def parse_task(text, repo="", commit=""):
     Without a repo of its own it gets the task's code, which is sent along."""
     found = {}
     for key, value in _LINE.findall(text):
-        found.setdefault(key, value)
+        if value:
+            found.setdefault(key, value)
     if not (found.get("image") or found.get("dockerfile")):
         return None
     if found.get("privileged", "no") not in ("yes", "no"):
@@ -214,8 +215,19 @@ $wsl = '%s'
 $dir = "$HOME\%s"
 $job = "$dir\job"
 """ % (WSL, DIR)
-# Part of every stop: the job's Linux goes, with all that is in it.
-STOP = _HEAD + r"""
+# One at a time: held until the script that has it ends.
+LOCK = r"""
+for ($i = 0; -not $lock; $i++) {
+    try { $lock = [IO.File]::Open("$HOME\.fleet-gpu-lock", 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch { if ($i -gt 100) { exit %d }; Start-Sleep -Milliseconds 200 }
+}
+""" % BUSY
+# A task from the queue never stops a job that a person started.
+NOT_BY_HAND = r"""
+if (Test-Path "$HOME\%s") { exit %d }
+""" % (HAND, BUSY)
+# The job's Linux goes, with all that is in it.
+_CLEAR = _HEAD + r"""
 if (Test-Path $job) {
     if (Test-Path $wsl) {
         '' | & $wsl --shutdown *> $null
@@ -224,19 +236,27 @@ if (Test-Path $job) {
     cmd /c rd /s /q $job
     if (Test-Path $job) { exit 1 }
 }
+""" % DISTRO
+STOP = _CLEAR + r"""
 Remove-Item "$HOME\%s" -ErrorAction SilentlyContinue
-""" % (DISTRO, HAND)
-# Is anything running there? Then a job started by hand has to wait.
-_FREE = _HEAD + r"""
-if (-not (Test-Path $wsl)) { exit %d }
+""" % HAND
+_MINE = "New-Item -ItemType Directory -Force $job | Out-Null\n"
+_HAS_WSL = "if (-not (Test-Path $wsl)) { exit %d }\n" % _NO_WSL
+# Is anything running there, or just about to? Then a job started by hand has to wait.
+_FREE = r"""
+$new = (Get-Date).AddMinutes(-10)
+if ((Get-Item .fleet-gpu-run, $job -ErrorAction SilentlyContinue).LastWriteTime -gt $new) { exit %d }
 $id = Get-Content .fleet-gpu-run\pid -ErrorAction SilentlyContinue
 if ($id -and (Get-Process -Id $id -ErrorAction SilentlyContinue).Name -eq 'powershell') { exit %d }
 if (Test-Path $job) {
     $env:WSL_UTF8 = 1
     if (('' | & $wsl -l --running -q 2>$null) -contains '%s') { exit %d }
 }
-exit 0
-""" % (_NO_WSL, _BUSY, DISTRO, _BUSY)
+""" % (BUSY, BUSY, DISTRO, BUSY)
+# The first step of a job makes the machine its own, or exits with BUSY.
+_CLAIM = _HEAD + LOCK + _HAS_WSL + NOT_BY_HAND + _CLEAR + _MINE + "exit 0\n"
+_CLAIM_BY_HAND = (_HEAD + LOCK + _HAS_WSL + _FREE + _CLEAR + _MINE
+                  + 'Set-Content "$HOME\\%s" 1\nexit 0\n' % HAND)
 # hostFileSystemAccess=false: not even root in Linux can reach a Windows drive.
 _PREPARE = _HEAD + r"""
 if (-not (Test-Path $wsl)) { exit @NO_WSL@ }
@@ -245,7 +265,7 @@ Add-Type -AssemblyName Microsoft.VisualBasic
 $ram = (New-Object Microsoft.VisualBasic.Devices.ComputerInfo).TotalPhysicalMemory / 1MB
 $mem = [int][math]::Max($ram * @SHARE@, 3072)
 $cpu = [int][math]::Max([math]::Floor([Environment]::ProcessorCount * @CPUS@), 1)
-Set-Content .wslconfig -Encoding ascii @"
+Set-Content .wslconfig -Encoding ascii -ErrorAction Stop @"
 [wsl2]
 hostFileSystemAccess=false
 guiApplications=false
@@ -255,7 +275,6 @@ memory=${mem}MB
 processors=$cpu
 "@
 New-Item -ItemType Directory -Force $job | Out-Null
-if (@HAND@) { Set-Content "$HOME\@MARK@" 1 }
 '' | & $wsl --shutdown *> $null
 $base = "$dir\base-@KEY@.vhdx"
 if (-not (Test-Path $base)) { exit @NO_BASE@ }
@@ -274,7 +293,7 @@ _KEEP_BASE = _HEAD + r"""
 '' | & $wsl --shutdown *> $null
 Copy-Item "$job\ext4.vhdx" "$dir\new.vhdx" -ErrorAction Stop
 Move-Item -Force "$dir\new.vhdx" "$dir\base-@KEY@.vhdx" -ErrorAction Stop
-""" + STOP + "exit 0\n"
+""" + _CLEAR + _MINE + "exit 0\n"
 
 
 def _fill(script, **values):
@@ -307,14 +326,13 @@ def _failed(code, what):
     return 1
 
 
-def _start(host, spec, by_hand):
+def _start(host, spec):
     """A fresh Linux for this job. 0, 1 (it said why) or LOST."""
     all_in = spec["mode"] == "all-in"
     setup = (DEPLOY / "linux-base.sh").read_bytes()
     key = hashlib.sha256(setup + UBUNTU[1].encode()).hexdigest()[:12]
     prepare = _fill(_PREPARE, NO_WSL=_NO_WSL, NO_ROOM=_NO_ROOM, NO_BASE=_NO_BASE, KEY=key,
-                    DISTRO=DISTRO, SHARE=0.75 if all_in else 0.25, CPUS=1 if all_in else 0.25,
-                    HAND="$true" if by_hand else "$false", MARK=HAND)
+                    DISTRO=DISTRO, SHARE=0.75 if all_in else 0.25, CPUS=1 if all_in else 0.25)
     code = powershell(host, prepare, 120)
     if code != _NO_BASE:
         return _failed(code, "start Linux") if code else 0
@@ -375,18 +393,19 @@ def unpack(stream, out, limit):
 
 
 def run(host, spec, out, limit, max_bytes, by_hand=False, source=None):
-    """Run the job, with its code from pack_source() if it is sent; its output goes to stdout and its files into out. The command's
-    exit code, 1 when it could not run (stdout says why), or LOST."""
-    if by_hand:
-        code = powershell(host, _FREE)
-        if code == _BUSY:
-            raise GpuError("the GPU machine is busy with another job")
-        if code:
-            return _failed(code, "start a job")
-    if not stop(host):
-        return LOST
+    """Run the job, with its code from pack_source() if it is sent. Its output goes to stdout
+    and its files into out. The command's exit code, 1 when it could not run (stdout says
+    why), or LOST."""
+    code = powershell(host, _CLAIM_BY_HAND if by_hand else _CLAIM)
+    if code == BUSY:
+        if by_hand:
+            raise GpuError("the GPU machine is busy with another job. If one was just cut off, "
+                           "try again in ten minutes")
+        return LOST  # a person was faster: the task waits in the queue again
+    if code:
+        return _failed(code, "clean up after the last job")
     try:
-        code = _start(host, spec, by_hand)
+        code = _start(host, spec)
         if code:
             return code
         with tempfile.TemporaryFile() as packed:
@@ -407,9 +426,18 @@ def run(host, spec, out, limit, max_bytes, by_hand=False, source=None):
             except (tarfile.TarError, EOFError, OSError) as error:
                 print("fleet: could not get all files back (%s)" % type(error).__name__)
                 code = code or 1
+            else:
+                fetch.stdout.read(1 << 20)  # what follows the archive's end
             finally:
                 fetch.stdout.close()
-                fetch.wait()
+                sent = fetch.wait()
+            if sent == 255:
+                return LOST
+            if sent and not code:  # cut off between two files, the archive still looks complete
+                print("fleet: could not get all files back (exit %d)" % sent)
+                code = 1
         return code
     finally:
-        stop(host)
+        if powershell(host, STOP + "exit 0\n") not in (0, LOST) and not stop(host):
+            print("fleet: the job's Linux could not be deleted on the GPU machine. The next job "
+                  "tries it again, and so does closing the window there", flush=True)

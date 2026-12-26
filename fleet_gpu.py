@@ -249,13 +249,14 @@ def _stop_there(host):
 
 
 def _has_linux(host):
-    """True when it can run container jobs."""
+    """Whether it can run container jobs, or None when it did not say."""
     try:
-        return subprocess.run([*SSH, host, 'if exist "%s" (exit 0) else exit 1' % linux.WSL],
+        code = subprocess.run([*SSH, host, 'if exist "%s" (exit 0) else exit 1' % linux.WSL],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=SMI_TIMEOUT).returncode == 0
+                              stderr=subprocess.DEVNULL, timeout=SMI_TIMEOUT).returncode
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        return None
+    return {0: True, 1: False}.get(code)
 
 
 def _run_cmd():
@@ -282,7 +283,10 @@ def _not_sent(code):
 
 def run_there(host, command):
     """Send the current worktree's commit to the machine and run the command."""
-    code = linux.powershell(host, _STOP + "\nNew-Item -ItemType Directory -Force %s\n" % REMOTE_DIR)
+    code = linux.powershell(host, linux.LOCK + linux.NOT_BY_HAND + _STOP
+                            + "\nNew-Item -ItemType Directory -Force %s\n" % REMOTE_DIR)
+    if code == linux.BUSY:
+        return LOST
     if code:
         return _not_sent(code)
     with tempfile.TemporaryDirectory() as stage:
@@ -338,6 +342,7 @@ class GpuRunner(runner.Runner):
     host = None
     base_tags = ()
     _connected = False
+    _asked_linux = float("-inf")
     _attempt = None
 
     def _capacity_short(self):
@@ -354,11 +359,16 @@ class GpuRunner(runner.Runner):
         return super()._capacity_short()
 
     def connect(self):
-        """Wait until the host works. It may have changed while it was away."""
+        """Wait until the host works. It may have changed while it was away, also when
+        that was too short to be noticed: so it is asked for Linux every minute."""
         cards = wait_for(self.host, self.idle, self.sleep, self._while_off)[1]
+        if not self._connected or self.clock() - self._asked_linux >= 60:
+            has = _has_linux(self.host)
+            if has is not None:
+                self.tags = list(self.base_tags) + (["linux-container"] if has else [])
+                self._asked_linux = self.clock()
         if not self._connected:
             self.gpu = describe(cards)
-            self.tags = list(self.base_tags) + (["linux-container"] if _has_linux(self.host) else [])
             os.environ["FLEET_GPU"] = self.gpu
             self._connected = True
             _say("GPU ok: " + self.gpu)
@@ -376,6 +386,9 @@ class GpuRunner(runner.Runner):
         return {**super()._lease_health(), "gpu": self.gpu}
 
     def _maybe_fetch_origin(self, repo):
+        if self.allowed_remotes and os.path.dirname(os.path.realpath(repo)) == os.path.realpath(
+                self.clone_dir):  # not the one given by hand: only from where clones may come
+            return super()._maybe_fetch_origin(repo)
         try:
             self.fetch_fn(repo)
         except Exception as error:
@@ -721,16 +734,25 @@ def cmd_job(args):
     return code
 
 
-def _run_asked(args, folder, result, ask=input):
-    """Shows the job in folder, asks, and leaves its log, files and exit code in result."""
+def _run_asked(args, folder, result, claim, release, ask=input):
+    """Shows the job in folder, asks, and leaves its log, files and exit code in result.
+    claim() is False when it was started before; release() lets it start again."""
     if (folder / "exit-code").exists():
         raise GpuError("that job ran already; its result waits for whoever sent it")
     spec, limit, max_bytes = linux.load_asked(folder, args.code)
     if not linux.confirm(spec, ask):
         raise GpuError("not started")
-    with _logged(result / "log.txt"):
-        code = linux.run(args.ssh, spec, result / "files", limit, max_bytes, by_hand=True,
-                         source=folder / "src" if spec["sent"] else None)
+    if not claim():
+        raise GpuError("that job was started already. If that run was cut off, delete ~/%s/%s/started "
+                       "on the machine that asked" % (linux.ASKED, args.code))
+    code = LOST
+    try:
+        with _logged(result / "log.txt"):
+            code = linux.run(args.ssh, spec, result / "files", limit, max_bytes, by_hand=True,
+                             source=folder / "src" if spec["sent"] else None)
+    finally:
+        if code == LOST:  # one that ran to its end never runs again
+            release()
     if code == LOST:
         raise GpuError("lost the connection to the GPU machine; is it still on? "
                        "Then paste the same command again")
@@ -746,11 +768,28 @@ def cmd_allow(args, ask=input):
         raise GpuError("that is not a code")
     if not args.asked_on:
         folder = linux.asked_folder(args.code)
-        code = _run_asked(args, folder, folder, ask)
+        started = folder / "started"
+
+        def claim():
+            with contextlib.suppress(FileExistsError):
+                started.mkdir()
+                return True
+            return False
+        code = _run_asked(args, folder, folder, claim, started.rmdir, ask)
         _say("exit code %d; whoever sent the job gets the result by sending it again" % code)
         return 0
     there = [*SSH, _ssh_name(args.asked_on)]
     path = "%s/%s" % (linux.ASKED, args.code)
+
+    def claim():
+        code = subprocess.run(there + ["mkdir %s/started" % path], stdin=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode
+        if code == 255:
+            raise GpuError("lost the connection to %s; nothing was started" % args.asked_on)
+        return code == 0
+
+    def release():
+        subprocess.run(there + ["rmdir %s/started" % path], stdin=subprocess.DEVNULL)
     with tempfile.TemporaryDirectory() as asked:
         fetch = subprocess.Popen(there + ["tar -C %s -cf - ." % path], stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE)
@@ -761,7 +800,7 @@ def cmd_allow(args, ask=input):
             raise GpuError("could not get that job from %s" % args.asked_on)
         result = Path(tempfile.mkdtemp(prefix="fleet-gpu-result-"))
         try:
-            code = _run_asked(args, Path(asked), result, ask)
+            code = _run_asked(args, Path(asked), result, claim, release, ask)
         except BaseException:
             shutil.rmtree(result, ignore_errors=True)
             raise
@@ -773,8 +812,9 @@ def cmd_allow(args, ask=input):
                 tar.add(str(result / name), name)
         packed.seek(0)
         if subprocess.run(there + ["tar -C %s -xf -" % path], stdin=packed).returncode:
-            raise GpuError("the job ran (exit code %d), but its result could not be sent to %s; "
-                           "it is in %s" % (code, args.asked_on, result))
+            raise GpuError("the job ran (exit code %d), but its result could not be sent to %s. "
+                           "Send it with: scp -r %s/* %s:%s/"
+                           % (code, args.asked_on, result, args.asked_on, path))
     shutil.rmtree(result)
     _say("exit code %d; the result is on %s, and whoever sent the job gets it by sending it again"
          % (code, args.asked_on))

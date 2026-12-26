@@ -378,17 +378,19 @@ case "$cmd" in
                 JOB="$PWD/linux/job" PATH="$FAKE_DOCKER:$PATH" bash linux/run.sh; code=$?
                 [ -e off ] && exit 255
                 exit $code ;;
-            "tar -C /job/out -cf - .") tar -C linux/job/out -cf - . ;;
+            "tar -C /job/out -cf - .") tar -C linux/job/out -cf - .
+                [ ! -e cut-off ] || exit "$(cat cut-off)" ;;
             *) exit 1 ;;
         esac ;;
     powershell*) script="$(echo "${cmd##* }" | base64 -d | tr -d '\000')"
         case "$script" in
             *import-in-place*) echo "$script" > prepare.ps1; [ -s base ] || exit 48
-                [[ "$script" != *'if ($true) { Set-Content'* ]] || touch by-hand
                 mkdir linux; exit ;;
             *base.tgz*) mkdir linux; exit ;;
             *new.vhdx*) echo ready >> base; rm -rf linux; exit ;;
-            *"-l --running"*) [ -d linux ] && exit 46; exit 0 ;;
+            *"-l --running"*) [ -d linux ] && exit 46; [ -e stuck ] && exit 1; touch by-hand; exit 0 ;;
+            *.fleet-gpu-lock*) [ -e by-hand ] && exit 46 ;;&
+            *.fleet-gpu-lock*'Force $job'*) [ -e stuck ] && exit 1; rm -rf linux; exit 0 ;;
         esac
         if [[ "$script" != *run.cmd* ]]; then
             rm -rf linux by-hand
@@ -399,6 +401,8 @@ case "$cmd" in
         (cd .fleet-gpu-run/src && bash -c "$line"); code=$?
         [ -e off ] && exit 255
         exit $code ;;
+    "mkdir .fleet-gpu-asked/"* | "rmdir .fleet-gpu-asked/"*) cd "$HOME"; exec $cmd ;;
+    "tar -C .fleet-gpu-asked/"*" -xf -") [ -e no-upload ] && exit 1; cd "$HOME"; exec $cmd ;;
     "tar -C .fleet-gpu-asked/"*) cd "$HOME"; exec $cmd ;;  # the machine a job was sent from
     tar*) [ -e full ] && exit 1; exec $cmd ;;
     *) exit 1 ;;
@@ -715,6 +719,81 @@ class SshTest(Machine):
             self.assertIn(text, patch)
         self.assertFalse(folder.exists())
 
+    def asked(self, run):
+        """A privileged job that waits for a person: its code."""
+        self.with_linux()
+        said = self.job("--image", "a", "--run", run, "--privileged").stderr
+        return re.search(r"--ssh me@laptop ([0-9a-f]{12})\n", said)[1]
+
+    def test_one_yes_never_runs_a_job_twice(self):
+        calls = self.docker_calls()
+        code = self.asked("echo ran")
+
+        class Slow(str):  # a second terminal is done before this one gets its yes
+            def strip(slow):
+                self.allow(code, "yes")
+                return "yes"
+        with self.assertRaisesRegex(fleet_gpu.GpuError, "started already"):
+            self.allow(code, Slow())
+        self.assertEqual(len([c for c in calls() if c.startswith("create")]), 1)
+
+    def test_a_result_that_cannot_be_sent_does_not_run_the_job_again(self):
+        calls = self.docker_calls()
+        code = self.asked("echo ran")
+        (self.laptop / "no-upload").touch()
+        with self.assertRaisesRegex(fleet_gpu.GpuError, "Send it with: scp -r (.*)/") as sent:
+            self.allow(code, "yes", ("asked_on", "box"))
+        kept = Path(re.search(r"scp -r (\S+)/\*", str(sent.exception))[1])
+        self.addCleanup(shutil.rmtree, kept)
+        self.assertEqual((kept / "exit-code").read_text(), "0\n")
+        (self.laptop / "no-upload").unlink()
+        with self.assertRaisesRegex(fleet_gpu.GpuError, "started already"):
+            self.allow(code, "yes", ("asked_on", "box"))
+        self.assertEqual(len([c for c in calls() if c.startswith("create")]), 1)
+
+    def test_a_cut_off_privileged_run_can_start_again(self):
+        self.docker_calls()
+        code = self.asked("echo ran")
+        (self.laptop / "off").touch()
+        with self.assertRaises(fleet_gpu.GpuError):
+            self.allow(code, "yes")
+        (self.laptop / "off").unlink()
+        self.assertIn("echo ran", self.allow(code, "yes")[1])
+
+    def run_linux(self, by_hand=False, **spec):
+        """linux.run() in this process: (exit code, what it said)."""
+        spec = linux.make_spec(**{"run": "echo hi > a", "image": "a", "files": ["a"], **spec})
+        out = self.tmp / "direct.txt"
+        with mock.patch.dict(os.environ, self.gpu_env), out.open("w") as log:
+            with contextlib.redirect_stdout(log):
+                code = linux.run("me@laptop", spec, self.tmp / "direct", 60, 9999, by_hand)
+        return code, out.read_text()
+
+    def test_a_queued_job_never_stops_one_started_by_hand(self):
+        self.with_linux()
+        self.docker_calls()
+        (self.laptop / "by-hand").touch()  # it came after the queue's last look
+        (self.laptop / "linux").mkdir()
+        self.assertEqual(self.run_linux()[0], fleet_gpu.LOST)
+        self.assertTrue((self.laptop / "linux").exists() and (self.laptop / "by-hand").exists())
+
+    def test_files_that_did_not_all_arrive_are_no_success(self):
+        self.with_linux()
+        self.docker_calls()
+        (self.laptop / "cut-off").write_text("3")
+        code, said = self.run_linux()
+        self.assertEqual((code, "could not get all files back (exit 3)" in said), (1, True))
+        (self.laptop / "cut-off").write_text("255")
+        self.assertEqual(self.run_linux()[0], fleet_gpu.LOST)
+
+    def test_a_cleanup_that_fails_is_said_and_is_no_lost_connection(self):
+        self.with_linux()
+        self.docker_calls()
+        code, said = self.run_linux(run="echo hi > a; touch '%s'" % (self.laptop / "stuck"))
+        self.assertEqual((code, "could not be deleted" in said), (0, True))
+        code, said = self.run_linux()
+        self.assertEqual((code, "could not clean up after the last job" in said), (1, True))
+
     def test_without_allow_with_a_task_gets_no_privileged_container(self):
         self.with_linux()
         self.plug("--ssh", "me@laptop")
@@ -853,11 +932,12 @@ class ContainerJobTest(unittest.TestCase):
 
     def test_every_script_fits_into_one_windows_command(self):
         # cmd.exe takes 8191 characters. The filled-in values make them only a little longer.
-        for script in (fleet_gpu._STOP, linux._FREE, linux._PREPARE, linux._BASE, linux._KEEP_BASE):
+        for script in (linux.LOCK + linux.NOT_BY_HAND + fleet_gpu._STOP, linux._CLAIM, linux._CLAIM_BY_HAND, linux._PREPARE, linux._BASE, linux._KEEP_BASE):
             self.assertLess(len(linux.encoded(script)), 7000)
 
     def test_linux_gets_no_windows_drives(self):
         self.assertIn("hostFileSystemAccess=false", linux._PREPARE)
+        self.assertIn("Set-Content .wslconfig -Encoding ascii -ErrorAction Stop", linux._PREPARE)
 
 
 class InstallerTest(unittest.TestCase):
@@ -869,11 +949,85 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("""$lock = [IO.File]::Open("$PSScriptRoot\\window.lock", 'Open', 'ReadWrite', 'None')""",
                       text)
 
+    def test_a_wsl_that_was_there_before_is_not_taken_over(self):
+        """The mark that lets -Remove take WSL away was also set for a WSL of someone else."""
+        text = (Path(__file__).parent / "deploy" / "windows-gpu" / "install.ps1").read_text(encoding="utf-8")
+        self.assertRegex(text, r"""(?s)wslservice\.exe"\) -and -not \(Test-Path "\$dir\\linux\.txt"\)\)\) \{\s+throw""")
+        self.assertEqual(text.count("""Set-Content "$dir\\linux.txt\""""), 1)
+        self.assertRegex(text, r"""Set-Content "\$dir\\linux\.txt" .*\n\s+\$code = \(Start-Process msiexec\.exe "/i """)
+
     def test_removing_linux_takes_its_network_away(self):
         """WSL's uninstaller left its virtual switch and network adapter on the machine."""
         text = (Path(__file__).parent / "deploy" / "windows-gpu" / "install.ps1").read_text(encoding="utf-8")
         removal = text.split("function Remove-Linux {")[1].split("\n}\n")[0]
         self.assertRegex(removal, r"Get-HnsNetwork .*Name -like 'WSL\*' \| Remove-HnsNetwork")
+
+
+class RunnerTest(unittest.TestCase):
+    def runner(self, **values):
+        machine = object.__new__(fleet_gpu.GpuRunner)
+        vars(machine).update(host="h", idle=0, sleep=None, base_tags=["gpu"], tags=["gpu"], **values)
+        return machine
+
+    def test_linux_that_comes_or_goes_unnoticed_is_found(self):
+        now, answers = [0], iter([None, True, False])
+        machine = self.runner(clock=lambda: now[0])
+        seen = []
+        with mock.patch.object(fleet_gpu, "wait_for", lambda *_: ("nvidia", [("Card", 1)])), \
+                mock.patch.object(fleet_gpu, "_has_linux", lambda _: next(answers)), \
+                mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()):
+            for now[0] in (0, 1, 2, 70):  # no answer, asked again, not yet, a minute later
+                machine.connect()
+                seen.append("linux-container" in machine.tags)
+        self.assertEqual(seen, [False, True, True, False])
+
+    def test_clones_are_fetched_only_from_where_they_may_come(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, url in (("clones/ok", "https://example.com/a/ok"),
+                              ("clones/old", "https://example.org/b/old"),
+                              ("by-hand", "https://example.org/b/by-hand")):
+                subprocess.run(["git", "init", "-q", tmp + "/" + name], check=True)
+                git(tmp + "/" + name, "remote", "add", "origin", url)
+            fetched = []
+            machine = self.runner(allowed_remotes=["https://example.com/a/"], clone_dir=tmp + "/clones",
+                                  fetch_fn=lambda repo: fetched.append(os.path.basename(repo)))
+            for name in ("clones/ok", "clones/old", "by-hand"):
+                machine._maybe_fetch_origin(tmp + "/" + name)
+        self.assertEqual(fetched, ["ok", "by-hand"])
+
+
+class WorkerScriptTest(unittest.TestCase):
+    def work(self, task, ssh=False):
+        """gpu_run.sh on that task: the files of its result."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tree = Path(tmp.name, "tree")
+        subprocess.run(["git", "init", "-q", str(tree)], check=True)
+        git(tree, "commit", "-q", "--allow-empty", "-m", "x")
+        Path(tmp.name, "task").write_text(task)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "FLEET_"))}
+        if ssh:  # stands in for the job there
+            Path(tmp.name, "python3").write_text(
+                '#!/bin/sh\ncase "$*" in *run-there*) echo said; echo mine > "$FLEET_GPU_OUT/log.txt" ;;'
+                ' *) exec "%s" "$@" ;; esac\n' % sys.executable)
+            Path(tmp.name, "python3").chmod(0o755)
+            env.update(FLEET_GPU_SSH="h", PATH=tmp.name + os.pathsep + env["PATH"])
+        subprocess.run(["bash", str(ROOT / "workers" / "gpu_run.sh"), str(tree), tmp.name + "/task"],
+                       env=env, check=True, capture_output=True)
+        return {str(p.relative_to(tree)): p.read_text() for p in tree.rglob("*")
+                if p.is_file() and ".git" not in p.parts}
+
+    def test_a_container_job_never_runs_on_the_machine_itself(self):
+        many = "".join("gpu-files: f%d\n" % n for n in range(30))
+        for line in ("gpu-image:ubuntu", "gpu-image:\tubuntu", "Task: gpu-dockerfile:D", many + "gpu-image: a"):
+            with self.subTest(line=line[-20:]):
+                said = self.work(line + "\ngpu-run: echo ran-$((1+1))")["gpu-result.txt"]
+                self.assertIn("runs no container jobs", said)
+                self.assertNotIn("ran-2", said)
+
+    def test_the_jobs_own_log_file_is_kept(self):
+        files = self.work("gpu-image:a\ngpu-files: log.txt\ngpu-run: x", ssh=True)
+        self.assertEqual((files["gpu-files/log.txt"], files["gpu-files/fleet-log.txt"]), ("mine\n", "said\n"))
 
 
 class LostMachineTest(Machine):

@@ -144,17 +144,20 @@ if ($Linux) {
         $_.PSChildName -ne (Get-LocalUser $user).SID.Value -and
         (Get-ChildItem "Registry::$($_.Name)\Software\Microsoft\Windows\CurrentVersion\Lxss" -ErrorAction SilentlyContinue |
             Where-Object { $_.GetValue('DistributionName') }) }
-    if ($own) { throw 'Someone here uses WSL already. This would turn it off with the window, so it stops here.' }
+    if ($own -or ((Test-Path "$env:ProgramFiles\WSL\wslservice.exe") -and -not (Test-Path "$dir\linux.txt"))) {
+        throw 'WSL is here already. This would turn it off with the window and -Remove would take it away, so it stops here.'
+    }
     if (-not (Test-Path "$env:ProgramFiles\WSL\wslservice.exe")) {
         $msi = "$dir\wsl.msi"
         curl.exe -L --fail -o $msi $wslUrl
         if ((Get-FileHash $msi).Hash -ne $wslSum) { Remove-Item $msi; throw 'The WSL download is not the expected file' }
+        # From here on it is this script's own, for off.ps1 and -Remove.
+        Set-Content "$dir\linux.txt" 'install.ps1 installed WSL'
         $code = (Start-Process msiexec.exe "/i `"$msi`" /qn /norestart SKIPMSIX=1" -Wait -PassThru).ExitCode
         Remove-Item $msi
         if ($code -notin 0, 3010) { throw "WSL could not be installed (msiexec exit code $code)" }
         if ($code -eq 3010) { 'Windows has to restart once before container jobs work.' }
     }
-    Set-Content "$dir\linux.txt" 'install.ps1 installed WSL'
     $menu = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs"
     Remove-Item "$menu\WSL.lnk", "$menu\WSL Settings.lnk" -ErrorAction SilentlyContinue
     Remove-Item 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}' -ErrorAction SilentlyContinue

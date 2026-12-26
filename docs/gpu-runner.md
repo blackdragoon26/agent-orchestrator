@@ -169,7 +169,8 @@ As a task, tagged `linux-container`:
 | `gpu-privileged:` | `yes` asks for a privileged container, see below |
 
 `gpu-result.txt` ends with the last 20 kB of the output, `gpu-files/log.txt` has all of it
-(up to 1 MB). The wanted files are next to it.
+(up to 1 MB). The wanted files are next to it. If the job brings its own `log.txt`, the
+output is in `gpu-files/fleet-log.txt`.
 
 The repo is in `/work`, where the command starts. `/scratch` is an empty folder for
 large data. Other file paths mean a place in the container.
