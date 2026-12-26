@@ -143,13 +143,20 @@ PIPE_GRACE = 10.0
 # attempt) when the queue cannot be reached, and delivered on a later tick:
 # the worktree is about to go, so this file is the only copy left.
 PENDING_RESULTS_DIR = "pending_results"
-# A result the queue will not take -- another runner took the task over, or an
-# outage outlasted the retry budget -- is moved here instead of deleted: it is
-# the only copy of that work, so an operator must still be able to find it.
+# A result the queue will not take at all -- another runner took the task over,
+# the attempt is unknown or the body is too large -- is moved here instead of
+# deleted: it is the only copy of that work, so an operator must still be able
+# to find it. An outage never moves a result here: that work is still wanted.
 KEPT_RESULTS_DIR = "kept_results"
-# How many ticks one spooled result may be tried before it is kept for a human
-# rather than left in the spool blocking nothing but never going out either.
+# How many ticks one spooled result is retried on every tick before the retries
+# slow down. Past this many outages the result keeps being retried every
+# PENDING_RESULT_SLOW_INTERVAL seconds instead of being given up on: a queue
+# that comes back after a long outage still gets the finished work.
 PENDING_RESULT_MAX_TRIES = 10
+# Once a spooled result has used up its fast retries it is retried this often
+# (5 minutes) for as long as the queue stays away. It never leaves the spool,
+# so a slow retry still ends in delivery when the queue recovers.
+PENDING_RESULT_SLOW_INTERVAL = 300.0
 _ATTEMPT_REPORT_RE = re.compile(
     r"/v1/attempts/((?:worker|review)_[0-9a-f]{12})/(result|review)")
 # 4xx answers the queue will never change its mind about: the attempt is
@@ -3035,14 +3042,15 @@ class Runner:
     def _kept_results_dir(self):
         return os.path.join(self.home, KEPT_RESULTS_DIR)
 
-    def _write_result(self, folder, path, payload, tries):
+    def _write_result(self, folder, path, payload, tries, next_retry_at=0.0):
         """Write one finished attempt's endpoint and payload into ``folder``.
 
-        The file is named after the attempt and appears through a temp file
-        and os.replace, so no reader ever sees half of it. Returns its path,
-        or None when it could not be written (the caller says so on stderr:
-        a result that cannot be kept anywhere is the one thing nobody else
-        can reproduce)."""
+        ``next_retry_at`` is the wall-clock time before which a spooled result
+        must not be tried again (0.0 for "the next tick"). The file is named
+        after the attempt and appears through a temp file and os.replace, so no
+        reader ever sees half of it. Returns its path, or None when it could not
+        be written (the caller says so on stderr: a result that cannot be kept
+        anywhere is the one thing nobody else can reproduce)."""
         match = _ATTEMPT_REPORT_RE.fullmatch(path)
         if match is None:
             return None
@@ -3058,7 +3066,8 @@ class Runner:
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     fd = None
                     json.dump({"path": path, "payload": payload,
-                               "delivery_tries": tries}, handle)
+                               "delivery_tries": int(tries),
+                               "next_retry_at": float(next_retry_at)}, handle)
             finally:
                 if fd is not None:
                     os.close(fd)
@@ -3073,9 +3082,13 @@ class Runner:
             return None
         return target
 
-    def _spool_result(self, path, payload, tries=0):
-        """Keep one finished result in <home>/pending_results for another tick."""
-        return self._write_result(self._pending_results_dir(), path, payload, tries)
+    def _spool_result(self, path, payload, tries=0, next_retry_at=0.0):
+        """Keep one finished result in <home>/pending_results for another tick.
+
+        ``next_retry_at`` in the past (0.0, the default) means the next tick may
+        try it; a time in the future holds it back until then."""
+        return self._write_result(self._pending_results_dir(), path, payload,
+                                  tries, next_retry_at)
 
     def _keep_spooled_result(self, name, why):
         """Move a spooled result out of pending_results into kept_results.
@@ -3216,9 +3229,12 @@ class Runner:
         else) on the way out, so nothing undeliverable stays in the folder.
 
         Each tick that still finds the queue away counts one try in the file.
-        After PENDING_RESULT_MAX_TRIES the result is moved to kept_results
-        rather than retried for ever: the work is preserved, and the spool
-        stays free of a file that will never go out."""
+        Up to PENDING_RESULT_MAX_TRIES the retry is on the very next tick; past
+        that the file carries a ``next_retry_at`` and is only tried again every
+        PENDING_RESULT_SLOW_INTERVAL seconds, so a queue that comes back after
+        a long outage still receives the work. A result the queue refuses for
+        good (a 4xx) is moved to kept_results instead: it will never go out,
+        and it must not sit in the spool blocking the newer ones."""
         folder = self._pending_results_dir()
         try:
             names = [name for name in os.listdir(folder) if name.endswith(".json")]
@@ -3244,22 +3260,37 @@ class Runner:
             tries = doc.get("delivery_tries", 0)
             if not isinstance(tries, int) or isinstance(tries, bool) or tries < 0:
                 tries = 0
+            next_retry_at = doc.get("next_retry_at", 0.0)
+            if (isinstance(next_retry_at, bool)
+                    or not isinstance(next_retry_at, (int, float))
+                    or next_retry_at < 0):
+                next_retry_at = 0.0
+            if next_retry_at > time.time():
+                # A slow retry that is not due yet: leave the file exactly as
+                # it is and go on with the newer results behind it.
+                continue
             status = self._deliver_attempt_report(path, payload, spool_on_failure=False)
             if status == 200:
                 sys.stderr.write("runner: delivered the pending result %s to %s\n"
                                  % (name, path))
                 self._drop_spooled_result(name)
             elif status is None or (isinstance(status, int) and 500 <= status < 600):
-                # Still an outage: count this try and keep the result for the
-                # next tick, never in front of the newer ones behind it.
+                # Still an outage: count this try and keep the result, never in
+                # front of the newer ones behind it.
                 tries += 1
                 why = "unreachable" if status is None else "status %d" % status
-                if tries >= PENDING_RESULT_MAX_TRIES:
-                    self._keep_spooled_result(
-                        name, "delivery gave up after %d tries on %s (%s)"
-                        % (tries, path, why))
+                if tries < PENDING_RESULT_MAX_TRIES:
+                    self._spool_result(path, payload, tries, 0.0)
                 else:
-                    self._spool_result(path, payload, tries)
+                    retry_at = time.time() + PENDING_RESULT_SLOW_INTERVAL
+                    kept = self._spool_result(path, payload, tries, retry_at)
+                    sys.stderr.write(
+                        "runner: %s still cannot be delivered after %d tries "
+                        "(%s); it stays in the spool and delivery continues "
+                        "slowly, every %gs%s\n"
+                        % (path, tries, why, PENDING_RESULT_SLOW_INTERVAL,
+                           "" if kept else ", but it could not be re-spooled "
+                           "and is lost"))
             else:
                 # The queue refused it and will not change its mind: the work
                 # is kept rather than deleted, and never blocks the rest.

@@ -127,6 +127,12 @@ class StartupTest(unittest.TestCase):
         srv = Server(self.tmp, None)
         self.exits_nonzero(srv)
 
+    def test_refuses_a_non_positive_upload_deadline(self):
+        for value in ("0", "-5"):
+            with self.subTest(value=value):
+                self.exits_nonzero(Server(self.tmp, self.doc,
+                                          extra=("--upload-deadline", value)))
+
 
 class ServerTest(unittest.TestCase):
     LEASE = None
@@ -712,6 +718,156 @@ class DeadlineTest(ServerTest):
             self.assertTrue(closed, "a trickling client held the connection for 15 s")
             self.assertLess(time.time() - start, 8)
         self.assertEqual(self.srv.call("GET", "/v1/tasks", self.SUB)[0], 200)
+
+
+class UploadDeadlineTest(ServerTest):
+    """Issue #26: an upload carries a whole patch, so an authenticated POST on
+    an upload route gets --upload-deadline (6 s here); every other request, and
+    every anonymous one, stays on --request-deadline (2 s), with the 1 s
+    per-read client timeout still bounding any single stall."""
+
+    EXTRA = ("--client-timeout", "1", "--request-deadline", "2",
+             "--upload-deadline", "6")
+
+    def leased_attempt(self):
+        code, _ = self.submit()
+        self.assertEqual(code, 201)
+        code, lease = self.srv.call("POST", "/v1/lease", self.VM, {"providers": ["codex"]})
+        self.assertEqual(code, 200)
+        return lease["attempt_id"]
+
+    def post_head(self, path, length, token=None):
+        head = "POST %s HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n" % path
+        if token is not None:
+            head += "Authorization: Bearer %s\r\n" % token
+        return (head + "Content-Length: %d\r\n\r\n" % length).encode()
+
+    def send_slowly(self, head, body, pieces, gap=0.5, limit=30):
+        """Send ``head``, then ``body`` in ``pieces`` parts ``gap`` seconds
+        apart, so the request takes about pieces * gap seconds in total while
+        every single read stays under the 1 s client timeout.
+
+        Returns (bytes the server answered, whether it closed, elapsed)."""
+        host, port = self.srv.base[len("http://"):].split(":")
+        start = time.time()
+        received = b""
+        closed = False
+        step = max(1, -(-len(body) // pieces))
+        with socket.create_connection((host, int(port)), timeout=limit) as sock:
+            sock.sendall(head)
+            for offset in range(0, len(body), step):
+                try:
+                    sock.sendall(body[offset:offset + step])
+                except (BrokenPipeError, ConnectionResetError):
+                    closed = True
+                    break
+                ready, _, _ = select.select([sock], [], [], gap)
+                if not ready:
+                    continue
+                try:
+                    data = sock.recv(65536)
+                except (ConnectionResetError, socket.timeout):
+                    closed = True
+                    break
+                if not data:
+                    closed = True
+                    break
+                received += data
+                if b"\r\n\r\n" in received:  # the answer is complete enough
+                    break
+            while not closed and b"\r\n\r\n" not in received:
+                if time.time() - start > limit:
+                    break
+                ready, _, _ = select.select([sock], [], [], 0.2)
+                if not ready:
+                    break
+                try:
+                    data = sock.recv(65536)
+                except (ConnectionResetError, socket.timeout):
+                    break
+                if not data:
+                    closed = True
+                    break
+                received += data
+        return received, closed, time.time() - start
+
+    def test_an_authenticated_upload_may_outlast_the_request_deadline(self):
+        aid = self.leased_attempt()
+        body = json.dumps(self.result_body()).encode()
+        head = self.post_head("/v1/attempts/%s/result" % aid, len(body), self.VM)
+        # About 4 s of body: past the 2 s request deadline, inside the 6 s one.
+        received, _, elapsed = self.send_slowly(head, body, 8)
+        self.assertGreater(elapsed, 3.0, "the test did not outlast --request-deadline")
+        self.assertIn(b" 200 ", received.split(b"\r\n")[0] + b" ", received)
+        self.assertEqual(self.task("x")["status"], "review_pending")
+
+    def test_an_upload_past_the_upload_deadline_is_still_dropped(self):
+        aid = self.leased_attempt()
+        body = json.dumps(self.result_body()).encode()
+        head = self.post_head("/v1/attempts/%s/result" % aid, len(body), self.VM)
+        # About 8 s of body: past the 6 s upload deadline.
+        received, closed, elapsed = self.send_slowly(head, body, 16)
+        self.assertTrue(closed, "the server kept an over-long upload open")
+        self.assertNotIn(b" 200 ", received)
+        self.assertLess(elapsed, 9.0)
+        self.assertEqual(self.task("x")["status"], "running")
+
+    def test_other_routes_keep_the_request_deadline(self):
+        code, _ = self.submit()
+        self.assertEqual(code, 201)
+        body = json.dumps({"providers": ["codex"]}).encode()
+        head = self.post_head("/v1/lease", len(body), self.VM)
+        # The same slow shape that the upload route got away with: this one is
+        # cut off at --request-deadline, and the task stays queued.
+        received, closed, elapsed = self.send_slowly(head, body, 8)
+        self.assertTrue(closed, "a slow lease request was not dropped")
+        self.assertNotIn(b" 200 ", received)
+        self.assertLess(elapsed, 4.0)
+        self.assertEqual(self.task("x")["status"], "queued")
+
+    def test_an_unauthenticated_upload_keeps_the_request_deadline(self):
+        aid = self.leased_attempt()
+        body = json.dumps(self.result_body()).encode()
+        head = self.post_head("/v1/attempts/%s/result" % aid, len(body))
+        received, closed, elapsed = self.send_slowly(head, body, 8)
+        self.assertTrue(closed, "an anonymous slow upload was not dropped")
+        self.assertNotIn(b" 200 ", received)
+        self.assertLess(elapsed, 4.0)
+        self.assertEqual(self.task("x")["status"], "running")
+
+
+class DeadlineExtensionTest(unittest.TestCase):
+    """The upload window is built from these pieces; no socket needed."""
+
+    def stream(self, started, deadline):
+        class Sock:
+            def settimeout(self, _seconds):
+                pass
+
+        return queue_server._DeadlineRFile(io.BytesIO(b"abcd"), Sock(), 1.0, deadline,
+                                           started=started)
+
+    def test_the_constants(self):
+        self.assertEqual(queue_server.UPLOAD_REQUEST_DEADLINE, 300.0)
+        self.assertEqual(queue_server.UPLOAD_ROUTES,
+                         frozenset({"/v1/attempts/{id}/result",
+                                    "/v1/attempts/{id}/review", "/v1/tasks"}))
+
+    def test_extend_deadline_lets_a_read_the_old_deadline_refused(self):
+        now = time.monotonic()
+        stream = self.stream(now - 10.0, now - 1.0)  # already expired
+        with self.assertRaises(socket.timeout):
+            stream.read1(4)
+        stream.extend_deadline(60.0)
+        self.assertEqual(stream.read1(4), b"abcd")
+
+    def test_extend_deadline_never_narrows(self):
+        now = time.monotonic()
+        stream = self.stream(now - 10.0, now + 600.0)
+        stream.extend_deadline(60.0)
+        self.assertEqual(stream._deadline, now + 600.0)
+        stream.extend_deadline(900.0)
+        self.assertEqual(stream._deadline, now + 890.0)
 
 
 class SelfReviewExportServerTest(ServerTest):

@@ -3166,27 +3166,33 @@ class UploadTimeoutTest(Base):
 
 
 class KeptResultTest(Base):
-    """Issue #26: a finished result the queue will not take is kept on disk,
-    never deleted and never left in the spool to block later ticks."""
+    """Issue #25/#26: a finished result the queue refuses for good is kept on
+    disk, never deleted and never left in the spool to block later ticks; a
+    result the queue cannot be reached for stays in the spool and keeps being
+    retried, slowly once the fast retries are used up."""
 
     A = "worker_" + "d" * 12
     B = "worker_" + "f" * 12
     PATCH_B64 = "ZGlmZiAtLWdpdCBhL3ggYi94Cg=="
 
-    def spool(self, attempt_id, mtime=None):
+    def spool(self, attempt_id, mtime=None, tries=0, next_retry_at=0.0, omit=()):
         folder = self.home / "pending_results"
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / (attempt_id + ".json")
-        path.write_text(json.dumps({
+        doc = {
             "path": "/v1/attempts/%s/result" % attempt_id,
             "payload": {"exit_code": 0, "patch_b64": self.PATCH_B64,
                         "digest": hashlib.sha256(b"diff --git a/x b/x\n").hexdigest(),
-                        "tree_id": "", "cancel_confirmed": False, "dropped_files": []}}))
+                        "tree_id": "", "cancel_confirmed": False, "dropped_files": []},
+            "delivery_tries": tries, "next_retry_at": next_retry_at}
+        for key in omit:
+            doc.pop(key, None)
+        path.write_text(json.dumps(doc))
         if mtime is not None:
             os.utime(path, (mtime, mtime))
         return path
 
-    def test_giving_up_keeps_the_finished_work(self):
+    def test_an_outage_past_the_retry_budget_keeps_the_result_and_slows_down(self):
         spooled = self.spool(self.A)
         q = FlakyQueue(None)  # every result post answers 503: a queue away
         self.addCleanup(q.close)
@@ -3196,21 +3202,85 @@ class KeptResultTest(Base):
         with redirect_stderr(err):
             for _ in range(runner.PENDING_RESULT_MAX_TRIES - 1):
                 r._flush_pending_results()
-            self.assertTrue(spooled.exists())
-            self.assertEqual(json.loads(spooled.read_text())["delivery_tries"],
+            doc = json.loads(spooled.read_text())
+            self.assertEqual(doc["delivery_tries"],
                              runner.PENDING_RESULT_MAX_TRIES - 1)
+            self.assertEqual(doc["next_retry_at"], 0.0)  # next tick, not later
             self.assertFalse(kept.exists())
+            before = time.time()
             r._flush_pending_results()
         log = err.getvalue()
-        self.assertFalse(spooled.exists(),
-                         "a result that gave up must leave the spool")
-        self.assertTrue(kept.exists(), "the finished work was deleted, not kept")
-        self.assertEqual(oct(kept.parent.stat().st_mode & 0o777), "0o700")
-        self.assertEqual(oct(kept.stat().st_mode & 0o777), "0o600")
-        self.assertEqual(json.loads(kept.read_text())["payload"]["patch_b64"],
-                         self.PATCH_B64)
-        self.assertIn("delivery gave up after %d tries"
-                      % runner.PENDING_RESULT_MAX_TRIES, log)
+        self.assertTrue(spooled.exists(),
+                        "an outage moved the finished work out of the spool")
+        self.assertFalse(kept.exists(), "a queue outage must not retire the result")
+        doc = json.loads(spooled.read_text())
+        self.assertEqual(doc["delivery_tries"], runner.PENDING_RESULT_MAX_TRIES)
+        self.assertGreater(doc["next_retry_at"], before)
+        self.assertAlmostEqual(doc["next_retry_at"] - before,
+                               runner.PENDING_RESULT_SLOW_INTERVAL, delta=5.0)
+        self.assertEqual(doc["payload"]["patch_b64"], self.PATCH_B64)
+        self.assertEqual(oct(spooled.parent.stat().st_mode & 0o777), "0o700")
+        self.assertEqual(oct(spooled.stat().st_mode & 0o777), "0o600")
+        self.assertIn("delivery continues slowly", log)
+        self.assertIn("every %gs" % runner.PENDING_RESULT_SLOW_INTERVAL, log)
+
+    def test_a_slow_retry_is_skipped_and_does_not_block_a_newer_result(self):
+        later = time.time() + runner.PENDING_RESULT_SLOW_INTERVAL
+        slow = self.spool(self.A, mtime=time.time() - 10,
+                          tries=runner.PENDING_RESULT_MAX_TRIES, next_retry_at=later)
+        newer = self.spool(self.B, mtime=time.time() - 5)
+        q = FlakyQueue(None)
+        q.down = False  # the queue is back
+        self.addCleanup(q.close)
+        r = bare_runner(self.home, q.url)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            r._flush_pending_results()
+        log = err.getvalue()
+        self.assertTrue(slow.exists(), "a slow retry that is not due was touched")
+        doc = json.loads(slow.read_text())
+        self.assertEqual(doc["delivery_tries"], runner.PENDING_RESULT_MAX_TRIES)
+        self.assertEqual(doc["next_retry_at"], later)
+        self.assertFalse(newer.exists(),
+                         "the newer result waited behind a slow retry")
+        self.assertIn("delivered the pending result %s" % newer.name, log)
+        self.assertEqual([path for path, _ in q.delivered],
+                         ["/v1/attempts/%s/result" % self.B])
+
+        # Once the slow interval has passed and the queue is up, it goes out.
+        doc["next_retry_at"] = time.time() - 1.0
+        slow.write_text(json.dumps(doc))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            r._flush_pending_results()
+        self.assertFalse(slow.exists(), "the recovered queue never got the result")
+        self.assertIn("delivered the pending result %s" % slow.name, err.getvalue())
+        self.assertEqual([path for path, _ in q.delivered],
+                         ["/v1/attempts/%s/result" % self.B,
+                          "/v1/attempts/%s/result" % self.A])
+        self.assertFalse((self.home / "kept_results" / slow.name).exists())
+
+    def test_an_unusable_next_retry_at_still_tries_now(self):
+        q = FlakyQueue(None)
+        q.down = False
+        self.addCleanup(q.close)
+        r = bare_runner(self.home, q.url)
+        unusable = [None, True, False, "soon", [-1], -60.0]
+        err = io.StringIO()
+        with redirect_stderr(err):
+            for index, value in enumerate(unusable):
+                attempt = "worker_%012x" % (index + 1)
+                spooled = self.spool(attempt, tries=runner.PENDING_RESULT_MAX_TRIES,
+                                     next_retry_at=value)
+                r._flush_pending_results()
+                self.assertFalse(spooled.exists(),
+                                 "next_retry_at %r held the result back" % (value,))
+            attempt = "worker_%012x" % 99
+            missing = self.spool(attempt, tries=runner.PENDING_RESULT_MAX_TRIES,
+                                 omit=("next_retry_at",))
+            r._flush_pending_results()
+            self.assertFalse(missing.exists(),
+                             "a spool file without next_retry_at was skipped")
 
     def test_a_result_another_runner_took_over_is_kept_not_deleted(self):
         stale = self.spool(self.A, mtime=time.time() - 10)

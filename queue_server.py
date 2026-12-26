@@ -32,6 +32,15 @@ DRAIN_CAP = 64 * 1024 * 1024
 # response was already written. Lingering briefly avoids that race; it is
 # bounded and per connection, so a burst of polling clients cannot stack up.
 LINGER_SECONDS = 0.05
+# An upload carries a whole patch or the finished result of a task, so it may
+# legitimately spend minutes on a slow link: the runner gives such a post its
+# own 300 s timeout (runner.UPLOAD_TIMEOUT), which the queue's default request
+# deadline would otherwise cut off mid-body. Authenticated POSTs on these routes
+# get the longer deadline below; everything else stays bounded by
+# --request-deadline, and the per-read client timeout still bounds any stall.
+UPLOAD_REQUEST_DEADLINE = 300.0
+UPLOAD_ROUTES = frozenset({"/v1/attempts/{id}/result", "/v1/attempts/{id}/review",
+                           "/v1/tasks"})
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _RUNNER_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _METHODS = {"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"}
@@ -165,14 +174,26 @@ class _DeadlineRFile:
     the deadline gets socket.timeout instead of parking the connection. Reads
     go through read1() one raw call at a time so the deadline is re-checked
     between bytes a trickling client sends.
+
+    The deadline can be pushed out once, by extend_deadline(), for a request
+    whose body is a whole upload: the handler only reaches that call with an
+    authenticated client on an upload route.
     """
 
-    def __init__(self, rfile, sock, client_timeout, deadline):
+    def __init__(self, rfile, sock, client_timeout, deadline, started=None):
         self._rfile = rfile
         self._sock = sock
         self._client_timeout = client_timeout
         self._deadline = deadline
+        self._started = time.monotonic() if started is None else started
         self._pending = b""
+
+    def extend_deadline(self, seconds):
+        """Allow the request up to ``seconds`` from the accepted connection.
+
+        Only ever extends: a deadline already further out stays where it is.
+        """
+        self._deadline = max(self._deadline, self._started + float(seconds))
 
     def _chunk(self, want):
         if self._pending:
@@ -251,12 +272,21 @@ class QueueHTTPServer(ThreadingHTTPServer):
     request_queue_size = 128
 
     def __init__(self, address, handler, store, token_entries, lease_seconds,
-                 client_timeout, request_deadline, require_known_project=None):
+                 client_timeout, request_deadline, require_known_project=None,
+                 upload_deadline=None):
         self.store = store
         self.token_entries = token_entries
         self.lease_seconds = lease_seconds
         self.client_timeout = client_timeout
         self.request_deadline = request_deadline
+        # An authenticated upload may take longer than any other request: the
+        # runner posts a whole patch, and a deadline of 60 s cut it off. The
+        # value is never below --request-deadline, so the flag can only widen
+        # the window for the upload routes.
+        self.upload_deadline = max(
+            float(request_deadline),
+            float(UPLOAD_REQUEST_DEADLINE if upload_deadline is None
+                  else upload_deadline))
         if require_known_project is None:
             self.require_known_project = bool(getattr(store, "_require_known_project", False))
         else:
@@ -283,12 +313,14 @@ class Handler(BaseHTTPRequestHandler):
         # Every accepted connection gets the read timeout for the request
         # line, headers and body; a stalled client is dropped, not parked.
         # On top of that, the whole request (from accepting the connection to
-        # the end of its body) may take at most --request-deadline seconds.
+        # the end of its body) may take at most --request-deadline seconds,
+        # or --upload-deadline for an authenticated upload (see _dispatch).
         self.timeout = self.server.client_timeout
         super().setup()
+        started = time.monotonic()
         self.rfile = _DeadlineRFile(
             self.rfile, self.connection, self.server.client_timeout,
-            time.monotonic() + self.server.request_deadline,
+            started + self.server.request_deadline, started=started,
         )
 
     # -- plumbing ---------------------------------------------------------
@@ -482,6 +514,13 @@ class Handler(BaseHTTPRequestHandler):
             self._discard_body()
             self._reply(403, {"error": "forbidden"})
             return
+
+        # An authenticated upload gets the longer deadline before a single byte
+        # of its body is read: a patch may take minutes, and the runner waits
+        # UPLOAD_TIMEOUT for the answer. Only the upload routes widen, and only
+        # after auth, so an anonymous or small request stays on the short one.
+        if self.command == "POST" and pattern in UPLOAD_ROUTES:
+            self.rfile.extend_deadline(self.server.upload_deadline)
 
         body = None
         if self.command == "POST":
@@ -1083,6 +1122,10 @@ def main(argv=None):
     parser.add_argument("--request-deadline", type=float, default=60.0,
                         help="total seconds from accepting a connection to the end of "
                              "reading its request, on top of the per-read timeout")
+    parser.add_argument("--upload-deadline", type=float, default=UPLOAD_REQUEST_DEADLINE,
+                        help="total seconds for an authenticated upload (POST /v1/tasks "
+                             "and /v1/attempts/<id>/result|review); never below "
+                             "--request-deadline")
     parser.add_argument("--self-review", default="", metavar="P1,P2",
                         help="comma-separated providers allowed to review their own output")
     parser.add_argument("--require-known-project", action="store_true",
@@ -1093,6 +1136,8 @@ def main(argv=None):
         fail("--client-timeout must be positive")
     if args.request_deadline <= 0:
         fail("--request-deadline must be positive")
+    if args.upload_deadline <= 0:
+        fail("--upload-deadline must be positive")
     self_review = [name.strip() for name in args.self_review.split(",") if name.strip()]
     for name in self_review:
         if not _RUNNER_NAME.fullmatch(name):
@@ -1116,7 +1161,8 @@ def main(argv=None):
     server = QueueHTTPServer((args.host, args.port), Handler, store, token_entries,
                              args.lease_seconds, args.client_timeout,
                              args.request_deadline,
-                             require_known_project=args.require_known_project)
+                             require_known_project=args.require_known_project,
+                             upload_deadline=args.upload_deadline)
     port = server.server_address[1]
     sys.stdout.write("listening on http://%s:%d\n" % (args.host, port))
     sys.stdout.flush()
