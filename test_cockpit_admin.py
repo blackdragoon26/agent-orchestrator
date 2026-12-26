@@ -4284,6 +4284,88 @@ class CheckCommitsMergePRTest(unittest.TestCase):
                     ex._check_commits(repo, base_sha)
 
 
+class BareCarriageReturnSecretTest(unittest.TestCase):
+    """A secret after a bare ``\\r`` on an added line is refused end to end.
+
+    ``subprocess``' own text mode reads with universal newlines, so a bare
+    ``\\r`` in ``git diff`` stdout used to arrive as ``"\\n"``: the tail of the
+    added line lost the ``"+"`` that marks it as added, and ``scan_diff`` never
+    read it. The executor captures bytes and decodes them itself, so what the
+    scan sees is the diff git actually printed. Everything here runs the real
+    git and the real ``_subprocess``, in a temp repository.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="bare-cr-")
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+        self.repo = os.path.join(self.home, admin.PUSH_REPO)
+        os.makedirs(self.repo)
+        self.git("init", "-b", "main")
+        self.git("config", "user.name", admin.COMMIT_NAME)
+        self.git("config", "user.email", admin.COMMIT_EMAIL)
+        with open(os.path.join(self.repo, "notes.md"), "w", encoding="utf-8") as fh:
+            fh.write("base\n")
+        self.git("add", "notes.md")
+        self.git("commit", "-s", "-m", "base commit")
+        self.base = self.head()
+
+    def git(self, *args):
+        return git(["-C", self.repo, *args], self.home)
+
+    def head(self):
+        return self.git("rev-parse", "HEAD").strip()
+
+    def executor(self):
+        """The real command runner, plus a privacy scan that finds nothing.
+
+        The scan runs for real too, so the push below reaches the commit check
+        the way a real one does -- and is refused there, before any bundle or
+        ssh, which is what the last test asserts.
+        """
+        scan = os.path.join(self.home, "scan.sh")
+        with open(scan, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/bash\necho \"0 hits\"\n")
+        return admin.AdminExecutor(ops=FakeOps(), privacy_scan=scan,
+                                   home=self.home, repo_root=self.repo)
+
+    def commit_the_cr_secret(self):
+        """One real commit adding a line shaped like ``prefix\\r<secret>``."""
+        path = os.path.join(self.repo, "crlf.txt")
+        with open(path, "wb") as fh:
+            fh.write(("prefix\r" + FAKE_OPENAI_KEY + "\n").encode("utf-8"))
+        self.git("add", "crlf.txt")
+        self.git("commit", "-s", "-m", "carriage return notes")
+
+    def test_the_diff_a_command_returns_keeps_the_carriage_return(self):
+        self.commit_the_cr_secret()
+        diff = self.executor()._local(
+            ["git", "-C", self.repo, "diff", "%s..HEAD" % self.base]).stdout
+        self.assertIn("+prefix\r" + FAKE_OPENAI_KEY, diff)
+        self.assertNotIn("+prefix\n", diff)
+
+    def test_check_commits_refuses_a_secret_after_a_bare_carriage_return(self):
+        self.commit_the_cr_secret()
+        with self.assertRaises(admin.AdminDenied) as caught:
+            self.executor()._check_commits(self.repo, self.base)
+        self.assertIn("secret-shaped", caught.exception.message)
+        self.assertIn("crlf.txt", caught.exception.message)
+
+    def test_push_refuses_the_commit_before_anything_is_bundled(self):
+        self.commit_the_cr_secret()
+        with self.assertRaises(admin.AdminDenied) as caught:
+            self.executor().run_risky("push", {"base": self.base})
+        self.assertIn("secret-shaped", caught.exception.message)
+        self.assertIn("crlf.txt", caught.exception.message)
+
+    def test_a_clean_added_line_still_passes_so_the_refusal_is_the_secret(self):
+        with open(os.path.join(self.repo, "notes.md"), "a", encoding="utf-8") as fh:
+            fh.write("more notes\n")
+        self.git("add", "notes.md")
+        self.git("commit", "-s", "-m", "more notes")
+        self.executor()._check_commits(self.repo, self.base)
+
+
 class PreflightNamesTheBusyRunnerTest(unittest.TestCase):
     """The real ops pre-flight names the runner it stood down for.
 

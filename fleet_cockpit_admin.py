@@ -2430,11 +2430,21 @@ class AdminExecutor:
                if not key.startswith("GIT_") and not key.startswith("FLEET_ADMIN_")}
         env["GIT_TERMINAL_PROMPT"] = "0"
         try:
-            proc = subprocess.run(list(argv), capture_output=True, text=True,
+            # Bytes, decoded here rather than by subprocess' own text mode:
+            # that mode reads with universal newlines (``newline=None``), which
+            # turns every bare ``\r`` into ``"\n"``. A ``git diff`` line
+            # carrying a carriage return would then reach :func:`scan_diff` as
+            # two lines, its tail stripped of the ``"+"`` that marks it as
+            # added -- so a secret after a ``\r`` on an added line would go
+            # unseen. The bytes are kept verbatim and decoded leniently, so the
+            # scan reads the diff git actually printed.
+            proc = subprocess.run(list(argv), capture_output=True,
                                   env=env, timeout=timeout or self.timeout)
         except (OSError, subprocess.SubprocessError) as error:
             raise AdminError(502, "cannot run %s: %s" % (argv[0], error))
-        return CommandResult(proc.returncode, proc.stdout, proc.stderr)
+        return CommandResult(proc.returncode,
+                             (proc.stdout or b"").decode("utf-8", "replace"),
+                             (proc.stderr or b"").decode("utf-8", "replace"))
 
     def _local(self, argv, timeout=None):
         return self._run_command(list(argv), timeout or self.timeout)

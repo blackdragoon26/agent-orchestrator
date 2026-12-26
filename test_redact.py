@@ -81,8 +81,10 @@ class RedactTest(unittest.TestCase):
                 self.assertEqual(self.r.redact(text), text)
 
     def test_a_google_key_ending_in_a_separator_is_masked(self):
-        # '-' and '_' are not word characters: a trailing \b would pass the key
-        # by, because the boundary it wants is the one after a non-word char
+        # '-' is not a word character: a trailing \b would pass a key ending in
+        # one by, because the boundary it wants is the one after a non-word
+        # char. '_' is a word character, but the guard refuses a longer run of
+        # key characters instead, so both separators stay caught.
         for tail in ("-", "_"):
             with self.subTest(tail=tail):
                 secret = "AIza" + "A1" * 17 + tail

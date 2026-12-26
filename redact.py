@@ -45,9 +45,10 @@ _JWT = re.compile(
 )
 _ANTHROPIC_KEY = re.compile(r"sk-ant-[A-Za-z0-9_-]{16,256}")
 # 'sk-' must not be preceded by a letter or a digit, so ordinary words like
-# 'task-2026-...' or 'risk-...' are not mistaken for a key -- but '_' and '-'
-# are separators, not parts of a word, so '_sk-...' and '-sk-...' are keys and
-# stay caught. The body floor stays at 16 characters: these are the patterns
+# 'task-2026-...' or 'risk-...' are not mistaken for a key -- but the guard
+# looks only for letters and digits, so '_sk-...' and '-sk-...' are keys and
+# stay caught ('_' is itself a word character, '-' is not). The body floor
+# stays at 16 characters: these are the patterns
 # the cockpit's apply and push scans refuse (see SECRET_PATTERNS), so every
 # character of floor a pattern gains is a token those scans stop refusing.
 _OPENAI_KEY = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,255}")
@@ -59,9 +60,10 @@ _GITHUB_PAT = re.compile(r"github_pat_[A-Za-z0-9_]{20,100}")
 # key, and the 16 uppercase characters are what make the shape. The trailing
 # guard refuses only a longer run of them, so 'AKIA123' stays benign.
 _AWS_KEY_ID = re.compile(r"AKIA[A-Z0-9]{16}(?![A-Z0-9])")
-# A trailing \b will not do here: '-' and '_' are not word characters, so a
-# 39-character key whose last character is one of them would fail the boundary
-# and slip through. The guard refuses a longer run of key characters instead.
+# A trailing \b will not do here: '-' is not a word character, so a
+# 39-character key whose last character is one would fail the boundary and slip
+# through. The guard refuses a longer run of key characters instead, so a key
+# whose last character is '_' is refused the same way.
 _GOOGLE_API_KEY = re.compile(r"\bAIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])")
 _SLACK_TOKEN = re.compile(r"xox[abprs]-[A-Za-z0-9-]{10,100}")
 _BEARER = re.compile(
