@@ -628,6 +628,18 @@ def create_project(handler, body, runner, groups):
     handler._reply(201 if created else 200, project)
 
 
+@route("POST", "/v1/projects/unregister", r"/v1/projects/unregister",
+       {"submit", "actions"})
+def unregister_project(handler, body, runner, groups):
+    """Drop a project row nothing uses, with no deletion tombstone: the
+    rollback path for a registration a caller made and then abandoned."""
+    error = require_keys(body, {"name"}, {"name"})
+    if error:
+        handler._reply(400, {"error": error})
+        return
+    handler._reply(200, handler.server.store.unregister_unused_project(body["name"]))
+
+
 @route("GET", "/v1/projects", r"/v1/projects", {"submit", "actions", "runner"})
 def list_projects(handler, body, runner, groups):
     if runner:

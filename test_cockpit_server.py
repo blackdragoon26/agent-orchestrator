@@ -34,6 +34,8 @@ sys.path.insert(0, str(ROOT))
 
 import cockpit_server
 import queue_commits
+import queue_server
+import queue_store
 import fleet_ai_config
 from fleet_cockpit_pending import PendingStore, is_pending_id
 from fleet_cockpit_store import CockpitStore, CorruptState, UnknownProject
@@ -616,6 +618,139 @@ class FakeQueue:
         self.httpd.server_close()
 
 
+class _QuietQueueHandler(queue_server.Handler):
+    """The real queue's handler without its one-line stderr log per request."""
+
+    def _log(self, status):
+        pass
+
+
+class _OneShotConflictStore(queue_store.QueueStore):
+    """A real store that refuses one named registration exactly once, like a
+    queue that already holds a different url under that name (409)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.refuse_once = []
+
+    def register_project(self, name, url):
+        if name in self.refuse_once:
+            self.refuse_once.remove(name)
+            raise queue_store.ProjectConflict(name)
+        return super().register_project(name, url)
+
+
+class RealQueue:
+    """A real QueueStore behind a real QueueServer in this process: the cockpit
+    talks to the same project registry the runners do, so a rollback that
+    leaves a row (or a deletion tombstone) behind is visible in the store.
+
+    A known runner that holds no lease is registered up front, so any deletion
+    tombstone written for a project would name it and show up in
+    ``deletions()``.
+    """
+
+    def __init__(self, tmp, submit_token, actions_token, runner="vm-offline"):
+        self.tmp = Path(tmp)
+        self.tmp.mkdir(parents=True, exist_ok=True)
+        self.store = _OneShotConflictStore(str(self.tmp / "queue.db"))
+        tokens = self.tmp / "queue-tokens.json"
+        tokens.write_text(json.dumps({
+            "submit": [h(submit_token)],
+            "actions": [h(actions_token)],
+            "runners": {runner: h("runner-" + secrets.token_hex(16))},
+        }))
+        os.chmod(tokens, 0o600)
+        entries = queue_server.load_tokens(str(tokens))
+        self.runner = runner
+        self.httpd = queue_server.QueueHTTPServer(
+            ("127.0.0.1", 0), _QuietQueueHandler, self.store, entries,
+            lease_seconds=120, client_timeout=10.0, request_deadline=20.0)
+        threading.Thread(target=self.httpd.serve_forever,
+                         kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.httpd.server_address[1]
+        self.store.lease_work(runner, ["codex"])
+
+    def register(self, name, url):
+        return self.store.register_project(name, url)[1]
+
+    def projects(self):
+        return [p["name"] for p in self.store.list_projects()]
+
+    def deletions(self):
+        return self.store.list_project_deletions()
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class _QueueDyingMidAdd:
+    """A queue that registers one project and then drops the connection: the
+    shape of a queue that goes away in the middle of a multi-repo add."""
+
+    def __init__(self):
+        outer = self
+        self.calls = []
+        self.unregisters = []
+        self.posts = 0
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _reply(self, status, payload):
+                data = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                try:
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                except ValueError:
+                    body = {}
+                outer.calls.append((self.path, body))
+                if self.path == "/v1/projects/unregister":
+                    outer.unregisters.append(body)
+                    self._reply(200, {"name": body.get("name"),
+                                      "unregistered": True})
+                    return
+                if self.path == "/v1/projects":
+                    outer.posts += 1
+                    if outer.posts > 1:
+                        # no answer at all: the client sees the queue vanish
+                        self.close_connection = True
+                        try:
+                            self.connection.close()
+                        except OSError:
+                            pass
+                        return
+                    self._reply(201, body)
+                    return
+                self._reply(404, {"error": "not found"})
+
+            def do_GET(self):
+                outer.calls.append((self.path, None))
+                self._reply(404, {"error": "not found"})
+
+        class QuietServer(ThreadingHTTPServer):
+            def handle_error(self, request, client_address):
+                pass
+
+        self.httpd = QuietServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.httpd.server_address[1]
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
 class Cockpit:
     """cockpit_server.py as a subprocess on 127.0.0.1:0, fully sandboxed in
     tmp: its own HOME (with the insteadOf gitconfig), stub vibe, tokens, queue
@@ -623,7 +758,7 @@ class Cockpit:
 
     def __init__(self, tmp, queue_url=None, turn_timeout=30.0, remotes=(), seed=True,
                  request_deadline=None, extra_args=(), ai_settings=True, forks=(),
-                 env_extra=None):
+                 env_extra=None, queue_submit_token=None, queue_actions_token=None):
         self.tmp = Path(tmp)
         self.tmp.mkdir(parents=True, exist_ok=True)
         self.stub_home = self.tmp / "stubhome"
@@ -643,11 +778,14 @@ class Cockpit:
         self.actions = "actions-" + secrets.token_hex(16)
         self.tokens.write_text(json.dumps({"chat": [h(self.chat)], "actions": [h(self.actions)]}))
         os.chmod(self.tokens, 0o600)
-        self.queue_token = "qsubmit-" + secrets.token_hex(16)
+        # ``queue_submit_token`` / ``queue_actions_token`` let a test point the
+        # server at a real queue server whose tokens file it controls.
+        self.queue_token = queue_submit_token or "qsubmit-" + secrets.token_hex(16)
         self.queue_token_file = self.tmp / "queue-submit.token"
         self.queue_token_file.write_text(self.queue_token + "\n")
         os.chmod(self.queue_token_file, 0o600)
-        self.queue_actions_token = "qactions-" + secrets.token_hex(16)
+        self.queue_actions_token = (queue_actions_token
+                                    or "qactions-" + secrets.token_hex(16))
         self.queue_actions_file = self.tmp / "queue-actions.token"
         self.queue_actions_file.write_text(self.queue_actions_token + "\n")
         os.chmod(self.queue_actions_file, 0o600)
@@ -6445,6 +6583,119 @@ class TestWorker1UnitTemplates(unittest.TestCase):
             self.assertIsNone(self.FORBIDDEN_SECRET.search(body), name)
         for name in self.UNITS:
             self.assertIn("<WORKER1_TAILSCALE_IP>", self.unit_path(name).read_text(), name)
+
+
+class ProjectRollbackTest(unittest.TestCase):
+    """A project add that fails after registering must roll back only what it
+    created on the queue (issue #52).
+
+    The queue is a real QueueStore behind a real QueueServer: a row the queue
+    already held (200) is somebody else's and is never unregistered, the rows
+    the add made (201) go again together with the clones, and no deletion
+    tombstone is ever written for either.
+    """
+
+    REMOTES = ("alpha", "beta", "gamma")
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.submit_token = "qsubmit-" + secrets.token_hex(16)
+        self.actions_token = "qactions-" + secrets.token_hex(16)
+        self.queue = RealQueue(tmp / "queue", self.submit_token, self.actions_token)
+        self.addCleanup(self.queue.stop)
+        self.srv = Cockpit(tmp / "cockpit", queue_url=self.queue.url,
+                           remotes=self.REMOTES, seed=False,
+                           queue_submit_token=self.submit_token,
+                           queue_actions_token=self.actions_token)
+        self.addCleanup(self.srv.stop)
+        self.srv.wait_listening()
+
+    def add(self, name, *folders):
+        return self.srv.call("POST", "/v1/projects", token=self.srv.chat,
+                             body={"name": name,
+                                   "url": [ALLOWED_PREFIX + f for f in folders]})
+
+    def test_a_failed_add_unregisters_the_row_it_created(self):
+        s = self.srv
+        # both clones succeed; the second registration is refused (409)
+        self.queue.store.refuse_once.append("multiproj-beta")
+        status, doc = self.add("multiproj", "alpha", "beta")
+        self.assertEqual(status, 409, doc)
+        self.assertEqual(self.queue.projects(), [])
+        self.assertEqual(self.queue.deletions(), [])
+        for folder in ("multiproj-alpha", "multiproj-beta"):
+            self.assertFalse(os.path.exists(s.projects_root / folder))
+        # an immediate retry, with the queue healthy again, is a clean create:
+        # nothing of the failed attempt is left to answer 200 or to collide
+        status, doc = self.add("multiproj", "alpha", "beta")
+        self.assertEqual(status, 201, doc)
+        self.assertTrue(doc["project"]["registered"])
+        self.assertEqual(self.queue.projects(),
+                         ["multiproj-alpha", "multiproj-beta"])
+        self.assertEqual(self.queue.deletions(), [])
+
+    def test_a_row_the_queue_already_held_survives_the_rollback(self):
+        s = self.srv
+        beta = ALLOWED_PREFIX + "beta"
+        self.assertTrue(self.queue.register("multiproj-beta", beta))
+        self.assertEqual(self.queue.projects(), ["multiproj-beta"])
+        self.queue.store.refuse_once.append("multiproj-gamma")
+        status, doc = self.add("multiproj", "alpha", "beta", "gamma")
+        self.assertEqual(status, 409, doc)
+        # only the row this add made is gone again; the one it found stays
+        self.assertEqual(self.queue.projects(), ["multiproj-beta"])
+        self.assertEqual(self.queue.deletions(), [])
+        for folder in ("multiproj-alpha", "multiproj-beta", "multiproj-gamma"):
+            self.assertFalse(os.path.exists(s.projects_root / folder))
+
+    def test_registered_stays_true_when_the_queue_already_held_the_row(self):
+        s = self.srv
+        alpha = ALLOWED_PREFIX + "alpha"
+        self.assertTrue(self.queue.register("shared", alpha))
+        status, doc = self.add("shared", "alpha")
+        self.assertEqual(status, 201, doc)
+        self.assertTrue(doc["project"]["registered"])
+        self.assertEqual(self.queue.projects(), ["shared"])
+        self.assertEqual(self.queue.deletions(), [])
+
+
+class MultiRepoUnreachableQueueTest(unittest.TestCase):
+    """The first repository registers (201) and the queue then goes away.
+
+    The API must report ``registered`` False and must not try to unregister
+    anything: the add itself did not fail, so no rollback of it happens.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.queue = _QueueDyingMidAdd()
+        cls.srv = Cockpit(tmp / "cockpit", queue_url=cls.queue.url,
+                          remotes=("alpha", "beta"), seed=False)
+        cls.srv.wait_listening()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls.queue.stop()
+        cls._tmp.cleanup()
+
+    def test_registered_is_false_and_nothing_is_unregistered(self):
+        s = self.srv
+        status, doc = s.call("POST", "/v1/projects", token=s.chat,
+                             body={"name": "halfway",
+                                   "url": [ALLOWED_PREFIX + "alpha",
+                                           ALLOWED_PREFIX + "beta"]})
+        self.assertEqual(status, 201, doc)
+        self.assertFalse(doc["project"]["registered"])
+        self.assertEqual(self.queue.unregisters, [])
+        self.assertEqual([path for path, _ in self.queue.calls
+                          if path == "/v1/projects/unregister"], [])
+        # the clones run locally; only the second registration is missing
+        self.assertTrue(os.path.exists(s.projects_root / "halfway-alpha"))
+        self.assertIn("queue unreachable", s.logs())
 
 
 if __name__ == "__main__":

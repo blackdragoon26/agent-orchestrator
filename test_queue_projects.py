@@ -575,6 +575,105 @@ class QueueProjectsTest(unittest.TestCase):
         self.assertIn("runner-a", by_name)
         self.assertIsNone(by_name["runner-a"]["projects"])
 
+    def deletion_rows(self):
+        with closing(sqlite3.connect(self.db_path)) as db:
+            return db.execute("SELECT COUNT(*) FROM project_deletions").fetchone()[0]
+
+    def known_offline_runner(self):
+        """Record runner-a as known but not leasing right now: a deletion
+        tombstone written for a project would name it, so its absence from
+        ``project_deletions`` is a real check, not a vacuous one."""
+        self.store.lease_work("runner-a", ["codex"])
+        self.assertEqual(self.call("GET", "/v1/runners", self.tok_submit)[0], 200)
+
+    def test_11_unregister_unused_project_drops_the_row_without_a_deletion(self):
+        self.known_offline_runner()
+        url = "https://github.com/org/throwaway"
+        self.assertEqual(
+            self.call("POST", "/v1/projects", self.tok_submit, {"name": "throwaway", "url": url}),
+            (201, {"name": "throwaway", "url": url}),
+        )
+        self.assertEqual(
+            self.call("POST", "/v1/projects/unregister", self.tok_actions, {"name": "throwaway"}),
+            (200, {"name": "throwaway", "unregistered": True}),
+        )
+        self.assertEqual(self.call("GET", "/v1/projects", self.tok_submit),
+                         (200, {"projects": []}))
+        self.assertEqual(self.store.list_project_deletions(), [])
+        self.assertEqual(self.deletion_rows(), 0)
+
+        # idempotent: the row is gone, so the second call drops nothing
+        self.assertEqual(
+            self.call("POST", "/v1/projects/unregister", self.tok_submit,
+                      {"name": "throwaway"}),
+            (200, {"name": "throwaway", "unregistered": False}),
+        )
+        self.assertEqual(self.deletion_rows(), 0)
+
+        # control: the real delete path does leave a tombstone naming the runner
+        self.assertEqual(
+            self.call("POST", "/v1/projects", self.tok_submit,
+                      {"name": "control", "url": "https://github.com/org/control"})[0],
+            201,
+        )
+        self.store.delete_project("control")
+        self.assertEqual(self.deletion_rows(), 1)
+        self.assertIn("runner-a", self.store.list_project_deletions()[0]["machines"])
+
+    def test_12_unregister_refuses_a_project_any_task_still_names(self):
+        self.known_offline_runner()
+        self.assertEqual(
+            self.call("POST", "/v1/projects", self.tok_submit,
+                      {"name": "busy", "url": "https://github.com/org/busy"})[0],
+            201,
+        )
+        self.submit_task("t-busy", project="busy")
+        code, resp = self.call("POST", "/v1/projects/unregister", self.tok_actions,
+                               {"name": "busy"})
+        self.assertEqual(code, 409)
+        self.assertIsInstance(resp.get("error"), str)
+        self.assertEqual([p["name"] for p in self.store.list_projects()], ["busy"])
+        self.assertEqual(self.deletion_rows(), 0)
+
+        # a finished task counts too: the row must not vanish from under it
+        self.store.cancel("t-busy")
+        self.assertEqual(self.get_task("t-busy")["status"], "cancelled")
+        self.assertEqual(
+            self.call("POST", "/v1/projects/unregister", self.tok_actions,
+                      {"name": "busy"})[0],
+            409,
+        )
+        self.assertEqual([p["name"] for p in self.store.list_projects()], ["busy"])
+
+    def test_13_unregister_validates_input_names_and_roles(self):
+        self.assertEqual(
+            self.call("POST", "/v1/projects/unregister", body={"name": "x"})[0], 401)
+        self.assertEqual(
+            self.call("POST", "/v1/projects/unregister", self.tok_a, {"name": "x"})[0], 403)
+        for token in (self.tok_submit, self.tok_actions):
+            self.assertEqual(
+                self.call("POST", "/v1/projects/unregister", token, {"name": "x"}),
+                (200, {"name": "x", "unregistered": False}),
+            )
+        for bad_body in ({}, {"name": "x", "url": "https://github.com/org/x"}):
+            with self.subTest(body=bad_body):
+                code, resp = self.call("POST", "/v1/projects/unregister",
+                                       self.tok_submit, bad_body)
+                self.assertEqual(code, 400)
+                self.assertIsInstance(resp.get("error"), str)
+        for bad_name in ("", "Upper", "-bad", "a/b", "a b", 123, None,
+                         "agent-orchestrator"):
+            with self.subTest(name=bad_name):
+                code, resp = self.call("POST", "/v1/projects/unregister",
+                                       self.tok_submit, {"name": bad_name})
+                self.assertEqual(code, 400)
+                self.assertIsInstance(resp.get("error"), str)
+        with self.assertRaises(ValueError):
+            self.store.unregister_unused_project("agent-orchestrator")
+        with self.assertRaises(ValueError):
+            self.store.unregister_unused_project("Upper")
+        self.assertEqual(self.store.list_projects(), [])
+
 
 def _git(cwd, *args, home=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}

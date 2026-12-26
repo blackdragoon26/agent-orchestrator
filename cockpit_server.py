@@ -890,7 +890,8 @@ class QueueRejected(Exception):
 class QueueRegistrar:
     """POST /v1/projects {"name", "url"} on the shared queue with the submit
     token, mirroring queue_client.py: Bearer header only, no proxies, no
-    redirects, the token never logged."""
+    redirects, the token never logged. ``unregister`` is the matching rollback
+    for a row this client created itself ("POST /v1/projects/unregister")."""
 
     def __init__(self, url, token, timeout=10.0):
         self.url = str(url).rstrip("/")
@@ -899,15 +900,21 @@ class QueueRegistrar:
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirect())
 
-    def register(self, name, url):
-        body = json.dumps({"name": name, "url": url}).encode("utf-8")
-        req = urllib.request.Request(
-            self.url + "/v1/projects", data=body, method="POST",
-            headers={"Authorization": "Bearer " + self._token,
-                     "Content-Type": "application/json"})
+    def _request(self, method, path, body=None):
+        """One queue request; returns ``(status, raw bytes)``. Raises
+        QueueRejected(status, message) on any non-2xx answer and
+        QueueUnreachable when the queue cannot be reached. The token only ever
+        travels in the Bearer header, and is scrubbed from any message."""
+        data = None
+        headers = {"Authorization": "Bearer " + self._token}
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers=headers)
         try:
             with self._opener.open(req, timeout=self._timeout) as resp:
-                resp.read()
+                return resp.status, resp.read()
         except urllib.error.HTTPError as error:
             status = error.code
             try:
@@ -931,6 +938,24 @@ class QueueRegistrar:
             raise QueueRejected(status, message)
         except (urllib.error.URLError, OSError) as error:
             raise QueueUnreachable(str(getattr(error, "reason", error))) from None
+
+    def register(self, name, url):
+        """Register one project. True when the queue created the row (201),
+        False when it already held it (200): only a row this call created may
+        ever be unregistered again."""
+        status, _ = self._request("POST", "/v1/projects",
+                                  {"name": name, "url": url})
+        return status == 201
+
+    def unregister(self, name):
+        """Drop a project row this client created; returns the queue's
+        ``{"name", "unregistered"}`` answer."""
+        _, raw = self._request("POST", "/v1/projects/unregister", {"name": name})
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return {"name": name, "unregistered": False}
+        return doc if isinstance(doc, dict) else {"name": name, "unregistered": False}
 
 
 def load_queue_token(path):
@@ -5262,20 +5287,22 @@ def clone_project_repo(state, project_name, url, repos, own=None):
 
 
 def register_project_repo(state, repo):
-    """Register one repo on the shared queue under its own name; True when the
-    queue accepted it.
+    """Register one repo on the shared queue under its own name; returns
+    ``(accepted, created)``.
 
     Registers ``origin`` (the operator's fork when ``--fork-owner`` is active,
     otherwise the original URL) so workers can fetch and build from branches
-    that exist on the operator's fork (such as open PR branches). A queue that
-    is unreachable leaves the repo unregistered (a warning on the log), exactly
-    as a single project always did.
+    that exist on the operator's fork (such as open PR branches). ``created``
+    is True only when this call made the row (201): a row the queue already
+    held (200) is somebody else's and must never be rolled back by us. A queue
+    that is unreachable leaves the repo unregistered (a warning on the log),
+    exactly as a single project always did.
     """
     if state.queue is None:
-        return False
+        return False, False
     worker_url = repo.get("origin") or repo["url"]
     try:
-        state.queue.register(repo["name"], worker_url)
+        created = state.queue.register(repo["name"], worker_url)
     except QueueRejected as error:
         if error.status == 409:
             raise HttpError(409, "project conflict")
@@ -5284,8 +5311,31 @@ def register_project_repo(state, repo):
         sys.stderr.write("cockpit_server: queue unreachable; repository %s kept "
                          "locally unregistered\n" % repo["name"])
         sys.stderr.flush()
-        return False
-    return True
+        return False, False
+    return True, bool(created)
+
+
+def unregister_created_repos(state, names):
+    """Drop the queue rows this add created (and only those) after it failed.
+
+    Best effort by design: this is a rollback on the way to a different error,
+    so a queue that rejects or cannot be reached is reported on stderr and
+    never replaces the error that triggered the rollback.
+    """
+    queue = getattr(state, "queue", None)
+    if queue is None:
+        return
+    for name in names or ():
+        try:
+            queue.unregister(name)
+        except QueueRejected as error:
+            sys.stderr.write("cockpit_server: queue rejected unregistering %s: %s\n"
+                             % (name, error.message))
+            sys.stderr.flush()
+        except QueueUnreachable:
+            sys.stderr.write("cockpit_server: queue unreachable; %s stays "
+                             "registered\n" % name)
+            sys.stderr.flush()
 
 
 def add_remote_project(state, name, urls):
@@ -5297,6 +5347,10 @@ def add_remote_project(state, name, urls):
     registered under the project's name, exactly as before); several give one
     repository per folder, each registered under its own name so a worker can
     pick one with ``fleet-submit --repo <name>``.
+
+    ``registered`` is True when every repository is on the queue afterwards.
+    When the add fails after registering, only the rows this add created (201)
+    are unregistered again: a row the queue already held stays untouched.
     """
     check_project_urls(state, urls)
     with state.projects_lock:
@@ -5310,6 +5364,7 @@ def add_remote_project(state, name, urls):
             raise HttpError(409, "project conflict")
         repos = []
         missing_forks = []
+        created_names = []
         own = len(urls) == 1
         try:
             for url in urls:
@@ -5320,7 +5375,10 @@ def add_remote_project(state, name, urls):
                     missing_forks.append(missing_fork)
             registered = True
             for repo in repos:
-                registered = register_project_repo(state, repo) and registered
+                accepted, created = register_project_repo(state, repo)
+                if created:
+                    created_names.append(repo["name"])
+                registered = accepted and registered
             if isinstance(state.store, CockpitStore):
                 project, created = state.store.add_project(
                     name, repos[0]["path"], repos[0]["url"], "remote",
@@ -5331,11 +5389,14 @@ def add_remote_project(state, name, urls):
         except ProjectConflict:
             for repo in repos:
                 remove_tree(repo["path"])
+            unregister_created_repos(state, created_names)
             raise HttpError(409, "project conflict")
         except BaseException:
-            # Never leave a clone behind that makes the name unwaddable later.
+            # Never leave a clone behind that makes the name unwaddable later,
+            # nor a queue row this add made that would answer 200 next time.
             for repo in repos:
                 remove_tree(repo["path"])
+            unregister_created_repos(state, created_names)
             raise
         return project, created, registered, _no_fork_warning(missing_forks)
 
@@ -5462,9 +5523,12 @@ def add_project_repository(state, name, url):
     """Clone one allowed https url beside a project's existing repositories,
     register it on the queue under its own name, and bind it to the project.
 
-    Returns ``(project, repo record, registered, warning)``. Nothing is ever
-    copied over an existing folder: a name or folder the project already uses
-    is a 409, and every failure after a clone removes only that clone.
+    Returns ``(project, repo record, registered, warning)``, where
+    ``registered`` is True when the queue accepted the repository (a row it
+    already held counts). Nothing is ever copied over an existing folder: a
+    name or folder the project already uses is a 409, every failure after a
+    clone removes only that clone, and the queue row is unregistered again
+    only when this call made it.
     """
     check_project_urls(state, [url])
     with state.projects_lock:
@@ -5477,8 +5541,9 @@ def add_project_repository(state, name, url):
             if repo.get("url") == url:
                 return existing, repo, False, None
         repo, missing_fork = clone_project_repo(state, name, url, repos)
+        created = False
         try:
-            registered = register_project_repo(state, repo)
+            accepted, created = register_project_repo(state, repo)
             if isinstance(state.store, CockpitStore):
                 project, record = state.store.add_project_repo(
                     name, repo["path"], url, repo["origin"], repo["upstream"],
@@ -5489,9 +5554,11 @@ def add_project_repository(state, name, url):
                     repo_name=repo["name"])
         except BaseException:
             remove_tree(repo["path"])
+            if created:
+                unregister_created_repos(state, [repo["name"]])
             raise
         warning = _no_fork_warning([missing_fork] if missing_fork else ())
-        return project, record, registered, warning
+        return project, record, accepted, warning
 
 
 def remove_project_repository(state, name, repo_name):

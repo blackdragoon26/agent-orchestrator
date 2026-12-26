@@ -1805,6 +1805,25 @@ class QueueStore:
             )
             return {"name": name, "url": url}, True
 
+    def unregister_unused_project(self, name):
+        """Drop one project row that no task refers to, without a tombstone.
+
+        This is the rollback a caller uses for a registration it made itself
+        and then abandoned (a project add that failed halfway): nothing is
+        recorded in ``project_deletions``, so no runner is ever asked to delete
+        a folder for it. A project with a task in any state is refused, and an
+        absent row is not an error.
+        """
+        _validate_project_name(name)
+        if name == "agent-orchestrator":
+            raise ValueError("cannot unregister agent-orchestrator")
+        with self._transaction() as db:
+            if db.execute("SELECT 1 FROM tasks WHERE project = ? LIMIT 1",
+                          (name,)).fetchone() is not None:
+                raise ProjectConflict("project %s still has tasks" % name)
+            removed = db.execute("DELETE FROM projects WHERE name = ?", (name,))
+            return {"name": name, "unregistered": bool(removed.rowcount)}
+
     def list_projects(self):
         """All registered projects sorted by name."""
         with self._transaction(write=False) as db:

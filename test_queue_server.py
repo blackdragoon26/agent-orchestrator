@@ -11,6 +11,7 @@ import re
 import secrets
 import select
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -329,6 +330,97 @@ class ActionsTest(ServerTest):
         )
         self.assertEqual(code, 400)
         self.assertIn("provider", body["error"])
+
+
+class ProjectUnregisterServerTest(ServerTest):
+    """``POST /v1/projects/unregister``: the rollback a failed project add needs.
+
+    The row goes and nothing is recorded in ``project_deletions`` -- a known,
+    offline runner ("vm" has not leased just now) is registered first, so a
+    tombstone would name it and be visible here.
+    """
+
+    URL = "https://github.com/org/unreg"
+
+    def register(self, name, url=None):
+        code, body = self.srv.call("POST", "/v1/projects", self.SUB,
+                                   {"name": name, "url": url or self.URL})
+        self.assertEqual((code, body), (201, {"name": name, "url": url or self.URL}))
+
+    def unregister(self, name, token=None):
+        return self.srv.call("POST", "/v1/projects/unregister", token or self.SUB,
+                             {"name": name})
+
+    def project_names(self):
+        code, body = self.srv.call("GET", "/v1/projects", self.SUB)
+        self.assertEqual(code, 200)
+        return [p["name"] for p in body["projects"]]
+
+    def known_offline_runner(self):
+        code, _ = self.srv.call("POST", "/v1/lease", self.VM, {"providers": ["codex"]})
+        self.assertEqual(code, 204)  # nothing to lease, but the runner is known
+
+    def deletion_rows(self):
+        with contextlib.closing(
+                sqlite3.connect(str(self.srv.tmp / "home" / "queue.db"))) as db:
+            return db.execute("SELECT COUNT(*) FROM project_deletions").fetchone()[0]
+
+    def test_drops_the_row_and_leaves_no_deletion_behind(self):
+        self.known_offline_runner()
+        self.register("throwaway")
+        self.assertEqual(self.unregister("throwaway", self.ACT),
+                         (200, {"name": "throwaway", "unregistered": True}))
+        self.assertEqual(self.project_names(), [])
+        self.assertEqual(self.deletion_rows(), 0)
+        self.assertEqual(self.srv.call("GET", "/v1/projects/deletions", self.ACT),
+                         (200, {"deletions": []}))
+
+    def test_the_real_delete_path_does_write_a_tombstone(self):
+        """Control for the test above: the same runner would be named by a
+        real deletion, so ``deletion_rows() == 0`` is not vacuous."""
+        self.known_offline_runner()
+        self.register("control")
+        code, body = self.srv.call("POST", "/v1/projects/delete", self.ACT,
+                                   {"project": "control"})
+        self.assertEqual(code, 200)
+        self.assertIn("vm", body["deletion"]["machines"])
+        self.assertEqual(self.deletion_rows(), 1)
+
+    def test_a_second_call_says_nothing_was_dropped(self):
+        self.register("gone")
+        self.assertEqual(self.unregister("gone"), (200, {"name": "gone", "unregistered": True}))
+        self.assertEqual(self.unregister("gone", self.ACT),
+                         (200, {"name": "gone", "unregistered": False}))
+        self.assertEqual(self.deletion_rows(), 0)
+
+    def test_refuses_a_project_a_task_still_names(self):
+        self.register("busy")
+        code, _ = self.submit(project="busy")
+        self.assertEqual(code, 201)
+        code, body = self.unregister("busy", self.ACT)
+        self.assertEqual(code, 409)
+        self.assertIsInstance(body.get("error"), str)
+        self.assertEqual(self.project_names(), ["busy"])
+        self.assertEqual(self.deletion_rows(), 0)
+
+    def test_refuses_agent_orchestrator_bad_names_and_unknown_keys(self):
+        for bad_body in ({}, {"name": "x", "url": self.URL}, {"name": 123},
+                         {"name": None}, {"name": ""}, {"name": "Upper"},
+                         {"name": "-bad"}, {"name": "agent-orchestrator"}):
+            with self.subTest(body=bad_body):
+                code, body = self.srv.call("POST", "/v1/projects/unregister",
+                                           self.SUB, bad_body)
+                self.assertEqual(code, 400)
+                self.assertIsInstance(body.get("error"), str)
+
+    def test_roles(self):
+        self.assertEqual(self.srv.call("POST", "/v1/projects/unregister",
+                                       body={"name": "x"})[0], 401)
+        self.assertEqual(self.srv.call("POST", "/v1/projects/unregister",
+                                       self.VM, {"name": "x"})[0], 403)
+        self.register("by-actions")
+        self.assertEqual(self.unregister("by-actions", self.ACT),
+                         (200, {"name": "by-actions", "unregistered": True}))
 
 
 class ExpiryTest(ServerTest):
