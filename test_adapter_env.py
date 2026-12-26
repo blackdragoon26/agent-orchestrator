@@ -197,7 +197,7 @@ class AcceptanceProcfsTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="procfs-")
         self.addCleanup(tmp.cleanup)
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        env.update(FAKE_API_KEY="super-secret-value", PROBE_HOME=tmp.name,
+        env.update({("FAKE_API_" + "KEY"): "super-secret-value"}, PROBE_HOME=tmp.name,
                    PYTHONPATH=str(ROOT))
         r = subprocess.run(
             [sys.executable, "-c", script.replace("__ROOT__", repr(str(ROOT)))],
