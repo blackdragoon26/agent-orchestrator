@@ -117,6 +117,9 @@ take a CUDA build, because a plain `pip install torch` gives Windows the CPU-onl
 
     ssh fleet-gpu@gpu-laptop "python -m pip install --user torch --index-url https://download.pytorch.org/whl/<cuda-version>"
 
+A symbolic link in the repo arrives as a small text file with the link's target, as git
+does it on Windows. Container jobs get real links.
+
 Games and other apps share the card's memory and speed, so close them for big jobs.
 
 ## Container jobs on that laptop

@@ -564,6 +564,21 @@ class SshTest(Machine):
                 (self.bin / "nvidia-smi").write_text("#!/bin/sh\nexec sleep 5\n")
                 self.assertIn("nvidia-smi does not finish", reason())
 
+    def test_links_become_files_that_windows_can_create(self):
+        """A user who is no administrator cannot make links there: the copy failed."""
+        (self.repo / "folder").mkdir()
+        (self.repo / "folder" / "real.txt").write_text("real\n")
+        (self.repo / "link.txt").symlink_to("folder/real.txt")
+        (self.repo / "linked").symlink_to("folder")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "links")
+        self.plug("--ssh", "me@laptop")
+        self.submit("x", base=git(self.repo, "rev-parse", "HEAD").strip(), require_tags=["gpu"],
+                    task="gpu-run: find . -type l | wc -l; cat link.txt; echo; cat linked; echo; cat folder/real.txt")
+        self.until(lambda: self.status("x") == "review_pending")
+        self.assertRegex(self.store().get_patch("x").decode(),
+                         r"\+ *0\n\+folder/real\.txt\n\+folder\n\+real\n")
+
     def test_a_copy_that_fails_is_a_result_and_not_a_loop(self):
         (self.laptop / "full").touch()
         self.submit("x", require_tags=["gpu"], paths="gpu-result.txt", task="gpu-run: echo hi")

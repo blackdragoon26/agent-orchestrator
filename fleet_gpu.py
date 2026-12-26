@@ -291,6 +291,13 @@ def run_there(host, command):
         archive = subprocess.run(["git", "archive", "--format=tar", "HEAD"],
                                  check=True, stdout=subprocess.PIPE).stdout
         subprocess.run(["tar", "-xf", "-", "-C", src], input=archive, check=True)
+        # That user may not create links, so they become what git makes of them on Windows.
+        for folder, dirs, files in list(os.walk(src)):
+            for link in (Path(folder, name) for name in dirs + files):
+                if link.is_symlink():
+                    target = os.readlink(link)
+                    link.unlink()
+                    link.write_bytes(os.fsencode(target))
         Path(stage, "run.cmd").write_bytes(_run_cmd().encode("utf-8"))
         Path(stage, "task.txt").write_bytes((command + "\r\n").encode("utf-8"))
         packed = subprocess.run(["tar", "-cf", "-", "-C", stage, "."], check=True,
