@@ -81,6 +81,10 @@ RUNAWAY_SECONDS = 1800
 REVIEW_WATCHDOG_MARGIN = 120
 
 HTTP_TIMEOUT = 30
+# A finished result carries the whole patch, so the queue may spend a long
+# time reading it on a slow link before it answers. A short timeout there cuts
+# the upload off mid-body and the runner would retry the same upload forever.
+UPLOAD_TIMEOUT = 300
 # After the adapter's process group is killed (timeout, cancel or a 409
 # heartbeat), wait at most this many seconds for its output pipes to reach
 # EOF before closing them.
@@ -90,6 +94,13 @@ PIPE_GRACE = 10.0
 # attempt) when the queue cannot be reached, and delivered on a later tick:
 # the worktree is about to go, so this file is the only copy left.
 PENDING_RESULTS_DIR = "pending_results"
+# A result the queue will not take -- another runner took the task over, or an
+# outage outlasted the retry budget -- is moved here instead of deleted: it is
+# the only copy of that work, so an operator must still be able to find it.
+KEPT_RESULTS_DIR = "kept_results"
+# How many ticks one spooled result may be tried before it is kept for a human
+# rather than left in the spool blocking nothing but never going out either.
+PENDING_RESULT_MAX_TRIES = 10
 _ATTEMPT_REPORT_RE = re.compile(
     r"/v1/attempts/((?:worker|review)_[0-9a-f]{12})/(result|review)")
 # 4xx answers the queue will never change its mind about: the attempt is
@@ -1386,14 +1397,19 @@ class Runner:
     def post(self, path, payload):
         """POST JSON to the queue. Returns (status, parsed body or None).
         status is None when the queue could not be reached at all. The token
-        goes only into the Authorization header of a request to --queue."""
+        goes only into the Authorization header of a request to --queue.
+
+        A finished result or verdict may carry a whole patch, which a slow
+        link takes far longer to upload than a lease or a heartbeat: those
+        endpoints get UPLOAD_TIMEOUT, everything else HTTP_TIMEOUT."""
+        timeout = UPLOAD_TIMEOUT if _ATTEMPT_REPORT_RE.fullmatch(path) else HTTP_TIMEOUT
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             self.queue + path, data=data, method="POST",
             headers={"Authorization": "Bearer " + self.token,
                      "Content-Type": "application/json"})
         try:
-            with self.opener.open(req, timeout=HTTP_TIMEOUT) as resp:
+            with self.opener.open(req, timeout=timeout) as resp:
                 status = resp.status
                 if resp.headers.get("X-Fleet-Pending-Deletions") == "1":
                     self._pending_deletions_hint = True
@@ -2890,8 +2906,11 @@ class Runner:
     def _pending_results_dir(self):
         return os.path.join(self.home, PENDING_RESULTS_DIR)
 
-    def _spool_result(self, path, payload):
-        """Write one finished attempt's endpoint and payload to disk.
+    def _kept_results_dir(self):
+        return os.path.join(self.home, KEPT_RESULTS_DIR)
+
+    def _write_result(self, folder, path, payload, tries):
+        """Write one finished attempt's endpoint and payload into ``folder``.
 
         The file is named after the attempt and appears through a temp file
         and os.replace, so no reader ever sees half of it. Returns its path,
@@ -2902,7 +2921,6 @@ class Runner:
         if match is None:
             return None
         attempt_id = match.group(1)
-        folder = self._pending_results_dir()
         target = os.path.join(folder, attempt_id + ".json")
         tmp = os.path.join(folder, ".%s.%d.tmp" % (attempt_id, os.getpid()))
         try:
@@ -2913,7 +2931,8 @@ class Runner:
                 os.fchmod(fd, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     fd = None
-                    json.dump({"path": path, "payload": payload}, handle)
+                    json.dump({"path": path, "payload": payload,
+                               "delivery_tries": tries}, handle)
             finally:
                 if fd is not None:
                     os.close(fd)
@@ -2927,6 +2946,41 @@ class Runner:
                 pass
             return None
         return target
+
+    def _spool_result(self, path, payload, tries=0):
+        """Keep one finished result in <home>/pending_results for another tick."""
+        return self._write_result(self._pending_results_dir(), path, payload, tries)
+
+    def _keep_spooled_result(self, name, why):
+        """Move a spooled result out of pending_results into kept_results.
+
+        A result the queue will not take may never be deleted: the worktree
+        it came from is already gone, so this file is the only copy of that
+        work left. Moving it keeps it findable and takes it out of the spool,
+        where it would otherwise be retried for ever."""
+        source = os.path.join(self._pending_results_dir(), name)
+        folder = self._kept_results_dir()
+        target = os.path.join(folder, name)
+        try:
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            os.chmod(folder, 0o700)
+            os.replace(source, target)
+            os.chmod(target, 0o600)
+        except OSError as error:
+            sys.stderr.write("runner: %s; cannot keep %s: %s\n"
+                             % (why, source, error))
+            return None
+        sys.stderr.write("runner: %s; kept at %s\n" % (why, target))
+        return target
+
+    def _keep_result(self, path, payload, why):
+        """Keep a result the queue refused in <home>/kept_results."""
+        kept = self._write_result(self._kept_results_dir(), path, payload, 0)
+        sys.stderr.write("runner: %s; result %s\n"
+                         % (why,
+                            "kept at %s" % kept if kept
+                            else "could not be kept and is lost"))
+        return kept
 
     def _drop_spooled_result(self, name):
         try:
@@ -2960,9 +3014,11 @@ class Runner:
         The queue answering 2xx is the only success. A queue that cannot be
         reached, or answers 5xx, is an outage: the exact endpoint and payload
         are spooled under <home>/pending_results and delivered on a later
-        poll tick, because the worktree is about to be removed. A permanent
-        4xx is never dropped in silence: it is logged with its status and the
-        queue's error detail. A 413 on a worker result is answered with the
+        poll tick, because the worktree is about to be removed. A 4xx is a
+        refusal (another runner took the task over, the attempt is unknown):
+        it is logged with its status and the queue's error detail, and the
+        finished work is kept under <home>/kept_results -- never dropped, it
+        is the only copy left. A 413 on a worker result is answered with the
         compact oversized-patch report, never with silence: the size limit is
         the failure the task has to record.
 
@@ -3010,10 +3066,15 @@ class Runner:
                 sys.stderr.write("runner: %s still cannot be delivered (%s); "
                                  "kept for the next tick\n" % (path, why))
             return status
-        sys.stderr.write("runner: %s was rejected%s (HTTP %s: %s); dropped\n"
-                         % (path,
-                            " for good" if status in _PERMANENT_REJECTS else "",
-                            status, _error_detail(body)))
+        why = "%s was rejected%s (HTTP %s: %s)" % (
+            path, " for good" if status in _PERMANENT_REJECTS else "",
+            status, _error_detail(body))
+        if spool_on_failure:
+            # The worktree is already gone, so this result is the only copy
+            # of the work: keep it for a human instead of dropping it.
+            self._keep_result(path, payload, why)
+        else:
+            sys.stderr.write("runner: %s; it leaves the spool\n" % why)
         return status
 
     def _flush_pending_results(self):
@@ -3026,7 +3087,12 @@ class Runner:
         queue still will not take is kept for the next tick, and the loop
         carries on with the newer ones. A spooled body over the queue's limit
         is compacted (worker result) or dropped with its reason (anything
-        else) on the way out, so nothing undeliverable stays in the folder."""
+        else) on the way out, so nothing undeliverable stays in the folder.
+
+        Each tick that still finds the queue away counts one try in the file.
+        After PENDING_RESULT_MAX_TRIES the result is moved to kept_results
+        rather than retried for ever: the work is preserved, and the spool
+        stays free of a file that will never go out."""
         folder = self._pending_results_dir()
         try:
             names = [name for name in os.listdir(folder) if name.endswith(".json")]
@@ -3049,18 +3115,30 @@ class Runner:
                 sys.stderr.write("runner: malformed pending result %s dropped\n" % name)
                 self._drop_spooled_result(name)
                 continue
+            tries = doc.get("delivery_tries", 0)
+            if not isinstance(tries, int) or isinstance(tries, bool) or tries < 0:
+                tries = 0
             status = self._deliver_attempt_report(path, payload, spool_on_failure=False)
             if status == 200:
                 sys.stderr.write("runner: delivered the pending result %s to %s\n"
                                  % (name, path))
                 self._drop_spooled_result(name)
             elif status is None or (isinstance(status, int) and 500 <= status < 600):
-                # Still an outage: keep this one for the next tick and go on
-                # with the newer results, which must not wait behind it.
-                continue
+                # Still an outage: count this try and keep the result for the
+                # next tick, never in front of the newer ones behind it.
+                tries += 1
+                why = "unreachable" if status is None else "status %d" % status
+                if tries >= PENDING_RESULT_MAX_TRIES:
+                    self._keep_spooled_result(
+                        name, "delivery gave up after %d tries on %s (%s)"
+                        % (tries, path, why))
+                else:
+                    self._spool_result(path, payload, tries)
             else:
-                # A permanent answer, already explained on stderr above.
-                self._drop_spooled_result(name)
+                # The queue refused it and will not change its mind: the work
+                # is kept rather than deleted, and never blocks the rest.
+                self._keep_spooled_result(
+                    name, "%s was refused (HTTP %s)" % (path, status))
 
     # -- lease validation ---------------------------------------------------
 

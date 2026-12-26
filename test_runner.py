@@ -3104,3 +3104,152 @@ class CancelDuringSetupTest(WithQueue):
         self.assertEqual([a["status"] for a in task["attempts"]], ["cancelled"])
         self.assertEqual([a["exit_code"] for a in task["attempts"]], [0])
         self.assertFalse((self.home / "work" / lease["attempt_id"]).exists())
+
+
+def bare_runner(home, url, **over):
+    """A Runner whose queue is all a test needs: no adapter, no project."""
+    home = Path(home)
+    home.mkdir(parents=True, exist_ok=True)
+    args = SimpleNamespace(
+        queue=url, token="tok-vm-" + "0" * 8, providers=["codex"], home=str(home),
+        heartbeat=30.0, idle=30.0, pool=1, arch=None, tags=[], opt_in_tags=[],
+        roles=None, auth_checks={}, projects={}, projects_path=None,
+        allowed_remotes=None, clone_dir=str(home / "clones"),
+        _defer_auto_load=True, adapters={}, reviews={})
+    for key, value in over.items():
+        setattr(args, key, value)
+    r = runner.Runner(args)
+    r.sleep = lambda _s: None
+    return r
+
+
+class UploadTimeoutTest(Base):
+    """Issue #26: an upload carries a whole patch and may take minutes; a
+    lease or a heartbeat is a small request and may not."""
+
+    A = "worker_" + "e" * 12
+
+    def setUp(self):
+        super().setUp()
+        self.seen = []
+        seen = self.seen
+        self.r = bare_runner(self.home, "http://127.0.0.1:1")
+
+        class Opener:
+            def open(self, request, timeout=None):
+                seen.append((request.full_url, timeout))
+                raise urllib.error.URLError("no queue here")
+
+        self.r.opener = Opener()
+
+    def timeout_for(self, path):
+        self.seen.clear()
+        self.assertEqual(self.r.post(path, {}), (None, None))
+        [(url, timeout)] = self.seen
+        self.assertTrue(url.endswith(path), url)
+        return timeout
+
+    def test_a_result_upload_may_take_minutes(self):
+        self.assertEqual(runner.UPLOAD_TIMEOUT, 300)
+        for suffix in ("result", "review"):
+            with self.subTest(suffix=suffix):
+                path = "/v1/attempts/%s/%s" % (self.A, suffix)
+                self.assertEqual(self.timeout_for(path), runner.UPLOAD_TIMEOUT)
+
+    def test_every_other_call_keeps_the_short_timeout(self):
+        self.assertLess(runner.HTTP_TIMEOUT, runner.UPLOAD_TIMEOUT)
+        for path in ("/v1/lease", "/v1/runners/health",
+                     "/v1/attempts/%s/heartbeat" % self.A,
+                     "/v1/attempts/%s/result/extra" % self.A):
+            with self.subTest(path=path):
+                self.assertEqual(self.timeout_for(path), runner.HTTP_TIMEOUT)
+
+
+class KeptResultTest(Base):
+    """Issue #26: a finished result the queue will not take is kept on disk,
+    never deleted and never left in the spool to block later ticks."""
+
+    A = "worker_" + "d" * 12
+    B = "worker_" + "f" * 12
+    PATCH_B64 = "ZGlmZiAtLWdpdCBhL3ggYi94Cg=="
+
+    def spool(self, attempt_id, mtime=None):
+        folder = self.home / "pending_results"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / (attempt_id + ".json")
+        path.write_text(json.dumps({
+            "path": "/v1/attempts/%s/result" % attempt_id,
+            "payload": {"exit_code": 0, "patch_b64": self.PATCH_B64,
+                        "digest": hashlib.sha256(b"diff --git a/x b/x\n").hexdigest(),
+                        "tree_id": "", "cancel_confirmed": False, "dropped_files": []}}))
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def test_giving_up_keeps_the_finished_work(self):
+        spooled = self.spool(self.A)
+        q = FlakyQueue(None)  # every result post answers 503: a queue away
+        self.addCleanup(q.close)
+        r = bare_runner(self.home, q.url)
+        kept = self.home / "kept_results" / (self.A + ".json")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            for _ in range(runner.PENDING_RESULT_MAX_TRIES - 1):
+                r._flush_pending_results()
+            self.assertTrue(spooled.exists())
+            self.assertEqual(json.loads(spooled.read_text())["delivery_tries"],
+                             runner.PENDING_RESULT_MAX_TRIES - 1)
+            self.assertFalse(kept.exists())
+            r._flush_pending_results()
+        log = err.getvalue()
+        self.assertFalse(spooled.exists(),
+                         "a result that gave up must leave the spool")
+        self.assertTrue(kept.exists(), "the finished work was deleted, not kept")
+        self.assertEqual(oct(kept.parent.stat().st_mode & 0o777), "0o700")
+        self.assertEqual(oct(kept.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(json.loads(kept.read_text())["payload"]["patch_b64"],
+                         self.PATCH_B64)
+        self.assertIn("delivery gave up after %d tries"
+                      % runner.PENDING_RESULT_MAX_TRIES, log)
+
+    def test_a_result_another_runner_took_over_is_kept_not_deleted(self):
+        stale = self.spool(self.A, mtime=time.time() - 10)
+        newer = self.spool(self.B)
+        stale_path = "/v1/attempts/%s/result" % self.A
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append(self.path)
+                data, code = ((b'{"error": "stale attempt"}', 409)
+                              if self.path == stale_path
+                              else (b'{"status": "review_pending"}', 200))
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        r = bare_runner(self.home, "http://127.0.0.1:%d" % httpd.server_port)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            r._flush_pending_results()
+        log = err.getvalue()
+        kept = self.home / "kept_results" / stale.name
+        self.assertFalse(stale.exists())
+        self.assertTrue(kept.exists(), "the refused result was deleted, not kept")
+        self.assertEqual(json.loads(kept.read_text())["payload"]["patch_b64"],
+                         self.PATCH_B64)
+        self.assertFalse(newer.exists(),
+                         "the newer result waited behind the refused one")
+        self.assertEqual(seen, [stale_path, "/v1/attempts/%s/result" % self.B])
+        self.assertIn("HTTP 409", log)
+        self.assertIn("kept at", log)

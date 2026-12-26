@@ -172,15 +172,17 @@ class QueueStoreTest(unittest.TestCase):
         with self.assertRaises(StaleAttempt):
             self.s.complete_work("worker_000000000000", "vm", 0, b"diff\n", TREE)
         self.clock.t += 11
-        with self.assertRaises(StaleAttempt):  # expired but not yet swept
-            self.s.complete_work(a["attempt_id"], "vm", 0, b"diff\n", TREE)
-        with self.assertRaises(StaleAttempt):
+        with self.assertRaises(StaleAttempt):  # a lapsed lease is never renewed
             self.s.heartbeat(a["attempt_id"], "vm")
+        with self.assertRaises(StaleAttempt):  # nor taken over by another runner
+            self.s.complete_work(a["attempt_id"], "vivobook", 0, b"diff\n", TREE)
         self.s.expire_leases()
         with self.assertRaises(StaleAttempt):
-            self.s.complete_work(a["attempt_id"], "vm", 0, b"diff\n", TREE)
+            self.s.heartbeat(a["attempt_id"], "vm")
         self.assertEqual(self.s.get_task("x")["status"], "queued")
         self.assertIsNone(self.s.get_patch("x"))
+        # The holder's own late result is a different matter: issue #25 keeps
+        # it while nobody started the task again (LateResultTest below).
 
     def test_heartbeat_extends_lease(self):
         self.submit(task_id="x")
@@ -2231,3 +2233,166 @@ class ReviewWaitingReasonTest(unittest.TestCase):
                         "critic": {"provider": "vibe", "model": "mistral-large-4-0"}})
         self.assertIn("blocked:", self.reason())
         self.assertIn("vibe", self.reason())
+
+
+class LateResultTest(unittest.TestCase):
+    """Issue #25: work that finishes after its lease lapsed is still kept.
+
+    An outage longer than the lease used to throw the finished patch away and
+    bill the task an interruption. When no later attempt holds the task, the
+    result is the truth about the task and is accepted; the interruption the
+    sweep billed is given back.
+    """
+
+    def setUp(self):
+        self.fresh()
+
+    def fresh(self):
+        """A store of its own, so one subTest's leftovers never lease again."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = str(Path(tmp.name) / "queue.db")
+        self.clock = Clock()
+        self.s = QueueStore(self.path, clock=self.clock)
+        return self.s
+
+    def submit(self, task_id="x"):
+        self.s.submit(project="sandbox", base_sha=SHA, task="do it", task_id=task_id,
+                      acceptance="true")
+
+    def work(self, runner="vm", provider="codex", lease_seconds=10, task_id="x"):
+        got = self.s.lease_work(runner, [provider], lease_seconds=lease_seconds)
+        self.assertIsNotNone(got, "no work was leased")
+        self.assertEqual(got["task_id"], task_id)
+        return got
+
+    def candidate(self, task_id="x", worker="codex", runner="vm"):
+        """A task whose worker patch is waiting to be reviewed."""
+        self.submit(task_id=task_id)
+        w = self.work(runner, worker, task_id=task_id)
+        self.assertEqual(self.s.complete_work(w["attempt_id"], runner, 0, PATCH, TREE),
+                         "review_pending")
+        return w
+
+    def interruptions(self, task_id="x"):
+        with closing(sqlite3.connect(self.path)) as conn:
+            return conn.execute("SELECT interruptions FROM tasks WHERE id = ?",
+                                (task_id,)).fetchone()[0]
+
+    def set_status(self, status, task_id="x"):
+        """Move a task on behind the queue's back, as a later lifecycle step would."""
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, task_id))
+            conn.commit()
+
+    # ---- accepted while nobody started the task again ----
+    def test_a_worker_result_after_the_sweep_is_accepted(self):
+        self.submit()
+        a = self.work()
+        self.clock.t += 11
+        self.assertEqual(self.s.expire_leases(), ["x"])
+        self.assertEqual(self.s.get_task("x")["status"], "queued")
+        self.assertEqual(self.interruptions(), 1)
+        self.assertEqual(self.s.complete_work(a["attempt_id"], "vm", 0, PATCH, TREE),
+                         "review_pending")
+        task = self.s.get_task("x")
+        self.assertEqual((task["status"], task["last_feedback"]), ("review_pending", ""))
+        self.assertEqual(task["attempts"][0]["status"], "done")
+        self.assertEqual(self.interruptions(), 0)  # the false alarm is given back
+        self.assertEqual(self.s.get_patch("x"), PATCH)
+
+    def test_a_worker_result_after_an_escalating_sweep_is_accepted(self):
+        self.submit()
+        self.work()
+        self.clock.t += 11
+        self.s.expire_leases()
+        second = self.work()
+        self.clock.t += 11
+        self.assertEqual(self.s.expire_leases(), ["x"])
+        self.assertEqual(self.s.get_task("x")["status"], "escalated")
+        self.assertEqual(self.interruptions(), 2)
+        self.assertEqual(self.s.complete_work(second["attempt_id"], "vm", 0, PATCH, TREE),
+                         "review_pending")
+        task = self.s.get_task("x")
+        self.assertEqual((task["status"], task["last_feedback"]), ("review_pending", ""))
+        self.assertEqual(self.interruptions(), 1)
+        self.assertEqual(self.s.get_patch("x"), PATCH)
+
+    def test_a_worker_result_before_the_sweep_is_accepted(self):
+        self.submit()
+        a = self.work()
+        self.clock.t += 11  # lapsed in wall time, expire_leases never ran
+        self.assertEqual(self.s.complete_work(a["attempt_id"], "vm", 0, PATCH, TREE),
+                         "review_pending")
+        self.assertEqual(self.s.get_task("x")["status"], "review_pending")
+        self.assertEqual(self.interruptions(), 0)  # nothing was billed
+        self.assertEqual(self.s.get_patch("x"), PATCH)
+
+    def test_a_review_verdict_after_the_sweep_is_accepted(self):
+        self.candidate()
+        r = self.s.lease_review("vivo", ["vibe"], lease_seconds=10)
+        self.clock.t += 11
+        self.assertEqual(self.s.expire_leases(), ["x"])
+        self.assertEqual(self.s.get_task("x")["status"], "review_pending")
+        self.assertEqual(self.interruptions(), 1)
+        self.assertEqual(self.s.complete_review(r["attempt_id"], "vivo", "pass", "fine",
+                                                TREE, DIGEST), "ready")
+        task = self.s.get_task("x")
+        self.assertEqual((task["status"], task["last_feedback"]), ("ready", ""))
+        self.assertEqual(self.interruptions(), 0)
+        self.assertEqual(self.s.export("x")["verdict"],
+                         {"verdict": "pass", "reason": "fine"})
+
+    # ---- still stale once somebody else started the task again ----
+    def test_a_worker_result_is_stale_once_another_runner_started_again(self):
+        self.submit()
+        a = self.work()
+        self.clock.t += 11
+        self.s.expire_leases()
+        self.work("vivobook")  # a newer attempt really does hold the task
+        with self.assertRaises(StaleAttempt):
+            self.s.complete_work(a["attempt_id"], "vm", 0, PATCH, TREE)
+        self.assertIsNone(self.s.get_patch("x"))
+        self.assertEqual([att["status"] for att in self.s.get_task("x")["attempts"]],
+                         ["ambiguous", "launching"])
+
+    def test_a_review_verdict_is_stale_once_another_reviewer_started_again(self):
+        self.candidate()
+        r = self.s.lease_review("vivo", ["vibe"], lease_seconds=10)
+        self.clock.t += 11
+        self.s.expire_leases()
+        again = self.s.lease_review("mac", ["vibe"], lease_seconds=10)
+        self.assertNotEqual(again["attempt_id"], r["attempt_id"])
+        with self.assertRaises(StaleAttempt):
+            self.s.complete_review(r["attempt_id"], "vivo", "pass", "fine", TREE, DIGEST)
+        self.assertEqual(self.s.get_task("x")["status"], "reviewing")
+
+    # ---- never on a task that moved on ----
+    def test_a_late_worker_result_never_lands_on_a_finished_task(self):
+        for status in ("applied", "done", "ready"):
+            with self.subTest(status=status):
+                self.fresh()
+                self.submit(task_id=status)
+                a = self.work(task_id=status)
+                self.clock.t += 11
+                self.s.expire_leases()
+                self.set_status(status, status)
+                with self.assertRaises(StaleAttempt):
+                    self.s.complete_work(a["attempt_id"], "vm", 0, PATCH, TREE)
+                self.assertEqual(self.s.get_task(status)["status"], status)
+                self.assertIsNone(self.s.get_patch(status))
+
+    def test_a_late_review_verdict_never_lands_on_a_finished_task(self):
+        for status in ("queued", "running", "ready", "rejected"):
+            with self.subTest(status=status):
+                self.fresh()
+                self.candidate(task_id=status)
+                r = self.s.lease_review("vivo", ["vibe"], lease_seconds=10)
+                self.assertEqual(r["task_id"], status)
+                self.clock.t += 11
+                self.s.expire_leases()
+                self.set_status(status, status)
+                with self.assertRaises(StaleAttempt):
+                    self.s.complete_review(r["attempt_id"], "vivo", "pass", "fine",
+                                           TREE, DIGEST)
+                self.assertEqual(self.s.get_task(status)["status"], status)

@@ -789,6 +789,75 @@ def _current_attempt(db, attempt_id, runner, now):
     raise StaleAttempt(attempt_id)
 
 
+def _claimable_attempt(db, attempt_id, runner, expected_kind, now):
+    """The attempt this runner may still report on, or StaleAttempt (#25).
+
+    The normal case is the runner's own live lease. An outage longer than the
+    lease loses that lease -- ``expire_leases`` has already swept it to
+    ``'ambiguous'``, or it merely lapsed in wall time -- and the queue cannot
+    tell a dead runner from a slow one holding finished work. That work is
+    still worth keeping, so a lapsed attempt of the same runner and kind is
+    accepted while nobody has started the task again and the task is still in
+    a state the result can land in. Any later attempt row means another runner
+    really did take the task over: the late result is stale and loses.
+    """
+    if _matches(_ATTEMPT_ID, attempt_id) and _matches(_NAME, runner):
+        attempt = db.execute(
+            """
+            SELECT a.task_id, a.kind, a.provider, t.base_sha, t.cancel_requested,
+                   a.arch_mismatch, a.tags_mismatch,
+                   CASE WHEN a.status = 'launching' AND a.lease_expires >= ?
+                        THEN 0 ELSE 1 END AS late,
+                   a.status = 'ambiguous' AS swept
+            FROM attempts AS a JOIN tasks AS t ON t.id = a.task_id
+            WHERE a.id = ? AND a.runner = ? AND a.kind = ?
+              AND (
+                    (a.status = 'launching' AND a.lease_expires >= ?)
+                 OR (
+                     (a.status = 'ambiguous'
+                      OR (a.status = 'launching' AND a.lease_expires < ?))
+                     AND NOT EXISTS (
+                         SELECT 1 FROM attempts AS later
+                         WHERE later.task_id = a.task_id AND later.rowid > a.rowid
+                     )
+                     AND (
+                         (a.kind = 'worker'
+                          AND (t.status IN ('running', 'queued', 'escalated')
+                               OR (t.status = 'cancelled' AND t.cancel_requested = 1)))
+                      OR (a.kind = 'review'
+                          AND (t.status IN ('reviewing', 'review_pending', 'escalated')
+                               OR (t.status = 'cancelled' AND t.cancel_requested = 1)))
+                     )
+                 )
+              )
+            """,
+            (now, attempt_id, runner, expected_kind, now, now),
+        ).fetchone()
+        if attempt is not None:
+            return attempt
+    raise StaleAttempt(attempt_id)
+
+
+def _settle_late_attempt(db, task_id, status, swept, clean_statuses):
+    """Un-bill finished work that arrived after its lease lapsed (#25).
+
+    ``expire_leases`` counted the lapse as an interruption and may have left
+    its own note on the task. The result arriving now makes the outage a false
+    alarm: the interruption goes back, and a clean outcome keeps no note about
+    a lease the queue had already written off.
+    """
+    db.execute(
+        """
+        UPDATE tasks
+        SET interruptions = CASE WHEN ? THEN MAX(0, interruptions - 1)
+                                 ELSE interruptions END,
+            last_feedback = CASE WHEN ? THEN '' ELSE last_feedback END
+        WHERE id = ?
+        """,
+        (1 if swept else 0, 1 if status in clean_statuses else 0, task_id),
+    )
+
+
 def _release_attempt(db, attempt, attempt_id, now, status):
     db.execute(
         "UPDATE attempts SET status = ?, ended = ? WHERE id = ?",
@@ -2412,9 +2481,7 @@ class QueueStore:
             exit_code = exit_code.to_bytes((exit_code.bit_length() + 8) // 8, "big", signed=True)
         with self._transaction() as db:
             now = self._clock()
-            attempt = _current_attempt(db, attempt_id, runner, now)
-            if attempt["kind"] != "worker":
-                raise StaleAttempt(attempt_id)
+            attempt = _claimable_attempt(db, attempt_id, runner, "worker", now)
             task_id = attempt["task_id"]
             task_row = db.execute("SELECT mode FROM tasks WHERE id = ?", (task_id,)).fetchone()
             mode = (task_row["mode"] if task_row is not None else "code") or "code"
@@ -2487,6 +2554,9 @@ class QueueStore:
                     """,
                     (status, feedback, task_id),
                 )
+            if attempt["late"]:
+                _settle_late_attempt(db, task_id, status, attempt["swept"],
+                                     ("review_pending", "done"))
             return status
 
     def complete_review(self, attempt_id, runner, verdict, reason, tree_id, digest,
@@ -2501,9 +2571,7 @@ class QueueStore:
         reason = _safe_text(reason)
         with self._transaction() as db:
             now = self._clock()
-            attempt = _current_attempt(db, attempt_id, runner, now)
-            if attempt["kind"] != "review":
-                raise StaleAttempt(attempt_id)
+            attempt = _claimable_attempt(db, attempt_id, runner, "review", now)
             task_id = attempt["task_id"]
             cancelled = bool(attempt["cancel_requested"])
             patch = db.execute(
@@ -2589,6 +2657,8 @@ class QueueStore:
                     """,
                     (status, feedback, review_retries, task_id),
                 )
+            if attempt["late"]:
+                _settle_late_attempt(db, task_id, status, attempt["swept"], ("ready",))
             return status
 
     def report_limit(self, attempt_id, runner, until):
