@@ -259,16 +259,19 @@ def _app(cockpit, cache_dir=None):
     )
 
 
-async def _open_chat(pilot, app, rows=1):
+async def _open_chat(pilot, app, rows=1, timeout=3.0):
     """Fleet view -> ``v`` -> the conversation list -> Enter -> ChatScreen."""
     await pilot.press("v")
     assert await base._until(
-        pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen))
+        pilot, lambda: isinstance(app.screen, fleet_tui.ConversationsScreen),
+        timeout=timeout)
     assert await base._until(
-        pilot, lambda: len(app.screen.query(fleet_tui.ConversationRow)) == rows)
+        pilot, lambda: len(app.screen.query(fleet_tui.ConversationRow)) == rows,
+        timeout=timeout)
     await pilot.press("enter")
     assert await base._until(
-        pilot, lambda: isinstance(app.screen, fleet_tui.ChatScreen))
+        pilot, lambda: isinstance(app.screen, fleet_tui.ChatScreen),
+        timeout=timeout)
 
 
 def _chat_message(role, text, **extra):
@@ -300,11 +303,11 @@ class ChatCodeCopyPilotTest(unittest.TestCase):
         """The app for one test, with this class's own snapshot cache."""
         return _app(cockpit, cache_dir=self._cache.name)
 
-    async def _open(self, pilot, app, blocks):
+    async def _open(self, pilot, app, blocks, timeout=3.0):
         """Wait for the reply's ``blocks`` code buttons to be painted."""
         self.assertTrue(await base._until(
             pilot, lambda: len(app.screen.query(fleet_tui.CodeCopyButton))
-            >= blocks))
+            >= blocks, timeout=timeout))
         await pilot.pause(0.1)
         return list(app.screen.query(fleet_tui.CodeCopyButton))
 
@@ -509,10 +512,18 @@ class ChatCodeCopyPilotTest(unittest.TestCase):
                 [_chat_message("assistant", "## Stream\n\n```python\nprint(1)\n```\n")])
             app = self._app(cockpit)
             async with app.run_test(size=(100, 40)) as pilot:
-                await pilot.pause(0.1)
-                await _open_chat(pilot, app)
+                # The dashboard is really up before ``v`` is pressed: a busy
+                # host can take far longer than one pause to compose it.
+                self.assertTrue(await base._until(
+                    pilot, lambda: bool(app.screen.query("#graph")), timeout=5.0))
+                await _open_chat(pilot, app, timeout=5.0)
+                # The chat's own transcript has to be mounted before its
+                # Markdown row can be driven chunk by chunk.
+                self.assertTrue(await base._until(
+                    pilot, lambda: bool(app.screen.query(fleet_tui.ChatMarkdown)),
+                    timeout=5.0))
                 widget = app.screen.query_one(fleet_tui.ChatMarkdown)
-                await self._open(pilot, app, 1)
+                await self._open(pilot, app, 1, timeout=5.0)
                 # Chunk by chunk: a half-written block, an unclosed fence, then
                 # a second block arrives.
                 for partial in ("## Stream\n\n```python",
@@ -528,7 +539,7 @@ class ChatCodeCopyPilotTest(unittest.TestCase):
                     self.assertTrue(await base._until(
                         pilot, lambda: [button.code_text for button in
                                         app.screen.query(fleet_tui.CodeCopyButton)]
-                        == expected))
+                        == expected, timeout=5.0))
                     self.assertTrue(app.is_running)
                     buttons = list(app.screen.query(fleet_tui.CodeCopyButton))
                     fences = list(app.screen.query(fleet_tui.ChatCodeFence))
@@ -540,14 +551,33 @@ class ChatCodeCopyPilotTest(unittest.TestCase):
                 self.assertEqual([button.code_text for button in buttons],
                                  ["print(1)\nprint(2)", "ls -l"])
                 clipboard = _mock_clipboard(app)
-                await pilot.click(buttons[1])
-                self.assertTrue(await base._until(pilot, lambda: clipboard.called))
+                # A click lands by screen coordinate, resolved against the
+                # compositor's own map: on a busy host that map can still be a
+                # frame behind the layout, so wait until the button is really
+                # the widget under the point the click will use.
+                button = buttons[1]
+                self.assertTrue(await base._until(
+                    pilot,
+                    lambda: app.screen.get_widget_at(
+                        button.region.x, button.region.y)[0] is button,
+                    timeout=5.0))
+                await pilot.click(button)
+                self.assertTrue(await base._until(
+                    pilot, lambda: clipboard.called, timeout=5.0))
                 self.assertEqual(clipboard.call_args_list, [mock.call("ls -l")])
-                # A reply that ends without any code takes the buttons with it.
+                # A reply that ends without any code takes the buttons with it,
+                # and the new words are on screen: one wait for both, because a
+                # busy compositor repaints the two in either order.
                 widget.set_markdown("## Stream\n\ndone: **all** of it")
                 self.assertTrue(await base._until(
-                    pilot, lambda: not app.screen.query(fleet_tui.CodeCopyButton)))
-                await pilot.pause(0.1)
+                    pilot,
+                    lambda: not app.screen.query(fleet_tui.CodeCopyButton)
+                    and not app.screen.query(fleet_tui.ChatCodeFence)
+                    and "done: all of it" in base._painted_text(app),
+                    timeout=5.0))
+                # Let the queued frame that repaint asked for settle.
+                await pilot.pause()
+                self.assertFalse(app.screen.query(fleet_tui.CodeCopyButton))
                 self.assertFalse(app.screen.query(fleet_tui.ChatCodeFence))
                 self.assertIn("done: all of it", base._painted_text(app))
 

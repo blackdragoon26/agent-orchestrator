@@ -632,22 +632,32 @@ class TestFleetTuiChatQueue(unittest.TestCase):
                 screen._agent_clock = lambda: clock["value"]
                 await self._busy_chat(pilot, cockpit, screen, text="second ask")
                 self.assertTrue(await _until(
-                    pilot, lambda: len(screen.query("#confirm-card")) == 1))
+                    pilot, lambda: len(screen.query("#confirm-card")) == 1,
+                    timeout=5.0))
                 # a follow-up typed mid-turn waits on worker1, not in the log
                 await screen._send("third ask")
                 self.assertTrue(await _until(
                     pilot,
                     lambda: [item.get("text") for item in screen._queue]
-                    == ["third ask"]))
+                    == ["third ask"], timeout=5.0))
                 self.assertTrue(await _until(
-                    pilot, lambda: self._panel(screen).display))
+                    pilot, lambda: self._panel(screen).display, timeout=5.0))
                 self.assertIn("1. third ask", self._panel_lines(screen))
-                # one refresh settles the tasks row before the snapshot
+                # one refresh settles the tasks row and the live worker rows
+                # before the snapshot: a busy host needs more than one pause
+                # for that repaint, so wait for it instead of guessing.
                 await screen._poll_once()
-                await pilot.pause(0.05)
                 log = screen.query_one("#chat-log")
                 box = screen.query_one("#chat-agents")
                 panel = screen.query_one("#agents-lines")
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: any(line.startswith("tasks: ")
+                                for line in _chat_lines(app))
+                    and len(list(panel.children)) == 2
+                    and all(_widget_plain(row).strip()
+                            for row in panel.children),
+                    timeout=5.0), _chat_lines(app))
                 self.assertTrue(any(line.startswith("tasks: ")
                                     for line in _chat_lines(app)), _chat_lines(app))
                 self.assertEqual(len(list(panel.children)), 2)
@@ -659,8 +669,18 @@ class TestFleetTuiChatQueue(unittest.TestCase):
                 agent_texts = []
                 for _ in range(10):
                     clock["value"] += 1.0
+                    prev_agent_texts = [_widget_plain(row)
+                                        for row in panel.children]
                     await screen._poll_once()
-                    await pilot.pause(0.02)
+                    # A fixed pause can expire before Textual repaints the new
+                    # elapsed second under CPU load; wait for the repaint, then
+                    # let the frame it queued settle.
+                    self.assertTrue(await _until(
+                        pilot,
+                        lambda: [_widget_plain(row)
+                                 for row in panel.children] != prev_agent_texts,
+                        timeout=5.0), "a refresh did not tick the worker's clock")
+                    await pilot.pause()
                     children.append(list(log.children))
                     lines.append([_widget_plain(row)
                                   for row in log.query(".chat-msg")])
