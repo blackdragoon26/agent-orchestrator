@@ -227,7 +227,7 @@ NOT_BY_HAND = r"""
 if (Test-Path "$HOME\%s") { exit %d }
 """ % (HAND, BUSY)
 # The job's Linux goes, with all that is in it.
-_CLEAR = _HEAD + r"""
+CLEAR = _HEAD + r"""
 if (Test-Path $job) {
     if (Test-Path $wsl) {
         '' | & $wsl --shutdown *> $null
@@ -237,9 +237,15 @@ if (Test-Path $job) {
     if (Test-Path $job) { exit 1 }
 }
 """ % DISTRO
-STOP = _CLEAR + r"""
+_STOP_BY_HAND = CLEAR + r"""
 Remove-Item "$HOME\%s" -ErrorAction SilentlyContinue
+exit 0
 """ % HAND
+# For what the queue started. If a person has the machine now, nothing of that is left there.
+KEEP_BY_HAND = LOCK + r"""
+if (Test-Path "$HOME\%s") { exit 0 }
+""" % HAND
+STOP = KEEP_BY_HAND + CLEAR + "exit 0\n"
 _MINE = "New-Item -ItemType Directory -Force $job | Out-Null\n"
 _HAS_WSL = "if (-not (Test-Path $wsl)) { exit %d }\n" % _NO_WSL
 # Is anything running there, or just about to? Then a job started by hand has to wait.
@@ -254,8 +260,8 @@ if (Test-Path $job) {
 }
 """ % (BUSY, BUSY, DISTRO, BUSY)
 # The first step of a job makes the machine its own, or exits with BUSY.
-_CLAIM = _HEAD + LOCK + _HAS_WSL + NOT_BY_HAND + _CLEAR + _MINE + "exit 0\n"
-_CLAIM_BY_HAND = (_HEAD + LOCK + _HAS_WSL + _FREE + _CLEAR + _MINE
+_CLAIM = _HEAD + LOCK + _HAS_WSL + NOT_BY_HAND + CLEAR + _MINE + "exit 0\n"
+_CLAIM_BY_HAND = (_HEAD + LOCK + _HAS_WSL + _FREE + CLEAR + _MINE
                   + 'Set-Content "$HOME\\%s" 1\nexit 0\n' % HAND)
 # hostFileSystemAccess=false: not even root in Linux can reach a Windows drive.
 _PREPARE = _HEAD + r"""
@@ -293,18 +299,13 @@ _KEEP_BASE = _HEAD + r"""
 '' | & $wsl --shutdown *> $null
 Copy-Item "$job\ext4.vhdx" "$dir\new.vhdx" -ErrorAction Stop
 Move-Item -Force "$dir\new.vhdx" "$dir\base-@KEY@.vhdx" -ErrorAction Stop
-""" + _CLEAR + _MINE + "exit 0\n"
+""" + CLEAR + _MINE + "exit 0\n"
 
 
 def _fill(script, **values):
     for name, value in values.items():
         script = script.replace("@%s@" % name, str(value))
     return script
-
-
-def stop(host):
-    """True when the machine answered and nothing of a job is left there."""
-    return powershell(host, STOP + "exit 0\n") == 0
 
 
 # -- running one job -----------------------------------------------------------
@@ -438,6 +439,7 @@ def run(host, spec, out, limit, max_bytes, by_hand=False, source=None):
                 code = 1
         return code
     finally:
-        if powershell(host, STOP + "exit 0\n") not in (0, LOST) and not stop(host):
+        clear = _STOP_BY_HAND if by_hand else STOP
+        if powershell(host, clear) not in (0, LOST) and powershell(host, clear):
             print("fleet: the job's Linux could not be deleted on the GPU machine. The next job "
                   "tries it again, and so does closing the window there", flush=True)

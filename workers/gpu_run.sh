@@ -22,7 +22,7 @@ files="$(mktemp -d)" || exit 3
 trap 'rm -rf "$log" "$files"' EXIT
 # As fleet_gpu_linux.parse_task reads them. Only what is shown is cut short.
 container=""
-if grep -qE '^(Task: )?gpu-(image|dockerfile):[[:blank:]]*[^[:space:]]' "$2"; then container=1; fi
+if grep -qE $'^(Task: )?gpu-(image|dockerfile):[ \t]*[^ \t\r]' "$2"; then container=1; fi
 job="$(sed -nE 's/^(Task: )?(gpu-(repo|commit|image|dockerfile|files|mode|privileged):.*)/\2/p' "$2" | head -n 20)"
 if [[ -n "${FLEET_GPU_SSH:-}" ]]; then
     SSH_AUTH_SOCK="$agent" FLEET_GPU_OUT="$files" \

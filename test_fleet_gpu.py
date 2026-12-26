@@ -389,6 +389,7 @@ case "$cmd" in
             *base.tgz*) mkdir linux; exit ;;
             *new.vhdx*) echo ready >> base; rm -rf linux; exit ;;
             *"-l --running"*) [ -d linux ] && exit 46; [ -e stuck ] && exit 1; touch by-hand; exit 0 ;;
+            *.fleet-gpu-lock*'by-hand") { exit 0 }'*) [ -e by-hand ] && exit 0 ;;&
             *.fleet-gpu-lock*) [ -e by-hand ] && exit 46 ;;&
             *.fleet-gpu-lock*'Force $job'*) [ -e stuck ] && exit 1; rm -rf linux; exit 0 ;;
         esac
@@ -777,6 +778,20 @@ class SshTest(Machine):
         self.assertEqual(self.run_linux()[0], fleet_gpu.LOST)
         self.assertTrue((self.laptop / "linux").exists() and (self.laptop / "by-hand").exists())
 
+    def test_giving_a_task_back_never_stops_a_job_started_by_hand(self):
+        linux_there, by_hand = self.laptop / "linux", self.laptop / "by-hand"
+        start = "mkdir '%s'; touch '%s'; exit %%d" % (linux_there, by_hand)
+        self.plug("--ssh", "me@laptop")
+        for name, task, status in (("over", start % 0, "review_pending"),  # it came in between
+                                   ("busy", start % 75, "released")):
+            with self.subTest(name):
+                self.submit(name, require_tags=["gpu"], paths="gpu-result.txt", task="gpu-run: " + task)
+                self.until(lambda: status in [self.status(name)] + [
+                    a["status"] for a in self.store().get_task(name)["attempts"]])
+                self.assertTrue(linux_there.exists() and by_hand.exists())
+                linux_there.rmdir()
+                by_hand.unlink()
+
     def test_files_that_did_not_all_arrive_are_no_success(self):
         self.with_linux()
         self.docker_calls()
@@ -932,7 +947,8 @@ class ContainerJobTest(unittest.TestCase):
 
     def test_every_script_fits_into_one_windows_command(self):
         # cmd.exe takes 8191 characters. The filled-in values make them only a little longer.
-        for script in (linux.LOCK + linux.NOT_BY_HAND + fleet_gpu._STOP, linux._CLAIM, linux._CLAIM_BY_HAND, linux._PREPARE, linux._BASE, linux._KEEP_BASE):
+        for script in (linux.LOCK + linux.NOT_BY_HAND + fleet_gpu._STOP, linux.KEEP_BY_HAND + fleet_gpu._STOP,
+                       linux._CLAIM, linux._CLAIM_BY_HAND, linux._PREPARE, linux._BASE, linux._KEEP_BASE):
             self.assertLess(len(linux.encoded(script)), 7000)
 
     def test_linux_gets_no_windows_drives(self):
@@ -1019,7 +1035,7 @@ class WorkerScriptTest(unittest.TestCase):
 
     def test_a_container_job_never_runs_on_the_machine_itself(self):
         many = "".join("gpu-files: f%d\n" % n for n in range(30))
-        for line in ("gpu-image:ubuntu", "gpu-image:\tubuntu", "Task: gpu-dockerfile:D", many + "gpu-image: a"):
+        for line in ("gpu-image:ubuntu", "gpu-image:\tubuntu", "Task: gpu-dockerfile:D", "gpu-image:\u00a0a", many + "gpu-image: a"):
             with self.subTest(line=line[-20:]):
                 said = self.work(line + "\ngpu-run: echo ran-$((1+1))")["gpu-result.txt"]
                 self.assertIn("runs no container jobs", said)

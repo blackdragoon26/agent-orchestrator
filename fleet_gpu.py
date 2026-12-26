@@ -240,12 +240,12 @@ if ($id -and $id -ne $PID -and (Get-Process -Id $id -ErrorAction SilentlyContinu
     if (Get-Process -Id $id -ErrorAction SilentlyContinue) { exit 1 }
 }
 if (Test-Path %s) { Remove-Item -Recurse -Force %s -ErrorAction SilentlyContinue }
-""" % ((REMOTE_DIR,) * 4) + linux.STOP
+""" % ((REMOTE_DIR,) * 4) + linux.CLEAR
 
 
 def _stop_there(host):
-    """True when the machine answered and no command runs there any more."""
-    return linux.powershell(host, _STOP + "exit 0\n") == 0
+    """True when the machine answered and no command of the queue runs there any more."""
+    return linux.powershell(host, linux.KEEP_BY_HAND + _STOP + "exit 0\n") == 0
 
 
 def _has_linux(host):
