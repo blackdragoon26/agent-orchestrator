@@ -70,9 +70,10 @@ _LIMIT_WORDING_RE = re.compile(
     r"|too many requests"
     r"|rate[- ]?limit(?:ed| exceeded| reached|error)\b"
     r"|quota\s+(?:exceeded|exhausted|reached|limit)"
-    r"|(?:you['’]ve\s+)?hit your\s+[\w -]{1,30}\s+limit\b"
+    r"|(?:you['’]ve\s+)?(?:hit|reached)\s+your\s+[\w -]{1,30}\s+limit\b"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|usage limit\s+(?:reached|exceeded)\b"
+    r"|\blimit will reset\b"
     r"|overloaded_error"
     r"|please try again in \d",
     re.I)
@@ -81,7 +82,8 @@ _LIMIT_WORDING_RE = re.compile(
 # which can talk about rate limits without ever hitting one (issue #24).
 _STDOUT_ERROR_PREFIX_RE = re.compile(r"^\s*(?:ERROR|Error|API Error|FATAL|Exception):\s*")
 _STDOUT_NOTICE_RE = re.compile(
-    r"^\s*(?:(?:you['’]ve\s+)?hit your\s+[\w -]{1,30}\s+limit\b"
+    r"^\s*(?:(?:you['’]ve\s+)?(?:hit|reached)\s+your\s+[\w -]{1,30}\s+limit\b"
+    r"|(?:your\s+)?(?:[\w-]+\s+)?limit will reset\b"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|(?:429\s+too many requests|too many requests|rate[- ]?limit\s+(?:exceeded|reached))"
     r"\s*(?:[:.\-·(].*)?$)",

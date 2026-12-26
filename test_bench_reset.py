@@ -179,6 +179,9 @@ class LimitWordingTest(unittest.TestCase):
             "You have hit your weekly limit.",
             "You've hit your session limit",
             "You\u2019ve hit your 5-hour limit",
+            "You've reached your usage limit",
+            "You\u2019ve reached your plan limit",
+            "Your limit will reset at 3pm",
             "Claude usage limit reached",
             "Claude opus limit reached",
             "Claude sonnet limit exceeded",
@@ -194,6 +197,9 @@ class LimitWordingTest(unittest.TestCase):
         cases = (
             "ERROR: You've hit your usage limit. try again at 9:31 PM",
             "You've hit your session limit \u00b7 resets 7:30pm (Asia/Calcutta)",
+            "You've reached your usage limit. try again at 9:31 PM",
+            "You\u2019ve reached your plan limit",
+            "Your limit will reset at 3pm",
             "429 Too Many Requests",
             "429 too many requests: please wait",
             '{"type": "error", "error": "rate limit exceeded"}',
@@ -213,6 +219,9 @@ class LimitWordingTest(unittest.TestCase):
             "the usage limit constant",
             "quota tests pass",
             "rate limit",
+            "the error says limit will reset",
+            "the log says you've reached your usage limit",
+            'The mock returns "Your limit will reset at 3pm" in api.py',
         )
         for text in cases:
             with self.subTest(text=text):

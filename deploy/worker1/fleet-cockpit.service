@@ -21,7 +21,7 @@
 # endpoint is named by *path* here and the URL itself never sits in this file.
 # TZ=Asia/Kolkata is the operator's own day: the boss's daily cap and every
 # timestamp the cockpit prints are read in it, and --boss-daily-cap 200 is that
-# cap (the server's own default is 10 auto-boss turns a day).
+# cap (the server's own default is 200 auto-boss turns a day).
 # --fork-owner blackdragoon26 wires origin to the operator's fork and upstream
 # to the original repository when adding remote projects.
 # Every credential is named by *file* only. %h is the systemd specifier for the

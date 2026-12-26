@@ -659,6 +659,35 @@ class RunnerReasonsTest(unittest.TestCase):
         self.assertEqual(self._posted(attempt_id, "limit"), [])
         self.assertEqual(len(self._posted(attempt_id, "result")), 1)
 
+    def test_10_reached_your_limit_benches_on_either_stream(self):
+        """A "you've reached your <x> limit" or "limit will reset" wording names
+        a real provider limit on stderr and as the CLI's whole-line stdout
+        notice (both are wordings the pre-#24 matcher also caught)."""
+        wordings = (
+            "You've reached your usage limit",
+            "You\u2019ve reached your plan limit",
+            "Your limit will reset at 3pm",
+        )
+        for text in wordings:
+            with self.subTest(stream="stderr", text=text):
+                self.assertEqual(runner.limit_error_lines("", text), [text])
+            with self.subTest(stream="stdout", text=text):
+                self.assertEqual(runner.limit_error_lines(text, ""), [text])
+
+    def test_11_stdout_prose_about_the_reset_notice_does_not_bench(self):
+        """The same words inside a sentence on stdout are model prose: the
+        notice has to start the line, so a quoted or discussed wording never
+        benches the provider."""
+        prose = (
+            "the error says limit will reset",
+            "the log says you've reached your usage limit",
+            "If you've reached your plan limit the CLI exits here",
+            'The mock returns "Your limit will reset at 3pm" in api.py',
+        )
+        for text in prose:
+            with self.subTest(text=text):
+                self.assertEqual(runner.limit_error_lines(text, ""), [])
+
 
 if __name__ == "__main__":
     unittest.main()
