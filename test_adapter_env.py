@@ -42,6 +42,46 @@ sys.exit(int(os.environ.get("SHIM_EXIT", "0")))
 '''
 WORKERS = {"codex.sh": "codex", "vibe.sh": "vibe", "antigravity.sh": "agy"}
 REVIEWS = {"codex_review.sh": "codex", "vibe_review.sh": "vibe", "antigravity_review.sh": "agy"}
+LINUX = sys.platform.startswith("linux")
+# Runs one acceptance check from a process whose own environment holds a secret
+# only procfs could leak: the secret is in the runner (this process), never in
+# the allowlisted environment the acceptance command gets.
+ACCEPTANCE_PROBE = r'''
+import json, os, sys
+from types import SimpleNamespace
+sys.path.insert(0, __ROOT__)
+import runner
+home = os.environ["PROBE_HOME"]
+args = SimpleNamespace(
+    queue="http://127.0.0.1:9", token="tok", providers=["vibe"],
+    adapters={"vibe": "vibe.sh"}, reviews={}, home=home, heartbeat=30.0,
+    idle=1.0, pool=1, arch=None, tags=[], opt_in_tags=[], roles=None,
+    auth_checks={}, projects={}, projects_path=None, allowed_remotes=None,
+    clone_dir=home, _defer_auto_load=True)
+r = runner.Runner(args)
+out = {"before": runner._get_dumpable()}
+for name, command in (("ppid", "cat /proc/$PPID/environ"),
+                      ("self", "cat /proc/self/environ")):
+    _proc, _state, code, output = r._run_acceptance(
+        "worker_" + "1" * 12, home, command, 60)
+    out[name] = {"code": code, "output": output}
+out["after"] = runner._get_dumpable()
+print(json.dumps(out))
+'''
+# The startup hardening on its own: the runner process is non-dumpable, so a
+# child cannot read its environ, while the child keeps its own.
+HARDEN_PROBE = r'''
+import json, os, subprocess, sys
+sys.path.insert(0, __ROOT__)
+import runner
+made = runner._harden_process_procfs()
+mine = subprocess.run(["cat", "/proc/%d/environ" % os.getpid()],
+                      capture_output=True, text=True)
+own = subprocess.run(["cat", "/proc/self/environ"], capture_output=True, text=True)
+print(json.dumps({"made": made, "dumpable": runner._get_dumpable(),
+                  "code": mine.returncode, "output": mine.stdout + mine.stderr,
+                  "self_code": own.returncode, "self_output": own.stdout}))
+'''
 
 
 class AdapterEnvTest(unittest.TestCase):
@@ -142,6 +182,52 @@ class AdapterEnvTest(unittest.TestCase):
                                    cwd=self.t, env=self.env, capture_output=True, text=True, timeout=60)
                 self.assertEqual(r.returncode, 3, f"{name}: {r.stderr}")
                 self.assertFalse(self.log.exists(), f"{name} called the CLI without a checkout")
+
+
+@unittest.skipUnless(LINUX, "procfs dumpability is Linux only")
+class AcceptanceProcfsTest(unittest.TestCase):
+    """The acceptance command runs code from an unreviewed patch as the same
+    user as the runner, so an allowlisted environment is not enough: procfs
+    would still hand it /proc/$PPID/environ. The runner is non-dumpable while
+    the command runs, which makes that file unreadable, and the command keeps a
+    readable /proc/self/environ of its own because execve resets the flag in
+    the child."""
+
+    def run_probe(self, script):
+        tmp = tempfile.TemporaryDirectory(prefix="procfs-")
+        self.addCleanup(tmp.cleanup)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(FAKE_API_KEY="super-secret-value", PROBE_HOME=tmp.name,
+                   PYTHONPATH=str(ROOT))
+        r = subprocess.run(
+            [sys.executable, "-c", script.replace("__ROOT__", repr(str(ROOT)))],
+            cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_acceptance_command_cannot_read_the_runner_environment(self):
+        out = self.run_probe(ACCEPTANCE_PROBE)
+        self.assertEqual(out["before"], 1, "the probe process started non-dumpable")
+        self.assertNotEqual(out["ppid"]["code"], 0,
+                            "the acceptance command read /proc/$PPID/environ")
+        self.assertNotIn("super-secret-value", out["ppid"]["output"])
+        self.assertEqual(out["self"]["code"], 0, out["self"]["output"])
+        self.assertIn("PATH=", out["self"]["output"],
+                      "the acceptance command lost its own environment")
+        self.assertNotIn("super-secret-value", out["self"]["output"])
+        self.assertEqual(out["after"], 1,
+                         "the acceptance run left the runner non-dumpable")
+
+    def test_startup_hardening_hides_the_runner_environment(self):
+        out = self.run_probe(HARDEN_PROBE)
+        self.assertTrue(out["made"])
+        self.assertEqual(out["dumpable"], 0)
+        self.assertNotEqual(out["code"], 0,
+                            "a child read /proc/<runner_pid>/environ")
+        self.assertNotIn("super-secret-value", out["output"])
+        self.assertEqual(out["self_code"], 0,
+                         "hardening broke the child's own /proc/self/environ")
+        self.assertIn("super-secret-value", out["self_output"])
 
 
 if __name__ == "__main__":

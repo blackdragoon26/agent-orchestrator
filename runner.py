@@ -13,6 +13,7 @@ import argparse
 import base64
 import binascii
 import concurrent.futures
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -192,6 +193,109 @@ def clean_acceptance_env(environ=None):
             env[name] = value
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
+
+
+# An allowlisted environment only keeps the runner's own variables out of the
+# acceptance command's environ. The command still runs as the same uid, so
+# procfs is a second, wider door: /proc/$PPID/environ (PPID being the runner)
+# and /proc/<runner_pid>/environ are readable by any same-uid process while the
+# runner is dumpable. PR_SET_DUMPABLE 0 closes it: the runner's environ, mem and
+# maps become unreadable to another process. execve resets the flag in the
+# child, so the acceptance command itself runs normally and reads its own
+# /proc/self/environ as before.
+PR_GET_DUMPABLE = 3
+PR_SET_DUMPABLE = 4
+_libc = None
+_libc_loaded = False
+_libc_guard = threading.Lock()
+_dumpable_guard = threading.Lock()
+_dumpable_users = 0        # acceptance runs currently borrowing the flag
+_dumpable_previous = None  # value to put back when the last one ends
+
+
+def _load_libc():
+    """This process's own C library for prctl, or None when there is none to
+    call: not Linux, no libc handle, no prctl symbol."""
+    global _libc, _libc_loaded
+    if _libc_loaded:
+        return _libc
+    with _libc_guard:
+        if not _libc_loaded:
+            libc = None
+            if sys.platform.startswith("linux"):
+                try:
+                    candidate = ctypes.CDLL(None, use_errno=True)
+                    candidate.prctl
+                except (AttributeError, OSError):
+                    candidate = None
+                libc = candidate
+            _libc = libc
+            _libc_loaded = True
+    return _libc
+
+
+def _prctl(number, value=0):
+    """(ok, result) of prctl(number, value, 0, 0, 0). ok is False whenever
+    prctl cannot be called here, which is never fatal."""
+    libc = _load_libc()
+    if libc is None:
+        return False, None
+    try:
+        result = libc.prctl(number, ctypes.c_ulong(value), 0, 0, 0)
+    except (TypeError, ValueError, OSError):
+        return False, None
+    if result < 0:
+        return False, None
+    return True, result
+
+
+def _get_dumpable():
+    """PR_GET_DUMPABLE of this process, or None when prctl is unavailable."""
+    ok, value = _prctl(PR_GET_DUMPABLE)
+    return value if ok else None
+
+
+def _set_dumpable(value):
+    """prctl(PR_SET_DUMPABLE, value) for this process. Best effort by design:
+    False on any platform or libc without prctl, and never an exception, so
+    neither startup nor an acceptance run can be broken by it."""
+    ok, _ = _prctl(PR_SET_DUMPABLE, int(value))
+    return ok
+
+
+def _harden_process_procfs():
+    """Startup hardening: the long-running runner process is non-dumpable for
+    its whole life, so no child it spawns -- an acceptance command included --
+    can read its environment through /proc/<runner_pid>/environ. Returns True
+    when the process is non-dumpable afterwards."""
+    if _get_dumpable() == 0:
+        return True
+    return _set_dumpable(0)
+
+
+@contextmanager
+def _non_dumpable():
+    """Keep this process non-dumpable while an acceptance command runs, and put
+    the previous flag back afterwards -- except when the process was already
+    non-dumpable for good (_harden_process_procfs in main()), which is never
+    undone. Pooled mode runs several acceptance commands at once, so the flag is
+    reference counted: only the last run to leave restores it, never a thread
+    that finishes while another acceptance command is still running."""
+    global _dumpable_users, _dumpable_previous
+    with _dumpable_guard:
+        if _dumpable_users == 0:
+            current = _get_dumpable()
+            if current is not None and current != 0 and _set_dumpable(0):
+                _dumpable_previous = current
+        _dumpable_users += 1
+    try:
+        yield
+    finally:
+        with _dumpable_guard:
+            _dumpable_users = max(0, _dumpable_users - 1)
+            if _dumpable_users == 0 and _dumpable_previous is not None:
+                previous, _dumpable_previous = _dumpable_previous, None
+                _set_dumpable(previous)
 
 
 def is_valid_remote_url(url):
@@ -3627,6 +3731,10 @@ class Runner:
         killed at work_limit. Like any adapter run, it is covered by the lease:
         heartbeats go out while it runs, a 409 kills the group and posts
         nothing, and {"cancel": true} kills it and the outcome is still posted.
+        While it runs, this process is non-dumpable, so the command can never
+        read the runner's environment back through /proc/$PPID/environ;
+        execve resets the flag in the child, which keeps
+        /proc/self/environ readable for the command itself.
         Returns (proc, state, exit_code, combined_output)."""
         env = clean_acceptance_env()
         if extra_env:
@@ -3634,22 +3742,23 @@ class Runner:
         argv = ["bash", "-c", acceptance]
         if acceptance_prefix:
             argv = shlex.split(acceptance_prefix) + argv
-        with open(os.devnull, "rb") as devnull:
-            proc = subprocess.Popen(argv, cwd=worktree,
-                                    stdin=devnull, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, env=env,
-                                    start_new_session=True)
-        state = _LeaseState()
-        state.attach(proc)
-        heartbeat = threading.Thread(
-            target=self._heartbeat_loop,
-            args=(proc, attempt_id, state), daemon=True)
-        heartbeat.start()
-        try:
-            out, _, code = self._run_adapter(proc, work_limit, state)
-        finally:
-            state.stop.set()
-            heartbeat.join(timeout=5)
+        with _non_dumpable():
+            with open(os.devnull, "rb") as devnull:
+                proc = subprocess.Popen(argv, cwd=worktree,
+                                        stdin=devnull, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, env=env,
+                                        start_new_session=True)
+            state = _LeaseState()
+            state.attach(proc)
+            heartbeat = threading.Thread(
+                target=self._heartbeat_loop,
+                args=(proc, attempt_id, state), daemon=True)
+            heartbeat.start()
+            try:
+                out, _, code = self._run_adapter(proc, work_limit, state)
+            finally:
+                state.stop.set()
+                heartbeat.join(timeout=5)
         return proc, state, code, out.decode("utf-8", "replace")
 
     def _set_tree(self, worktree, tree):
@@ -4437,6 +4546,11 @@ def _load_allowed_remotes(path):
 
 
 def main(argv=None):
+    # Before anything else: a dumpable runner hands its own environment to
+    # every acceptance command it spawns, through /proc/<runner_pid>/environ.
+    # The daemon is non-dumpable for its whole life (see _non_dumpable for the
+    # per-acceptance case when the flag was not hardened at startup).
+    _harden_process_procfs()
     parser = argparse.ArgumentParser(description="Pull-based fleet runner")
     parser.add_argument("--queue", required=True)
     parser.add_argument("--token-file", required=True)
