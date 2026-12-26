@@ -970,28 +970,122 @@ def _deletable(target):
     return any(segment in DELETE_MARKERS for segment in segments)
 
 
+#: ``@@ -a,b +c,d @@``: how many old and new lines a hunk still carries. Reading
+#: those counts -- rather than a bare ``"+++ "`` prefix -- is what tells a diff's
+#: file header apart from an added line whose own content starts with ``"++ "``:
+#: while either count is still positive the scan is inside the hunk, so
+#: ``"+++ "`` is an added line and ``"--- "`` a removed one, and only once both
+#: are spent is ``"+++ "`` a header again.
+_HUNK_HEADER = re.compile(r"^@@+ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
+def _hunk_count(field):
+    """One count out of a hunk header: absent means one line, ``0`` means none."""
+    return 1 if field is None else int(field)
+
+
+def _header_path(line):
+    """The file a ``"+++ "`` header names, without git's ``b/`` prefix."""
+    path = line[4:].strip()
+    if path.startswith("b/"):
+        path = path[2:]
+    return path
+
+
+def _names_a_file(line):
+    """True for a ``"+++ "`` line that reads as a header rather than content."""
+    target = line[4:].strip()
+    return target == "/dev/null" or target.startswith(("b/", "a/"))
+
+
+def _is_secret_line(line):
+    """True when an added line carries any shape ``redact`` recognizes."""
+    return any(pattern.search(line) for _kind, pattern in SECRET_PATTERNS)
+
+
+def _is_attribution_line(line):
+    """True when an added line, its ``+`` still on, is AI attribution."""
+    return bool(_ATTRIBUTION_LINE.match(line[1:].strip()))
+
+
+def _added_diff_lines(text, is_finding):
+    """Yield ``(path, line)`` for every line a unified diff adds.
+
+    ``text`` is split on ``"\\n"`` and on nothing else. :meth:`str.splitlines`
+    also splits on a bare ``"\\r"`` -- and on ``\\x0b``, ``\\x0c``, ``\\u2028``
+    and ``\\u2029`` -- so a ``+`` line carrying one would arrive as two pieces
+    and its tail, no longer carrying the leading ``+``, would never be read.
+
+    Hunk state comes from each header's own line counts, so ``"+++ "`` is a file
+    header only outside a hunk: inside one it is an added line whose content
+    starts with ``"++ "``, and it is yielded like any other. A diff written
+    without hunk headers -- a test fixture -- is read from its ``"+++ b/..."``
+    header, and a ``"+++ "`` line that names no file, or that ``is_finding``
+    flags, is never skipped: it is yielded as an added line.
+    """
+    lines = str(text or "").split("\n")
+    path = ""
+    old_left = new_left = 0
+    hunks = False
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        # A new file section ends whatever hunk was left running, which it can
+        # be: a trailing "\ No newline at end of file" is not counted.
+        if line.startswith(("diff --git ", "index ")):
+            old_left = new_left = 0
+            hunks = False
+            continue
+        if line.startswith("@@"):
+            match = _HUNK_HEADER.match(line)
+            if match:
+                old_left = _hunk_count(match.group(1))
+                new_left = _hunk_count(match.group(2))
+            else:
+                # A header this scan cannot count still opens a hunk.
+                old_left = new_left = 1
+            hunks = True
+            continue
+        if old_left > 0 or new_left > 0:
+            if line.startswith("+"):
+                new_left = max(new_left - 1, 0)
+                yield path, line
+            elif line.startswith("-"):
+                old_left = max(old_left - 1, 0)
+            elif line.startswith(" ") or not line:
+                # a context line counts on both sides; a bare empty one is a
+                # context line whose trailing space a fixture stripped
+                old_left = max(old_left - 1, 0)
+                new_left = max(new_left - 1, 0)
+            continue
+        if line.startswith("+++ "):
+            if hunks or _names_a_file(line):
+                path = _header_path(line)
+                if not is_finding(line):
+                    continue
+            yield path, line
+        elif line.startswith("+"):
+            # a headerless diff's added line, or a stray one: read it rather
+            # than drop it, so a shape on it can never go unseen
+            yield path, line
+
+
 def scan_diff(text):
     """(hit count, sorted file names) of secret-shaped added lines in a diff.
 
     The patterns are ``redact``'s own (see :data:`SECRET_PATTERNS`), so every
     shape the redactor masks is refused here too. Only added lines are read:
-    what a diff removes is already in history and lands nowhere. Only the file
+    what a diff removes is already in history and lands nowhere, and an added
+    line stays an added line even when its own content starts with ``"++ "`` or
+    carries a carriage return (see :func:`_added_diff_lines`). Only the file
     names leave this function; the matched line itself never does, so a refused
     push or apply can never echo a secret back through an HTTP answer or a
     transcript.
     """
-    hits = []
-    path = ""
-    for line in str(text or "").splitlines():
-        if line.startswith("+++ "):
-            path = line[4:].strip()
-            if path.startswith("b/"):
-                path = path[2:]
-            continue
-        if not line.startswith("+"):
-            continue
-        if any(pattern.search(line) for _kind, pattern in SECRET_PATTERNS):
-            hits.append(path or "?")
+    hits = [path or "?"
+            for path, line in _added_diff_lines(text, _is_secret_line)
+            if _is_secret_line(line)]
     return len(hits), sorted(set(hits))
 
 
@@ -1000,21 +1094,13 @@ def scan_attribution_lines(text):
 
     Only a line that starts with a marker counts: a diff that adds a test
     fixture quoting "Generated with ..." inside a string is not attribution,
-    while a trailer a patch really appends to a commit message is.
+    while a trailer a patch really appends to a commit message is. An added
+    line is read as one even when its content starts with ``"++ "``, so it
+    shows up as ``"+++ "`` inside its hunk (see :func:`_added_diff_lines`).
     """
-    hits = []
-    path = ""
-    for line in str(text or "").splitlines():
-        if line.startswith("+++ "):
-            path = line[4:].strip()
-            if path.startswith("b/"):
-                path = path[2:]
-            continue
-        if not line.startswith("+"):
-            continue
-        body = line[1:].strip()
-        if _ATTRIBUTION_LINE.match(body):
-            hits.append(path or "?")
+    hits = [path or "?"
+            for path, line in _added_diff_lines(text, _is_attribution_line)
+            if _is_attribution_line(line)]
     return sorted(set(hits))
 
 

@@ -2239,6 +2239,54 @@ class TestDiffSecretScan(unittest.TestCase):
         self.assertEqual(admin.scan_diff(head + "+key = %s\n" % secret),
                          (1, ["notes.md"]))
 
+    def test_a_secret_after_a_carriage_return_on_an_added_line_is_counted(self):
+        secret = DIFF_SECRETS[0][1]
+        head = "--- a/notes.md\n+++ b/notes.md\n"
+        # splitlines() would cut this at the '\r' and hand the tail over
+        # without its '+' -- a line no scan would look at
+        self.assertEqual(admin.scan_diff(head + "+first\rkey = %s\n" % secret),
+                         (1, ["notes.md"]))
+        self.assertEqual(admin.scan_diff("+first\rkey = %s\n" % secret),
+                         (1, ["?"]))
+
+    def test_an_added_line_starting_with_two_pluses_is_still_scanned(self):
+        secret = DIFF_SECRETS[0][1]
+        head = "--- a/notes.md\n+++ b/notes.md\n@@ -1,2 +1,4 @@\n"
+        # a file line reading "++ b/other.md": the diff puts a '+' in front of
+        # it, so inside the hunk it is "+++ b/other.md" -- content, not a header
+        self.assertEqual(admin.scan_diff(head + " context\n+++ b/other.md\n"
+                                        "+key = %s\n" % secret),
+                         (1, ["notes.md"]))
+        # and when the secret itself sits on such a line
+        self.assertEqual(admin.scan_diff(head + "+++ key = %s\n+plain\n" % secret),
+                         (1, ["notes.md"]))
+
+    def test_a_removal_starting_with_two_dashes_does_not_end_the_hunk(self):
+        secret = DIFF_SECRETS[0][1]
+        # a removed line reading "-- a stale comment" arrives as "--- a stale
+        # comment": it is a removal, so the hunk keeps running and the next
+        # line -- a file line reading "++ b/other.md" -- is content too
+        diff = ("--- a/notes.md\n+++ b/notes.md\n@@ -1,2 +1,2 @@\n"
+                "--- a stale comment\n+++ b/other.md\n+key = %s\n" % secret)
+        self.assertEqual(admin.scan_diff(diff), (1, ["notes.md"]))
+
+    def test_a_headerless_diff_still_reads_its_added_lines(self):
+        secret = DIFF_SECRETS[0][1]
+        self.assertEqual(admin.scan_diff("+++ /dev/null\n+key = %s\n" % secret),
+                         (1, ["/dev/null"]))
+        # no header at all: the finding is still counted, under no file name
+        self.assertEqual(admin.scan_diff("+key = %s\n" % secret), (1, ["?"]))
+
+    def test_an_attribution_line_inside_a_hunk_is_named_by_its_own_file(self):
+        diff = ("--- a/notes.md\n+++ b/notes.md\n@@ -1 +1,2 @@\n"
+                " context\n+Co-Authored-By: Claude <noreply@anthropic.com>\n")
+        self.assertEqual(admin.scan_attribution_lines(diff), ["notes.md"])
+        # an added line reading "++ b/other.md" renames nothing: the file that
+        # really adds the trailer is still the one that is named
+        diff = ("--- a/notes.md\n+++ b/notes.md\n@@ -1,2 +1,3 @@\n"
+                " context\n+++ b/other.md\n+Generated with Claude Code\n")
+        self.assertEqual(admin.scan_attribution_lines(diff), ["notes.md"])
+
     def test_apply_refuses_the_shapes_the_scan_used_to_miss(self):
         for kind, secret in self.missed_shapes():
             with self.subTest(kind=kind):

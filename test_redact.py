@@ -80,6 +80,43 @@ class RedactTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.r.redact(text), text)
 
+    def test_a_google_key_ending_in_a_separator_is_masked(self):
+        # '-' and '_' are not word characters: a trailing \b would pass the key
+        # by, because the boundary it wants is the one after a non-word char
+        for tail in ("-", "_"):
+            with self.subTest(tail=tail):
+                secret = "AIza" + "A1" * 17 + tail
+                self.assertEqual(len(secret), 39)
+                out = self.r.redact(f"key {secret} here")
+                self.assertNotIn(secret, out)
+                self.assertIn("key ", out)
+                self.assertIn(" here", out)
+
+    def test_sk_beside_a_separator_is_masked_and_inside_a_word_is_not(self):
+        body = "A1b2C3d4E5f6G7h8"
+        for glue in ("_", "-"):
+            with self.subTest(glue=glue):
+                secret = "sk-" + body
+                out = self.r.redact(f"v{glue}{secret} tail")
+                self.assertNotIn(secret, out)
+                self.assertIn(" tail", out)
+        for text in ("slug = task-2026-12-07-secrets-audit",
+                     "risk-assessment-for-the-quarterly-planning-cycle",
+                     "desk-2026-12-07-notes-for-review-please"):
+            with self.subTest(text=text):
+                self.assertEqual(self.r.redact(text), text)
+
+    def test_an_aws_key_id_glued_to_a_character_is_masked(self):
+        secret = "AKIA" + "IOSFODNN7EXAMPLE"
+        for glue in ("x", "_", "-"):
+            with self.subTest(glue=glue):
+                out = self.r.redact(f"{glue}{secret} tail")
+                self.assertNotIn(secret, out)
+                self.assertIn(" tail", out)
+        # a longer uppercase run is a different shape, not a key
+        longer = secret + "Z"
+        self.assertEqual(self.r.redact(longer), longer)
+
     def test_pkcs8_and_other_pem_labels(self):
         for label in ("", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED "):
             with self.subTest(label=label):

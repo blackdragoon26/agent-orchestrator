@@ -44,18 +44,25 @@ _JWT = re.compile(
     r"\.[A-Za-z0-9_-]{1,1023}"
 )
 _ANTHROPIC_KEY = re.compile(r"sk-ant-[A-Za-z0-9_-]{16,256}")
-# 'sk-' must not be preceded by a letter, digit, '_' or '-', so ordinary words
-# like 'task-2026-...' or 'risk-...' are not mistaken for a key. The body floor
-# stays at 16 characters: these are the patterns the cockpit's apply and push
-# scans refuse (see SECRET_PATTERNS), so every character of floor a pattern
-# gains is a token those scans stop refusing.
-_OPENAI_KEY = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,255}")
+# 'sk-' must not be preceded by a letter or a digit, so ordinary words like
+# 'task-2026-...' or 'risk-...' are not mistaken for a key -- but '_' and '-'
+# are separators, not parts of a word, so '_sk-...' and '-sk-...' are keys and
+# stay caught. The body floor stays at 16 characters: these are the patterns
+# the cockpit's apply and push scans refuse (see SECRET_PATTERNS), so every
+# character of floor a pattern gains is a token those scans stop refusing.
+_OPENAI_KEY = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,255}")
 # Same 16-character floor, for the same reason: 'ghp_short' is not a token, but
 # a 16 to 29 character body is one the older diff scan already refused.
 _GITHUB_TOKEN = re.compile(r"gh[pousr]_[A-Za-z0-9]{16,255}")
 _GITHUB_PAT = re.compile(r"github_pat_[A-Za-z0-9_]{20,100}")
-_AWS_KEY_ID = re.compile(r"\bAKIA[A-Z0-9]{16}\b")
-_GOOGLE_API_KEY = re.compile(r"\bAIza[A-Za-z0-9_-]{35}\b")
+# No leading \b: a key glued to a preceding character ('xAKIA...') is still a
+# key, and the 16 uppercase characters are what make the shape. The trailing
+# guard refuses only a longer run of them, so 'AKIA123' stays benign.
+_AWS_KEY_ID = re.compile(r"AKIA[A-Z0-9]{16}(?![A-Z0-9])")
+# A trailing \b will not do here: '-' and '_' are not word characters, so a
+# 39-character key whose last character is one of them would fail the boundary
+# and slip through. The guard refuses a longer run of key characters instead.
+_GOOGLE_API_KEY = re.compile(r"\bAIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])")
 _SLACK_TOKEN = re.compile(r"xox[abprs]-[A-Za-z0-9-]{10,100}")
 _BEARER = re.compile(
     r"""(?P<prefix>authorization\s*:\s*bearer\s+)(?P<token>[^\s"']+)""",
