@@ -697,6 +697,7 @@ class RunnerReasonsTest(unittest.TestCase):
             "HTTP/1.1 429 Too Many Requests",
             "Error code: 429 - {'error': {'message': 'Rate limit exceeded'}}",
             '{"type": "error", "error": "rate limit exceeded"}',
+            "Rate exceeded. Please try again in 5 minutes.",
         )
         for text in cases:
             with self.subTest(text=text):

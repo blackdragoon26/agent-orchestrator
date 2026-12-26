@@ -234,6 +234,7 @@ class LimitWordingTest(unittest.TestCase):
             "usage limit reached",
             "overloaded_error",
             "please try again in 5 minutes",
+            "Rate exceeded. Please try again in 5 minutes.",
         )
         for text in cases:
             with self.subTest(text=text):

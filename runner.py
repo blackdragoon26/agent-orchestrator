@@ -104,6 +104,7 @@ _STDERR_NOTICE_RE = re.compile(
     r"|429\s+too\s+many\s+requests\b"
     r"|too\s+many\s+requests\b"
     r"|rate[- ]?limit(?:ed|\s+(?:exceeded|reached))\b"
+    r"|rate\s+(?:exceeded|reached)\b"
     r"|quota\s+(?:exceeded|exhausted|reached)\b"
     r"|usage\s+limit\s+(?:reached|exceeded)\b"
     r"|overloaded_error\b"
