@@ -36,6 +36,8 @@ function Remove-Linux {
         $code = (Start-Process msiexec.exe "/x $product /qn /norestart SKIPMSIX=1" -Wait -PassThru).ExitCode
         if ($code -notin 0, 3010) { throw "WSL could not be removed (msiexec exit code $code)" }
     }
+    # WSL's own uninstaller leaves its virtual network behind.
+    Get-HnsNetwork -ErrorAction SilentlyContinue | Where-Object Name -like 'WSL*' | Remove-HnsNetwork
     # rd takes a link away without following it: that user could have made one.
     cmd /c rd /s /q "$env:SystemDrive\Users\$user\.fleet-gpu-linux" 2>$null
     cmd /c del /q "$env:SystemDrive\Users\$user\.wslconfig" 2>$null

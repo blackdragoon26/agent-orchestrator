@@ -199,7 +199,14 @@ are off, and a person starts each one:
    run. They also lie in `~/.fleet-gpu-asked/<code>` on the machine that asked, as
    `log.txt`, `files/` and `exit-code`, until then or for a week.
 
-Any change to the job needs a new yes. For tasks, tell the runner what the person pastes:
+In a task, say that the first result is only a request, or the reviewer takes it for a
+failed run:
+
+    A privileged job is started by a person, never by the fleet. Until a person has done
+    that, the GPU runner does not run it: it records exit code 1 and the "fleet gpu allow"
+    command for that person. That record is then the expected result of this task.
+
+Send the second task with exactly the same `gpu-...:` lines and commit. Any change to the job needs a new yes. For tasks, tell the runner what the person pastes:
 
     bin/fleet gpu plug ... --allow-with \
         '<checkout>/bin/fleet gpu allow --ssh fleet-gpu@gpu-laptop --from <ssh name of the always-on machine>'
@@ -214,7 +221,8 @@ Linux, but still without the Windows drives. It finds the driver's files in `/gp
     powershell -ExecutionPolicy Bypass -File "C:\Program Files\gpu-share\install.ps1" -Remove Linux
     powershell -ExecutionPolicy Bypass -File "C:\Program Files\gpu-share\install.ps1" -Remove All
 
-The first removes WSL and everything of the container jobs. The second also removes the
+The first removes WSL and everything of the container jobs. The Windows feature
+`VirtualMachinePlatform`, which it needs, stays on: other programs may use it. The second also removes the
 icon, the user `fleet-gpu` with its files, and the ssh settings. Windows' OpenSSH Server
 stays installed but off. Delete the machine in the Tailscale admin page yourself.
 

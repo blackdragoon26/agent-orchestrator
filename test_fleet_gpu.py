@@ -854,6 +854,12 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("""$lock = [IO.File]::Open("$PSScriptRoot\\window.lock", 'Open', 'ReadWrite', 'None')""",
                       text)
 
+    def test_removing_linux_takes_its_network_away(self):
+        """WSL's uninstaller left its virtual switch and network adapter on the machine."""
+        text = (Path(__file__).parent / "deploy" / "windows-gpu" / "install.ps1").read_text(encoding="utf-8")
+        removal = text.split("function Remove-Linux {")[1].split("\n}\n")[0]
+        self.assertRegex(removal, r"Get-HnsNetwork .*Name -like 'WSL\*' \| Remove-HnsNetwork")
+
 
 class LostMachineTest(Machine):
     LEASE = 2
