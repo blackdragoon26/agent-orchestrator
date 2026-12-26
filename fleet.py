@@ -170,35 +170,101 @@ def parse_reset(text, now=None) -> float | None:
 
 # Verdicts a reviewer may return; anything else is unparseable.
 _REVIEW_VERDICTS = ("pass", "reject")
-# How many '{' candidates to try from the end of the output, so pathological
-# input (tens of thousands of '{') cannot make the scan slow.
+# How many '{' or '[' candidates to try, so pathological input (tens of
+# thousands of '{') cannot make the scan slow.
 _VERDICT_MAX_CANDIDATES = 4096
 
 
+# Any of these outside the one object a pass came from means the reviewer said
+# something else about the verdict too, so the answer is not an unambiguous pass.
+_VERDICT_MARKER_RE = re.compile(
+    r"""["']verdict["']\s*:"""
+    r"""|\bverdict\s*[:=]\s*["']?(?:reject(?:ed)?|fail(?:ed)?|escalate|retry|error|no|pass)\b""",
+    re.IGNORECASE)
+
+
+class _VerdictObject(dict):
+    """A decoded JSON object that keeps what plain dict construction loses: a
+    duplicated "verdict" key, and a "verdict" nested in any of its values --
+    including under a sibling key that a later duplicate of the same name
+    erases from the built dict."""
+
+    nested_verdict = False
+    duplicate_verdict = False
+
+
+def _carries_verdict(value):
+    """Whether a decoded JSON value names a verdict anywhere inside it."""
+    if isinstance(value, _VerdictObject) and (value.nested_verdict or value.duplicate_verdict):
+        return True
+    if isinstance(value, dict):
+        return "verdict" in value or any(_carries_verdict(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_carries_verdict(v) for v in value)
+    return False
+
+
+def _verdict_pairs_hook(pairs):
+    """Build the object, then record what dict construction hides. Every pair is
+    inspected, never the built object's values: a duplicate key keeps only the
+    last value, and the discarded one may have carried a verdict."""
+    obj = _VerdictObject(pairs)
+    obj.duplicate_verdict = sum(1 for key, _value in pairs if key == "verdict") > 1
+    obj.nested_verdict = any(_carries_verdict(value) for _key, value in pairs)
+    return obj
+
+
+def _sole_verdict(obj, start, end, text):
+    """Whether the object at text[start:end] is the only verdict in the text."""
+    return (not obj.duplicate_verdict and not obj.nested_verdict
+            and not _VERDICT_MARKER_RE.search(text[:start] + "\n" + text[end:]))
+
+
 def parse_verdict(text) -> dict | None:
-    """Return the last JSON object in text whose 'verdict' is pass or reject.
+    """Return the reviewer's verdict object, or None when it is not unambiguous.
 
     Reviewers print chatter before or after the JSON (and ``` fences), and a
     reason may itself contain '{' or '}' (quoted regexes, JSON snippets), so
-    every '{' is a candidate start for json.JSONDecoder.raw_decode, scanned
-    from the end of the text. Objects that decode but carry no valid
-    'verdict' are skipped. Returns None when nothing qualifies.
+    every '{' or '[' is a candidate start for json.JSONDecoder.raw_decode.
+    Objects that decode but carry no valid 'verdict' are skipped.
+
+    Only top-level values are inspected: after a successful decode the scan
+    resumes past its end, so a 'verdict' nested inside an outer object or array
+    is never read as the reviewer's verdict.
+
+    A reject always wins over a pass. A pass is returned only when it is the
+    sole verdict in the whole output: one top-level verdict object, no
+    duplicated 'verdict' key, no 'verdict' nested inside it, and no
+    verdict-like marker anywhere outside its own JSON. Anything else is None,
+    so a broken or conflicting answer is never read as a pass.
     """
     if not text:
         return None
-    decoder = json.JSONDecoder()
-    pos = len(text)
-    for _ in range(_VERDICT_MAX_CANDIDATES):
-        idx = text.rfind("{", 0, pos)
-        if idx < 0:
-            break
-        pos = idx
+    decoder = json.JSONDecoder(object_pairs_hook=_verdict_pairs_hook)
+    found = []
+    idx = 0
+    candidates = 0
+    while idx < len(text) and candidates < _VERDICT_MAX_CANDIDATES:
+        if text[idx] not in "{[":
+            idx += 1
+            continue
+        candidates += 1
         try:
-            obj, _end = decoder.raw_decode(text, idx)
+            obj, end = decoder.raw_decode(text, idx)
         except ValueError:
+            idx += 1
             continue
         if isinstance(obj, dict) and obj.get("verdict") in _REVIEW_VERDICTS:
-            return obj
+            found.append((obj, idx, end))
+        idx = end if end > idx else idx + 1
+    if not found:
+        return None
+    rejects = [obj for obj, _start, _end in found if obj.get("verdict") == "reject"]
+    if rejects:
+        return rejects[-1]
+    obj, start, end = found[-1]
+    if len(found) == 1 and _sole_verdict(obj, start, end, text):
+        return obj
     return None
 
 

@@ -18,6 +18,34 @@ import fleet_testenv
 ROOT = Path(os.getcwd())
 BRACES = "regex {0,40} misses '{ ' headers and {\"a\": 1} payloads"
 
+# A broken reject example printed next to a valid pass: the pass is only what a
+# fixed answer would look like, so none of these may be read as a pass.
+MALFORMED_REJECT_WITH_PASS = (
+    '{"verdict": "reject", "reason": "line1\nline2"}\n{"verdict": "pass"}',
+    '{"verdict": "reject", "reason": "bad "quote""}\n{"verdict": "pass"}',
+    '{"verdict": "reject", "reason": "bad"\n{"verdict": "pass"}',
+    "{'verdict': 'reject', 'reason': 'bad'}\n{\"verdict\": \"pass\"}",
+    '{"verdict": "reject", "reason": "bad",}\n{"verdict": "pass"}',
+)
+# A verdict value outside pass/reject, next to a pass, is not a pass either.
+NON_CANONICAL_WITH_PASS = (
+    '{"verdict": "rejected", "reason": "x"}\n{"verdict": "pass"}',
+    '{"verdict": "fail"}\n{"verdict": "pass"}',
+    '{"verdict": "failed"}\n{"verdict": "pass"}',
+    '{"verdict": "no"}\n{"verdict": "pass"}',
+    '{"verdict": "error"}\n{"verdict": "pass"}',
+    '{"verdict": "retry"}\n{"verdict": "pass"}',
+    '{"verdict": "maybe"}\n{"verdict": "pass"}',
+    '{"verdict": "escalate", "reason": "cannot judge"}\n{"verdict": "pass"}',
+)
+# A pass that carries another verdict inside itself, however deeply: in a list
+# of dicts, in a list of lists, and under a sibling key a duplicate overwrites.
+NESTED_PASS_OBJECTS = (
+    '{"verdict":"pass","findings":[{"detail":{"verdict":"reject"}}]}',
+    '{"verdict":"pass","x":[[{"verdict":"reject"}]]}',
+    '{"verdict":"pass","findings":{"verdict":"reject"},"findings":[]}',
+)
+
 
 class ParseVerdictTest(unittest.TestCase):
     def setUp(self):
@@ -31,7 +59,7 @@ class ParseVerdictTest(unittest.TestCase):
             ('chatter\n' + json.dumps({"verdict": "reject", "reason": BRACES}), "reject", BRACES),
             (json.dumps({"verdict": "reject", "reason": BRACES}, indent=2) + "\nDone.\n", "reject", BRACES),
             ('{"verdict":"pass"}\n{"tokens": 1234, "cost": {"usd": 0.4}}\n', "pass", None),
-            ('{"verdict":"reject","reason":"first"}\nthen\n{"verdict":"pass"}', "pass", None),
+            ('{"verdict":"reject","reason":"first"}\nthen\n{"verdict":"pass"}', "reject", "first"),
             ('```json\n{"verdict": "reject", "reason": "x } y"}\n```', "reject", "x } y"),
         ]
         for text, verdict, reason in cases:
@@ -47,6 +75,40 @@ class ParseVerdictTest(unittest.TestCase):
                      "{" * 50000 + "x"):
             with self.subTest(text=text[:30]):
                 self.assertIsNone(self.f.parse_verdict(text))
+
+    def test_a_broken_reject_beside_a_pass_is_not_a_pass(self):
+        for text in MALFORMED_REJECT_WITH_PASS + NON_CANONICAL_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertIsNone(self.f.parse_verdict(text))
+
+    def test_a_duplicated_verdict_key_never_passes(self):
+        self.assertIsNone(self.f.parse_verdict(
+            '{"verdict": "reject", "reason": "bad", "verdict": "pass"}'))
+        got = self.f.parse_verdict('{"verdict": "pass", "verdict": "reject"}')
+        self.assertNotEqual(got and got["verdict"], "pass")
+
+    def test_a_verdict_nested_inside_the_pass_object_is_not_a_pass(self):
+        for text in NESTED_PASS_OBJECTS:
+            with self.subTest(text=text[:50]):
+                self.assertIsNone(self.f.parse_verdict(text))
+
+    def test_two_passes_are_not_an_unambiguous_pass(self):
+        self.assertIsNone(self.f.parse_verdict('{"verdict": "pass"}\n{"verdict": "pass"}'))
+
+    def test_a_clean_lone_pass_keeps_parsing(self):
+        for text in ('thinking...\n{"verdict":"pass"}\nDone.\n',
+                     '{"verdict":"pass"}\n{"tokens": 1234}'):
+            with self.subTest(text=text[:40]):
+                self.assertEqual(self.f.parse_verdict(text)["verdict"], "pass")
+
+    def test_a_clean_lone_reject_keeps_its_empty_reason(self):
+        got = self.f.parse_verdict('{"verdict": "reject"}')
+        self.assertEqual(got["verdict"], "reject")
+        self.assertNotIn("reason", got)
+
+    def test_a_real_conflict_still_rejects(self):
+        got = self.f.parse_verdict('{"verdict": "reject", "reason": "bad"}\n{"verdict": "pass"}')
+        self.assertEqual((got["verdict"], got["reason"]), ("reject", "bad"))
 
 
 class RunnerParseReviewOutputTest(unittest.TestCase):
@@ -116,6 +178,35 @@ class RunnerParseReviewOutputTest(unittest.TestCase):
                 verdict, reason = self.parse(text)
                 self.assertEqual(verdict, "retry")
                 self.assertTrue(reason.startswith("unparseable review output: "))
+
+    def test_a_broken_reject_beside_a_pass_is_a_retry(self):
+        for text in MALFORMED_REJECT_WITH_PASS + NON_CANONICAL_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "retry")
+
+    def test_a_duplicated_verdict_key_never_passes(self):
+        self.assertEqual(self.parse(
+            '{"verdict": "reject", "reason": "bad", "verdict": "pass"}')[0], "retry")
+        self.assertNotEqual(self.parse('{"verdict": "pass", "verdict": "reject"}')[0], "pass")
+
+    def test_a_verdict_nested_inside_the_pass_object_is_a_retry(self):
+        for text in NESTED_PASS_OBJECTS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "retry")
+
+    def test_two_passes_are_a_retry(self):
+        self.assertEqual(self.parse('{"verdict": "pass"}\n{"verdict": "pass"}')[0], "retry")
+
+    def test_a_clean_lone_pass_keeps_parsing(self):
+        self.assertEqual(self.parse('thinking...\n{"verdict":"pass"}\nDone.\n'), ("pass", ""))
+        self.assertEqual(self.parse('{"verdict":"pass"}\n{"tokens": 1234}'), ("pass", ""))
+
+    def test_a_clean_lone_reject_keeps_its_empty_reason(self):
+        self.assertEqual(self.parse('{"verdict": "reject"}'), ("reject", ""))
+
+    def test_a_real_conflict_still_names_the_conflict(self):
+        self.assertEqual(self.parse('{"verdict": "reject"}\n{"verdict": "pass"}'),
+                         ("reject", "conflicting verdicts in reviewer output"))
 
 
 class EndToEndTest(unittest.TestCase):

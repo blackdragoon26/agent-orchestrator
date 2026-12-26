@@ -1234,6 +1234,35 @@ class ReadOnlyPlannerTest(unittest.TestCase):
         self.assertIn("CODING sandbox", self.claude.calls[0]["prompt"])
 
 
+# A broken reject example printed next to a valid pass: the pass is only what a
+# fixed answer would look like, so none of these may be read as a pass.
+MALFORMED_REJECT_WITH_PASS = (
+    '{"verdict": "reject", "reason": "line1\nline2"}\n{"verdict": "pass"}',
+    '{"verdict": "reject", "reason": "bad "quote""}\n{"verdict": "pass"}',
+    '{"verdict": "reject", "reason": "bad"\n{"verdict": "pass"}',
+    "{'verdict': 'reject', 'reason': 'bad'}\n{\"verdict\": \"pass\"}",
+    '{"verdict": "reject", "reason": "bad",}\n{"verdict": "pass"}',
+)
+# A verdict value outside pass/reject, next to a pass, is not a pass either.
+NON_CANONICAL_WITH_PASS = (
+    '{"verdict": "rejected", "reason": "x"}\n{"verdict": "pass"}',
+    '{"verdict": "fail"}\n{"verdict": "pass"}',
+    '{"verdict": "failed"}\n{"verdict": "pass"}',
+    '{"verdict": "no"}\n{"verdict": "pass"}',
+    '{"verdict": "error"}\n{"verdict": "pass"}',
+    '{"verdict": "retry"}\n{"verdict": "pass"}',
+    '{"verdict": "maybe"}\n{"verdict": "pass"}',
+    '{"verdict": "escalate", "reason": "cannot judge"}\n{"verdict": "pass"}',
+)
+# A pass that carries another verdict inside itself, however deeply: in a list
+# of dicts, in a list of lists, and under a sibling key a duplicate overwrites.
+NESTED_PASS_OBJECTS = (
+    '{"verdict":"pass","findings":[{"detail":{"verdict":"reject"}}]}',
+    '{"verdict":"pass","x":[[{"verdict":"reject"}]]}',
+    '{"verdict":"pass","findings":{"verdict":"reject"},"findings":[]}',
+)
+
+
 class ReviewVerdictParseTest(unittest.TestCase):
     """A reviewer's verdict is only read from top-level JSON, and a reject wins.
 
@@ -1302,6 +1331,47 @@ class ReviewVerdictParseTest(unittest.TestCase):
             with self.subTest(text=text[:30]):
                 verdict, _reason = fleet_cockpit_chat._parse_review_verdict(text)
                 self.assertEqual(verdict, "error")
+
+    def test_a_broken_reject_beside_a_pass_is_an_error(self):
+        for text in MALFORMED_REJECT_WITH_PASS + NON_CANONICAL_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                verdict, _reason = fleet_cockpit_chat._parse_review_verdict(text)
+                self.assertEqual(verdict, "error")
+
+    def test_a_duplicated_verdict_key_never_passes(self):
+        verdict, _reason = fleet_cockpit_chat._parse_review_verdict(
+            '{"verdict": "reject", "reason": "bad", "verdict": "pass"}')
+        self.assertEqual(verdict, "error")
+        verdict, _reason = fleet_cockpit_chat._parse_review_verdict(
+            '{"verdict": "pass", "verdict": "reject"}')
+        self.assertNotEqual(verdict, "pass")
+
+    def test_a_verdict_nested_inside_the_pass_object_is_an_error(self):
+        for text in NESTED_PASS_OBJECTS:
+            with self.subTest(text=text[:50]):
+                verdict, _reason = fleet_cockpit_chat._parse_review_verdict(text)
+                self.assertEqual(verdict, "error")
+
+    def test_two_passes_are_an_error(self):
+        verdict, _reason = fleet_cockpit_chat._parse_review_verdict(
+            '{"verdict": "pass"}\n{"verdict": "pass"}')
+        self.assertEqual(verdict, "error")
+
+    def test_a_clean_lone_pass_keeps_parsing(self):
+        for text in ('thinking...\n{"verdict":"pass"}\nDone.\n',
+                     '{"verdict":"pass"}\n{"tokens": 1234}'):
+            with self.subTest(text=text[:40]):
+                verdict, _reason = fleet_cockpit_chat._parse_review_verdict(text)
+                self.assertEqual(verdict, "pass")
+
+    def test_a_clean_lone_reject_keeps_its_empty_reason(self):
+        verdict, reason = fleet_cockpit_chat._parse_review_verdict('{"verdict": "reject"}')
+        self.assertEqual((verdict, reason), ("reject", ""))
+
+    def test_a_real_conflict_still_names_the_conflict(self):
+        verdict, reason = fleet_cockpit_chat._parse_review_verdict(
+            '{"verdict": "reject"}\n{"verdict": "pass"}')
+        self.assertEqual((verdict, reason), ("reject", "conflicting verdicts in reviewer output"))
 
 
 class MachineNameTest(EngineFixture):

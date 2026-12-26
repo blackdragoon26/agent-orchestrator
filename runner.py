@@ -1085,6 +1085,51 @@ def _error_detail(body):
     return "no detail"
 
 
+# Any of these outside the one object a pass came from means the reviewer said
+# something else about the verdict too, so the answer is not an unambiguous pass.
+_VERDICT_MARKER_RE = re.compile(
+    r"""["']verdict["']\s*:"""
+    r"""|\bverdict\s*[:=]\s*["']?(?:reject(?:ed)?|fail(?:ed)?|escalate|retry|error|no|pass)\b""",
+    re.IGNORECASE)
+
+
+class _VerdictObject(dict):
+    """A decoded JSON object that keeps what plain dict construction loses: a
+    duplicated "verdict" key, and a "verdict" nested in any of its values --
+    including under a sibling key that a later duplicate of the same name
+    erases from the built dict."""
+
+    nested_verdict = False
+    duplicate_verdict = False
+
+
+def _carries_verdict(value):
+    """Whether a decoded JSON value names a verdict anywhere inside it."""
+    if isinstance(value, _VerdictObject) and (value.nested_verdict or value.duplicate_verdict):
+        return True
+    if isinstance(value, dict):
+        return "verdict" in value or any(_carries_verdict(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_carries_verdict(v) for v in value)
+    return False
+
+
+def _verdict_pairs_hook(pairs):
+    """Build the object, then record what dict construction hides. Every pair is
+    inspected, never the built object's values: a duplicate key keeps only the
+    last value, and the discarded one may have carried a verdict."""
+    obj = _VerdictObject(pairs)
+    obj.duplicate_verdict = sum(1 for key, _value in pairs if key == "verdict") > 1
+    obj.nested_verdict = any(_carries_verdict(value) for _key, value in pairs)
+    return obj
+
+
+def _sole_verdict(obj, start, end, text):
+    """Whether the object at text[start:end] is the only verdict in the text."""
+    return (not obj.duplicate_verdict and not obj.nested_verdict
+            and not _VERDICT_MARKER_RE.search(text[:start] + "\n" + text[end:]))
+
+
 class Runner:
     def __init__(self, args, *, clock=None, sleep=None, clone_fn=None, fetch_fn=None):
         self.queue = args.queue.rstrip("/")
@@ -3666,9 +3711,13 @@ class Runner:
         scan. Only top-level values are inspected: after a successful decode
         the scan resumes past its end, so a ``{"verdict": "pass"}`` nested
         inside an outer object or array can never override it. Conflicting
-        top-level verdicts fail closed -- a reject always wins over a pass."""
+        top-level verdicts fail closed -- a reject always wins over a pass -- and
+        so does every unclear answer: a pass counts only when it is the single
+        verdict in the whole output, with no duplicated or nested 'verdict'
+        key and no verdict-like marker anywhere outside its own JSON.
+        """
         cleaned = str(out_s or "").strip()
-        decoder = json.JSONDecoder()
+        decoder = json.JSONDecoder(object_pairs_hook=_verdict_pairs_hook)
         found = []
         idx = 0
         while idx < len(cleaned):
@@ -3683,22 +3732,29 @@ class Runner:
             if isinstance(obj, dict):
                 kind = str(obj.get("verdict") or "").strip().lower()
                 if kind in ("pass", "reject", "escalate"):
-                    found.append(obj)
+                    found.append((obj, idx, end))
             idx = end if end > idx else idx + 1
-        if found:
-            kinds = {str(obj.get("verdict") or "").strip().lower() for obj in found}
-            if "pass" in kinds and "reject" in kinds:
-                # Fail closed: reporting a retry would let the fallback
-                # reviewer turn an explicit reject into a pass.
-                rejects = [obj for obj in found
-                           if str(obj.get("verdict") or "").strip().lower() == "reject"]
-                reject = rejects[-1]
-                return ("reject", str(reject.get("reason") or "").strip()
-                        or "conflicting verdicts in reviewer output")
-            chosen = found[-1]
-            return (str(chosen.get("verdict") or "").strip().lower(),
-                    str(chosen.get("reason") or ""))
-        return "retry", "unparseable review output: %s" % out_s[-200:]
+        if not found:
+            return "retry", "unparseable review output: %s" % out_s[-200:]
+        kinds = {str(obj.get("verdict") or "").strip().lower()
+                 for obj, _start, _end in found}
+        if "pass" in kinds and "reject" in kinds:
+            # Fail closed: reporting a retry would let the fallback
+            # reviewer turn an explicit reject into a pass.
+            rejects = [obj for obj, _start, _end in found
+                       if str(obj.get("verdict") or "").strip().lower() == "reject"]
+            reject = rejects[-1]
+            return ("reject", str(reject.get("reason") or "").strip()
+                    or "conflicting verdicts in reviewer output")
+        if "pass" in kinds:
+            obj, start, end = found[-1]
+            if len(found) == 1 and _sole_verdict(obj, start, end, cleaned):
+                return ("pass", str(obj.get("reason") or ""))
+            return "retry", ("ambiguous review output (nested, duplicated or "
+                             "multiple verdicts): %s" % out_s[-200:])
+        chosen = found[-1][0]
+        return (str(chosen.get("verdict") or "").strip().lower(),
+                str(chosen.get("reason") or ""))
 
     def _handle_review(self, lease, attempt_id, repo, base_sha, worktree,
                        attempt_dir, state, acceptance_prefix=None):
