@@ -5,17 +5,19 @@
     fleet gpu plug --queue URL --project NAME --repo HTTPS_URL --token-file FILE
     fleet gpu plug --queue URL --project NAME --repo HTTPS_URL --rented
     fleet gpu plug --ssh USER@LAPTOP ... (a Windows machine, used from this one)
+    fleet gpu plug --all-projects --allowed-remotes FILE ... (every project on the queue)
     fleet gpu unplug
     fleet gpu job --ssh USER@LAPTOP ... (one container job, without the queue)
-    fleet gpu allow CODE (a privileged container, for one job, once)
+    fleet gpu allow --ssh USER@LAPTOP CODE (runs one privileged job, once)
 
 plug stays in the foreground and is a normal pull runner (runner.py) with fixed
-limits: work only, never reviews, one task at a time, one repo, and only tasks
+limits: work only, never reviews, one task at a time, and only tasks
 that ask for the "gpu" tag. It needs no AI login: workers/gpu_run.sh runs the
 command a task names and sends the output back as gpu-result.txt.
 """
 
 import argparse
+import contextlib
 import fcntl
 import getpass
 import json
@@ -26,6 +28,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -44,6 +47,7 @@ REMOTE_DIR = ".fleet-gpu-run"
 UNPLUG_TIMEOUT = 120
 TASK_FILES_MAX = 4 * 1024 * 1024  # wanted files travel in the task's patch
 JOB_FILES_MAX = 20 * 1024 ** 3
+ASKED_LIMIT = 7200  # seconds, for a task's privileged job
 # Logins a rented machine must not hold while it is plugged in.
 LOGIN_FILES = ("~/.config/gh/hosts.yml", "~/.git-credentials", "~/.netrc",
                "~/.claude/.credentials.json", "~/.codex/auth.json", "~/.vibe/.env")
@@ -184,7 +188,7 @@ def describe(cards):
     return ", ".join("%s (%d MiB)" % card for card in cards)
 
 
-def wait_for(host, idle, sleep=time.sleep):
+def wait_for(host, idle, sleep=time.sleep, meanwhile=lambda: None):
     """detect(host), waiting while it fails and saying each new reason once."""
     said = None
     while True:
@@ -196,6 +200,7 @@ def wait_for(host, idle, sleep=time.sleep):
             if str(error) != said:
                 said = str(error)
                 _say(said + "; trying again until it works")
+            meanwhile()
             sleep(idle)
 
 
@@ -320,10 +325,12 @@ def _only_zombies(group, proc="/proc"):
 
 class GpuRunner(runner.Runner):
     """runner.Runner plus three things: the card is checked before every lease,
-    its one repo is always fetched, and unplugging hands the task back."""
+    its repos are always fetched, and unplugging hands the task back."""
 
     gpu = ""
     host = None
+    base_tags = ()
+    _connected = False
     _attempt = None
 
     def _capacity_short(self):
@@ -331,13 +338,29 @@ class GpuRunner(runner.Runner):
             raise KeyboardInterrupt
         if self.host:
             # Say nothing to the queue while it is off, so it shows as offline.
-            wait_for(self.host, self.idle, self.sleep)
+            self.connect()
             return super()._capacity_short()
         try:
             detect()
         except GpuError as error:
             return "GPU not working: %s" % error
         return super()._capacity_short()
+
+    def connect(self):
+        """Wait until the host works. It may have changed while it was away."""
+        cards = wait_for(self.host, self.idle, self.sleep, self._while_off)[1]
+        if not self._connected:
+            self.gpu = describe(cards)
+            self.tags = list(self.base_tags) + (["linux-container"] if _has_linux(self.host) else [])
+            os.environ["FLEET_GPU"] = self.gpu
+            self._connected = True
+            _say("GPU ok: " + self.gpu)
+
+    def _while_off(self):
+        self._connected = False
+        if self.allowed_remotes:  # new projects are cloned and deleted ones confirmed
+            self.reload_projects()
+            self.sync_projects()
 
     def _health_payload(self, ok, **extra):
         return super()._health_payload(ok, gpu=self.gpu, **extra)
@@ -495,10 +518,17 @@ def cmd_plug(args):
     if args.rented == bool(args.token_file):
         raise GpuError("give --token-file on your own machine, or --rented "
                        "(which asks for the token and never saves it)")
-    if not runner._PROJECT.fullmatch(args.project) or args.project in (".", ".."):
+    if bool(args.project) != bool(args.repo) or not (args.project or args.all_projects):
+        raise GpuError("give --project and --repo, or --all-projects, or both")
+    if args.project and (not runner._PROJECT.fullmatch(args.project) or args.project in (".", "..")):
         raise GpuError("invalid project name")
-    if not runner.is_valid_remote_url(args.repo):
+    if args.repo and not runner.is_valid_remote_url(args.repo):
         raise GpuError("--repo must be a plain https:// URL with no login in it")
+    allowed = None
+    if args.all_projects:
+        allowed = runner._load_allowed_remotes(args.allowed_remotes) if args.allowed_remotes else None
+        if args.rented or not allowed:
+            raise GpuError("--all-projects needs --allowed-remotes FILE and does not go with --rented")
     if args.ssh and (args.rented or not _SSH_HOST.fullmatch(args.ssh)):
         raise GpuError("--ssh needs USER@MACHINE and does not go with --rented")
     if args.rented:
@@ -513,47 +543,53 @@ def cmd_plug(args):
         lock.truncate(0)
         lock.write(str(os.getpid()))
         lock.flush()
-        vendor, cards = wait_for(args.ssh, args.idle) if args.ssh else detect()
-        _say("GPU ok: %s, %s" % (vendor, describe(cards)))
+        vendor, cards = ("nvidia", []) if args.ssh else detect()
+        if cards:
+            _say("GPU ok: %s, %s" % (vendor, describe(cards)))
         token = _token(args)
         if args.rented:
             home = tempfile.mkdtemp(prefix=".fleet-gpu-rented-", dir=os.path.expanduser("~"))
         else:
             home = os.path.expanduser(HOME)
             os.makedirs(home, mode=0o700, exist_ok=True)
-        repo = os.path.join(home, "repos", args.project)
-        os.makedirs(os.path.dirname(repo), exist_ok=True)
+        clones = Path(home, "clones")  # of --all-projects; the runner manages these
         # The lock is ours, so worktrees and output here are left over from a stop.
         for name in ("work", "tmp"):
             shutil.rmtree(os.path.join(home, name), ignore_errors=True)
+        for half in clones.glob(".tmp-*"):
+            shutil.rmtree(half, ignore_errors=True)
         os.mkdir(os.path.join(home, "tmp"))
         os.environ["TMPDIR"] = os.path.join(home, "tmp")
-        _clone(args.repo, repo)
+        projects = {}
+        if args.project:
+            repo = os.path.join(home, "repos", args.project)
+            os.makedirs(os.path.dirname(repo), exist_ok=True)
+            _clone(args.repo, repo)
+            projects[args.project] = {"path": repo, "roles": ["work"], "acceptance_prefix": None}
         rented = ["rented"] if args.rented else []
-        system = ["windows" if args.ssh else "linux"]
-        if args.ssh and _has_linux(args.ssh):
-            system.append("linux-container")
+        tags = ["gpu", vendor, "windows" if args.ssh else "linux"] + rented
         machine = GpuRunner(SimpleNamespace(
             queue=args.queue, token=token, home=home, heartbeat=15, idle=args.idle, pool=1,
             providers=["gpu"], reviews={},
             adapters={"gpu": runner.RUNNER_DIR / "workers" / "gpu_run.sh"},
-            projects={args.project: {"path": repo, "roles": ["work"],
-                                     "acceptance_prefix": None}},
+            projects=projects, allowed_remotes=allowed, clone_dir=str(clones),
             arch="amd64" if args.ssh else runner._normalize_arch(platform.machine()),
             roles=["work"],
-            tags=["gpu", vendor] + system + rented,
+            tags=tags,
             opt_in_tags=["gpu"] + rented,
             _defer_auto_load=True))
-        machine.gpu = describe(cards)
-        machine.host = args.ssh
-        os.environ["FLEET_GPU"] = machine.gpu
+        machine.gpu = os.environ["FLEET_GPU"] = describe(cards)
+        machine.host, machine.base_tags = args.ssh, tags
         os.environ["FLEET_GPU_SSH"] = args.ssh or ""
+        os.environ["FLEET_GPU_ALLOW"] = args.allow_with or ""
+        if args.ssh:
+            machine.connect()
         status, _ = machine.post("/v1/runners/health", machine._health_payload(True))
         if status != 200:
             raise GpuError("the queue cannot be reached" if status is None
                            else "the queue refused this machine (status %s)" % status)
         _say("plugged in: %s, only tasks tagged %s. Ctrl-C or 'fleet gpu unplug' to leave."
-             % (args.project, "+".join(machine.opt_in_tags)))
+             % ("all projects" if allowed else args.project, "+".join(machine.opt_in_tags)))
         try:
             machine.run(False)
         except KeyboardInterrupt:
@@ -573,34 +609,51 @@ def _git_out(*args):
     return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
 
 
+def _run_container(host, spec, repo, *args, **kwargs):
+    if not spec["sent"]:
+        return linux.run(host, spec, *args, **kwargs)
+    with tempfile.TemporaryDirectory() as folder:
+        source = linux.pack_source(repo, spec["commit"], os.path.join(folder, "src"))
+        return linux.run(host, spec, *args, source=source, **kwargs)
+
+
+def _ask(command, spec, repo, limit, max_bytes):
+    """The first try of a privileged job only asks; the same job again gets the result."""
+    code = linux.ask_person(spec, repo, limit, max_bytes)
+    print("fleet: this job wants a privileged container, so a person has to start it. The person "
+          "pastes this:\n\n    %s %s\n\nIt runs the job. After that, send exactly the same job "
+          "again: it gets the log and the files. They are also in ~/%s/%s on this machine once "
+          "exit-code is there." % (command, code, linux.ASKED, code), flush=True)
+    return 1
+
+
 def cmd_run_there(args):
     host = os.environ["FLEET_GPU_SSH"]
+    out = os.environ["FLEET_GPU_OUT"]
     try:
         spec = linux.parse_task(Path(args.prompt).read_text(encoding="utf-8", errors="replace"),
                                 _git_out("remote", "get-url", "origin"), _git_out("rev-parse", "HEAD"))
         if spec is None:
             return run_there(host, args.command)
-        linux.check_allowed(spec)
+        if spec["privileged"]:  # never from here, whoever says yes
+            code = linux.take_result(spec, out)
+            if code is not None:
+                return code
+            command = os.environ.get("FLEET_GPU_ALLOW")
+            if not command:
+                raise GpuError("privileged jobs are off here (fleet gpu plug --allow-with)")
+            return _ask(command, spec, ".", ASKED_LIMIT, TASK_FILES_MAX)
         # The runner stops it at the task's own limit.
-        return linux.run(host, spec, os.environ["FLEET_GPU_OUT"], 86400, TASK_FILES_MAX)
+        return _run_container(host, spec, ".", out, 86400, TASK_FILES_MAX)
     except GpuError as error:  # the task's own mistake: a result, not a lost machine
         print("fleet: %s" % error)
         return 1
 
 
-def cmd_job(args):
-    if not _SSH_HOST.fullmatch(args.ssh):
-        raise GpuError("--ssh needs USER@MACHINE")
-    spec = linux.make_spec(args.run, args.image, args.dockerfile, args.repo, args.commit,
-                           args.file, "lowkey" if args.lowkey else "", args.privileged)
-    out = Path(args.out)
-    if out.exists() and any(out.iterdir()):
-        raise GpuError("%s is not empty" % out)
-    linux.check_allowed(spec)
-    out.mkdir(parents=True, exist_ok=True)
-    # Everything the job prints goes to the screen and into log.txt.
-    tee = subprocess.Popen(["tee", str(out / "log.txt")], stdin=subprocess.PIPE,
-                           start_new_session=True)
+@contextlib.contextmanager
+def _logged(path):
+    """Everything printed meanwhile, also by commands, goes to the screen and into path."""
+    tee = subprocess.Popen(["tee", str(path)], stdin=subprocess.PIPE, start_new_session=True)
     screen = os.dup(1), os.dup(2)
     os.dup2(tee.stdin.fileno(), 1)
     os.dup2(tee.stdin.fileno(), 2)
@@ -608,23 +661,116 @@ def cmd_job(args):
     try:
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, _interrupt)
-        code = linux.run(args.ssh, spec, out / "files", args.limit, JOB_FILES_MAX, by_hand=True)
+        yield
     finally:
         sys.stdout.flush()
         for copy, real in zip(screen, (1, 2)):
             os.dup2(copy, real)
             os.close(copy)
         tee.wait()
+
+
+def _ssh_name(name):
+    if not _SSH_HOST.fullmatch(name):
+        raise GpuError("%r is not USER@MACHINE" % name)
+    return name
+
+
+def cmd_job(args):
+    _ssh_name(args.ssh)
+    repo, commit, sent = args.repo, args.commit, False
+    if repo and not repo.startswith("https://"):  # a local repo: its commit is sent along
+        sent = True
+        commit = _git_out("-C", repo, "rev-parse", "--verify", (commit or "HEAD") + "^{commit}")
+        if not commit:
+            raise GpuError("no such commit in %s" % repo)
+        if _git_out("-C", repo, "status", "--porcelain"):
+            sys.stderr.write("fleet gpu: %s has uncommitted changes; they are not sent\n" % repo)
+    spec = linux.make_spec(args.run, args.image, args.dockerfile,
+                           _git_out("-C", repo, "remote", "get-url", "origin") if sent else repo,
+                           commit, args.file, "lowkey" if args.lowkey else "", args.privileged, sent)
+    out = Path(args.out)
+    if out.exists() and any(out.iterdir()):
+        raise GpuError("%s is not empty" % out)
+    result = None
+    if spec["privileged"] and not sys.stdin.isatty():
+        with contextlib.redirect_stdout(sys.stderr):
+            if not (linux.asked_folder(linux.code_of(spec)) / "exit-code").exists():
+                return _ask("%s gpu allow --ssh %s" % (runner.RUNNER_DIR / "bin" / "fleet", args.ssh),
+                            spec, repo, args.limit, JOB_FILES_MAX)
+        result = linux.take_result
+    elif spec["privileged"] and not linux.confirm(spec):
+        raise GpuError("not started")
+    out.mkdir(parents=True, exist_ok=True)
+    with _logged(out / "log.txt"):
+        if result:
+            code = result(spec, out / "files")
+        else:
+            code = _run_container(args.ssh, spec, repo, out / "files", args.limit, JOB_FILES_MAX,
+                                  by_hand=True)
     if code == LOST:
         raise GpuError("lost the connection to the GPU machine; is it still on?")
     _say("exit code %d; log and files are in %s" % (code, out))
     return code
 
 
-def cmd_allow(args):
-    if not sys.stdin.isatty():
-        raise GpuError("only a person at a terminal can allow this")
-    _say("allowed, once" if linux.allow(args.code) else "not allowed")
+def _run_asked(args, folder, result, ask=input):
+    """Shows the job in folder, asks, and leaves its log, files and exit code in result."""
+    if (folder / "exit-code").exists():
+        raise GpuError("that job ran already; its result waits for whoever sent it")
+    spec, limit, max_bytes = linux.load_asked(folder, args.code)
+    if not linux.confirm(spec, ask):
+        raise GpuError("not started")
+    with _logged(result / "log.txt"):
+        code = linux.run(args.ssh, spec, result / "files", limit, max_bytes, by_hand=True,
+                         source=folder / "src" if spec["sent"] else None)
+    if code == LOST:
+        raise GpuError("lost the connection to the GPU machine; is it still on? "
+                       "Then paste the same command again")
+    (result / "exit-code").write_text("%d\n" % code)
+    return code
+
+
+def cmd_allow(args, ask=input):
+    if ask is input and not sys.stdin.isatty():
+        raise GpuError("only a person at a terminal can start this")
+    _ssh_name(args.ssh)
+    if not re.fullmatch(r"[0-9a-f]{12}", args.code):
+        raise GpuError("that is not a code")
+    if not args.asked_on:
+        folder = linux.asked_folder(args.code)
+        code = _run_asked(args, folder, folder, ask)
+        _say("exit code %d; whoever sent the job gets the result by sending it again" % code)
+        return 0
+    there = [*SSH, _ssh_name(args.asked_on)]
+    path = "%s/%s" % (linux.ASKED, args.code)
+    with tempfile.TemporaryDirectory() as asked:
+        fetch = subprocess.Popen(there + ["tar -C %s -cf - ." % path], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE)
+        with contextlib.suppress(tarfile.TarError, EOFError):
+            linux.unpack(fetch.stdout, asked, JOB_FILES_MAX)
+        fetch.stdout.close()
+        if fetch.wait():
+            raise GpuError("could not get that job from %s" % args.asked_on)
+        result = Path(tempfile.mkdtemp(prefix="fleet-gpu-result-"))
+        try:
+            code = _run_asked(args, Path(asked), result, ask)
+        except BaseException:
+            shutil.rmtree(result, ignore_errors=True)
+            raise
+    # exit-code goes last: with it the result counts as complete.
+    names = [name for name in ("log.txt", "files", "exit-code") if (result / name).exists()]
+    with tempfile.TemporaryFile() as packed:
+        with tarfile.open(fileobj=packed, mode="w") as tar:
+            for name in names:
+                tar.add(str(result / name), name)
+        packed.seek(0)
+        if subprocess.run(there + ["tar -C %s -xf -" % path], stdin=packed).returncode:
+            raise GpuError("the job ran (exit code %d), but its result could not be sent to %s; "
+                           "it is in %s" % (code, args.asked_on, result))
+    shutil.rmtree(result)
+    _say("exit code %d; the result is on %s, and whoever sent the job gets it by sending it again"
+         % (code, args.asked_on))
     return 0
 
 
@@ -655,8 +801,15 @@ def main(argv=None):
     sub.add_parser("check", help="show the card and its memory").set_defaults(fn=cmd_check)
     plug = sub.add_parser("plug", help="check the card, then take GPU tasks until unplugged")
     plug.add_argument("--queue", required=True, metavar="URL")
-    plug.add_argument("--project", required=True, help="the project's name on the queue")
-    plug.add_argument("--repo", required=True, metavar="HTTPS_URL")
+    plug.add_argument("--project", default="", help="a project's name on the queue")
+    plug.add_argument("--repo", default="", metavar="HTTPS_URL")
+    plug.add_argument("--all-projects", action="store_true",
+                      help="serve every project registered on the queue, also later ones")
+    plug.add_argument("--allowed-remotes", metavar="FILE",
+                      help="with --all-projects: where clones may come from (as for runner.py)")
+    plug.add_argument("--allow-with", metavar="COMMAND",
+                      help="lets tasks ask for a privileged container. COMMAND is what a person "
+                           "pastes on their own machine, ending in: fleet gpu allow --ssh ... --from ...")
     plug.add_argument("--token-file", help="this runner's token (mode 0600), own machine only")
     plug.add_argument("--ssh", metavar="USER@MACHINE",
                       help="use the NVIDIA card of a Windows machine over ssh")
@@ -667,8 +820,10 @@ def main(argv=None):
     sub.add_parser("unplug", help="stop and hand a running task back").set_defaults(fn=cmd_unplug)
     job = sub.add_parser("job", help="run one container job on a Windows machine, without the queue")
     job.add_argument("--ssh", required=True, metavar="USER@MACHINE")
-    job.add_argument("--repo", default="", metavar="HTTPS_URL")
-    job.add_argument("--commit", default="", help="the full 40 characters")
+    job.add_argument("--repo", default="", metavar="HTTPS_URL|FOLDER",
+                     help="a public repo, or a local one, whose commit is then sent along")
+    job.add_argument("--commit", default="",
+                     help="the full 40 characters; for a local repo any name, or none for HEAD")
     job.add_argument("--image", default="")
     job.add_argument("--dockerfile", default="", metavar="PATH", help="in the repo; builds it there")
     job.add_argument("--run", required=True, metavar="COMMAND")
@@ -676,10 +831,13 @@ def main(argv=None):
                      help="a file or folder to bring back; may be given more than once")
     job.add_argument("--out", required=True, metavar="FOLDER", help="for log.txt and the files")
     job.add_argument("--lowkey", action="store_true", help="a quarter of the machine, not all of it")
-    job.add_argument("--privileged", action="store_true", help="needs 'fleet gpu allow' each time")
+    job.add_argument("--privileged", action="store_true", help="a person has to start it, each time")
     job.add_argument("--limit", type=int, default=3600, metavar="SECONDS")
     job.set_defaults(fn=cmd_job)
-    allow = sub.add_parser("allow", help="allow a privileged container for one job, once")
+    allow = sub.add_parser("allow", help="run one waiting job in a privileged container, once")
+    allow.add_argument("--ssh", required=True, metavar="USER@MACHINE")
+    allow.add_argument("--from", dest="asked_on", metavar="MACHINE",
+                       help="where the job waits, if not here; its result goes back there")
     allow.add_argument("code")
     allow.set_defaults(fn=cmd_allow)
     there = sub.add_parser("run-there")  # used by workers/gpu_run.sh

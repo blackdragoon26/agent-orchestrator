@@ -16,6 +16,8 @@ import shlex
 import shutil
 import subprocess
 import tarfile
+import tempfile
+import time
 from pathlib import Path
 
 SSH = ("ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
@@ -26,7 +28,8 @@ WSL = r"C:\Program Files\WSL\wsl.exe"
 DIR = ".fleet-gpu-linux"  # in the Windows user's home
 DISTRO = "fleet-job"
 HAND = DIR + r"\by-hand"  # exists while a job runs that nobody leased from the queue
-ALLOWED = "~/.fleet-gpu-allow"
+ASKED = ".fleet-gpu-asked"  # in the home of whoever asks for a privileged job
+ASKED_DAYS = 7
 UBUNTU = ("https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/"
           "ubuntu-base-24.04.5-base-amd64.tar.gz",
           "e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86")
@@ -51,15 +54,18 @@ def _inside(path):
     return bool(path) and "\\" not in path and ".." not in path.split("/") and path.isprintable()
 
 
-def make_spec(run, image="", dockerfile="", repo="", commit="", files=(), mode="", privileged=False):
-    """A checked job, or GpuError."""
+def make_spec(run, image="", dockerfile="", repo="", commit="", files=(), mode="", privileged=False,
+              sent=False):
+    """A checked job, or GpuError. sent: its code comes with it instead of from repo."""
+    if sent and not _REPO.fullmatch(repo):
+        repo = ""  # then it only says where the submodules' relative URLs start
     if not run:
         raise GpuError("the job has no command")
     if bool(image) == bool(dockerfile):
         raise GpuError("give either an image or a Dockerfile")
     if image and not _IMAGE.fullmatch(image):
         raise GpuError("that is not an image name")
-    if bool(repo) != bool(commit) or (dockerfile and not repo):
+    if (bool(repo) != bool(commit) and not (sent and commit)) or (dockerfile and not commit):
         raise GpuError("a Dockerfile needs a repo, and a repo needs a commit")
     if repo and not _REPO.fullmatch(repo):
         raise GpuError("the job's repo must be a plain https:// URL with no login in it")
@@ -73,12 +79,13 @@ def make_spec(run, image="", dockerfile="", repo="", commit="", files=(), mode="
     if mode not in MODES:
         raise GpuError("the mode is all-in or lowkey")
     return {"run": run, "image": image, "dockerfile": dockerfile, "repo": repo, "commit": commit,
-            "files": list(files), "mode": mode, "privileged": bool(privileged)}
+            "files": list(files), "mode": mode, "privileged": bool(privileged),
+            "sent": bool(sent)}
 
 
 def parse_task(text, repo="", commit=""):
     """The job in a task's gpu-...: lines, or None when it wants no container.
-    Without its own repo it uses the task's."""
+    Without a repo of its own it gets the task's code, which is sent along."""
     found = {}
     for key, value in _LINE.findall(text):
         found.setdefault(key, value)
@@ -86,58 +93,100 @@ def parse_task(text, repo="", commit=""):
         return None
     if found.get("privileged", "no") not in ("yes", "no"):
         raise GpuError("gpu-privileged is yes or no")
-    if "repo" not in found and "commit" not in found:
+    sent = "repo" not in found and "commit" not in found
+    if sent:
         found.update(repo=repo, commit=commit)
     return make_spec(found.get("run", ""), found.get("image", ""), found.get("dockerfile", ""),
                      found.get("repo", ""), found.get("commit", ""),
                      found.get("files", "").replace(",", " ").split(),
                      found.get("mode", "").replace(" ", "-"),
-                     found.get("privileged") == "yes")
+                     found.get("privileged") == "yes", sent)
 
 
-# -- a person allows a privileged container, for one job, once -----------------
+def _git(repo, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+                          env={**env, "GIT_TERMINAL_PROMPT": "0"})
+
+
+def pack_source(repo, commit, dest):
+    """A bare repo in dest with that one commit of a local repo, for the job."""
+    os.makedirs(dest)
+    done = _git(dest, "init", "-q", "--bare", "--template=")
+    if not done.returncode:
+        done = _git(dest, "fetch", "-q", "--no-tags", "--depth", "1", "--upload-pack",
+                    "git -c uploadpack.allowAnySHA1InWant=true upload-pack",
+                    os.path.abspath(repo), "%s:refs/heads/job" % commit)
+    if done.returncode:
+        raise GpuError("could not pack commit %s of %s" % (commit, repo))
+    return dest
+
+
+# -- a privileged job waits in a folder until a person runs it -------------------
 
 def code_of(spec):
     return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:12]
 
 
-def _ticket(code, kind):
-    return Path(os.path.expanduser(ALLOWED), "%s.%s" % (code, kind))
+def asked_folder(code):
+    return Path.home() / ASKED / code
 
 
-def check_allowed(spec):
-    """Uses up the permission of a privileged job. Without one: GpuError."""
-    if not spec["privileged"]:
-        return
+def ask_person(spec, repo, limit, max_bytes):
+    """Keeps the job, with its code, for "fleet gpu allow". Its code word."""
     code = code_of(spec)
+    folder = asked_folder(code)
+    folder.parent.mkdir(mode=0o700, exist_ok=True)
+    for old in folder.parent.iterdir():
+        if time.time() - old.stat().st_mtime > ASKED_DAYS * 86400:
+            shutil.rmtree(old, ignore_errors=True)
+    if not (folder / "job.json").exists():
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(mode=0o700)
+        if spec["sent"]:
+            pack_source(repo, spec["commit"], folder / "src")
+        (folder / "job.json").write_text(json.dumps(
+            {"spec": spec, "limit": limit, "max_bytes": max_bytes}), encoding="utf-8")
+    return code
+
+
+def take_result(spec, out):
+    """What a person's run of this job gave: its log goes to stdout, its files into out.
+    The exit code, or None when nobody ran it yet. It can be taken once."""
+    folder = asked_folder(code_of(spec))
     try:
-        _ticket(code, "yes").unlink()
-        return
+        code = int((folder / "exit-code").read_text())
     except FileNotFoundError:
-        pass
-    asked = _ticket(code, "asked")
-    asked.parent.mkdir(mode=0o700, exist_ok=True)
-    asked.write_text(json.dumps(spec), encoding="utf-8")
-    raise GpuError("this job wants a privileged container, which needs a person's yes. On the "
-                   "machine that runs 'fleet gpu', type: fleet gpu allow %s   and start the job "
-                   "again" % code)
+        return None
+    print((folder / "log.txt").read_text(encoding="utf-8", errors="replace"), end="", flush=True)
+    if (folder / "files").is_dir():
+        shutil.copytree(folder / "files", out, dirs_exist_ok=True)
+    shutil.rmtree(folder)
+    return code
 
 
-def allow(code, ask=input):
-    """Shows the job and asks. True when it may now run once."""
-    asked = _ticket(code, "asked")
-    if not re.fullmatch(r"[0-9a-f]{12}", code) or not asked.exists():
-        raise GpuError("no job with that code is waiting for a yes")
-    spec = json.loads(asked.read_text(encoding="utf-8"))
+def load_asked(folder, code):
+    """The job in that folder. It may come from another machine, so it is checked again."""
+    try:
+        asked = json.loads(Path(folder, "job.json").read_text(encoding="utf-8"))
+        spec = make_spec(**asked["spec"])
+        limit, max_bytes = int(asked["limit"]), int(asked["max_bytes"])
+    except (OSError, ValueError, KeyError, TypeError):
+        raise GpuError("no job with that code is waiting") from None
+    if code_of(spec) != code or not spec["privileged"]:
+        raise GpuError("that job is not the one with this code")
+    return spec, limit, max_bytes
+
+
+def confirm(spec, ask=input):
     print("This job wants a privileged container. Its code can then do anything inside its own\n"
           "Linux, which is deleted afterwards:\n")
     for key in ("repo", "commit", "image", "dockerfile", "run"):
         if spec[key]:
             print("  %-11s %s" % (key, spec[key].encode("unicode_escape").decode("ascii")))
-    if ask("\nAllow it once? Type yes: ").strip() != "yes":
-        return False
-    asked.rename(_ticket(code, "yes"))
-    return True
+    if spec["sent"]:
+        print("  %-11s sent along by whoever asks, so it may be on no server" % "code")
+    return ask("\nRun it once? Type yes: ").strip() == "yes"
 
 
 # -- PowerShell there ----------------------------------------------------------
@@ -282,13 +331,13 @@ def _start(host, spec, by_hand):
     return _failed(code, "start Linux") if code else 0
 
 
-def _payload(spec, limit):
+def _payload(spec, limit, packed, source=None):
+    """Writes the archive that is unpacked in the job's Linux into the open file packed."""
     env = "".join("%s=%s\n" % (name, shlex.quote(value)) for name, value in (
         ("JOB_REPO", spec["repo"]), ("JOB_COMMIT", spec["commit"]), ("JOB_IMAGE", spec["image"]),
         ("JOB_DOCKERFILE", spec["dockerfile"]), ("JOB_RUN", spec["run"]),
         ("JOB_FILES", "\n".join(spec["files"])), ("JOB_MODE", spec["mode"]),
         ("JOB_PRIVILEGED", "1" if spec["privileged"] else "0"), ("JOB_LIMIT", str(limit))))
-    packed = io.BytesIO()
     with tarfile.open(fileobj=packed, mode="w") as tar:
         for name, data in (("job/env", env.encode()),
                            ("job/run.sh", (DEPLOY / "linux-job.sh").read_bytes())):
@@ -296,7 +345,13 @@ def _payload(spec, limit):
             entry.size = len(data)
             entry.mode = 0o600
             tar.addfile(entry, io.BytesIO(data))
-    return packed.getvalue()
+        if source:
+            def plain(entry):
+                entry.uid = entry.gid = 0
+                entry.uname = entry.gname = "root"
+                return entry
+            tar.add(str(source), "job/src", filter=plain)
+    packed.seek(0)
 
 
 def unpack(stream, out, limit):
@@ -319,8 +374,8 @@ def unpack(stream, out, limit):
                     shutil.copyfileobj(tar.extractfile(entry), handle)
 
 
-def run(host, spec, out, limit, max_bytes, by_hand=False):
-    """Run the job; its output goes to stdout and its files into out. The command's
+def run(host, spec, out, limit, max_bytes, by_hand=False, source=None):
+    """Run the job, with its code from pack_source() if it is sent; its output goes to stdout and its files into out. The command's
     exit code, 1 when it could not run (stdout says why), or LOST."""
     if by_hand:
         code = powershell(host, _FREE)
@@ -334,8 +389,10 @@ def run(host, spec, out, limit, max_bytes, by_hand=False):
         code = _start(host, spec, by_hand)
         if code:
             return code
-        code = subprocess.run([*SSH, host, _in_linux("tar -xf - -C /")],
-                              input=_payload(spec, limit)).returncode
+        with tempfile.TemporaryFile() as packed:
+            _payload(spec, limit, packed, source)
+            code = subprocess.run([*SSH, host, _in_linux("tar -xf - -C /")],
+                                  stdin=packed).returncode
         if code:
             return _failed(code, "copy the job")
         code = subprocess.run([*SSH, host, _in_linux("bash /job/run.sh")],

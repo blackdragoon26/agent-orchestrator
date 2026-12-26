@@ -14,14 +14,25 @@ for _ in $(seq 120); do docker info >/dev/null 2>&1 && break; sleep 0.5; done
 docker info >/dev/null 2>&1 || { tail -n 20 /job/dockerd.log; fail "docker did not start"; }
 
 cd /job/work || exit 1
-if [ -n "$JOB_REPO" ]; then
+if [ -d /job/src ]; then
+    say "the code sent with the job, commit $JOB_COMMIT"
+    git -c init.defaultBranch=job init -q . &&
+        GIT_ALLOW_PROTOCOL=file git fetch -q --depth 1 /job/src job &&
+        [ "$(git rev-parse FETCH_HEAD)" = "$JOB_COMMIT" ] &&
+        git -c advice.detachedHead=false checkout -q FETCH_HEAD ||
+        fail "the code that was sent is not that commit"
+    rm -rf /job/src
+elif [ -n "$JOB_REPO" ]; then
     say "repo $JOB_REPO at $JOB_COMMIT"
     git -c init.defaultBranch=job init -q . &&
         git fetch -q --depth 1 "$JOB_REPO" "$JOB_COMMIT" &&
         git -c advice.detachedHead=false checkout -q FETCH_HEAD ||
         fail "could not get that commit"
-    git remote add origin "$JOB_REPO"
-    git submodule -q update --init --recursive --depth 1 || fail "could not get the submodules"
+fi
+if [ -n "$JOB_COMMIT" ]; then
+    [ -z "$JOB_REPO" ] || git remote add origin "$JOB_REPO"
+    git submodule -q update --init --recursive --depth 1 ||
+        fail "could not get the submodules; they come from their own servers and must be public"
 fi
 if [ -n "$JOB_DOCKERFILE" ]; then
     image=fleet-job

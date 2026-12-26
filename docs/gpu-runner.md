@@ -86,8 +86,13 @@ laptop itself only, so this window is the only way in.
 
 On the always-on machine:
 
-    bin/fleet gpu plug --ssh fleet-gpu@gpu-laptop --queue <queue-url> --project <name> \
-        --repo https://<host>/<owner>/<repo> --token-file ~/.fleet-gpu.token
+    bin/fleet gpu plug --ssh fleet-gpu@gpu-laptop --queue <queue-url> --all-projects \
+        --allowed-remotes <file> --token-file ~/.fleet-gpu.token
+
+`--all-projects` serves every project registered on the queue. A new one is cloned within
+a minute and a deleted one removed, also while the laptop is off. The file is the one that
+`runner.py --allowed-remotes` uses. For a project that is not registered add `--project`
+and `--repo`, or give only those two to serve just that one.
 
 Connect once by hand first with `ssh fleet-gpu@gpu-laptop`, to accept its host key.
 To keep the runner going, use `deploy/gpu/fleet-gpu.service`.
@@ -98,7 +103,8 @@ files over and runs the command as `fleet-gpu` with `cmd.exe`, so a `gpu-run:` l
 must be a Windows command: also give the task `--require-tag windows` if you have
 Linux GPU machines too. It means what it means at a normal prompt: `%VAR%` is
 replaced, and an unknown `%NAME%` stays as it is. If the laptop goes away mid task,
-the task goes back in the queue.
+the task goes back in the queue. While it is off, tasks wait. Give them
+`--require-machine <runner name>`, so the queue shows what they wait for.
 
 **Python for that user.** A Python installed "just for me" by the laptop's owner is
 not visible to `fleet-gpu`. Install it for all users, as administrator, then close
@@ -124,8 +130,8 @@ administrator, with the icon's window closed:
 This installs WSL and nothing else: no Docker Desktop, no tray icon, no start menu
 entry, nothing that starts with Windows. It needs virtualization turned on in the
 BIOS, and it stops if somebody on the laptop uses WSL already. The first job then sets
-up a small Linux with Docker (about 1 GB, kept in `fleet-gpu`'s own folder). Restart the
-runner on the always-on machine once, so it offers `linux-container`.
+up a small Linux with Docker (about 1 GB, kept in `fleet-gpu`'s own folder). The runner
+offers `linux-container` from the next time the window is opened.
 
 **What happens to a job.** It gets a fresh copy of that small Linux, runs there in a
 container, and then the whole copy is deleted, with its images, build cache and data.
@@ -134,16 +140,18 @@ so the laptop needs 110 GB free. Closing the window stops the job and WSL as wel
 
 **What a job can reach.** The container is unprivileged. Linux has no access to the
 Windows drives, not even as root, and cannot start Windows programs. A job does reach
-the internet and the network the laptop is in, like the Windows tasks do. There is no
-login on the laptop, so the repo and the image must be public.
+the internet and the network the laptop is in, like the Windows tasks do.
+
+**Where the code comes from.** The task's own commit is sent to the laptop over ssh, so it
+does not have to be pushed anywhere or be public. Only that commit goes, without its
+history. Everything else is downloaded without a login and must be public: a repo named
+with `gpu-repo:`, submodules, and images.
 
 As a task, tagged `linux-container`:
 
     fleet submit --repo . --require-tag gpu --require-tag linux-container \
         --paths "gpu-result.txt gpu-files" --work-limit 3600 --task \
-    'gpu-repo: https://github.com/<owner>/<repo>
-    gpu-commit: <all 40 characters>
-    gpu-dockerfile: docker/Dockerfile
+    'gpu-dockerfile: docker/Dockerfile
     gpu-files: out/report.json, out/plots
     gpu-run: python3 bench.py --out out
     Record this run in gpu-result.txt and gpu-files. A failing run is still a valid record.'
@@ -151,7 +159,7 @@ As a task, tagged `linux-container`:
 | line | |
 |---|---|
 | `gpu-image:` or `gpu-dockerfile:` | one of them; the Dockerfile is a path in the repo |
-| `gpu-repo:`, `gpu-commit:` | leave both out to use the task's own repo and commit |
+| `gpu-repo:`, `gpu-commit:` | only for another, public repo: its https URL and all 40 characters |
 | `gpu-run:` | runs with `sh -c`, so the image needs a shell |
 | `gpu-files:` | files or folders to bring back, up to 4 MB in all |
 | `gpu-mode:` | `all-in` (default) or `lowkey` |
@@ -167,8 +175,10 @@ Or without the queue, from any machine whose ssh key the laptop knows. Big files
 fine here, and `log.txt` holds the whole output:
 
     bin/fleet gpu job --ssh fleet-gpu@gpu-laptop --image <image> --run '<command>' \
-        --repo https://github.com/<owner>/<repo> --commit <all 40 characters> \
-        --file out/report.json --out results/
+        --repo <folder> --file out/report.json --out results/
+
+`--repo` is a local repo, whose last commit is sent, or `--commit` names another one.
+With an https URL the laptop downloads it, and `--commit` needs all 40 characters.
 
 The laptop runs one job at a time. While one started by hand runs, the queue waits.
 
@@ -179,14 +189,25 @@ On a laptop with little memory an all-in job next to a game can make Windows enl
 its page file until the next restart.
 
 **Privileged containers** are for jobs that need them, such as a small Kubernetes. They
-are off unless a person allows that one job. The first try is refused and prints a
-code. Then, on the machine that runs `fleet gpu`:
+are off, and a person starts each one:
 
-    bin/fleet gpu allow <code>
+1. The job asks with `gpu-privileged: yes` or `--privileged`. It does not run. Its result is
+   one command with a code in it.
+2. The person pastes that command in a terminal on their own machine. It shows the job,
+   asks, and runs it once.
+3. The same job is sent again and now gets the log, the files and the exit code of that
+   run. They also lie in `~/.fleet-gpu-asked/<code>` on the machine that asked, as
+   `log.txt`, `files/` and `exit-code`, until then or for a week.
 
-It shows the job, asks, and allows it once. Start the same job again. Any change to
-the job needs a new yes. Such a job is root in its own Linux, but still without the
-Windows drives. It finds the driver's files in `/gpu-driver`.
+Any change to the job needs a new yes. For tasks, tell the runner what the person pastes:
+
+    bin/fleet gpu plug ... --allow-with \
+        '<checkout>/bin/fleet gpu allow --ssh fleet-gpu@gpu-laptop --from <ssh name of the always-on machine>'
+
+Without that, tasks get no privileged containers. The person's machine needs an ssh key for
+both machines. This guards against mistakes, not against a hostile user of the always-on
+machine, whose key opens the laptop as `fleet-gpu`. A privileged job is root in its own
+Linux, but still without the Windows drives. It finds the driver's files in `/gpu-driver`.
 
 **Take it away again**, as administrator with the window closed:
 
@@ -218,7 +239,8 @@ the running task goes back to the queue when its lease runs out.
 
 ## Send it a task
 
-Push the commit first. The command goes on a `gpu-run:` line in the task text:
+The commit need not be pushed ([how](shared-queue.md#tasks-from-unpushed-commits)). The
+command goes on a `gpu-run:` line in the task text:
 
     fleet submit --repo . --require-tag gpu --require-tag nvidia --paths gpu-result.txt \
         --work-limit 1800 --task 'gpu-run: python3 -m pytest -q tests/gpu
