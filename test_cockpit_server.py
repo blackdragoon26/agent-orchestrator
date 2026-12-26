@@ -7367,6 +7367,56 @@ class RelinkConflictTest(RelinkHarness):
         self.assertEqual(self.remotes(dest), {"origin": FORK_PREFIX + "alpha",
                                               "upstream": ALLOWED_PREFIX + "gamma"})
 
+    def test_a_fork_clone_without_an_upstream_remote_is_refused(self):
+        """The ``upstream`` a worker expects is a remote that must exist: a
+        folder cloned from the fork alone is not adopted, and nothing records
+        an upstream the work tree does not have."""
+        dest = self.work_tree("forkonly", (("origin", FORK_PREFIX + "alpha"),))
+        sha = self.unpushed_commit(dest)
+        self.stored_project("forkonly")
+        self.assert_conflict(self.state(fork_owner=FORK_OWNER), "forkonly",
+                             ALLOWED_PREFIX + "alpha", dest)
+        # untouched: same commit, same single remote, no upstream invented
+        self.assertEqual(self.head(dest), sha)
+        self.assertEqual((dest / "local.txt").read_text(), "unpushed work\n")
+        self.assertEqual(self.remotes(dest), {"origin": FORK_PREFIX + "alpha"})
+        self.assertEqual(
+            cockpit_server.project_repos(self.store.get_project("forkonly")), [])
+        self.assertEqual(self.queue.projects(), [])
+
+    def test_a_linked_git_worktree_is_refused_and_left_alone(self):
+        """A ``git worktree add`` folder borrows the parent's git directory: a
+        detached second work tree is not a standalone clone and is refused."""
+        parent = self.tmp / "parent"
+        git(self.tmp, "clone", "-q", ALLOWED_PREFIX + "alpha", str(parent))
+        parent_head = self.head(parent)
+        dest = self.projects_root / "linkedworktree"
+        git(parent, "worktree", "add", "-q", "-b", "side", str(dest))
+        (dest / "side.txt").write_text("worktree work\n")
+        git(dest, "add", "side.txt")
+        git(dest, "commit", "-qm", "side")
+        side_head = self.head(dest)
+        # the very shape the guard exists for: `.git` is a file, not a folder
+        self.assertTrue(os.path.isfile(str(dest / ".git")))
+        self.assertFalse(os.path.isdir(str(dest / ".git")))
+        self.stored_project("linkedworktree")
+        self.assert_conflict(self.state(), "linkedworktree",
+                             ALLOWED_PREFIX + "alpha", dest)
+        # the work tree is still checked out and still the parent's
+        self.assertTrue(os.path.isfile(str(dest / ".git")))
+        self.assertEqual(self.head(dest), side_head)
+        self.assertEqual((dest / "side.txt").read_text(), "worktree work\n")
+        self.assertEqual(self.remotes(dest), {"origin": ALLOWED_PREFIX + "alpha"})
+        self.assertEqual(self.head(parent), parent_head)
+        worktrees = subprocess.run(["git", "-C", str(parent), "worktree", "list",
+                                    "--porcelain"],
+                                   capture_output=True, env=git_env()).stdout.decode()
+        self.assertTrue(os.path.realpath(str(dest)) in worktrees
+                        or str(dest) in worktrees, worktrees)
+        self.assertEqual(
+            cockpit_server.project_repos(self.store.get_project("linkedworktree")), [])
+        self.assertEqual(self.queue.projects(), [])
+
     def test_a_folder_another_project_owns_is_refused(self):
         dest = self.work_tree("taken", (("origin", ALLOWED_PREFIX + "alpha"),))
         self.store.add_project(

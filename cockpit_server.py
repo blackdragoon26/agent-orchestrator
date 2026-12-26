@@ -5339,14 +5339,36 @@ def _git_rev_parse(dest, *args):
         return None
 
 
+def _owns_git_dir(dest, git_meta):
+    """True when git reports ``git_meta`` as both ``dest``'s git dir and its
+    common dir.
+
+    A linked ``git worktree`` resolves both to a git directory inside another
+    repository (and a submodule to one under its superproject), so its folder
+    is not a work tree of its own. Relative output is reported from ``dest``.
+    """
+    expected = os.path.realpath(git_meta)
+    for option in ("--git-dir", "--git-common-dir"):
+        proc = _git_rev_parse(dest, option)
+        if proc is None or proc.returncode != 0:
+            return False
+        reported = _decode(proc.stdout).strip()
+        if not reported:
+            return False
+        if os.path.realpath(os.path.join(dest, reported)) != expected:
+            return False
+    return True
+
+
 def _try_relink_existing_repo(state, dest, repo_name, url):
     """Adopt ``dest``, a folder already on disk, as the repository ``url`` names.
 
     Removing a repository from a project keeps its folder -- unpushed work stays
     on disk -- so adding the same URL again finds that folder instead of
     cloning it. It is adopted only when it *is* what the clone would have made:
-    a standalone work tree rooted exactly at ``dest``, with a commit at HEAD and
-    its ``origin`` on that URL (or on the operator's fork of it, with
+    a standalone work tree rooted exactly at ``dest``, owning its own git
+    directory rather than pointing into another repository's, with a commit at
+    HEAD and its ``origin`` on that URL (or on the operator's fork of it, with
     ``upstream`` on the URL). Anything else is a 409 naming the folder. Nothing
     inside ``dest`` is touched: no remote is added or renamed, no file
     rewritten, nothing fetched.
@@ -5365,6 +5387,14 @@ def _try_relink_existing_repo(state, dest, repo_name, url):
         # A directory inside somebody else's work tree is not a repository of
         # its own: adopting it would hand the parent's history to a project.
         raise _project_folder_conflict(dest)
+    git_meta = os.path.join(dest, ".git")
+    if os.path.islink(git_meta) or not os.path.isdir(git_meta):
+        # A ``.git`` file names another repository's git directory (a linked
+        # ``git worktree``, a submodule): the folder only borrows that history,
+        # so it is not the standalone work tree a clone would have left.
+        raise _project_folder_conflict(dest)
+    if not _owns_git_dir(dest, git_meta):
+        raise _project_folder_conflict(dest)
     head = _git_rev_parse(dest, "--verify", "HEAD")
     if head is None or head.returncode != 0:
         # An empty or aborted clone has nothing to work on and nothing to push.
@@ -5378,9 +5408,14 @@ def _try_relink_existing_repo(state, dest, repo_name, url):
     fork = fork_url(url, getattr(state, "fork_owner", None))
     if fork and _normalize_remote_url(origin_url) == _normalize_remote_url(fork):
         # The operator cloned the fork and upstream is the original: the pair a
-        # worker expects, so nothing is missing and no fork notice is due.
+        # worker expects, so nothing is missing and no fork notice is due. A
+        # fork clone without that upstream is not the shape a clone leaves, and
+        # recording an ``upstream`` the work tree does not have would lie.
+        if not upstream_url or \
+                _normalize_remote_url(upstream_url) != _normalize_remote_url(url):
+            raise _project_folder_conflict(dest)
         return {"name": repo_name, "path": real_dest, "url": url,
-                "origin": origin_url, "upstream": upstream_url or url,
+                "origin": origin_url, "upstream": upstream_url,
                 "fleet_owned": False}, None
     if _normalize_remote_url(origin_url) == _normalize_remote_url(url):
         return {"name": repo_name, "path": real_dest, "url": url,
