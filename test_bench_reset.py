@@ -15,6 +15,7 @@ import unittest
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 import fleet_testenv
 
@@ -123,6 +124,51 @@ class ParseResetTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.p(text), want)
 
+    def test_other_legacy_zone_aliases_resolve(self):
+        # The link names a CLI prints are not the canonical zone names, and a
+        # host's tzdata may have dropped them: each is read as its canonical zone.
+        cases = {
+            "resets at 11:00pm (Europe/Kiev)": at(7, 21, 0),
+            "resets 9:00am (Asia/Saigon)": at(8, 2, 0),
+            "resets 11:00am (US/Pacific)": at(7, 19, 0),
+            "resets 9:00pm (GMT)": at(7, 21, 0),
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.p(text), want)
+
+    def test_legacy_zone_resolves_when_the_host_lacks_the_link_name(self):
+        """GitHub Actions' Ubuntu tzdata has no Asia/Calcutta: the printed zone
+        must still win, or the bench lands in this host's local time (UTC)."""
+        from zoneinfo import ZoneInfo as RealZoneInfo, ZoneInfoNotFoundError
+        legacy = {"Asia/Calcutta", "Europe/Kiev", "Asia/Saigon", "US/Pacific", "GMT"}
+
+        def host_without_link_names(name, key=None):
+            if name in legacy:
+                raise ZoneInfoNotFoundError(name)
+            return RealZoneInfo(name) if key is None else RealZoneInfo(name, key)
+
+        cases = {
+            "You've hit your session limit \u00b7 resets 7:30pm (Asia/Calcutta)": at(8, 14, 0),
+            "resets at 11:00pm (Europe/Kiev)": at(7, 21, 0),
+            "resets 9:00am (Asia/Saigon)": at(8, 2, 0),
+            "resets 11:00am (US/Pacific)": at(7, 19, 0),
+            "resets 9:00pm (GMT)": at(7, 21, 0),
+        }
+        with mock.patch("zoneinfo.ZoneInfo", side_effect=host_without_link_names):
+            for text, want in cases.items():
+                with self.subTest(text=text):
+                    self.assertEqual(self.p(text), want)
+
+    def test_unknown_printed_zone_is_not_this_hosts_zone(self):
+        # A zone this host cannot load is not readable at all: guessing this
+        # host's local time would bench until the wrong moment, so no reset is
+        # returned and the caller falls back to FLEET_COOLDOWN.
+        for text in ("resets 7:30pm (Mars/Olympus)",
+                     "try again at Dec 8th, 2026 2:46 AM (Mars/Olympus)"):
+            with self.subTest(text=text):
+                self.assertIsNone(self.p(text))
+
     def test_bare_numbers_are_not_clock_times_and_hide_no_reset(self):
         # "reset 3 amounts" is not 03:00, and the skipped match must not stop
         # the scan before the real "try again at 9:31 PM" that follows it.
@@ -193,6 +239,40 @@ class LimitWordingTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(self.f.limit_error_lines("", text), [text])
 
+    def test_stderr_provider_prefixes_and_notices_bench(self):
+        # stderr needs the CLI's own error prefix, one of the CLI's own notices,
+        # or to be a whole line of JSON carrying an error (issue #24).
+        cases = (
+            "Your weekly usage limit will reset at 3pm",
+            "Your 5-hour usage limit will reset at 3pm",
+            "HTTP/1.1 429 Too Many Requests",
+            "Error code: 429 - {'error': {'message': 'Rate limit exceeded'}}",
+            '{"type": "error", "error": "rate limit exceeded"}',
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.f.limit_error_lines("", text), [text])
+
+    def test_stderr_prose_and_tracebacks_never_bench(self):
+        # A worker's or a reviewer's own stderr: a traceback frame, a failing
+        # assertion, a grep hit, a line of a patch, or prose about limits. None
+        # of these is a provider limit, so the provider is not benched for them.
+        cases = (
+            "Error handling for rate limit exceeded is missing",
+            "errors.py:12: rate limit exceeded branch untested",
+            "Exceptions like rate limit exceeded are retried",
+            "AssertionError: 'rate limit exceeded' not found",
+            '  File "test_api.py", line 42, in test_retry: assert "quota exhausted" in msg',
+            "warning: rate limit exceeded handler not covered",
+            '+    raise RuntimeError("429 too many requests")',
+            "the error says limit will reset",
+            'The mock returns "You\'ve reached your usage limit" in api.py',
+            "Checking rate limit exceeded handling in client.py",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self.f.limit_error_lines("", text), [])
+
     def test_stdout_provider_notices_bench(self):
         cases = (
             "ERROR: You've hit your usage limit. try again at 9:31 PM",
@@ -228,8 +308,10 @@ class LimitWordingTest(unittest.TestCase):
                 self.assertEqual(self.f.limit_error_lines(text, ""), [])
 
     def test_bare_words_are_not_a_limit_on_either_stream(self):
-        # These name no provider limit at all, so not even stderr (whose every
-        # matching line counts) reads them as one.
+        # These name no provider limit at all, so not even stderr reads them as
+        # one: a stderr line is one only when it opens with the CLI's own error
+        # prefix, one of the CLI's notices, or is a whole line of JSON carrying
+        # an error.
         cases = (
             "Rate limit handling is missing",
             "Rate limiter tests failed",
@@ -327,6 +409,22 @@ class BenchTest(unittest.TestCase):
         self.fleet("run", "--once", env=env)
         self.assertEqual(self.runs(marker), 1)
         time.sleep(1.5)
+        self.fleet("run", "--once", env=env)
+        self.assertEqual(self.runs(marker), 2, "cooldown fallback did not expire")
+
+    def test_unknown_printed_zone_falls_back_to_cooldown(self):
+        # A printed zone this host cannot load is not read as the host's own
+        # (UTC) clock: no reset time is known, so FLEET_COOLDOWN applies.
+        marker = self.t / "worker_runs"
+        env = {**self.env, "ORCH_WORKER_CMD": self.adapter(
+            "w.sh",
+            f'echo run >> "{marker}"\n'
+            'echo "ERROR: You\'ve hit your usage limit. resets 7:30pm (Mars/Olympus)" >&2\n'
+            'exit 1')}
+        self.submit("a", env)
+        self.fleet("run", "--once", env=env)
+        self.assertEqual(self.runs(marker), 1)
+        time.sleep(1.5)                                   # FLEET_COOLDOWN=1 has passed
         self.fleet("run", "--once", env=env)
         self.assertEqual(self.runs(marker), 2, "cooldown fallback did not expire")
 

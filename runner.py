@@ -77,10 +77,37 @@ _LIMIT_WORDING_RE = re.compile(
 _STDOUT_ERROR_PREFIX_RE = re.compile(r"^\s*(?:ERROR|Error|API Error|FATAL|Exception):\s*")
 _STDOUT_NOTICE_RE = re.compile(
     r"^\s*(?:(?:you['’]ve\s+)?(?:hit|reached)\s+your\s+[\w -]{1,30}\s+limit\b"
-    r"|(?:your\s+)?(?:[\w-]+\s+)?limit will reset\b"
+    r"|(?:your\s+(?:[\w -]{1,30}\s+)?)?limit\s+will\s+reset\b"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|(?:429\s+too many requests|too many requests|rate[- ]?limit\s+(?:exceeded|reached))"
     r"\s*(?:[:.\-·(].*)?$)",
+    re.I)
+# Copied verbatim from fleet.py: the shapes a provider limit takes on STDERR. A
+# CLI writes its own errors there, but a worker's traceback, a test failure and
+# a grep hit land there too, so a line counts only when it opens with the CLI's
+# own error prefix, one of the CLI's own notices, or is a whole line of JSON
+# carrying an error. Each prefix needs an explicit colon, a closed bracket or a
+# 429: a bare word followed by prose ("Error handling for rate limit exceeded")
+# is not one.
+_STDERR_ERROR_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:ERROR|FATAL|API\s+Error|Exception|stream\s+error)\s*:"
+    r"|\[\s*(?:ERROR|FATAL|API\s+Error)\s*\](?:\s*[:\-])?(?:\s|$)"
+    r"|HTTP(?:/\d+(?:\.\d+)?)?\s+429\b"
+    r"|(?:status(?:\s+code)?|error\s+code)\s*[:\s]\s*429\b"
+    r"|(?:[A-Za-z_]\w*\.)*(?:RateLimitError|APIStatusError|OverloadedError"
+    r"|QuotaExceededError|TooManyRequestsError|ResourceExhausted)\s*:)",
+    re.I)
+_STDERR_NOTICE_RE = re.compile(
+    r"^\s*(?:(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+[\w -]{1,30}\s+limit\b"
+    r"|(?:your\s+(?:[\w -]{1,30}\s+)?)?limit\s+will\s+reset\b"
+    r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
+    r"|429\s+too\s+many\s+requests\b"
+    r"|too\s+many\s+requests\b"
+    r"|rate[- ]?limit(?:ed|\s+(?:exceeded|reached))\b"
+    r"|quota\s+(?:exceeded|exhausted|reached)\b"
+    r"|usage\s+limit\s+(?:reached|exceeded)\b"
+    r"|overloaded_error\b"
+    r"|please\s+try\s+again\s+in\s+\d)",
     re.I)
 
 # An adapter that hit the hidden runaway guard (workers/_vibe_loop.py prints
@@ -656,13 +683,31 @@ def _stdout_limit_line(line):
     return isinstance(parsed, dict) and (parsed.get("type") == "error" or "error" in parsed)
 
 
+def _stderr_limit_line(line):
+    """Copied verbatim from fleet.py: whether one trimmed stderr line is the
+    provider's own limit error rather than a traceback or prose that mentions
+    one. Fail closed: the CLI's error prefix, a line-start notice the CLI
+    prints, or a whole line of JSON carrying an error. A JSON object quoted
+    inside a sentence stays prose, so it never counts."""
+    if not _LIMIT_WORDING_RE.search(line):
+        return False
+    if _STDERR_ERROR_PREFIX_RE.match(line) or _STDERR_NOTICE_RE.match(line):
+        return True
+    try:
+        parsed = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(parsed, dict) and (parsed.get("type") == "error" or "error" in parsed)
+
+
 def limit_error_lines(out_text, err_text):
     """Copied verbatim from fleet.py: the lines that name a real provider limit.
-    Every matching stderr line (a CLI writes its own errors there) comes first,
-    then only the stdout lines that are the provider's own error notice. Empty
-    when nothing real was printed."""
-    lines = [line.strip() for line in (err_text or "").splitlines()
-             if _LIMIT_WORDING_RE.search(line)]
+    The stderr lines that are the provider's own error come first (a traceback
+    or prose that mentions a limit is not one), then only the stdout lines that
+    are the provider's own error notice. Empty when nothing real was printed."""
+    lines = [stripped for stripped in
+             (line.strip() for line in (err_text or "").splitlines())
+             if stripped and _stderr_limit_line(stripped)]
     for line in (out_text or "").splitlines():
         stripped = line.strip()
         if stripped and _stdout_limit_line(stripped):

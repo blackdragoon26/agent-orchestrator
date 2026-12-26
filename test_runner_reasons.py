@@ -687,6 +687,71 @@ class RunnerReasonsTest(unittest.TestCase):
         for text in prose:
             with self.subTest(text=text):
                 self.assertEqual(runner.limit_error_lines(text, ""), [])
+    def test_12_stderr_needs_a_provider_prefix_or_notice(self):
+        """stderr counts only when the line opens with the CLI's own error
+        prefix, one of the CLI's own notices, or is a whole line of JSON
+        carrying an error (issue #24)."""
+        cases = (
+            "Your weekly usage limit will reset at 3pm",
+            "Your 5-hour usage limit will reset at 3pm",
+            "HTTP/1.1 429 Too Many Requests",
+            "Error code: 429 - {'error': {'message': 'Rate limit exceeded'}}",
+            '{"type": "error", "error": "rate limit exceeded"}',
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertEqual(runner.limit_error_lines("", text), [text])
+
+    def test_13_stderr_prose_and_tracebacks_never_bench(self):
+        """A worker's or reviewer's own stderr -- a traceback frame, a failing
+        assertion, a grep hit, a line of a patch, or prose about limits -- names
+        no provider limit."""
+        cases = (
+            "Error handling for rate limit exceeded is missing",
+            "errors.py:12: rate limit exceeded branch untested",
+            "Exceptions like rate limit exceeded are retried",
+            "AssertionError: 'rate limit exceeded' not found",
+            '  File "test_api.py", line 42, in test_retry: assert "quota exhausted" in msg',
+            "warning: rate limit exceeded handler not covered",
+            '+    raise RuntimeError("429 too many requests")',
+            "the error says limit will reset",
+            'The mock returns "You\'ve reached your usage limit" in api.py',
+            "Checking rate limit exceeded handling in client.py",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertEqual(runner.limit_error_lines("", text), [])
+
+    def test_14_worker_stderr_prose_about_limits_does_not_bench(self):
+        """The end-to-end gate: a worker that only writes about rate limits on
+        stderr (a traceback, a failed assertion, a grep hit) is not a usage
+        limit, so the provider is not benched and the run is reported."""
+        body = ('echo "AssertionError: \'rate limit exceeded\' not found" >&2\n'
+                'echo "errors.py:12: rate limit exceeded branch untested" >&2\n'
+                'echo "  File \\"test_api.py\\", line 42, in test_retry: '
+                'assert \\"quota exhausted\\" in msg" >&2\n'
+                'echo "the error says limit will reset" >&2\n'
+                'exit 1\n')
+        r = self._runner_with(worker_body=body)
+        attempt_id = "worker_" + "e" * 12
+        lease = {
+            "attempt_id": attempt_id,
+            "task_id": "t14",
+            "kind": "worker",
+            "provider": "codex",
+            "project": "sandbox",
+            "base_sha": self.base_sha,
+            "task": "Update README",
+            "paths": "README.md",
+            "acceptance": "",
+            "work_limit": 60,
+            "revisions": 0,
+            "last_feedback": None,
+            "lease_expires": time.time() + 60,
+        }
+        self.assertEqual(r.handle(lease), 0)
+        self.assertEqual(self._posted(attempt_id, "limit"), [])
+        self.assertEqual(len(self._posted(attempt_id, "result")), 1)
 
 
 if __name__ == "__main__":

@@ -83,10 +83,36 @@ _LIMIT_WORDING_RE = re.compile(
 _STDOUT_ERROR_PREFIX_RE = re.compile(r"^\s*(?:ERROR|Error|API Error|FATAL|Exception):\s*")
 _STDOUT_NOTICE_RE = re.compile(
     r"^\s*(?:(?:you['’]ve\s+)?(?:hit|reached)\s+your\s+[\w -]{1,30}\s+limit\b"
-    r"|(?:your\s+)?(?:[\w-]+\s+)?limit will reset\b"
+    r"|(?:your\s+(?:[\w -]{1,30}\s+)?)?limit\s+will\s+reset\b"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|(?:429\s+too many requests|too many requests|rate[- ]?limit\s+(?:exceeded|reached))"
     r"\s*(?:[:.\-·(].*)?$)",
+    re.I)
+# The shapes a provider limit takes on STDERR. A CLI writes its own errors
+# there, but a worker's traceback, a test failure and a grep hit land there too,
+# so a line counts only when it opens with the CLI's own error prefix, one of
+# the CLI's own notices, or is a whole line of JSON carrying an error. Each
+# prefix needs an explicit colon, a closed bracket or a 429: a bare word
+# followed by prose ("Error handling for rate limit exceeded") is not one.
+_STDERR_ERROR_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:ERROR|FATAL|API\s+Error|Exception|stream\s+error)\s*:"
+    r"|\[\s*(?:ERROR|FATAL|API\s+Error)\s*\](?:\s*[:\-])?(?:\s|$)"
+    r"|HTTP(?:/\d+(?:\.\d+)?)?\s+429\b"
+    r"|(?:status(?:\s+code)?|error\s+code)\s*[:\s]\s*429\b"
+    r"|(?:[A-Za-z_]\w*\.)*(?:RateLimitError|APIStatusError|OverloadedError"
+    r"|QuotaExceededError|TooManyRequestsError|ResourceExhausted)\s*:)",
+    re.I)
+_STDERR_NOTICE_RE = re.compile(
+    r"^\s*(?:(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+[\w -]{1,30}\s+limit\b"
+    r"|(?:your\s+(?:[\w -]{1,30}\s+)?)?limit\s+will\s+reset\b"
+    r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
+    r"|429\s+too\s+many\s+requests\b"
+    r"|too\s+many\s+requests\b"
+    r"|rate[- ]?limit(?:ed|\s+(?:exceeded|reached))\b"
+    r"|quota\s+(?:exceeded|exhausted|reached)\b"
+    r"|usage\s+limit\s+(?:reached|exceeded)\b"
+    r"|overloaded_error\b"
+    r"|please\s+try\s+again\s+in\s+\d)",
     re.I)
 _MAX_RESET_DELAY = 8 * 24 * 60 * 60
 _DURATION_PART = (r"([0-9]+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)"
@@ -134,12 +160,31 @@ def _stdout_limit_line(line):
     return isinstance(parsed, dict) and (parsed.get("type") == "error" or "error" in parsed)
 
 
+def _stderr_limit_line(line):
+    """Whether one trimmed stderr line is the provider's own limit error rather
+    than a traceback or prose that mentions one. Fail closed: the CLI's error
+    prefix, a line-start notice the CLI prints, or a whole line of JSON carrying
+    an error. A JSON object quoted inside a sentence stays prose, so it never
+    counts."""
+    if not _LIMIT_WORDING_RE.search(line):
+        return False
+    if _STDERR_ERROR_PREFIX_RE.match(line) or _STDERR_NOTICE_RE.match(line):
+        return True
+    try:
+        parsed = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(parsed, dict) and (parsed.get("type") == "error" or "error" in parsed)
+
+
 def limit_error_lines(out_text, err_text):
-    """The lines that name a real provider limit: every matching stderr line
-    (a CLI writes its own errors there) first, then only the stdout lines that
-    are the provider's own error notice. Empty when nothing real was printed."""
-    lines = [line.strip() for line in (err_text or "").splitlines()
-             if _LIMIT_WORDING_RE.search(line)]
+    """The lines that name a real provider limit: the stderr lines that are the
+    provider's own error (a traceback or prose that mentions a limit is not),
+    then only the stdout lines that are the provider's own error notice. Empty
+    when nothing real was printed."""
+    lines = [stripped for stripped in
+             (line.strip() for line in (err_text or "").splitlines())
+             if stripped and _stderr_limit_line(stripped)]
     for line in (out_text or "").splitlines():
         stripped = line.strip()
         if stripped and _stdout_limit_line(stripped):
@@ -156,16 +201,57 @@ def _reset_text(out_text, err_text):
     return "\n".join(matched + [line for line in stderr if line not in matched])
 
 
+# Legacy IANA link names for a zone that a CLI still prints but a host's tzdata
+# may have dropped (GitHub Actions' Ubuntu has no Asia/Calcutta). Read as the
+# zone they name instead of as this host's local time. Lowercased keys.
+_ZONE_ALIASES = {
+    "asia/calcutta": "Asia/Kolkata",
+    "asia/saigon": "Asia/Ho_Chi_Minh",
+    "asia/katmandu": "Asia/Kathmandu",
+    "asia/rangoon": "Asia/Yangon",
+    "asia/dacca": "Asia/Dhaka",
+    "asia/chungking": "Asia/Shanghai",
+    "asia/harbin": "Asia/Shanghai",
+    "asia/kashgar": "Asia/Urumqi",
+    "asia/macao": "Asia/Macau",
+    "asia/thimbu": "Asia/Thimphu",
+    "asia/ujung_pandang": "Asia/Makassar",
+    "asia/ulan_bator": "Asia/Ulaanbaatar",
+    "europe/kiev": "Europe/Kyiv",
+    "america/buenos_aires": "America/Argentina/Buenos_Aires",
+    "america/godthab": "America/Nuuk",
+    "us/eastern": "America/New_York",
+    "us/central": "America/Chicago",
+    "us/mountain": "America/Denver",
+    "us/pacific": "America/Los_Angeles",
+    "us/alaska": "America/Anchorage",
+    "us/hawaii": "Pacific/Honolulu",
+    "gmt": "UTC",
+    "etc/gmt": "UTC",
+    "etc/utc": "UTC",
+    "z": "UTC",
+}
+
+
 def _zone(name):
     """The zoneinfo.ZoneInfo a printed "(Asia/Calcutta)" names; None for no zone
-    and for a name this host cannot load (the clock is then this host's)."""
+    and for a name this host cannot load. A legacy link name the host has
+    dropped is read as the zone it aliases, so the printed zone always wins over
+    this host's."""
     if not name:
         return None
+    canonical = _ZONE_ALIASES.get(name.lower(), name)
     try:
         from zoneinfo import ZoneInfo
-        return ZoneInfo(name)
     except Exception:
         return None
+    candidates = (canonical,) if canonical == name else (canonical, name)
+    for candidate in candidates:
+        try:
+            return ZoneInfo(candidate)
+        except Exception:
+            continue
+    return None
 
 
 def _clock_epoch(clock, now, deadline, tz=None):
@@ -218,7 +304,12 @@ def _at_reset(match, now, deadline):
     if hour > 23 or minute > 59:
         return None
 
-    tz = _zone(match["zone"])
+    zone_name = match["zone"]
+    tz = _zone(zone_name)
+    if zone_name and tz is None:
+        # an unknown printed zone leaves the clock unreadable: guessing this
+        # host's zone would bench until the wrong moment, so no reset at all
+        return None
     mon = match["mon"]
     if mon is None:
         day, last_day = _day(now, tz), _day(deadline, tz)
