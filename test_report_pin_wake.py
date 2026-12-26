@@ -506,7 +506,10 @@ class TestRunnerReportModeEndToEnd(unittest.TestCase):
         posted = []
 
         class LocalRunner(runner_mod.Runner):
-            def report(self, path, payload):
+            # Every report ends here, the finished result included: it goes
+            # through _deliver_attempt_report, which posts rather than calls
+            # report(), so the queue is stubbed at post().
+            def post(self, path, payload):
                 posted.append((path, payload))
                 if path.endswith("/result"):
                     import base64
@@ -519,7 +522,7 @@ class TestRunnerReportModeEndToEnd(unittest.TestCase):
                         dropped_files=payload.get("dropped_files"),
                         report=payload.get("report"),
                     )
-                return True
+                return 200, {"cancel": False}
 
             def _heartbeat_loop(self, proc, attempt_id, state):
                 return

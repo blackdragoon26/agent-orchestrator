@@ -1007,7 +1007,8 @@ class _CheckStopped(Exception):
 
 class _LeaseState:
     """State shared between the heartbeat thread and the main thread while
-    one adapter runs."""
+    one attempt runs, from the moment the lease is taken until it is handed
+    back."""
 
     def __init__(self):
         self.stop = threading.Event()
@@ -1016,15 +1017,52 @@ class _LeaseState:
         self.stale = False               # a heartbeat answered 409
         self.cancel = False              # a heartbeat answered {"cancel": true}
         self.timed_out = False           # the work_limit deadline killed the group
+        self.proc = None                 # the adapter, from attach() to detach()
+        self.detached = False            # waited for and let go of, never signalled
+        self._lock = threading.Lock()
 
-    def kill(self, proc):
+    def attach(self, proc):
+        """Hand the state the process the heartbeat thread may have to kill.
+        A 409 or a cancel that arrived before the process existed kills it
+        here, the moment it does."""
+        with self._lock:
+            self.proc = proc
+            self.detached = False
+            pending = self.killed.is_set() or self.stale or self.cancel
+        if pending:
+            self.kill()
+
+    def detach(self):
+        """Let the adapter go once it has been waited for. Its pid is then
+        reaped and may already belong to another process, so a late 409 or
+        cancel during the result upload or the worktree cleanup must never
+        signal it. Returns the process it held."""
+        with self._lock:
+            proc, self.proc = self.proc, None
+            self.detached = True
+        return proc
+
+    def kill(self, proc=None):
         """Kill the adapter's process group once. The adapter runs in its own
-        session, so its pgid is its pid."""
-        if not self.killed.is_set():
+        session, so its pgid is its pid. The process is read inside the lock,
+        and it is signalled only while it is still running: an exited or
+        detached one is never signalled. ``proc`` is used only before
+        attach(), for a heartbeat that answered 409 or cancel while the
+        adapter did not exist yet."""
+        with self._lock:
+            target = self.proc
+            if target is None:
+                if self.detached:
+                    return
+                target = proc
+            if target is None or self.killed.is_set():
+                return
+            if target.poll() is not None:
+                return
             self.kill_at = time.monotonic()
             self.killed.set()
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(target.pid, signal.SIGKILL)
             except OSError:
                 pass
 
@@ -2949,16 +2987,20 @@ class Runner:
         # Heartbeat until the adapter has exited (or stop is set). A 409 means
         # the attempt is no longer ours: kill the group, report nothing.
         # {"cancel": true} means kill the group but still report the outcome.
+        # The loop also starts before the adapter exists (``proc`` is None
+        # while the fetch and the worktree preparation run): the process to
+        # kill is then taken from the lease state, which attach() fills in.
         while not state.stop.wait(self.heartbeat):
-            if proc.poll() is not None:
+            live = state.proc if proc is None else proc
+            if live is not None and live.poll() is not None:
                 return
             status, body = self.post("/v1/attempts/%s/heartbeat" % attempt_id, {})
             if status == 409:
                 state.stale = True
-                state.kill(proc)
+                state.kill(live)
             elif status == 200 and isinstance(body, dict) and body.get("cancel") is True:
                 state.cancel = True
-                state.kill(proc)
+                state.kill(live)
 
     @staticmethod
     def _pipe_reader(stream, chunks, stop):
@@ -3010,6 +3052,10 @@ class Runner:
                     except subprocess.TimeoutExpired:
                         pass
                     code = 124
+        # The adapter has been waited for: it is reaped, so let the lease state
+        # go of it before anything else (the result upload, the worktree
+        # cleanup) runs. A late 409 or cancel can then never signal that pid.
+        state.detach()
         if state.killed.is_set() and state.kill_at is not None:
             remaining = PIPE_GRACE - (time.monotonic() - state.kill_at)
         else:
@@ -3158,13 +3204,25 @@ class Runner:
         project = lease["project"]
         with self._created_lock:
             self._active_projects[attempt_id] = project
+        # The lease is ours from here on: heartbeat from before the git fetch
+        # and the worktree preparation, not only from the adapter. A lease that
+        # expires during setup is handed to another runner, which then runs the
+        # same task a second time (issue #27), and a cancel that arrives during
+        # setup is seen before the adapter is launched.
+        state = _LeaseState()
+        heartbeat = threading.Thread(
+            target=self._heartbeat_loop,
+            args=(None, attempt_id, state), daemon=True)
+        heartbeat.start()
         try:
-            return self._handle_active_lease(lease, kind, attempt_id, project)
+            return self._handle_active_lease(lease, kind, attempt_id, project, state)
         finally:
+            state.stop.set()
+            heartbeat.join(timeout=5)
             with self._created_lock:
                 self._active_projects.pop(attempt_id, None)
 
-    def _handle_active_lease(self, lease, kind, attempt_id, project):
+    def _handle_active_lease(self, lease, kind, attempt_id, project, state):
         base_sha = lease["base_sha"]
 
         # Placement checks, before any worktree exists.
@@ -3227,7 +3285,7 @@ class Runner:
 
         if kind == "review":
             return self._handle_review(lease, attempt_id, repo, base_sha,
-                                       worktree, attempt_dir,
+                                       worktree, attempt_dir, state,
                                        acceptance_prefix=proj["acceptance_prefix"])
 
         prompt_path = os.path.join(attempt_dir, "prompt.txt")
@@ -3273,21 +3331,33 @@ class Runner:
             # effort): the adapter runs on that model, or on its own default
             # when the task named none.
             _apply_role_env(env, (lease.get("ai") or {}).get("worker"))
+            if state.stale:
+                # A 409 heartbeat while the fetch and the setup ran: the attempt
+                # is no longer ours, so the adapter is not launched at all and
+                # nothing is reported.
+                return 0
+            if state.cancel:
+                # Cancelled while the fetch and the setup ran: the adapter is
+                # not launched either, but the outcome is still reported, as
+                # for an adapter that was killed. Nothing ran, so the result
+                # carries no patch and cancel_confirmed is false: there was no
+                # process group to be gone. Reporting now is what records the
+                # attempt and the task as cancelled; staying silent would leave
+                # the task running until the lease expired, and the expiry
+                # would mark the attempt ambiguous instead.
+                status = self._deliver_attempt_report(
+                    "/v1/attempts/%s/result" % attempt_id,
+                    {"exit_code": 0, "patch_b64": "",
+                     "digest": hashlib.sha256(b"").hexdigest(), "tree_id": "",
+                     "cancel_confirmed": False, "dropped_files": []})
+                return 0 if status == 200 else 1
             with open(os.devnull, "rb") as devnull:
                 proc = subprocess.Popen(
                     ["bash", str(adapter), worktree, prompt_path],
                     cwd=worktree, stdin=devnull, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, env=env, start_new_session=True)
-            state = _LeaseState()
-            heartbeat = threading.Thread(
-                target=self._heartbeat_loop,
-                args=(proc, attempt_id, state), daemon=True)
-            heartbeat.start()
-            try:
-                out, err, code = self._run_adapter(proc, lease["work_limit"], state)
-            finally:
-                state.stop.set()
-                heartbeat.join(timeout=5)
+            state.attach(proc)
+            out, err, code = self._run_adapter(proc, lease["work_limit"], state)
 
             out_s = out.decode("utf-8", "replace")
             err_s = err.decode("utf-8", "replace")
@@ -3525,6 +3595,7 @@ class Runner:
                                     stderr=subprocess.STDOUT, env=env,
                                     start_new_session=True)
         state = _LeaseState()
+        state.attach(proc)
         heartbeat = threading.Thread(
             target=self._heartbeat_loop,
             args=(proc, attempt_id, state), daemon=True)
@@ -3630,11 +3701,13 @@ class Runner:
         return "retry", "unparseable review output: %s" % out_s[-200:]
 
     def _handle_review(self, lease, attempt_id, repo, base_sha, worktree,
-                       attempt_dir, acceptance_prefix=None):
+                       attempt_dir, state, acceptance_prefix=None):
         """Serve one review lease: rebuild the leased candidate in a detached
         worktree at base_sha, run the acceptance check, then the provider's
         review adapter, and POST the verdict to .../review. The worktree is
-        always removed; the project's own checkout is never touched."""
+        always removed; the project's own checkout is never touched. ``state``
+        is the attempt's lease state, whose heartbeat already runs: the review
+        adapter is attached to it, and the acceptance runs keep their own."""
         patch = base64.b64decode(lease["patch_b64"], validate=True)
         digest = lease["digest"]
         tree_id = lease["tree_id"]
@@ -3851,22 +3924,29 @@ class Runner:
                 # ORCH_VIBE_TIMELIMIT wins (the adapters' fallback chain).
                 env["ORCH_REVIEW_TIMELIMIT"] = str(
                     _review_time_limit(lease["work_limit"]))
+            if state.stale:
+                # A 409 heartbeat while the setup ran: the attempt is no longer
+                # ours, so the reviewer is not launched at all and nothing is
+                # reported.
+                return 0
+            if state.cancel:
+                # Cancelled while the setup ran: the reviewer is not launched,
+                # and the outcome is posted as a reject, as when a check is
+                # cancelled.
+                ok = self._deliver_attempt_report("/v1/attempts/%s/review" % attempt_id, {
+                    "verdict": "reject",
+                    "reason": redact.redact("cancelled before the review ran"),
+                    "tree_id": tree_id, "digest": digest,
+                    "cancel_confirmed": False}) == 200
+                return 0 if ok else 1
             with open(os.devnull, "rb") as devnull:
                 proc = subprocess.Popen(
                     ["bash", str(adapter), worktree, spec_path],
                     cwd=worktree, stdin=devnull, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, env=env, start_new_session=True)
-            state = _LeaseState()
-            heartbeat = threading.Thread(
-                target=self._heartbeat_loop,
-                args=(proc, attempt_id, state), daemon=True)
-            heartbeat.start()
-            try:
-                out, err, code = self._run_adapter(
-                    proc, _review_watchdog_limit(lease["work_limit"]), state)
-            finally:
-                state.stop.set()
-                heartbeat.join(timeout=5)
+            state.attach(proc)
+            out, err, code = self._run_adapter(
+                proc, _review_watchdog_limit(lease["work_limit"]), state)
 
             out_s = out.decode("utf-8", "replace")
             err_s = err.decode("utf-8", "replace")

@@ -2799,3 +2799,308 @@ class AcceptanceEnvironmentTest(unittest.TestCase):
             self.assertEqual(
                 self.run_output('python3 -c "import os; print(os.getcwd())"'),
                 str(self.tmp) + "\n")
+
+
+class AttemptLeaseLifetimeTest(unittest.TestCase):
+    """Issue #27: the lease is kept alive from the moment it is taken, the git
+    fetch and the worktree preparation included, so a slow setup is never
+    handed to a second runner that runs the same task; and an adapter is never
+    launched for a lease that was cancelled or lost during that setup."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(os.path.realpath(tmp.name))
+        self.home = self.tmp / "runner-home"
+        self.home.mkdir()
+        # The base commit lives on the upstream only: taking the lease needs a
+        # fetch, which is exactly the setup window issue #27 is about.
+        self.upstream = self.tmp / "upstream"
+        self.upstream.mkdir()
+        git(self.upstream, "init", "-q", "-b", "main")
+        (self.upstream / "README.md").write_text("sandbox\n")
+        git(self.upstream, "add", "-A")
+        git(self.upstream, "commit", "-qm", "init")
+        self.repo = self.tmp / "sandbox"
+        git(self.tmp, "clone", "-q", str(self.upstream), str(self.repo))
+        (self.upstream / "README.md").write_text("later\n")
+        git(self.upstream, "commit", "-qam", "later")
+        self.base = git(self.upstream, "rev-parse", "HEAD")
+        self.assertNotEqual(
+            subprocess.run(["git", "-C", str(self.repo), "cat-file", "-e",
+                            self.base + "^{commit}"], capture_output=True).returncode,
+            0, "the base commit must not be in the project yet")
+        self.mark = self.tmp / "adapter-ran"
+        self.adapter = self.tmp / "adapter.sh"
+        self.adapter.write_text(
+            '#!/usr/bin/env bash\nset -u\ntouch "%s"\n' % self.mark)
+        self.adapter.chmod(0o755)
+        self.attempt_id = "worker_" + "7" * 12
+        self.posted = []
+        self.bodies = []
+
+    def lease(self, **over):
+        lease = {"attempt_id": self.attempt_id, "task_id": "x", "kind": "worker",
+                 "provider": "codex", "project": "sandbox", "base_sha": self.base,
+                 "task": "make the edit", "paths": "", "acceptance": "",
+                 "work_limit": 60, "revisions": 0, "last_feedback": None,
+                 "lease_expires": time.time() + 60}
+        lease.update(over)
+        return lease
+
+    def local_runner(self, heartbeat=0.05, answer=None):
+        """A runner with a fake queue, whose fetch waits for the first
+        heartbeat: every run therefore has a known heartbeat in the fetch
+        window, and the test says nothing about timing luck."""
+        posted = self.posted
+        bodies = self.bodies
+        upstream = str(self.upstream)
+
+        class LocalRunner(runner.Runner):
+            def post(self, path, payload):
+                posted.append(path)
+                bodies.append((path, payload))
+                if answer is not None and path.endswith("/heartbeat"):
+                    return answer()
+                return 200, {"cancel": False}
+
+            def report(self, path, payload):
+                posted.append(path)
+                return True
+
+        args = SimpleNamespace(
+            queue="http://127.0.0.1:9", token="tok", providers=["codex"],
+            adapters={"codex": str(self.adapter)}, reviews={},
+            home=str(self.home), heartbeat=heartbeat, idle=1.0, pool=1,
+            arch=None, tags=[], opt_in_tags=[], roles=None, auth_checks={},
+            projects={"sandbox": str(self.repo)}, projects_path=None,
+            allowed_remotes=None, clone_dir=str(self.tmp),
+            _defer_auto_load=True)
+        r = LocalRunner(args)
+
+        def fetch(repo):
+            self.assertTrue(self.wait_for_heartbeat(),
+                            "no heartbeat reached the queue during the fetch")
+            time.sleep(0.05)  # let the heartbeat thread record what it got
+            git(repo, "fetch", "-q", upstream, "main")
+            return True
+
+        r._maybe_fetch_origin = fetch
+        return r
+
+    def wait_for_heartbeat(self, timeout=10.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.heartbeats():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def heartbeats(self):
+        return [path for path in self.posted if path.endswith("/heartbeat")]
+
+    def test_the_lease_is_kept_alive_while_the_fetch_and_the_setup_run(self):
+        r = self.local_runner()
+        real_git = r._git
+        before_launch = []
+
+        def slow_git(repo, *args, **kwargs):
+            out = real_git(repo, *args, **kwargs)
+            if args[:2] == ("worktree", "add"):
+                self.assertTrue(self.heartbeats(),
+                                "no heartbeat while the setup ran")
+                self.assertFalse(self.mark.exists(), "the adapter had already run")
+                before_launch.append(list(self.posted))
+            return out
+
+        r._git = slow_git
+        self.assertEqual(r.handle(self.lease()), 0)
+        self.assertTrue(before_launch, "the worktree was never prepared")
+        self.assertTrue([p for p in before_launch[0] if p.endswith("/heartbeat")])
+        self.assertTrue(self.mark.exists())  # the adapter did run, after the setup
+        seen = len(self.posted)
+        time.sleep(0.3)  # three heartbeat intervals
+        self.assertEqual(len(self.posted), seen,
+                         "the heartbeat thread outlived the attempt")
+
+    def test_a_cancel_during_the_fetch_never_launches_the_adapter(self):
+        r = self.local_runner(answer=lambda: (200, {"cancel": True}))
+        self.assertEqual(r.handle(self.lease()), 0)
+        self.assertTrue(self.heartbeats(), "the cancel arrived during the fetch")
+        self.assertFalse(self.mark.exists(), "the adapter was launched after a cancel")
+        results = [(path, body) for path, body in self.bodies
+                   if path == "/v1/attempts/%s/result" % self.attempt_id]
+        # The outcome is still reported, as for an adapter that was killed:
+        # silence would leave the task running until the lease expired, and
+        # the expiry would mark the attempt ambiguous instead of cancelled.
+        self.assertEqual(len(results), 1, "the cancelled attempt was never reported")
+        body = results[0][1]
+        self.assertEqual(body["patch_b64"], "")
+        self.assertEqual(body["tree_id"], "")
+        self.assertEqual(body["digest"], hashlib.sha256(b"").hexdigest())
+        self.assertFalse(body["cancel_confirmed"])  # nothing ran, no group to be gone
+        self.assertFalse((self.home / "work" / self.attempt_id).exists())
+
+    def test_a_409_during_the_fetch_launches_and_reports_nothing(self):
+        r = self.local_runner(answer=lambda: (409, None))
+        self.assertEqual(r.handle(self.lease()), 0)
+        self.assertTrue(self.heartbeats(), "the 409 arrived during the fetch")
+        self.assertFalse(self.mark.exists(), "the adapter was launched after a 409")
+        self.assertFalse([p for p in self.posted
+                          if p.endswith("/result") or p.endswith("/placement")])
+
+
+class LeaseStateKillTest(unittest.TestCase):
+    """The lease state kills the adapter's process group at most once, only
+    while the adapter still runs, and never once it has been waited for: its
+    reaped pid may belong to another process."""
+
+    def spawn(self, argv=("sleep", "30"), **kwargs):
+        proc = subprocess.Popen(list(argv), start_new_session=True,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, **kwargs)
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        return proc
+
+    @staticmethod
+    def spy(calls):
+        real = os.killpg
+
+        def killpg(pid, sig):
+            calls.append((pid, sig))
+            return real(pid, sig)
+        return killpg
+
+    def test_a_kill_racing_an_attach_kills_the_group_exactly_once(self):
+        for _ in range(5):
+            state = runner._LeaseState()
+            proc = self.spawn()
+            calls = []
+            with mock.patch.object(runner.os, "killpg", self.spy(calls)):
+                threads = [threading.Thread(target=state.attach, args=(proc,)),
+                           threading.Thread(target=state.kill, args=(proc,))]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(10)
+            self.assertEqual(calls, [(proc.pid, signal.SIGKILL)])
+            self.assertTrue(state.killed.is_set())
+            self.assertEqual(proc.wait(10), -signal.SIGKILL)
+
+    def test_a_kill_asked_for_before_the_adapter_exists_kills_it_on_attach(self):
+        state = runner._LeaseState()
+        state.cancel = True  # the cancel arrived while the setup ran
+        proc = self.spawn()
+        state.attach(proc)
+        self.assertTrue(state.killed.is_set())
+        self.assertEqual(proc.wait(10), -signal.SIGKILL)
+
+    def test_a_late_409_after_the_wait_never_signals_the_reaped_pid(self):
+        state = runner._LeaseState()
+        proc = self.spawn(("true",))
+        state.attach(proc)
+        self.assertEqual(proc.wait(10), 0)
+        self.assertIs(state.detach(), proc)
+        calls = []
+        with mock.patch.object(runner.os, "killpg", self.spy(calls)):
+            state.stale = True
+            state.kill(proc)  # the late 409, exactly as the heartbeat sends it
+            state.kill()
+            state.cancel = True
+            state.kill(proc)  # and a late cancel, during the cleanup
+        self.assertEqual(calls, [])
+        self.assertFalse(state.killed.is_set())
+
+    def test_an_adapter_that_already_exited_is_never_signalled(self):
+        state = runner._LeaseState()
+        proc = self.spawn(("true",))
+        state.attach(proc)
+        self.assertEqual(proc.wait(10), 0)
+        calls = []
+        with mock.patch.object(runner.os, "killpg", self.spy(calls)):
+            state.kill(proc)
+        self.assertEqual(calls, [])
+
+    def test_run_adapter_lets_go_of_the_adapter_before_the_cleanup(self):
+        r = runner.Runner.__new__(runner.Runner)
+        state = runner._LeaseState()
+        proc = subprocess.Popen(["echo", "done"], start_new_session=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(proc.wait, 10)
+        state.attach(proc)
+        out, err, code = r._run_adapter(proc, 30, state)
+        self.assertEqual(code, 0)
+        self.assertIn(b"done", out)
+        self.assertIsNone(state.proc)
+        self.assertTrue(state.detached)
+        calls = []
+        with mock.patch.object(runner.os, "killpg", self.spy(calls)):
+            state.stale = True
+            state.kill()
+        self.assertEqual(calls, [])
+
+
+class CancelDuringSetupTest(WithQueue):
+    """A cancel that lands while the lease is being prepared stops the adapter
+    from ever running, and the attempt is still reported to the queue: the task
+    and the attempt are recorded as cancelled right there, instead of staying
+    "running" (a requeue is refused) until the lease expires and the expiry
+    marks the attempt ambiguous. That is the outcome contract the heartbeat
+    loop states for {"cancel": true} (issue #27)."""
+
+    def make_runner(self):
+        args = SimpleNamespace(
+            queue=self.url, token=self.token, providers=["codex"],
+            adapters={"codex": str(self.adapter)}, reviews={},
+            home=str(self.home), heartbeat=0.2, idle=1.0, pool=1, arch=None,
+            tags=[], opt_in_tags=[], roles=None, auth_checks={},
+            projects={"sandbox": {"path": str(self.repo), "roles": ["work", "review"],
+                                  "acceptance_prefix": None}},
+            projects_path=None, allowed_remotes=None,
+            clone_dir=str(self.home / "clones"), _defer_auto_load=True)
+        return runner.Runner(args)
+
+    def test_a_cancel_during_the_setup_is_reported_as_cancelled(self):
+        r = self.make_runner()
+        real_git = r._git
+        states = []
+
+        class Recorded(runner._LeaseState):
+            def __init__(self):
+                super().__init__()
+                states.append(self)
+
+        seen = []
+
+        def slow_git(repo, *args, **kwargs):
+            if args[:2] == ("worktree", "add"):
+                # The cancel arrives while the setup runs, and the heartbeat
+                # thread has to deliver it before the adapter is reached.
+                code, _ = self.call("POST", "/v1/actions", self.SUB,
+                                    {"action": "cancel", "task_id": "x"})
+                self.assertEqual(code, 200)
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    if states and states[0].cancel:
+                        break
+                    time.sleep(0.01)
+                seen.append(bool(states and states[0].cancel))
+            return real_git(repo, *args, **kwargs)
+
+        r._git = slow_git
+        self.submit()
+        code, lease = self.call("POST", "/v1/lease", self.token,
+                                {"providers": ["codex"]})
+        self.assertEqual(code, 200, lease)
+        with mock.patch.object(runner, "_LeaseState", Recorded):
+            self.assertEqual(r.handle(lease), 0)
+        self.assertTrue(seen and seen[0], "the cancel never reached the runner")
+        self.assertEqual(self.adapter_runs(), [],
+                         "the adapter was launched after a cancel")
+        task = self.store().get_task("x")
+        self.assertEqual((task["status"], task["cancel_confirmed"]),
+                         ("cancelled", False))
+        self.assertEqual([a["status"] for a in task["attempts"]], ["cancelled"])
+        self.assertEqual([a["exit_code"] for a in task["attempts"]], [0])
+        self.assertFalse((self.home / "work" / lease["attempt_id"]).exists())
