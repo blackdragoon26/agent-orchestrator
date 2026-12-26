@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -14,6 +15,7 @@ import urllib.request
 from contextlib import closing
 from pathlib import Path
 
+import fleet_queue_cli
 import queue_server
 import queue_store
 from queue_store import QueueStore
@@ -572,6 +574,93 @@ class QueueProjectsTest(unittest.TestCase):
         by_name = {r["runner"]: r for r in runners}
         self.assertIn("runner-a", by_name)
         self.assertIsNone(by_name["runner-a"]["projects"])
+
+
+def _git(cwd, *args, home=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    if home is not None:
+        env["HOME"] = str(home)
+    env.update(
+        GIT_AUTHOR_NAME="Test User",
+        GIT_AUTHOR_EMAIL="test@example.invalid",
+        GIT_COMMITTER_NAME="Test User",
+        GIT_COMMITTER_EMAIL="test@example.invalid",
+        GIT_TERMINAL_PROMPT="0",
+    )
+    proc = subprocess.run(["git", *args], cwd=str(cwd), env=env, capture_output=True,
+                          stdin=subprocess.DEVNULL, timeout=60)
+    if proc.returncode != 0:
+        raise AssertionError("git %s failed: %s"
+                             % (" ".join(args), proc.stderr.decode("utf-8", "replace")))
+    return proc.stdout
+
+
+def make_git_repo(path, remote_url, home):
+    """A real work tree with an https origin: what `project add PATH` expects."""
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q", "-b", "main", home=home)
+    _git(path, "config", "user.name", "Test User", home=home)
+    _git(path, "config", "user.email", "test@example.invalid", home=home)
+    (path / "README.md").write_text("hello\n", encoding="utf-8")
+    _git(path, "add", "-A", home=home)
+    _git(path, "commit", "-qm", "init", home=home)
+    _git(path, "remote", "add", "origin", remote_url, home=home)
+    return path
+
+
+class _RecordingProjectClient:
+    """Stands in for QueueClient: records every call it is asked to make."""
+
+    def __init__(self):
+        self.calls = []
+
+    def add_project(self, name, url):
+        self.calls.append((name, url))
+        return {"name": name, "url": url}
+
+
+class ProjectAddLocalConflictTest(unittest.TestCase):
+    """`project add /path/to/local/repo --name existing` must fail on the local
+    mapping conflict *before* it registers anything on the queue (issue #54)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.git_home = self.tmp / "git-home"
+        self.git_home.mkdir()
+        self.repo = make_git_repo(self.tmp / "repo", "https://example.invalid/org/repo.git",
+                                  home=self.git_home)
+        self.other = self.tmp / "other-folder"
+        self.other.mkdir()
+        self.projects_file = self.tmp / "projects.json"
+        self.existing = {"projects": [{"name": "existing", "path": str(self.other)}]}
+        self.projects_file.write_text(json.dumps(self.existing), encoding="utf-8")
+
+    def args(self, *extra):
+        return fleet_queue_cli.build_parser().parse_args(
+            ["project", "add", str(self.repo), *extra, "--no-wait"])
+
+    def test_a_conflicting_local_name_fails_before_registering_anything(self):
+        client = _RecordingProjectClient()
+        with self.assertRaises(ValueError) as caught:
+            fleet_queue_cli._cmd_project_add(self.args("--name", "existing"), client,
+                                             str(self.projects_file), None)
+        self.assertIn("already mapped", str(caught.exception))
+        self.assertEqual(client.calls, [])  # zero add_project calls
+        self.assertEqual(json.loads(self.projects_file.read_text(encoding="utf-8")),
+                         self.existing)
+
+    def test_the_same_local_add_is_registered_when_the_name_is_free(self):
+        client = _RecordingProjectClient()
+        code = fleet_queue_cli._cmd_project_add(self.args("--name", "fresh"), client,
+                                                str(self.projects_file), None)
+        self.assertEqual(code, 0)
+        self.assertEqual(client.calls, [("fresh", "https://example.invalid/org/repo.git")])
+        doc = json.loads(self.projects_file.read_text(encoding="utf-8"))
+        self.assertIn({"name": "fresh", "path": os.path.realpath(self.repo)},
+                      doc["projects"])
 
 
 if __name__ == "__main__":

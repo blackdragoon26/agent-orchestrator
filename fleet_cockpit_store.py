@@ -403,32 +403,85 @@ def _last_line_start(fd, size, chunk=8192):
     return 0
 
 
+_MESSAGE_DECODER = json.JSONDecoder()
+
+
+def _is_message(value):
+    """Whether ``value`` is one message this store writes."""
+    return (isinstance(value, dict) and value.get("role") in ROLES
+            and isinstance(value.get("text"), str))
+
+
 def _decode_message(raw):
     """The message one transcript line holds, or None when it holds none."""
     try:
         message = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         return None
-    if (not isinstance(message, dict) or message.get("role") not in ROLES
-            or not isinstance(message.get("text"), str)):
+    return message if _is_message(message) else None
+
+
+def _glued_messages(raw):
+    """Every message at the head of ``raw``, or None when ``raw`` is not one or
+    more messages running end to end (whitespace allowed between them)."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
         return None
-    return message
+    messages = []
+    index = 0
+    while True:
+        while index < len(text) and text[index].isspace():
+            index += 1
+        if index >= len(text):
+            break
+        try:
+            value, index = _MESSAGE_DECODER.raw_decode(text, index)
+        except ValueError:
+            return None
+        if not _is_message(value):
+            return None
+        messages.append(value)
+    return messages
+
+
+def _salvage_messages(raw):
+    """The complete messages one line glued together, or None.
+
+    Before writes were made short-write safe, an interrupted append could leave
+    an incomplete record with no newline after it, and the next append then put
+    its whole record on that same line: either a broken -- possibly truncated
+    mid-UTF-8 -- prefix followed by one message, or one message followed by
+    another. The salvage point is the earliest ``{`` from which the rest of the
+    line decodes as UTF-8 and parses as messages all the way to its end, so a
+    broken prefix is never decoded as a whole."""
+    start = raw.find(b"{")
+    while start >= 0:
+        messages = _glued_messages(raw[start:])
+        if messages:
+            return messages
+        start = raw.find(b"{", start + 1)
+    return None
 
 
 def _parse_message(conversation_id, number, raw):
-    """One *terminated* transcript line, or CorruptState when it is not a
-    message: a whole line that is not what this store wrote is real corruption,
-    never a short write."""
+    """The messages one *terminated* transcript line holds, oldest first, or
+    CorruptState when it holds none: a line carrying no complete message is
+    real corruption, never a short write."""
     try:
         message = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as error:
-        raise CorruptState("transcript %s line %d is not JSON: %s"
-                           % (conversation_id, number, error))
-    if (not isinstance(message, dict) or message.get("role") not in ROLES
-            or not isinstance(message.get("text"), str)):
-        raise CorruptState("transcript %s line %d has a bad shape"
-                           % (conversation_id, number))
-    return message
+        problem = CorruptState("transcript %s line %d is not JSON: %s"
+                               % (conversation_id, number, error))
+    else:
+        if _is_message(message):
+            return [message]
+        problem = CorruptState("transcript %s line %d has a bad shape"
+                               % (conversation_id, number))
+    salvaged = _salvage_messages(raw)
+    if salvaged:
+        return salvaged
+    raise problem
 
 
 def _secure_dir(path):
@@ -1122,7 +1175,10 @@ class CockpitStore:
         them, and those must never make the messages written before them
         unreadable -- a complete record that only lost its newline is returned,
         anything else is ignored (and the next append_message starts a fresh
-        line rather than gluing onto it; see :meth:`_append_line`).
+        line rather than gluing onto it; see :meth:`_append_line`). A *whole*
+        line that glued complete records behind a broken prefix was written
+        before that protection landed: every complete message on it is
+        salvaged, and only a line holding no complete message is corruption.
         """
         with self._lock:
             self.get_conversation(conversation_id)
@@ -1140,7 +1196,7 @@ class CockpitStore:
             for number, line in enumerate(lines, 1):
                 if not line.strip():
                     continue
-                messages.append(_parse_message(conversation_id, number, line))
+                messages.extend(_parse_message(conversation_id, number, line))
             if tail.strip():
                 message = _decode_message(tail)
                 if message is not None:

@@ -46,6 +46,11 @@ KIND = "agent-fleets"
 ACTIVE_TURNS_NAME = "active_turns.json"
 ACTIVE_TURN_STALE_SECONDS = 8 * 3600
 SHORT_NAME_LIMIT = 120
+#: ``queue_store.expire_leases`` escalates a task once its ``interruptions``
+#: count plus the dead attempts it just reclaimed reaches this limit. The
+#: snapshot uses the same number, so a dead runner reads exactly as the sweep
+#: would write it.
+ESCALATE_AFTER_INTERRUPTIONS = 2
 
 _MACHINE_NAMES = {
     "openclaw-server": "worker1",
@@ -299,9 +304,19 @@ def _available(conn, name, max_tasks, now):
     if "tasks" not in tables:
         raise sqlite3.OperationalError("no tasks table")
 
+    task_cols = _table_columns(conn, "tasks")
+    expired = _expired_statuses(conn, tables, task_cols, now)
+
     counts = {}
     for status, count in conn.execute("SELECT status, COUNT(*) FROM tasks GROUP BY status"):
         counts[status if isinstance(status, str) else str(status)] = int(count)
+    for stored, shown in expired.values():
+        remaining = counts.get(stored, 0) - 1
+        if remaining > 0:
+            counts[stored] = remaining
+        else:
+            counts.pop(stored, None)
+        counts[shown] = counts.get(shown, 0) + 1
     total = int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
 
     activity = _attempt_activity(conn, tables)
@@ -309,7 +324,6 @@ def _available(conn, name, max_tasks, now):
     workers = _latest_attempts_by_kind(conn, tables, "worker")
     reviewers = _latest_attempts_by_kind(conn, tables, "review")
 
-    task_cols = _table_columns(conn, "tasks")
     project_expr = "project" if "project" in task_cols else "NULL"
     short_name_expr = "short_name" if "short_name" in task_cols else "NULL"
     rows = conn.execute(
@@ -324,11 +338,12 @@ def _available(conn, name, max_tasks, now):
         last_activity = created_at if seen is None else max(created_at, seen)
         worker_runner, worker_provider = workers.get(task_id, (None, None))
         reviewer_runner, reviewer_provider = reviewers.get(task_id, (None, None))
+        reclaimed = expired.get(task_id)
         tasks.append({
             "id": task_id,
             "project": project,
             "short_name": _sanitize_short_name(short_name),
-            "status": status,
+            "status": status if reclaimed is None else reclaimed[1],
             "revisions": int(revisions),
             "created": created_at,
             "last_activity": last_activity,
@@ -349,6 +364,65 @@ def _available(conn, name, max_tasks, now):
         "runners": _runners(conn, tables, now),
         "benches": _benches(conn, tables, now),
     }
+
+
+def _reclaimed_status(status, cancel_requested, interruptions, dead):
+    """The status ``queue_store.expire_leases`` writes after ``dead`` attempts
+    of this task died with the task in ``status``."""
+    if cancel_requested:
+        return "cancelled"
+    if int(interruptions or 0) + int(dead) >= ESCALATE_AFTER_INTERRUPTIONS:
+        return "escalated"
+    return "review_pending" if status == "reviewing" else "queued"
+
+
+def _expired_statuses(conn, tables, task_cols, now):
+    """task_id -> (stored status, effective status) for every ``running`` or
+    ``reviewing`` task whose live attempt is gone or whose lease ran out while
+    no write path ran ``expire_leases``.
+
+    The snapshot opens queue.db read-only and never reclaims a lease, so it
+    reports what that sweep would have written instead of the stale row a dead
+    runner left behind: ``cancel_requested`` cancels, ``interruptions`` plus the
+    reclaimed attempts escalates at ``ESCALATE_AFTER_INTERRUPTIONS``, and
+    anything else falls back to ``queued`` (``review_pending`` for a review).
+    A task keeps its status when it still has a live attempt whose lease has not
+    run out, or when the lease cannot be read at all.
+    """
+    if "attempts" not in tables:
+        return {}
+    attempt_cols = _table_columns(conn, "attempts")
+    live = "ended IS NULL" if "ended" in attempt_cols else "status = 'launching'"
+    lease_expr = "lease_expires" if "lease_expires" in attempt_cols else "NULL"
+    now = float(now)
+    live_tasks = set()
+    running_lease = set()
+    dead = {}
+    for task_id, lease in conn.execute(
+            "SELECT task_id, %s FROM attempts WHERE %s" % (lease_expr, live)):
+        live_tasks.add(task_id)
+        if lease is None:
+            continue
+        if float(lease) >= now:
+            running_lease.add(task_id)   # the runner is alive: nothing to reclaim
+        else:
+            dead[task_id] = dead.get(task_id, 0) + 1
+    cancel_expr = "cancel_requested" if "cancel_requested" in task_cols else "0"
+    interrupts_expr = "interruptions" if "interruptions" in task_cols else "0"
+    expired = {}
+    for task_id, status, cancel_requested, interruptions in conn.execute(
+            "SELECT id, status, %s, %s FROM tasks "
+            "WHERE status IN ('running', 'reviewing')"
+            % (cancel_expr, interrupts_expr)):
+        if task_id in running_lease:
+            continue
+        if task_id in live_tasks and task_id not in dead:
+            continue              # a live attempt whose lease cannot be read
+        expired[task_id] = (
+            status,
+            _reclaimed_status(status, cancel_requested, interruptions,
+                              dead.get(task_id, 0)))
+    return expired
 
 
 def _attempt_activity(conn, tables):

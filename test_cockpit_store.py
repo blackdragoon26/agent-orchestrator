@@ -506,6 +506,49 @@ class TranscriptShortWriteTest(unittest.TestCase):
         with self.assertRaises(CorruptState):
             self.store.read_messages(self.cid)
 
+    def test_a_glued_line_salvages_every_complete_message(self):
+        """A record glued behind a half-written one is recovered instead of
+        making the whole conversation unreadable (issue #48)."""
+        self.store.append_message(self.cid, "user", "one")
+
+        # a prefix cut short, then the next append glued its whole record on
+        with open(self.path, "ab") as handle:
+            handle.write(b'{"role":"user","text":"hel'
+                         b'{"role":"assistant","text":"hi","ts":2}\n')
+        self.assertEqual(self.texts(), ["one", "hi"])
+
+        # the same, but the truncation fell inside a UTF-8 character
+        with open(self.path, "ab") as handle:
+            handle.write(b'{"role":"user","text":"caf\xc3'
+                         b'{"role":"assistant","text":"half a rune","ts":3}\n')
+        self.assertEqual(self.texts(), ["one", "hi", "half a rune"])
+
+        # two complete records on one line: neither may be lost
+        with open(self.path, "ab") as handle:
+            handle.write(json.dumps({"role": "user", "text": "glued a"}).encode("utf-8")
+                         + json.dumps({"role": "assistant", "text": "glued b",
+                                       "ts": 4}).encode("utf-8") + b"\n")
+        self.assertEqual(self.texts(), ["one", "hi", "half a rune", "glued a", "glued b"])
+        # appending continues on its own line, and every earlier message stays
+        self.store.append_message(self.cid, "user", "two")
+        self.assertTrue(self.path.read_bytes().endswith(b"\n"))
+        self.assertEqual(self.texts()[-1], "two")
+
+    def test_a_glued_line_without_a_complete_message_is_still_corrupt(self):
+        """Salvage never invents messages: a broken line holding none of them
+        stays the corrupt state it was."""
+        self.store.append_message(self.cid, "user", "one")
+        with open(self.path, "ab") as handle:
+            handle.write(b'{"role":"user","text":"hel{"role":"robot","text":"x"}\n')
+        with self.assertRaises(CorruptState):
+            self.store.read_messages(self.cid)
+        # a whole line that is only a rejected shape is still corruption
+        self.path.write_bytes(b"")
+        with open(self.path, "ab") as handle:
+            handle.write(json.dumps({"role": "robot", "text": "x"}).encode("utf-8") + b"\n")
+        with self.assertRaises(CorruptState):
+            self.store.read_messages(self.cid)
+
 
 class SessionAccountingTest(unittest.TestCase):
     """user_turns numbers the turns, session_tokens/total_tokens follow the

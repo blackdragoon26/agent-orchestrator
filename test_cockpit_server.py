@@ -3040,6 +3040,24 @@ class TestConfirmHandshake(unittest.TestCase):
         self.assertEqual([c["path"] for c in calls],
                          ["/v1/tasks/fixture-1", "/v1/tasks"])  # no cancel call
 
+    def test_note_requeue_refuses_an_applied_task_and_submits_nothing(self):
+        """An applied task's patch is already in the repository: deriving a new
+        task from it would run that work a second time (issue #29)."""
+        s = self.srv
+        self.fake_queue.set_task("fixture-1", dict(FIXTURE_TASK, status="applied"))
+        self.addCleanup(self.fake_queue.set_task, "fixture-1", FIXTURE_TASK)
+        n0 = len(self.calls())
+        status, doc = s.call("POST", "/v1/tasks/fixture-1/action", token=s.chat,
+                             body={"action": "note-requeue", "note": "try again"})
+        self.assertEqual(status, 201, doc)
+        status, done = s.call("POST", "/v1/tasks/fixture-1/confirm", token=s.chat,
+                              body={"pending": doc["pending"]})
+        self.assertEqual(status, 409, done)
+        self.assertEqual(done["error"], "cannot requeue an applied task")
+        # the task was read, and nothing was submitted or cancelled
+        calls = self.calls()[n0:]
+        self.assertEqual([c["path"] for c in calls], ["/v1/tasks/fixture-1"])
+
     # -- log route ---------------------------------------------------------------
 
     def test_log_route_reads_the_queue_with_the_actions_token_and_never_logs_the_body(self):

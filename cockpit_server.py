@@ -1344,6 +1344,12 @@ def execute_task_action(state, task_id, action, note):
             if error.status == 404:
                 raise HttpError(404, "unknown task")
             raise
+        # An applied task's patch is already in the repository: deriving a new
+        # task from it would run that work a second time, and the cancel of the
+        # old task is refused for the same reason. Refuse before anything is
+        # submitted.
+        if task.get("status") == "applied":
+            raise HttpError(409, "cannot requeue an applied task")
         try:
             revisions = int(task.get("revisions") or 0)
         except (TypeError, ValueError):

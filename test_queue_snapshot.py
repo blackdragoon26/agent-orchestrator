@@ -146,6 +146,122 @@ class SnapshotTest(unittest.TestCase):
             (None, None, None, None),
         )
 
+    def test_an_expired_lease_is_not_shown_as_running(self):
+        """A runner that died leaves a task reading as running until a write
+        path sweeps the expired lease. The snapshot cannot sweep (it opens
+        queue.db read-only), so it reports what the sweep would have written
+        (issue #34)."""
+        s = QueueStore(str(self.home / "queue.db"))
+        s.submit(project="sandbox", base_sha=SHA, task=SECRET, task_id="dead",
+                 short_name="sandbox: dead")
+        self.assertIsNotNone(s.lease_work("vm", ["codex"]))
+        s.submit(project="sandbox", base_sha=SHA, task=SECRET, task_id="cancelling",
+                 short_name="sandbox: cancelling")
+        self.assertIsNotNone(s.lease_work("vm", ["codex"]))
+        s.cancel("cancelling")               # running + cancel_requested
+        s.submit(project="sandbox", base_sha=SHA, task=SECRET, task_id="reviewed",
+                 short_name="sandbox: reviewed")
+        worked = s.lease_work("vm", ["codex"])
+        s.complete_work(worked["attempt_id"], "vm", 0, b"diff\n", "b" * 40)
+        self.assertIsNotNone(s.lease_review("vivo", ["vibe"]))  # task: reviewing
+        s.submit(project="sandbox", base_sha=SHA, task=SECRET, task_id="stuck",
+                 short_name="sandbox: stuck")
+        self.assertIsNotNone(s.lease_work("vm", ["codex"]))
+        s.submit(project="sandbox", base_sha=SHA, task=SECRET, task_id="live",
+                 short_name="sandbox: live")
+        self.assertIsNotNone(s.lease_work("vm", ["codex"]))
+
+        # Let those leases run out without any write path reclaiming them.
+        db = sqlite3.connect(str(self.home / "queue.db"))
+        db.execute("UPDATE attempts SET lease_expires = ? WHERE task_id != 'live'",
+                   (time.time() - 60,))
+        db.execute("UPDATE tasks SET interruptions = 1 WHERE id = 'stuck'")
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.close()
+
+        before = digest_files(self.home)
+        raw, doc = self.run_snapshot()
+        self.assertEqual(digest_files(self.home), before)  # still strictly read-only
+        self.assertNotIn(SECRET, raw)
+        fleet = doc["fleets"][0]
+        self.assertEqual({t["id"]: t["status"] for t in fleet["tasks"]},
+                         {"dead": "queued", "cancelling": "cancelled",
+                          "reviewed": "review_pending", "stuck": "escalated",
+                          "live": "running"})
+        self.assertEqual(fleet["counts"],
+                         {"queued": 1, "cancelled": 1, "review_pending": 1,
+                          "escalated": 1, "running": 1})
+
+    def test_the_snapshot_reports_what_expire_leases_would_write(self):
+        """The snapshot must not invent its own retry limit: it applies the
+        threshold ``queue_store.expire_leases`` applies, so a task with one
+        interruption and a dead lease is escalated by both (issue #34)."""
+        s = QueueStore(str(self.home / "queue.db"))
+        for task_id in ("fresh", "once", "twice", "cancelling", "reviewed"):
+            s.submit(project="sandbox", base_sha=SHA, task=SECRET, task_id=task_id,
+                     short_name=f"sandbox: {task_id}")
+            worked = s.lease_work("vm", ["codex"])
+            self.assertIsNotNone(worked)
+            if task_id == "reviewed":
+                s.complete_work(worked["attempt_id"], "vm", 0, b"diff\n", "b" * 40)
+                self.assertIsNotNone(s.lease_review("vivo", ["vibe"]))
+        s.cancel("cancelling")               # running + cancel_requested
+
+        # Every runner died: their leases run out with no writer to sweep them.
+        db = sqlite3.connect(str(self.home / "queue.db"))
+        db.execute("UPDATE attempts SET lease_expires = ?", (time.time() - 60,))
+        db.execute("UPDATE tasks SET interruptions = 1 WHERE id = 'once'")
+        db.execute("UPDATE tasks SET interruptions = 2 WHERE id = 'twice'")
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.close()
+
+        raw, doc = self.run_snapshot()
+        self.assertNotIn(SECRET, raw)
+        shown = {t["id"]: t["status"] for t in doc["fleets"][0]["tasks"]}
+        self.assertEqual(shown, {"fresh": "queued", "once": "escalated",
+                                 "twice": "escalated", "cancelling": "cancelled",
+                                 "reviewed": "review_pending"})
+        # The queue's own sweep now writes the statuses the snapshot predicted.
+        s.expire_leases()
+        self.assertEqual(shown,
+                         {task_id: s.get_task(task_id)["status"] for task_id in shown})
+
+    def test_a_legacy_schema_without_lease_columns_keeps_the_status_it_has(self):
+        import queue_snapshot
+        db = sqlite3.connect(str(self.home / "queue.db"))
+        db.execute(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY NOT NULL, project TEXT NOT NULL,"
+            " base_sha TEXT NOT NULL, task TEXT NOT NULL, paths TEXT NOT NULL,"
+            " acceptance TEXT NOT NULL, work_limit INTEGER NOT NULL,"
+            " status TEXT NOT NULL DEFAULT 'queued', revisions INTEGER NOT NULL DEFAULT 0,"
+            " priority BLOB NOT NULL, created REAL NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE attempts (id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL,"
+            " kind TEXT NOT NULL, runner TEXT NOT NULL, provider TEXT NOT NULL,"
+            " status TEXT NOT NULL, started REAL NOT NULL, ended REAL,"
+            " verdict TEXT, self_review INTEGER)"
+        )
+        db.execute(
+            "INSERT INTO tasks (id, project, base_sha, task, paths, acceptance,"
+            " work_limit, status, priority, created)"
+            " VALUES ('t_legacy', 'sandbox', ?, 'body', '', '', 1800, 'running', X'00', 10.0)",
+            (SHA,),
+        )
+        db.execute(
+            "INSERT INTO attempts (id, task_id, kind, runner, provider, status, started)"
+            " VALUES ('a1', 't_legacy', 'worker', 'vm', 'codex', 'launching', 11.0)"
+        )
+        db.commit()
+        db.close()
+        doc = queue_snapshot.snapshot(str(self.home), cockpit_home=str(self.cockpit_home))
+        [task] = doc["fleets"][0]["tasks"]
+        # nothing proves the lease dead: the stored status stands
+        self.assertEqual(task["status"], "running")
+        self.assertEqual(doc["fleets"][0]["counts"], {"running": 1})
+
     def test_old_db_without_metric_columns_still_snapshots(self):
         # A queue.db from before the machine-load columns existed.
         db = sqlite3.connect(str(self.home / "queue.db"))

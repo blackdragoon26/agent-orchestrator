@@ -679,6 +679,11 @@ def _cmd_project_add(args, client, projects_file, settings):
             raise ValueError("clone destination already exists: %s" % args.clone_to)
         _check_projects_conflict(projects_file, name, os.path.realpath(clone_abs),
                                  force=args.force)
+    elif local_real is not None:
+        # The local mapping is checked before registering too: a name already
+        # mapped to another folder must fail here, never after the project has
+        # landed on the queue.
+        _check_projects_conflict(projects_file, name, local_real, force=args.force)
     if client is None:
         client = QueueClient(settings.url, settings.token_file)
     try:
