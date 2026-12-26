@@ -1404,6 +1404,205 @@ def _untracked_files(repo):
     return raw, sorted(untracked)
 
 
+#: A full 40-character commit/tree sha.
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _git_stdout(repo, args, timeout=15):
+    """Stripped stdout of one git argv in ``repo``; ``""`` when it fails."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo] + list(args),
+            capture_output=True, text=True, errors="replace",
+            timeout=timeout, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return (proc.stdout or "").strip()
+
+
+def remote_commit_shas(repo):
+    """Every commit a remote tracking ref of ``repo`` points at, deduplicated.
+
+    ONLY ``refs/remotes/*`` is read: local branches (``refs/heads/*``) are
+    never consulted, so a local branch can never hide unpushed local commits
+    from a review. A symbolic ref that no longer resolves and a ref that does
+    not point at a commit are both skipped.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, "for-each-ref",
+             "--format=%(objecttype) %(objectname)", "refs/remotes/"],
+            capture_output=True, text=True, errors="replace",
+            timeout=15, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    # A dangling ``refs/remotes/<remote>/HEAD`` makes ``for-each-ref`` exit
+    # non-zero, but the refs it could read are still listed: use them rather
+    # than losing the base because of one broken symbolic ref.
+    shas = []
+    seen = set()
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) != 2 or parts[0] != "commit":
+            continue
+        sha = parts[1].strip().lower()
+        if _SHA_RE.match(sha) and sha not in seen:
+            seen.add(sha)
+            shas.append(sha)
+    return shas
+
+
+def _is_ancestor_commit(repo, ancestor, descendant):
+    """Whether ``ancestor`` is an ancestor of (or equal to) ``descendant``."""
+    if not _SHA_RE.match(str(ancestor or "")) or not _SHA_RE.match(str(descendant or "")):
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, "merge-base", "--is-ancestor", ancestor, descendant],
+            capture_output=True, text=True, errors="replace",
+            timeout=15, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _commit_distance(repo, base, tip):
+    """How many commits sit in ``base..tip``; ``None`` when git cannot say."""
+    out = _git_stdout(repo, ["rev-list", "--count", "%s..%s" % (base, tip)])
+    try:
+        return int(out)
+    except (TypeError, ValueError):
+        return None
+
+
+def resolve_commit_review_base(repo, full_sha, explicit_base=None):
+    """The ref a review of ``full_sha`` should be diffed against.
+
+    ``explicit_base`` is resolved with ``^{commit}`` exactly as a caller that
+    names a base always did. Otherwise the base is the CLOSEST remote tracking
+    ref ancestor of ``full_sha``: in a fork, ``origin/main`` is the user's own
+    fork (often hundreds of commits behind ``upstream/main``), so a merge-base
+    with ``origin/main`` alone would pull other people's upstream commits into
+    the review. ``full_sha`` itself is never returned -- a commit that is
+    already pushed is reviewed against its own parent.
+
+    Returns ``""`` when nothing resolves, and reads only ``refs/remotes/*``.
+    """
+    if explicit_base:
+        out = _git_stdout(repo, ["rev-parse", "%s^{commit}" % explicit_base]).lower()
+        return out if _SHA_RE.match(out) else ""
+    best = ""
+    best_distance = None
+    for rsha in remote_commit_shas(repo):
+        mb = _git_stdout(repo, ["merge-base", rsha, full_sha]).lower()
+        if not _SHA_RE.match(mb) or mb == full_sha:
+            continue
+        distance = _commit_distance(repo, mb, full_sha)
+        if distance is None:
+            continue
+        if best_distance is None or distance < best_distance:
+            best, best_distance = mb, distance
+    return best
+
+
+def _effective_turn_review_base(repo, before_baseline):
+    """The ref one chat turn's own work should be diffed against.
+
+    Starts from the turn's own baseline. When the workspace was checked out or
+    fast-forwarded onto a NEWER remote commit during the turn, the base moves
+    to the closest remote commit between the baseline and ``HEAD``, so the
+    diff holds only the job's own work instead of every remote commit that
+    arrived with the checkout. A clean move of ``HEAD`` onto a remote commit
+    leaves the job's edits (uncommitted or untracked) to be diffed against
+    that commit. Local branches are never used as a base.
+    """
+    if isinstance(before_baseline, dict):
+        before_head = str(before_baseline.get("head") or "").strip().lower()
+        before_ref = str(before_baseline.get("base_ref") or before_head).strip().lower()
+    else:
+        before_head = str(before_baseline or "").strip().lower()
+        before_ref = before_head
+    if not before_head or not before_ref:
+        return before_ref or before_head or "HEAD"
+    cur_head = _git_stdout(repo, ["rev-parse", "HEAD"]).lower()
+    if not _SHA_RE.match(cur_head) or cur_head == before_head:
+        return before_ref
+    remotes = remote_commit_shas(repo)
+    if not remotes:
+        return before_ref
+    if cur_head in set(remotes):
+        # A clean ``pull --ff-only`` or ``checkout upstream/main``: nothing of
+        # the job's own is committed, so its edits are what sits on top.
+        return cur_head
+    before_is_ancestor = _is_ancestor_commit(repo, before_head, cur_head)
+    best = ""
+    best_distance = None
+    for rsha in remotes:
+        if not _is_ancestor_commit(repo, rsha, cur_head):
+            continue
+        if before_is_ancestor and not _is_ancestor_commit(repo, before_head, rsha):
+            # Not between the baseline and HEAD, so not what this turn added.
+            continue
+        if rsha == before_head:
+            continue
+        distance = _commit_distance(repo, rsha, cur_head)
+        if distance is None:
+            continue
+        if best_distance is None or distance < best_distance:
+            best, best_distance = rsha, distance
+    return best or before_ref
+
+
+def _remote_only_head_move(repo, before_baseline):
+    """Whether this turn's only change is ``HEAD`` moving onto a remote commit.
+
+    A clean ``git pull --ff-only origin/main`` or ``git checkout upstream/main``
+    is not code the job wrote. With no working-tree edit against ``HEAD`` and
+    no new or modified untracked file since the baseline, there is nothing of
+    the job's own to review.
+    """
+    if isinstance(before_baseline, dict):
+        before_head = str(before_baseline.get("head") or "").strip().lower()
+        prior_untracked = dict(before_baseline.get("untracked_hashes") or {})
+    else:
+        before_head = str(before_baseline or "").strip().lower()
+        prior_untracked = {}
+    if not _SHA_RE.match(before_head):
+        return False
+    cur_head = _git_stdout(repo, ["rev-parse", "HEAD"]).lower()
+    if not _SHA_RE.match(cur_head) or cur_head == before_head:
+        return False
+    if cur_head not in set(remote_commit_shas(repo)):
+        return False
+    try:
+        diff_proc = subprocess.run(
+            ["git", "-C", repo, "diff", "--quiet", cur_head],
+            capture_output=True, timeout=15, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if diff_proc.returncode != 0:
+        # Differences (1) or a git failure (>1): review rather than skip.
+        return False
+    status_raw, untracked = _untracked_files(repo)
+    if status_raw is None:
+        return False
+    for rel in untracked:
+        try:
+            with open(os.path.join(repo, rel), "rb") as fh:
+                file_hash = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            return False
+        if prior_untracked.get(rel) != file_hash:
+            return False
+    return True
+
+
 def repo_code_signature(repo):
     """Snapshot a git repo's HEAD, pre-existing tracked baseline, and untracked file hashes."""
     if not repo or not os.path.isdir(repo):
@@ -1614,6 +1813,10 @@ def repo_diff_files_for_review(repo, before_baseline, end_ref=None):
     else:
         ref = str(before_baseline or "HEAD")
         prior_untracked = {}
+    if end_ref is None:
+        # A turn that checked out or fast-forwarded onto a newer remote commit
+        # is diffed against that commit, not against the stale baseline.
+        ref = _effective_turn_review_base(repo, before_baseline) or ref
     diff_args = (["git", "-C", repo, "diff", "%s..%s" % (ref, end_ref)]
                  if end_ref else ["git", "-C", repo, "diff", ref])
     try:
@@ -2268,28 +2471,15 @@ def cross_model_review_commit(repo, sha="HEAD", base=None, writer_role=None,
                     "reviewer": "another model"}
         full_sha, tree_sha = lines[0], lines[1]
         if base:
-            base_proc = subprocess.run(
-                ["git", "-C", repo, "rev-parse", "%s^{commit}" % base],
-                capture_output=True, text=True, errors="replace",
-                timeout=15, stdin=subprocess.DEVNULL,
-            )
-            if base_proc.returncode != 0:
+            base_sha = resolve_commit_review_base(repo, full_sha, explicit_base=base)
+            if not base_sha:
                 return {"verdict": "error", "reason": "cannot resolve base %s" % base,
                         "reviewer": "another model"}
-            base_sha = base_proc.stdout.strip()
         else:
-            # Unpushed commits: diff from merge-base with origin/main.
-            # Already-on-main commit: diff against its first parent.
-            base_sha = ""
-            mb_proc = subprocess.run(
-                ["git", "-C", repo, "merge-base", "origin/main", full_sha],
-                capture_output=True, text=True, errors="replace",
-                timeout=15, stdin=subprocess.DEVNULL,
-            )
-            if mb_proc.returncode == 0:
-                mb = mb_proc.stdout.strip()
-                if mb and mb != full_sha:
-                    base_sha = mb
+            # Unpushed commits: diff from the closest remote tracking ref
+            # ancestor (in a fork that is upstream/main, never the stale
+            # origin/main). Already-pushed commit: diff its first parent.
+            base_sha = resolve_commit_review_base(repo, full_sha)
             if not base_sha:
                 parent_proc = subprocess.run(
                     ["git", "-C", repo, "rev-parse", "%s^" % full_sha],
@@ -2668,13 +2858,20 @@ class ChatEngine:
         return first_run
 
     def _changed_repos(self, before_by_repo):
-        """Return ``[(repo_path, before_snap, error)]`` for repos that changed or failed."""
+        """Return ``[(repo_path, before_snap, error)]`` for repos that changed or failed.
+
+        A repository whose only change is ``HEAD`` landing on a remote commit
+        (a clean fast-forward or checkout with nothing of the job's own on top)
+        did not gain local code edits this turn, so it is not reviewed.
+        """
         changed = []
         for rpath, before_snap in before_by_repo.items():
             after_snap = repo_code_signature(rpath)
             if after_snap is None:
                 changed.append((rpath, before_snap, "could not verify git state"))
             elif after_snap["sig"] != before_snap["sig"]:
+                if _remote_only_head_move(rpath, before_snap):
+                    continue
                 changed.append((rpath, before_snap, ""))
         return changed
 
@@ -2884,6 +3081,11 @@ class ChatEngine:
                     else:
                         base_head = str(bsnap or "")
                         had_preexisting = False
+                    # The receipt's base is the base the diff was really taken
+                    # against: a turn that moved onto a newer remote commit
+                    # passed review of its own edits against that commit, not
+                    # against the stale pre-turn baseline.
+                    review_base = _effective_turn_review_base(rpath, bsnap) or base_head
                     repo_writers = list(all_conv_writers.get(rpath) or ())
                     if writer_label and writer_label not in repo_writers:
                         repo_writers.append(writer_label)
@@ -2892,7 +3094,7 @@ class ChatEngine:
                             self.review_store.record_pass(
                                 tree=tree_sha,
                                 commit=head_sha if is_clean else "",
-                                base=base_head,
+                                base=review_base,
                                 repo=os.path.basename(os.path.realpath(rpath)),
                                 reviewer=str(r.get("reviewer") or "another model"),
                                 writers=repo_writers,

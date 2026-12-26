@@ -55,6 +55,7 @@ import urllib.parse
 import urllib.request
 
 import redact
+from fleet_cockpit_chat import resolve_commit_review_base
 
 # The two action classes. Anything not listed is refused outright.
 SAFE_ACTIONS = ("status", "runners", "machines", "logs", "review")
@@ -2814,19 +2815,17 @@ class AdminExecutor:
         )
         base_sha = ""
         if base_ref:
-            base_res = self._local(["git", "-C", repo, "rev-parse", "%s^{commit}" % base_ref])
-            if base_res.ok:
-                cand = (base_res.text() or "").strip().lower()
-                if _FULL_SHA.fullmatch(cand):
-                    base_sha = cand
+            cand = resolve_commit_review_base(repo, full_sha, explicit_base=base_ref)
+            if _FULL_SHA.fullmatch(cand):
+                base_sha = cand
         if not base_sha:
-            # Determine required base automatically: merge-base with origin/main
-            # when ahead of main, otherwise the commit's first parent.
-            mb_res = self._local(["git", "-C", repo, "merge-base", "origin/main", full_sha])
-            if mb_res.ok:
-                mb = (mb_res.text() or "").strip().lower()
-                if _FULL_SHA.fullmatch(mb) and mb != full_sha:
-                    base_sha = mb
+            # Determine required base automatically: the closest remote
+            # tracking ref ancestor (in a fork that is upstream/main, not the
+            # stale origin/main) when ahead of it, otherwise the commit's
+            # first parent.
+            cand = resolve_commit_review_base(repo, full_sha)
+            if _FULL_SHA.fullmatch(cand):
+                base_sha = cand
             if not base_sha:
                 par_res = self._local(["git", "-C", repo, "rev-parse", "%s^" % full_sha])
                 if par_res.ok:
@@ -2919,11 +2918,9 @@ class AdminExecutor:
             base = resolved_base
         known_base = base
         if not known_base:
-            mb_res = self._local(["git", "-C", repo, "merge-base", "origin/main", full_sha])
-            if mb_res.ok:
-                mb = (mb_res.text() or "").strip().lower()
-                if _FULL_SHA.fullmatch(mb) and mb != full_sha:
-                    known_base = mb
+            # Closest remote tracking ref ancestor: upstream/main in a fork,
+            # never the stale origin/main that would pull in upstream history.
+            known_base = resolve_commit_review_base(repo, full_sha)
             if not known_base:
                 p_res = self._local(["git", "-C", repo, "rev-parse", "%s^" % full_sha])
                 if p_res.ok:

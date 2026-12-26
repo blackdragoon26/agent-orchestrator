@@ -35,6 +35,7 @@ from fleet_cockpit_chat import (
 )
 import cockpit_server
 import fleet_ai_config
+import fleet_cockpit_admin
 from fleet_cockpit_store import CockpitStore
 from fleet_cockpit_vibe import ProviderUnavailableError, TurnResult, VibeFailure
 
@@ -1612,6 +1613,264 @@ class RepoCodeSignatureTest(unittest.TestCase):
             str(self.repo), before)
         self.assertEqual(error, "")
         self.assertEqual([rel for rel, _text in entries], ["notes.txt"])
+
+
+def git_in(repo, *args):
+    """Run one git argv in ``repo`` and return its stripped stdout."""
+    proc = subprocess.run(["git", "-C", str(repo)] + list(args),
+                          capture_output=True, text=True, check=True)
+    return proc.stdout.strip()
+
+
+def commit_file(repo, name, body, message):
+    """Commit one new file in ``repo`` with the test's own identity."""
+    path = Path(repo) / name
+    path.write_text(body, encoding="utf-8")
+    git_in(repo, "add", name)
+    git_in(repo, "-c", "user.name=Me", "-c", "user.email=me@e.invalid",
+           "commit", "-q", "-m", message)
+    return git_in(repo, "rev-parse", "HEAD")
+
+
+def fork_checkout(root):
+    """A fork checkout: a stale ``origin/main``, a newer ``upstream/main``.
+
+    Mirrors a real fork (``hami`` and friends): ``origin`` is the user's own
+    fork, so ``origin/main`` sits three upstream commits behind
+    ``upstream/main``. ``upstream`` is fetched, so both are remote tracking
+    refs of the checkout.
+    """
+    root = Path(root)
+    seed = root / "seed"
+    seed.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
+    git_in(seed, "config", "user.name", "Seed")
+    git_in(seed, "config", "user.email", "seed@e.invalid")
+    (seed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    git_in(seed, "add", "app.py")
+    git_in(seed, "commit", "-q", "-m", "init")
+
+    origin = root / "origin.git"
+    upstream = root / "upstream.git"
+    for bare in (origin, upstream):
+        subprocess.run(["git", "clone", "-q", "--bare", str(seed), str(bare)],
+                       check=True, capture_output=True)
+    pusher = root / "upstream-work"
+    subprocess.run(["git", "clone", "-q", str(upstream), str(pusher)],
+                   check=True, capture_output=True)
+    for index in (1, 2, 3):
+        commit_file(pusher, "upstream%d.txt" % index, "u%d\n" % index,
+                    "upstream change %d" % index)
+    git_in(pusher, "push", "-q", "origin", "main")
+
+    repo = root / "repo"
+    subprocess.run(["git", "clone", "-q", str(origin), str(repo)],
+                   check=True, capture_output=True)
+    git_in(repo, "config", "user.name", "Me")
+    git_in(repo, "config", "user.email", "me@e.invalid")
+    git_in(repo, "remote", "add", "upstream", str(upstream))
+    git_in(repo, "fetch", "-q", "upstream")
+    return repo
+
+
+class ForkReviewBaseTest(unittest.TestCase):
+    """A fork's ``origin/main`` is the user's own fork, often far behind
+    ``upstream/main``: a review must be based on the closest remote tracking
+    ref, never on the stale fork tip that would drag other people's upstream
+    commits into the job's diff."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = fork_checkout(self.tmp)
+        self.upstream = git_in(self.repo, "rev-parse", "upstream/main")
+        self.store = CockpitStore(self.tmp / "home")
+        self.store.add_project("proj", str(self.repo), None, "local")
+        self.turns = self.tmp / "turns"
+        self.reviews = fleet_cockpit_admin.CodeReviewStore(
+            self.tmp / "code-reviews.json")
+
+    # -- fixtures ----------------------------------------------------------
+
+    def job_commit(self, name="job.py", body="print('job')\n", message="job work"):
+        """One commit of the job's own, on top of a fresh ``upstream/main``."""
+        git_in(self.repo, "checkout", "-q", "-b", "job", "upstream/main")
+        return commit_file(self.repo, name, body, message)
+
+    def engine(self, script, reviewer):
+        engine = ChatEngine(
+            store=self.store, vibe=FakeVibe([script]), turns_dir=str(self.turns),
+            config=ChatConfig(), board=TurnBoard(clock=FakeClock()),
+            code_reviewer=reviewer, review_store=self.reviews)
+        return engine
+
+    def conversation(self, session="session-1"):
+        return self.store.create_conversation("proj", session)
+
+    def transcript(self, conversation):
+        return "\n".join(message["text"]
+                         for message in self.store.read_messages(conversation["id"]))
+
+    def reviewing_critic(self, seen):
+        """A critic that records exactly what it was asked to review."""
+        def reviewer(**kwargs):
+            entries, error = fleet_cockpit_chat.repo_diff_files_for_review(
+                kwargs["repo"], kwargs["before_head"])
+            seen.append({"paths": [rel for rel, _text in entries],
+                         "error": error,
+                         "diff": "\n".join(text for _rel, text in entries)})
+            return {"verdict": "pass", "reason": "", "reviewer": "claude/sonnet",
+                    "chunks": 1, "integrated": False}
+        return reviewer
+
+    # -- the closest remote-ref base --------------------------------------
+
+    def test_the_review_base_is_the_closest_remote_ref_not_the_stale_fork(self):
+        sha = self.job_commit()
+        self.assertEqual(
+            fleet_cockpit_chat.resolve_commit_review_base(str(self.repo), sha),
+            self.upstream)
+
+    def test_cross_model_review_commit_diffs_only_the_job_commit(self):
+        sha = self.job_commit()
+        prompts = []
+
+        def run_cmd(argv, **kwargs):
+            prompts.append(kwargs.get("input") or "")
+            return mock.Mock(returncode=0, stderr="",
+                             stdout='{"verdict": "pass", "reason": ""}\n')
+
+        result = fleet_cockpit_chat.cross_model_review_commit(
+            str(self.repo), sha=sha,
+            writer_role={"provider": "vibe", "model": "mistral-large-4-0"},
+            run_cmd=run_cmd, max_chars=1000000)
+
+        self.assertEqual(result["verdict"], "pass")
+        # The base is upstream/main: diffing from the stale origin/main would
+        # put every upstream commit in front of the reviewer.
+        self.assertEqual(result["base"], self.upstream)
+        reviewed = "\n".join(prompts)
+        self.assertIn("job.py", reviewed)
+        self.assertNotIn("upstream1.txt", reviewed)
+        self.assertNotIn("upstream2.txt", reviewed)
+
+    # -- a chat turn ------------------------------------------------------
+
+    def test_a_turn_branching_from_upstream_reviews_only_its_own_commit(self):
+        conversation = self.conversation()
+        seen = []
+
+        def script(record):
+            workdir = record["workdir"]
+            git_in(workdir, "checkout", "-q", "-b", "job", "upstream/main")
+            commit_file(workdir, "job.py", "print('job')\n", "job work")
+            return finished("Branched from upstream, added job.py.")
+
+        self.engine(script, self.reviewing_critic(seen)).run(
+            conversation["id"], "add job.py on top of upstream")
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["error"], "")
+        self.assertEqual(seen[0]["paths"], ["job.py"])
+        self.assertNotIn("upstream1.txt", seen[0]["diff"])
+        # The pass receipt records the base the diff was really taken against.
+        self.assertEqual(self.receipt_bases(), [self.upstream])
+
+    def receipt_bases(self):
+        with open(self.reviews.path, "r", encoding="utf-8") as handle:
+            return [entry["base"] for entry in json.load(handle)["reviews"]]
+
+    def test_a_clean_fast_forward_to_upstream_is_not_reviewed(self):
+        conversation = self.conversation()
+        calls = []
+
+        def script(record):
+            git_in(record["workdir"], "merge", "-q", "--ff-only", "upstream/main")
+            return finished("Fast-forwarded onto upstream/main.")
+
+        def reviewer(**kwargs):
+            calls.append(kwargs["repo"])
+            return {"verdict": "reject", "reason": "should not be asked",
+                    "reviewer": "claude/sonnet"}
+
+        engine = self.engine(script, reviewer)
+        run = engine.run(conversation["id"], "pull from upstream")
+
+        self.assertEqual(calls, [])
+        self.assertFalse(run.review_failed)
+        self.assertNotIn("Not done yet", self.transcript(conversation))
+        # No pending review is left behind: the repo has nothing of the job's.
+        self.assertIsNone(engine._pending_reviews.get(conversation["id"]))
+
+    def test_a_clean_fast_forward_to_the_fork_tip_is_not_reviewed(self):
+        # The user's own fork advanced: a plain `pull --ff-only` must not be
+        # mistaken for edits of the job's.
+        pusher = self.tmp / "fork-work"
+        subprocess.run(["git", "clone", "-q", str(self.tmp / "origin.git"),
+                        str(pusher)], check=True, capture_output=True)
+        git_in(pusher, "config", "user.name", "Me")
+        git_in(pusher, "config", "user.email", "me@e.invalid")
+        commit_file(pusher, "fork.txt", "fork\n", "fork change")
+        git_in(pusher, "push", "-q", "origin", "main")
+
+        conversation = self.conversation()
+        calls = []
+
+        def script(record):
+            git_in(record["workdir"], "fetch", "-q", "origin")
+            git_in(record["workdir"], "merge", "-q", "--ff-only", "origin/main")
+            return finished("Fast-forwarded onto origin/main.")
+
+        def reviewer(**kwargs):
+            calls.append(kwargs["repo"])
+            return {"verdict": "reject", "reason": "should not be asked",
+                    "reviewer": "claude/sonnet"}
+
+        engine = self.engine(script, reviewer)
+        run = engine.run(conversation["id"], "pull from origin")
+
+        self.assertEqual(calls, [])
+        self.assertFalse(run.review_failed)
+        self.assertNotIn("Not done yet", self.transcript(conversation))
+        self.assertIsNone(engine._pending_reviews.get(conversation["id"]))
+
+    def test_an_edit_on_top_of_a_clean_fast_forward_is_still_reviewed(self):
+        conversation = self.conversation()
+        seen = []
+
+        def script(record):
+            workdir = record["workdir"]
+            git_in(workdir, "merge", "-q", "--ff-only", "upstream/main")
+            (Path(workdir) / "notes.txt").write_text("job notes\n", encoding="utf-8")
+            return finished("Fast-forwarded, then wrote notes.txt.")
+
+        self.engine(script, self.reviewing_critic(seen)).run(
+            conversation["id"], "pull from upstream and add notes")
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["paths"], ["notes.txt"])
+        self.assertNotIn("upstream1.txt", seen[0]["diff"])
+
+    def test_all_local_commits_since_the_turn_start_are_reviewed(self):
+        conversation = self.conversation()
+        seen = []
+        git_in(self.repo, "branch", "side")
+
+        def script(record):
+            workdir = record["workdir"]
+            commit_file(workdir, "a.py", "a = 1\n", "local change a")
+            # A local branch parked on the job's own first commit must never
+            # become the base: that would hide a.py from the reviewer.
+            git_in(workdir, "branch", "-f", "side", "HEAD")
+            commit_file(workdir, "b.py", "b = 1\n", "local change b")
+            return finished("Two local commits on top of origin/main.")
+
+        engine = self.engine(script, self.reviewing_critic(seen))
+        run = engine.run(conversation["id"], "two local changes")
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["paths"], ["a.py", "b.py"])
+        self.assertFalse(run.review_failed)
 
 
 if __name__ == "__main__":

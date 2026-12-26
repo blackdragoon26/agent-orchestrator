@@ -34,6 +34,7 @@ from types import SimpleNamespace
 
 import cockpit_server
 import fleet_cockpit_admin as admin
+import fleet_cockpit_chat
 import redact
 from fleet_cockpit_vibe import ConfirmWaits
 
@@ -4414,6 +4415,161 @@ class PreflightNamesTheBusyRunnerTest(unittest.TestCase):
         self.assertEqual(admin.blocking_runners(error), ["worker1"])
         self.assertEqual(admin.blocking_runners(
             admin.AdminError(502, "the queue is unreachable")), [])
+
+
+class ForkReviewBaseTest(unittest.TestCase):
+    """A fork's ``origin/main`` is the user's own fork, often hundreds of
+    commits behind ``upstream/main``.
+
+    Auto-review used to merge-base against ``origin/main``, so the review of
+    one job commit pulled in every upstream commit in between. The base is now
+    the closest remote tracking ref, and ``upstream/main`` is it.
+    """
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="admin-fork-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.repo = self.fork_checkout()
+        self.stale = self.rev("origin/main")
+        self.upstream = self.rev("upstream/main")
+        self.store = admin.CodeReviewStore(
+            os.path.join(self.root, "code-reviews.json"))
+
+    # -- fixture -----------------------------------------------------------
+
+    def rev(self, ref):
+        return git(["rev-parse", ref], self.repo).strip()
+
+    def commit(self, repo, name, body, message):
+        path = os.path.join(repo, name)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(body)
+        git(["add", name], repo)
+        git(["-c", "user.name=Me", "-c", "user.email=me@e.invalid",
+             "commit", "-q", "-m", message], repo)
+        return git(["rev-parse", "HEAD"], repo).strip()
+
+    def fork_checkout(self):
+        """A checkout of the user's fork, with ``upstream`` fetched.
+
+        ``origin.git`` is the fork (its ``main`` stays at the seed commit) and
+        ``upstream.git`` is three commits further along, so
+        ``refs/remotes/origin/main`` is stale while
+        ``refs/remotes/upstream/main`` is current. One local commit is then
+        made on top of ``upstream/main``, which is the job's own work.
+        """
+        seed = os.path.join(self.root, "seed")
+        os.makedirs(seed)
+        git(["init", "-q", "-b", "main"], seed)
+        self.commit(seed, "app.py", "x = 1\n", "chore: seed")
+
+        origin = os.path.join(self.root, "origin.git")
+        upstream = os.path.join(self.root, "upstream.git")
+        for bare in (origin, upstream):
+            git(["clone", "-q", "--bare", seed, bare], self.root)
+
+        pusher = os.path.join(self.root, "upstream-work")
+        git(["clone", "-q", upstream, pusher], self.root)
+        for index in (1, 2, 3):
+            self.commit(pusher, "upstream%d.txt" % index, "u%d\n" % index,
+                        "upstream change %d" % index)
+        git(["push", "-q", "origin", "main"], pusher)
+
+        repo = os.path.join(self.root, admin.PUSH_REPO)
+        git(["clone", "-q", origin, repo], self.root)
+        git(["remote", "add", "upstream", upstream], repo)
+        git(["fetch", "-q", "upstream"], repo)
+        git(["checkout", "-q", "-b", "job", "upstream/main"], repo)
+        self.commit(repo, "job.py", "print('job')\n", "job work")
+        return repo
+
+    def executor(self, reviewer):
+        return admin.AdminExecutor(
+            ops=FakeOps(), home=self.root, repo_root=self.root,
+            review_store=self.store, commit_reviewer=reviewer)
+
+    def receipt_bases(self):
+        with open(self.store.path, "r", encoding="utf-8") as handle:
+            return [entry["base"] for entry in json.load(handle)["reviews"]]
+
+    def single_commit_reviewer(self, prompts):
+        """The real commit reviewer, its model call replaced by a recorder."""
+        def run_cmd(argv, **kwargs):
+            prompts.append(kwargs.get("input") or "")
+            return SimpleNamespace(returncode=0, stderr="",
+                                   stdout='{"verdict": "pass", "reason": ""}\n')
+        return lambda **kwargs: admin_chat_reviewer(run_cmd=run_cmd, **kwargs)
+
+    # -- the tests ---------------------------------------------------------
+
+    def test_review_commit_bases_the_receipt_on_upstream_main(self):
+        prompts = []
+        reviewer = self.single_commit_reviewer(prompts)
+
+        out = self.executor(reviewer)._review_commit(
+            {"repo": admin.PUSH_REPO, "sha": "HEAD"})
+
+        self.assertIn("review: pass", out)
+        # The recorded base is upstream/main; basing the review on the stale
+        # fork tip would have recorded that instead.
+        self.assertEqual(self.receipt_bases(), [self.upstream])
+        reviewed = "\n".join(prompts)
+        self.assertIn("job.py", reviewed)
+        self.assertNotIn("upstream1.txt", reviewed)
+
+    def test_review_commit_collects_writers_only_from_upstream_onwards(self):
+        head = self.rev("HEAD")
+        self.store.record_writer(tree=self.rev("upstream/main^{tree}"),
+                                 writer="claude/sonnet",
+                                 commit=self.rev("upstream/main"))
+        self.store.record_writer(tree=self.rev("HEAD^{tree}"),
+                                 writer="vibe/mistral-large-4-0", commit=head)
+        seen = {}
+
+        def reviewer(**kwargs):
+            seen.update(kwargs)
+            return {"verdict": "pass", "reason": "", "reviewer": "gemini/neon"}
+
+        self.executor(reviewer)._review_commit(
+            {"repo": admin.PUSH_REPO, "sha": "HEAD"})
+
+        # The writer of the job's own commit is known; the writer of an
+        # upstream commit is not. Were the range still stale..HEAD, both would
+        # be -- and the upstream writer could then be asked to review.
+        self.assertIn("vibe/mistral-large-4-0", seen["extra_writers"])
+        self.assertNotIn("claude/sonnet", seen["extra_writers"])
+
+    def test_require_reviewed_range_bases_itself_on_upstream_main(self):
+        head = self.rev("HEAD")
+        tree = self.rev("HEAD^{tree}")
+        self.store.record_pass(tree=tree, commit=head, base=self.upstream,
+                               reviewer="claude/sonnet", repo=admin.PUSH_REPO,
+                               source="admin-review")
+
+        receipt = self.executor(None)._require_reviewed_range(
+            self.repo, None, "HEAD")
+
+        # A receipt whose base is upstream/main only satisfies a required base
+        # that upstream descends from. Were the automatic base still the stale
+        # origin/main, this receipt would be refused.
+        self.assertEqual(str(receipt.get("base") or ""), self.upstream)
+
+    def test_an_explicit_base_is_still_resolved_as_given(self):
+        self.assertEqual(
+            admin.resolve_commit_review_base(self.repo, self.rev("HEAD"),
+                                             explicit_base="upstream/main"),
+            self.upstream)
+        self.assertEqual(
+            admin.resolve_commit_review_base(self.repo, self.rev("HEAD"),
+                                             explicit_base="origin/main"),
+            self.stale)
+
+
+def admin_chat_reviewer(run_cmd, **kwargs):
+    """One real ``cross_model_review_commit`` call, its CLI faked."""
+    return fleet_cockpit_chat.cross_model_review_commit(
+        writer_role={"provider": "vibe", "model": "mistral-large-4-0"},
+        run_cmd=run_cmd, max_chars=1000000, **kwargs)
 
 
 if __name__ == "__main__":
