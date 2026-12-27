@@ -3,10 +3,12 @@
 
 Everything here is driven through real Textual pilots (the same fakes and the
 same helpers as ``test_fleet_tui``).  The calls of ``fleet_cockpit_client``
-(``list_notes``/``get_notes``/``put_notes``) run in worker threads, so each test
-can hold one of them open with an ``asyncio.Event`` and let it answer late: the
-screen must keep working while a call is in flight, and an answer that lands
-after the person has moved on must never paint over the scope now on screen.
+(``list_notes``/``get_notes``/``put_notes``, and the two decisions
+``approve_note_suggestion``/``reject_note_suggestion``) run in worker threads,
+so each test can hold one of them open with an ``asyncio.Event`` and let it
+answer late: the screen must keep working while a call is in flight, and an
+answer that lands after the person has moved on must never paint over the scope
+now on screen -- no stale note in the editor, no card of a scope already left.
 """
 
 import asyncio
@@ -32,11 +34,17 @@ class _NotesCockpit:
     replaces the ``list_notes()`` answer outright (a server that omits a scope,
     for instance).  ``*_gate`` is an ``asyncio.Event`` the call blocks on inside
     its worker thread -- ``loop`` has to hold the running loop for that.
+
+    ``get_notes`` snapshots its answer *before* it waits on its gate, the way a
+    server answers a read that is already on the wire: whatever the test changes
+    while the call is held open is not in that answer, which is exactly what
+    makes a superseded read's reply stale.
     """
 
     def __init__(self, notes=None, scopes=None):
         self.notes = {str(scope): {"content": str(doc.get("content") or ""),
-                                   "suggestions": list(doc.get("suggestions") or [])}
+                                   "suggestions": [dict(item) for item
+                                                   in (doc.get("suggestions") or [])]}
                       for scope, doc in (notes or {}).items()}
         self.scopes = scopes
         self.calls = []
@@ -44,9 +52,16 @@ class _NotesCockpit:
         self.list_gate = None
         self.get_errors = {}
         self.get_gates = {}
+        #: ``(scope, content)`` for every ``get_notes`` answer, in call order:
+        #: what a gated read was actually holding when it was held open.
+        self.get_snapshots = []
         self.put_errors = {}
         self.put_gate = None
         self.put_replies = {}
+        self.approve_gates = {}
+        self.approve_errors = {}
+        self.reject_gates = {}
+        self.reject_errors = {}
         self.loop = None
 
     # -- plumbing ---------------------------------------------------------
@@ -68,6 +83,8 @@ class _NotesCockpit:
 
     def release_all(self):
         gates = [self.list_gate, self.put_gate] + list(self.get_gates.values())
+        gates += list(self.approve_gates.values())
+        gates += list(self.reject_gates.values())
         for gate in gates:
             if gate is not None:
                 try:
@@ -94,14 +111,18 @@ class _NotesCockpit:
     def get_notes(self, scope):
         scope = str(scope)
         self._record("get_notes", (scope,))
+        doc = self.notes.setdefault(scope, {"content": "", "suggestions": []})
+        # The answer is what the server holds *now*, before this call is held
+        # open: a change made while it is gated is not in it.
+        answer = {"scope": scope,
+                  "content": doc["content"],
+                  "suggestions": [dict(item) for item in doc["suggestions"]]}
+        self.get_snapshots.append((scope, answer["content"]))
         self._wait(self.get_gates.get(scope))
         error = self.get_errors.get(scope)
         if error is not None:
             raise error
-        doc = self.notes.setdefault(scope, {"content": "", "suggestions": []})
-        return {"scope": scope,
-                "content": doc["content"],
-                "suggestions": [dict(item) for item in doc["suggestions"]]}
+        return answer
 
     def put_notes(self, scope, content):
         scope = str(scope)
@@ -117,9 +138,54 @@ class _NotesCockpit:
             return reply(content)
         return {"scope": scope, "content": str(content)}
 
+    # -- the two decisions -------------------------------------------------
+    def _take_suggestion(self, suggestion_id):
+        """Pop one suggestion (whichever scope holds it) and say which it was."""
+        sid = str(suggestion_id)
+        for scope, doc in self.notes.items():
+            for index, item in enumerate(doc["suggestions"]):
+                if str(item.get("id")) == sid:
+                    found = dict(doc["suggestions"].pop(index))
+                    found["scope"] = scope
+                    return scope, found
+        raise fleet_tui.CockpitError(404, "no suggestion %s" % sid)
+
+    def approve_note_suggestion(self, suggestion_id):
+        sid = str(suggestion_id)
+        self._record("approve_note_suggestion", (sid,))
+        self._wait(self.approve_gates.get(sid))
+        error = self.approve_errors.get(sid)
+        if error is not None:
+            raise error
+        scope, item = self._take_suggestion(sid)
+        doc = self.notes.setdefault(scope, {"content": "", "suggestions": []})
+        text = str(item.get("text") or "")
+        if str(item.get("mode") or "append") == "replace" or not doc["content"]:
+            doc["content"] = text
+        else:
+            doc["content"] = doc["content"] + "\n" + text
+        return {"suggestion": item, "content": doc["content"]}
+
+    def reject_note_suggestion(self, suggestion_id):
+        sid = str(suggestion_id)
+        self._record("reject_note_suggestion", (sid,))
+        self._wait(self.reject_gates.get(sid))
+        error = self.reject_errors.get(sid)
+        if error is not None:
+            raise error
+        _scope, item = self._take_suggestion(sid)
+        return {"suggestion": item}
+
 
 def _notes_error(message="notes are down"):
     return fleet_tui.CockpitError(500, message)
+
+
+def _pending(sid, text="more text", reason="because it matters",
+             mode="append", author="runner", scope="global"):
+    """One pending suggestion, with the keys ``get_notes`` really hands over."""
+    return {"id": sid, "scope": scope, "mode": mode, "text": text,
+            "reason": reason, "author": author}
 
 
 @unittest.skipUnless(HAVE_TEXTUAL, "textual is not installed")
@@ -178,6 +244,24 @@ class _NotesCase(unittest.TestCase):
             if name == scope:
                 return screen.query_one("#" + btn_id)
         return None
+
+    @staticmethod
+    def _card_texts(screen):
+        """What every pending-suggestion card in the pane says, in order."""
+        texts = []
+        for card in screen.query(".notes-suggestion"):
+            texts.append(_widget_plain(card.query_one("Static")))
+        return texts
+
+    @staticmethod
+    def _pane_notice(screen):
+        """The pane's own notice (``\"\"`` while a card is showing)."""
+        notices = list(screen.query(".notes-suggestion-empty"))
+        return _widget_plain(notices[0]) if notices else ""
+
+    @staticmethod
+    def _pane_children(screen):
+        return list(screen.query_one("#notes-suggestions").children)
 
 
 class TestNotesRowModel(unittest.TestCase):
@@ -817,6 +901,604 @@ class TestNotesDraftsAndRaces(_NotesCase):
                                  len(screen._scopes))
                 self.assertEqual(sorted(screen._scope_by_btn_id.values()),
                                  sorted(entry["scope"] for entry in screen._scopes))
+
+        asyncio.run(_run())
+
+
+class TestNotesSuggestionsPane(_NotesCase):
+    """The pending-suggestion pane: one card per suggestion, Approve, Reject."""
+
+    def test_an_empty_scope_says_there_is_nothing_to_decide(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {"content": "fleet note"}})
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                self.assertIsInstance(screen.query_one("#notes-suggestions"),
+                                      fleet_tui.VerticalScroll)
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: self._pane_notice(screen) == "No pending suggestions",
+                    )
+                )
+                self.assertEqual(len(list(screen.query(".notes-approve"))), 0)
+                self.assertEqual(len(list(screen.query(".notes-reject"))), 0)
+                self.assertEqual(len(self._pane_children(screen)), 1)
+                self.assertTrue(
+                    await _until(pilot, lambda: "No pending suggestions"
+                                 in _painted_text(app))
+                )
+
+        asyncio.run(_run())
+
+    def test_a_card_shows_who_why_how_and_what_and_approve_edits_the_note(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {
+                "content": "fleet note",
+                "suggestions": [_pending("s1", text="one more paragraph",
+                                         reason="the deploy moved",
+                                         mode="append", author="runner-7")],
+            }})
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                self.assertTrue(
+                    await _until(pilot, lambda: bool(self._card_texts(screen)))
+                )
+                card = self._card_texts(screen)[0]
+                for piece in ("runner-7", "the deploy moved", "append",
+                              "one more paragraph"):
+                    self.assertIn(piece, card)
+                self.assertTrue(
+                    await _until(pilot, lambda: "one more paragraph"
+                                 in _painted_text(app))
+                )
+                self.assertEqual(len(list(screen.query(".notes-approve"))), 1)
+                self.assertEqual(len(list(screen.query(".notes-reject"))), 1)
+                self.assertEqual(self._labels(screen)[0], "Global (1)")
+                await pilot.click("#notes-approve-0")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: self._editor_text(screen)
+                        == "fleet note\none more paragraph",
+                    )
+                )
+                self.assertTrue(
+                    await _until(pilot, lambda: not self._card_texts(screen))
+                )
+                self.assertEqual(len(list(screen.query(".notes-approve"))), 0)
+                self.assertEqual(self._labels(screen)[0], "Global")
+                self.assertEqual(screen._saved_text, "fleet note\none more paragraph")
+                self.assertEqual(screen._drafts, {})
+                self.assertEqual(cockpit.names("approve_note_suggestion"), [("s1",)])
+                self.assertIn("approved s1", self._status(screen))
+                self.assertEqual(cockpit.notes["global"]["content"],
+                                 "fleet note\none more paragraph")
+
+        asyncio.run(_run())
+
+    def test_reject_drops_the_card_and_leaves_the_editor_alone(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {
+                "content": "fleet note",
+                "suggestions": [_pending("s1"), _pending("s2")],
+            }})
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                self.assertTrue(
+                    await _until(pilot, lambda: len(self._card_texts(screen)) == 2)
+                )
+                self.assertEqual(self._labels(screen)[0], "Global (2)")
+                self.assertEqual(self._editor_text(screen), "fleet note")
+                await pilot.click("#notes-reject-0")
+                self.assertTrue(
+                    await _until(pilot, lambda: len(self._card_texts(screen)) == 1)
+                )
+                self.assertEqual(self._editor_text(screen), "fleet note")
+                self.assertEqual(screen._saved_text, "fleet note")
+                self.assertEqual(screen._drafts, {})
+                self.assertEqual(self._labels(screen)[0], "Global (1)")
+                self.assertEqual(cockpit.names("reject_note_suggestion"), [("s1",)])
+                self.assertEqual(cockpit.notes["global"]["content"], "fleet note")
+                self.assertIn("rejected s1", self._status(screen))
+
+        asyncio.run(_run())
+
+    def test_a_failed_approve_reports_it_and_keeps_the_card(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {
+                "content": "fleet note",
+                "suggestions": [_pending("s1", text="one more")],
+            }})
+            cockpit.approve_errors["s1"] = _notes_error("the note is locked")
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                self.assertTrue(
+                    await _until(pilot, lambda: bool(self._card_texts(screen)))
+                )
+                await pilot.click("#notes-approve-0")
+                self.assertTrue(
+                    await _until(pilot, lambda: "could not approve"
+                                 in self._status(screen))
+                )
+                self.assertIn("the note is locked", self._status(screen))
+                self.assertEqual(self._editor_text(screen), "fleet note")
+                self.assertEqual(screen._saved_text, "fleet note")
+                self.assertEqual(screen._drafts, {})
+                self.assertEqual(len(self._card_texts(screen)), 1)
+                self.assertEqual(len(list(screen.query(".notes-approve"))), 1)
+                self.assertEqual(self._labels(screen)[0], "Global (1)")
+                self.assertNotIn("s1", screen._inflight_suggestions)
+                # the guard is released, so the same suggestion can be decided
+                # again (the second click goes through the action, not the
+                # mouse: Textual reads a repeated click as a double-click)
+                cockpit.approve_errors.clear()
+                screen.action_approve("s1")
+                self.assertTrue(
+                    await _until(pilot, lambda: self._editor_text(screen)
+                                 == "fleet note\none more")
+                )
+                self.assertEqual(cockpit.names("approve_note_suggestion"),
+                                 [("s1",), ("s1",)])
+
+        asyncio.run(_run())
+
+    def test_a_failed_reject_reports_it_and_keeps_the_card(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {
+                "content": "fleet note",
+                "suggestions": [_pending("s1")],
+            }})
+            cockpit.reject_errors["s1"] = _notes_error("the note is locked")
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                self.assertTrue(
+                    await _until(pilot, lambda: bool(self._card_texts(screen)))
+                )
+                await pilot.click("#notes-reject-0")
+                self.assertTrue(
+                    await _until(pilot, lambda: "could not reject"
+                                 in self._status(screen))
+                )
+                self.assertIn("the note is locked", self._status(screen))
+                self.assertEqual(len(self._card_texts(screen)), 1)
+                self.assertEqual(len(list(screen.query(".notes-reject"))), 1)
+                self.assertEqual(self._editor_text(screen), "fleet note")
+                self.assertEqual(self._labels(screen)[0], "Global (1)")
+                self.assertNotIn("s1", screen._inflight_suggestions)
+
+        asyncio.run(_run())
+
+
+class TestNotesSuggestionSwitches(_NotesCase):
+    """The pane always describes the note on screen -- never the one left."""
+
+    def test_switching_to_a_failing_scope_drops_the_pending_cards_at_once(self):
+        async def _run():
+            cockpit = _NotesCockpit({
+                "global": {"content": "fleet note",
+                           "suggestions": [_pending("s1")]},
+                "alpha": {"content": "alpha note"},
+            })
+            cockpit.get_errors["alpha"] = _notes_error("alpha is broken")
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: len(list(screen.query(".notes-approve"))) == 1,
+                    )
+                )
+                await pilot.press("ctrl+right")
+                self.assertTrue(
+                    await _until(pilot, lambda: "could not load alpha"
+                                 in self._status(screen))
+                )
+                # not one button of the scope just left survives
+                self.assertEqual(list(screen.query(".notes-approve")), [])
+                self.assertEqual(list(screen.query(".notes-reject")), [])
+                self.assertEqual(screen._approve_by_btn_id, {})
+                self.assertEqual(screen._reject_by_btn_id, {})
+                self.assertEqual(screen._suggestions, [])
+                self.assertEqual(self._pane_notice(screen), "No pending suggestions")
+                self.assertEqual(len(self._pane_children(screen)), 1)
+
+        asyncio.run(_run())
+
+
+class TestNotesSuggestionRaces(_NotesCase):
+    """A decision landing late never paints over the scope now on screen."""
+
+    def test_a_slow_failed_save_never_brings_back_a_pre_approval_draft(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {
+                "content": "old text",
+                "suggestions": [_pending("s1", text="approved text",
+                                         mode="replace")],
+            }})
+            cockpit.put_gate = asyncio.Event()
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await self._bind_loop(cockpit)
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                screen.query_one("#notes-editor").text = "a draft of my own"
+                await pilot.press("ctrl+s")
+                self.assertTrue(
+                    await _until(pilot, lambda: bool(cockpit.names("put_notes")))
+                )
+                await pilot.click("#notes-approve-0")
+                self.assertTrue(
+                    await _until(pilot, lambda: self._editor_text(screen)
+                                 == "approved text")
+                )
+                self.assertIsNone(screen._drafts.get("global"))
+                # the save was already on the wire when the approval landed; it
+                # fails now, long after the note moved on
+                cockpit.put_errors["global"] = _notes_error("disk is full")
+                cockpit.put_gate.set()
+                self.assertTrue(
+                    await _until(pilot, lambda: "could not save"
+                                 in self._status(screen))
+                )
+                self.assertEqual(self._editor_text(screen), "approved text")
+                self.assertEqual(screen._saved_text, "approved text")
+                self.assertIsNone(screen._drafts.get("global"))
+                self.assertEqual(cockpit.notes["global"]["content"], "approved text")
+
+        asyncio.run(_run())
+
+    def test_an_approval_while_on_another_scope_only_touches_its_own(self):
+        async def _run():
+            cockpit = _NotesCockpit({
+                "global": {"content": "A note",
+                           "suggestions": [_pending("s1", text="A approved",
+                                                    mode="replace")]},
+                "alpha": {"content": "B note",
+                          "suggestions": [_pending("s9", scope="alpha",
+                                                   text="B more")]},
+            })
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                self.assertEqual(self._labels(screen)[0], "Global (1)")
+                screen.query_one("#notes-editor").text = "A draft"
+                await pilot.press("ctrl+right")
+                self.assertTrue(await self._loaded(pilot, screen, "alpha"))
+                self.assertEqual(screen._drafts.get("global"), "A draft")
+                self.assertEqual(self._editor_text(screen), "B note")
+                self.assertIn("B more", self._card_texts(screen)[0])
+                # the approval of A's suggestion lands while B is on screen
+                await screen._approve("s1")
+                await pilot.pause(0.05)
+                self.assertEqual(screen._scope, "alpha")
+                self.assertEqual(screen._loaded_scope, "alpha")
+                self.assertEqual(self._editor_text(screen), "B note")
+                self.assertEqual(screen._saved_text, "B note")
+                self.assertEqual(len(self._card_texts(screen)), 1)
+                self.assertIn("B more", self._card_texts(screen)[0])
+                self.assertEqual(self._labels(screen)[0], "Global")
+                self.assertIsNone(screen._drafts.get("global"))
+                self.assertEqual(cockpit.notes["global"]["content"], "A approved")
+                # back on A: the approved note, not the draft it replaced
+                await pilot.press("ctrl+left")
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                self.assertEqual(self._editor_text(screen), "A approved")
+                self.assertEqual(self._pane_notice(screen), "No pending suggestions")
+
+        asyncio.run(_run())
+
+    def test_a_pre_approval_read_is_dropped_when_the_person_comes_back(self):
+        async def _run():
+            cockpit = _NotesCockpit({
+                "global": {"content": "pre",
+                           "suggestions": [_pending("s1", text="post",
+                                                    mode="replace")]},
+                "alpha": {"content": "B note"},
+            })
+            cockpit.approve_gates["s1"] = asyncio.Event()
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await self._bind_loop(cockpit)
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                self.assertEqual(self._editor_text(screen), "pre")
+                # from here on A's reads are held open, so the read the switch
+                # back makes is still in flight when the approval lands
+                cockpit.get_gates["global"] = asyncio.Event()
+                # the approval starts and is held open in its thread
+                await pilot.click("#notes-approve-0")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: bool(cockpit.names("approve_note_suggestion")),
+                    )
+                )
+                # away to B and straight back: A's read is held open too
+                await pilot.press("ctrl+right")
+                self.assertTrue(await self._loaded(pilot, screen, "alpha"))
+                await pilot.press("ctrl+left")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: cockpit.names("get_notes").count(("global",)) == 2,
+                    )
+                )
+                self.assertIsNone(screen._loaded_scope)
+                # that read really is holding the pre-approval note: the
+                # snapshot was taken before the approval changed anything
+                self.assertEqual(cockpit.get_snapshots,
+                                 [("global", "pre"), ("alpha", "B note"),
+                                  ("global", "pre")])
+                cockpit.approve_gates["s1"].set()
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: cockpit.names("get_notes").count(("global",)) == 3,
+                    )
+                )
+                self.assertEqual(cockpit.notes["global"]["content"], "post")
+                self.assertEqual(cockpit.get_snapshots[-1], ("global", "post"))
+                # the stale read is dropped, the fresh one paints
+                cockpit.get_gates["global"].set()
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                self.assertEqual(self._editor_text(screen), "post")
+                self.assertEqual(self._card_texts(screen), [])
+                self.assertEqual(self._pane_notice(screen), "No pending suggestions")
+                self.assertEqual(screen._suggestions, [])
+
+        asyncio.run(_run())
+
+    def test_an_approval_landing_under_another_screen_still_repaints(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {
+                "content": "old",
+                "suggestions": [_pending("s1", text="new", mode="replace")],
+            }})
+            cockpit.approve_gates["s1"] = asyncio.Event()
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await self._bind_loop(cockpit)
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                await pilot.click("#notes-approve-0")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: bool(cockpit.names("approve_note_suggestion")),
+                    )
+                )
+                # something else on top (``ctrl+p`` does exactly this)
+                app.push_screen(fleet_tui.Screen())
+                await pilot.pause(0.1)
+                self.assertIsNot(app.screen, screen)
+                cockpit.approve_gates["s1"].set()
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: screen._suggestions == []
+                        and self._editor_text(screen) == "new",
+                    ),
+                    "an approval landing under another screen must still apply",
+                )
+                app.pop_screen()
+                await pilot.pause(0.1)
+                self.assertIs(app.screen, screen)
+                self.assertEqual(self._editor_text(screen), "new")
+                self.assertEqual(len(list(screen.query(".notes-approve"))), 0)
+                self.assertEqual(self._pane_notice(screen), "No pending suggestions")
+                self.assertEqual(len(self._pane_children(screen)), 1)
+
+        asyncio.run(_run())
+
+    def test_a_failure_after_a_repaint_hands_the_buttons_back(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {
+                "content": "fleet note",
+                "suggestions": [_pending("s1", text="one more"), _pending("s2")],
+            }})
+            cockpit.approve_gates["s1"] = asyncio.Event()
+            cockpit.approve_errors["s1"] = _notes_error("the note is locked")
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await self._bind_loop(cockpit)
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                self.assertTrue(
+                    await _until(pilot, lambda: len(self._card_texts(screen)) == 2)
+                )
+                # s1's approval is on the wire and held open by the server
+                await pilot.click("#notes-approve-0")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: bool(cockpit.names("approve_note_suggestion")),
+                    )
+                )
+                # rejecting s2 repaints the pane while s1 is still in flight:
+                # s1's card comes back disabled and unmapped
+                pane = screen.query_one("#notes-suggestions")
+                pane.scroll_to_widget(screen.query_one("#notes-reject-1"),
+                                      animate=False)
+                await pilot.pause(0.1)
+                await pilot.click("#notes-reject-1")
+                self.assertTrue(
+                    await _until(pilot, lambda: len(self._card_texts(screen)) == 1)
+                )
+                self.assertEqual(list(screen._approve_by_btn_id), [])
+                self.assertEqual(list(screen._reject_by_btn_id), [])
+                self.assertEqual(
+                    [button.disabled
+                     for button in screen.query("#notes-suggestions Button")],
+                    [True, True],
+                )
+                # the slow approval fails now: the card must get its buttons
+                # back, not stay dead until the scope is left and reopened
+                cockpit.approve_gates["s1"].set()
+                self.assertTrue(
+                    await _until(pilot, lambda: "could not approve"
+                                 in self._status(screen))
+                )
+                self.assertIn("the note is locked", self._status(screen))
+                self.assertNotIn("s1", screen._inflight_suggestions)
+                # the failure repaint maps the card's buttons again
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: screen._approve_by_btn_id
+                        == {"notes-approve-0": "s1"},
+                    )
+                )
+                self.assertEqual(screen._reject_by_btn_id,
+                                 {"notes-reject-0": "s1"})
+                self.assertEqual(
+                    [button.disabled
+                     for button in screen.query("#notes-suggestions Button")],
+                    [False, False],
+                )
+                self.assertEqual(self._labels(screen)[0], "Global (1)")
+                self.assertEqual(self._editor_text(screen), "fleet note")
+                # and the rebuilt button really decides the suggestion again
+                cockpit.approve_errors.clear()
+                await pilot.click("#notes-approve-0")
+                self.assertTrue(
+                    await _until(pilot, lambda: self._editor_text(screen)
+                                 == "fleet note\none more")
+                )
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: self._pane_notice(screen)
+                        == "No pending suggestions",
+                    )
+                )
+                self.assertEqual(self._card_texts(screen), [])
+                self.assertEqual(cockpit.names("approve_note_suggestion"),
+                                 [("s1",), ("s1",)])
+
+        asyncio.run(_run())
+
+    def test_overlapping_repaints_and_concurrent_decisions_raise_no_duplicate_ids(
+            self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {
+                "content": "fleet note",
+                "suggestions": [_pending("s1", text="one"),
+                                _pending("s2", text="two"),
+                                _pending("s3", text="three")],
+            }})
+            cockpit.approve_gates["s1"] = asyncio.Event()
+            cockpit.reject_gates["s2"] = asyncio.Event()
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await self._bind_loop(cockpit)
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                self.assertTrue(
+                    await _until(pilot, lambda: len(self._card_texts(screen)) == 3)
+                )
+                # three repaints started together: one removes, another mounts
+                await asyncio.gather(
+                    screen._render_suggestions(),
+                    screen._render_suggestions(),
+                    screen._render_suggestions(),
+                )
+                await pilot.pause(0.05)
+                self.assertEqual(len(self._card_texts(screen)), 3)
+                self.assertEqual(len(list(screen.query(".notes-approve"))), 3)
+                # no id twice: two mounts that interleaved would leave six
+                # cards and a duplicated ``notes-approve-0`` behind
+                ids = [widget.id for widget in screen.query("#notes-suggestions *")
+                       if widget.id]
+                self.assertEqual(len(ids), 6)
+                self.assertEqual(len(ids), len(set(ids)))
+                self.assertEqual(sorted(screen._approve_by_btn_id.values()),
+                                 ["s1", "s2", "s3"])
+                self.assertEqual(sorted(screen._reject_by_btn_id.values()),
+                                 ["s1", "s2", "s3"])
+                # an approve and a reject of two *different* suggestions, both
+                # held open in their worker threads, with two repaints running
+                # over the pane at the same time
+                approve = asyncio.ensure_future(screen._approve("s1"))
+                reject = asyncio.ensure_future(screen._reject("s2"))
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: bool(cockpit.names("approve_note_suggestion"))
+                        and bool(cockpit.names("reject_note_suggestion")),
+                    )
+                )
+                await asyncio.gather(
+                    screen._render_suggestions(),
+                    screen._render_suggestions(),
+                )
+                # both in-flight cards are painted, disabled and unmapped; the
+                # one still decidable keeps its buttons
+                self.assertEqual(len(self._card_texts(screen)), 3)
+                self.assertEqual(sorted(screen._approve_by_btn_id.values()),
+                                 ["s3"])
+                self.assertEqual(sorted(screen._reject_by_btn_id.values()),
+                                 ["s3"])
+                self.assertEqual(
+                    [button.disabled
+                     for button in screen.query(".notes-approve")],
+                    [True, True, False],
+                )
+                cockpit.approve_gates["s1"].set()
+                cockpit.reject_gates["s2"].set()
+                await asyncio.gather(approve, reject)
+                self.assertEqual(cockpit.names("approve_note_suggestion"),
+                                 [("s1",)])
+                self.assertEqual(cockpit.names("reject_note_suggestion"),
+                                 [("s2",)])
+                # one repaint from the state both decisions left behind, so the
+                # counts below describe the settled pane
+                await screen._render_suggestions()
+                await pilot.pause(0.05)
+                self.assertEqual(len(self._card_texts(screen)), 1)
+                self.assertEqual(self._labels(screen)[0], "Global (1)")
+                self.assertEqual(screen._approve_by_btn_id,
+                                 {"notes-approve-0": "s3"})
+                self.assertEqual(screen._reject_by_btn_id,
+                                 {"notes-reject-0": "s3"})
+                ids = [widget.id for widget in screen.query("#notes-suggestions *")
+                       if widget.id]
+                self.assertEqual(len(ids), 2)
+                self.assertEqual(len(ids), len(set(ids)))
+                self.assertEqual(len(self._pane_children(screen)), 1)
+                # the last one: exactly the notice, and nothing else
+                await screen._approve("s3")
+                self.assertEqual(screen._suggestions, [])
+                self.assertEqual(self._card_texts(screen), [])
+                self.assertEqual(len(list(screen.query(".notes-approve"))), 0)
+                self.assertEqual(len(self._pane_children(screen)), 1)
+                self.assertEqual(self._pane_notice(screen), "No pending suggestions")
+                self.assertEqual(self._labels(screen)[0], "Global")
 
         asyncio.run(_run())
 

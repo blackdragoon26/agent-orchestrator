@@ -9484,6 +9484,15 @@ class NotesScreen(ModalScreen):
     are truncated *before* the ``(N)`` badge is appended, so a long project name
     never pushes its pending-suggestion count out of view, and the button ids
     are index-based so ``foo.bar`` and ``foo-bar`` cannot collide.
+
+    Below the editor sits the pending-suggestion pane (``#notes-suggestions``):
+    one card per suggestion waiting for a person, each with Approve and Reject.
+    A suggestion is only ever decided *here*, by hand, and the pane is repainted
+    from the loaded scope's own list, so the buttons on screen always describe
+    the note that is on screen -- switching scopes empties it before the next
+    ``get_notes()`` is even awaited.  Approving writes the server's new text
+    into the editor of the scope it belongs to (and drops that scope's draft),
+    even when the person has moved to another scope meanwhile.
     """
 
     CSS = """
@@ -9494,6 +9503,9 @@ class NotesScreen(ModalScreen):
     #notes-scopes Button { height: 1; min-width: 6; border: none; padding: 0 1; margin: 0 1 0 0; }
     #notes-scopes Button.active { background: $primary; color: $text; }
     #notes-editor { height: 1fr; }
+    #notes-suggestions { height: auto; max-height: 12; border: none; padding: 0; }
+    #notes-suggestions .notes-suggestion { height: auto; padding: 0; }
+    #notes-suggestions Button { height: 1; min-width: 9; border: none; padding: 0 1; margin: 0 1 0 0; }
     #notes-actions { height: auto; }
     #notes-save { width: auto; min-width: 8; height: 1; border: none; padding: 0 1; }
     #notes-status { width: 1fr; height: 1; padding: 0 1; color: $text-muted; }
@@ -9534,12 +9546,21 @@ class NotesScreen(ModalScreen):
         self._render_lock = asyncio.Lock()
         #: Why ``list_notes()`` failed, kept on the status line while it stays.
         self._list_error = ""
+        #: The pending suggestions of the loaded scope, as the server sent them.
+        self._suggestions = []
+        #: Suggestion ids whose approve/reject is in flight (a double-click guard).
+        self._inflight_suggestions = set()
+        #: Button id -> suggestion id, one pair per card (index-based ids, so an
+        #: arbitrary suggestion id never lands in a button id).
+        self._approve_by_btn_id = {}
+        self._reject_by_btn_id = {}
 
     def compose(self) -> ComposeResult:
         with Vertical(id="notes-root"):
             yield NoSelectStatic(Text("notes"), id="notes-title")
             yield HorizontalScroll(id="notes-scopes")
             yield TextArea("", id="notes-editor", read_only=True)
+            yield VerticalScroll(id="notes-suggestions")
             with Horizontal(id="notes-actions"):
                 yield Button("save (ctrl+s)", id="notes-save")
                 yield NoSelectStatic(Text(""), id="notes-status")
@@ -9674,6 +9695,13 @@ class NotesScreen(ModalScreen):
                 return
         self._scopes.append({"scope": target, "pending_suggestions": number})
 
+    def _decrement_pending(self, target) -> None:
+        """Drop one pending suggestion from ``target``'s badge, never below 0."""
+        for entry in self._scopes:
+            if _notes_scope_name(entry) == target:
+                entry["pending_suggestions"] = max(0, _notes_pending(entry) - 1)
+                return
+
     # ------------------------------------------------------------------
     # The scope row
     # ------------------------------------------------------------------
@@ -9801,6 +9829,80 @@ class NotesScreen(ModalScreen):
         self._switch_scope(names[(index + step) % len(names)])
 
     # ------------------------------------------------------------------
+    # The pending-suggestion cards
+    # ------------------------------------------------------------------
+
+    def _suggestion_lines(self, entry) -> str:
+        """One suggestion as the lines its card shows: who, why, how, what."""
+        author = _clean(entry.get("author") or "") or "anonymous"
+        mode = _clean(entry.get("mode") or "") or "append"
+        reason = _clean(entry.get("reason") or "") or "none given"
+        text = _clean(entry.get("text") or "")
+        return "\n".join([
+            "%s suggests %s" % (author, mode),
+            "reason: %s" % reason,
+            "text: %s" % text,
+        ])
+
+    async def _render_suggestions(self) -> None:
+        """Repaint the suggestion pane from ``self._suggestions``.
+
+        Built like the scope row: the widgets come from the state first, then
+        the whole set is swapped in under the *same* ``_render_lock``, because
+        two repaints that started together would otherwise interleave their
+        ``remove_children``/``mount`` pairs and mount an id the other has not
+        removed yet (``DuplicateIds``).  An empty list paints one plain notice
+        and *no* button, so a card can never outlive the suggestion it belongs
+        to -- that is what keeps a switch away from a scope with pending
+        suggestions from leaving its Approve/Reject buttons behind.
+        """
+        if not self.is_mounted:
+            return
+        try:
+            container = self.query_one("#notes-suggestions", VerticalScroll)
+        except Exception:
+            return
+        cards = []
+        approve_by_btn_id = {}
+        reject_by_btn_id = {}
+        for index, entry in enumerate(self._suggestions):
+            if not isinstance(entry, dict):
+                continue
+            sid = str(entry.get("id") or "")
+            approve_id = "notes-approve-%d" % index
+            reject_id = "notes-reject-%d" % index
+            busy = not sid or sid in self._inflight_suggestions
+            if not busy:
+                approve_by_btn_id[approve_id] = sid
+                reject_by_btn_id[reject_id] = sid
+            cards.append(
+                Vertical(
+                    NoSelectStatic(Text(self._suggestion_lines(entry))),
+                    Horizontal(
+                        Button("approve", id=approve_id, classes="notes-approve",
+                               compact=True, flat=True, disabled=busy),
+                        Button("reject", id=reject_id, classes="notes-reject",
+                               compact=True, flat=True, disabled=busy),
+                    ),
+                    classes="notes-suggestion",
+                )
+            )
+        if not cards:
+            cards.append(NoSelectStatic(
+                Text("No pending suggestions", style="dim"),
+                classes="notes-suggestion-empty",
+            ))
+        async with self._render_lock:
+            if not self.is_mounted:
+                return
+            await container.remove_children()
+            if not self.is_mounted:
+                return
+            await container.mount(*cards)
+            self._approve_by_btn_id = approve_by_btn_id
+            self._reject_by_btn_id = reject_by_btn_id
+
+    # ------------------------------------------------------------------
     # Loading and saving
     # ------------------------------------------------------------------
 
@@ -9817,11 +9919,13 @@ class NotesScreen(ModalScreen):
     async def _load_scope(self, target) -> None:
         """Read ``target``'s note into the editor, safely.
 
-        The previous scope's text and highlight go away *before* the call is
-        awaited, so the row never shows one scope while the editor shows
-        another.  The answer is applied only while it is still the newest load
-        for the scope that is on screen; anything else is dropped without
-        touching the cursor, the scroll position or the editor.
+        The previous scope's text, its suggestion cards and its highlight go
+        away *before* the call is awaited, so the row never shows one scope
+        while the editor (or the suggestion pane) shows another -- and a
+        ``get_notes()`` that then fails leaves no card of the scope just left
+        behind to approve.  The answer is applied only while it is still the
+        newest load for the scope that is on screen; anything else is dropped
+        without touching the cursor, the scroll position or the editor.
         """
         target = str(target or "global")
         self._stash_draft()
@@ -9833,6 +9937,8 @@ class NotesScreen(ModalScreen):
         gen = self._scope_gen.get(target, 0)
         self._set_editor("", read_only=True)
         self._set_status("loading %s" % target)
+        self._suggestions = []
+        await self._render_suggestions()
         await self._render_scopes()
         if not self._alive(seq, target):
             return
@@ -9844,6 +9950,9 @@ class NotesScreen(ModalScreen):
             self._loaded_scope = None
             self._saved_text = ""
             self._set_editor("", read_only=True)
+            # Nothing loaded, so nothing to approve: the pane says so at once.
+            self._suggestions = []
+            await self._render_suggestions()
             await self._render_scopes()
             self._set_status("could not load %s: %s" % (
                 target, _clean(str(exc)) or "get_notes failed"))
@@ -9862,11 +9971,19 @@ class NotesScreen(ModalScreen):
         self._saved_text = content
         draft = self._drafts.pop(target, None)
         self._set_editor(content if draft is None else draft, read_only=False)
-        suggestions = doc.get("suggestions") if isinstance(doc, dict) else None
-        self._sync_pending(
-            target, len(suggestions) if isinstance(suggestions, list) else 0)
+        self._suggestions = self._normalized_suggestions(doc)
+        self._sync_pending(target, len(self._suggestions))
         self._set_status(self._list_error)
         await self._render_scopes()
+        await self._render_suggestions()
+
+    @staticmethod
+    def _normalized_suggestions(doc):
+        """The pending suggestions a ``get_notes()`` answer carries, as a list."""
+        suggestions = doc.get("suggestions") if isinstance(doc, dict) else None
+        if not isinstance(suggestions, list):
+            return []
+        return [dict(entry) for entry in suggestions if isinstance(entry, dict)]
 
     async def _save(self) -> None:
         """Write the editor's text back to the loaded scope."""
@@ -9906,6 +10023,130 @@ class NotesScreen(ModalScreen):
         self._set_status("saved %s" % target)
 
     # ------------------------------------------------------------------
+    # Deciding a suggestion
+    # ------------------------------------------------------------------
+
+    async def _approve(self, suggestion_id) -> None:
+        """Accept one suggestion, then bring the scope it changed back in step.
+
+        Every state change that follows the answer is made *synchronously*
+        before the repaint is awaited, so a switch or a save that starts during
+        that repaint can never see half of this decision.  The scope that was
+        on screen when the button was pressed is kept in ``target``: the
+        suggestion itself names the scope it belongs to (``mut_scope``), and the
+        two can differ once the person has moved on -- in that case the active
+        scope's editor and cards are left exactly as they are.
+        """
+        sid = str(suggestion_id or "")
+        if not sid or sid in self._inflight_suggestions:
+            return
+        self._inflight_suggestions.add(sid)
+        target = self._scope
+        res = None
+        error = None
+        try:
+            res = await asyncio.to_thread(
+                self.cockpit.approve_note_suggestion, sid)
+        except Exception as exc:
+            error = exc
+        finally:
+            self._inflight_suggestions.discard(sid)
+        if not self.is_mounted:
+            return
+        if error is not None:
+            self._set_status("could not approve: %s" % (
+                _clean(str(error)) or "approve failed"))
+            # The card was painted *disabled and unmapped* while this call was
+            # in flight (a repaint that ran meanwhile, of another card or from
+            # a scope switch, sees the id as busy).  The guard is released now,
+            # so repaint: without this the card left on screen would keep dead
+            # Approve/Reject buttons until the scope were reloaded.
+            await self._render_suggestions()
+            return
+        doc = res if isinstance(res, dict) else {}
+        suggestion = doc.get("suggestion")
+        suggestion = suggestion if isinstance(suggestion, dict) else {}
+        mut_scope = str(suggestion.get("scope") or target or self._scope)
+        new_content = doc.get("content")
+        # From here to the first ``await`` everything is applied at once.
+        self._scope_gen[mut_scope] = self._scope_gen.get(mut_scope, 0) + 1
+        self._decrement_pending(mut_scope)
+        need_reload = False
+        # The server's text is now the truth for that scope: a draft that was
+        # typed against the pre-approval note would silently shadow it.
+        self._drafts.pop(mut_scope, None)
+        if self._scope == mut_scope and self._loaded_scope == mut_scope:
+            self._load_seq += 1
+            if isinstance(new_content, str):
+                self._saved_text = new_content
+                editor = self._editor()
+                if editor is not None:
+                    try:
+                        editor.text = new_content
+                    except Exception:
+                        pass
+            self._suggestions = [item for item in self._suggestions
+                                 if str(item.get("id") or "") != sid]
+        elif self._scope == mut_scope:
+            # The scope is on screen but its note is not: a read of it may be
+            # in flight, and it started before this approval.  Superseding it
+            # now means the pre-approval snapshot can never be painted, and the
+            # reload below reads the approved text instead.
+            self._load_seq += 1
+            need_reload = True
+        self._set_status("approved %s in %s" % (sid, mut_scope))
+        await self._render_scopes()
+        if self.is_mounted and self._scope == mut_scope and self._loaded_scope == mut_scope:
+            await self._render_suggestions()
+        if need_reload and self.is_mounted and self._scope == mut_scope:
+            await self._load_scope(mut_scope)
+
+    async def _reject(self, suggestion_id) -> None:
+        """Refuse one suggestion: the note and the editor are left untouched."""
+        sid = str(suggestion_id or "")
+        if not sid or sid in self._inflight_suggestions:
+            return
+        self._inflight_suggestions.add(sid)
+        target = self._scope
+        res = None
+        error = None
+        try:
+            res = await asyncio.to_thread(
+                self.cockpit.reject_note_suggestion, sid)
+        except Exception as exc:
+            error = exc
+        finally:
+            self._inflight_suggestions.discard(sid)
+        if not self.is_mounted:
+            return
+        if error is not None:
+            self._set_status("could not reject: %s" % (
+                _clean(str(error)) or "reject failed"))
+            # Same reason as ``_approve``: hand the card its buttons back.
+            await self._render_suggestions()
+            return
+        doc = res if isinstance(res, dict) else {}
+        suggestion = doc.get("suggestion")
+        suggestion = suggestion if isinstance(suggestion, dict) else {}
+        mut_scope = str(suggestion.get("scope") or target or self._scope)
+        self._scope_gen[mut_scope] = self._scope_gen.get(mut_scope, 0) + 1
+        self._decrement_pending(mut_scope)
+        need_reload = False
+        # A rejection changes no note, so neither the editor nor a draft moves.
+        if self._scope == mut_scope and self._loaded_scope == mut_scope:
+            self._suggestions = [item for item in self._suggestions
+                                 if str(item.get("id") or "") != sid]
+        elif self._scope == mut_scope:
+            self._load_seq += 1
+            need_reload = True
+        self._set_status("rejected %s in %s" % (sid, mut_scope))
+        await self._render_scopes()
+        if self.is_mounted and self._scope == mut_scope and self._loaded_scope == mut_scope:
+            await self._render_suggestions()
+        if need_reload and self.is_mounted and self._scope == mut_scope:
+            await self._load_scope(mut_scope)
+
+    # ------------------------------------------------------------------
     # Messages and keys
     # ------------------------------------------------------------------
 
@@ -9919,10 +10160,28 @@ class NotesScreen(ModalScreen):
         if btn_id == "notes-save":
             event.stop()
             self.action_save()
+            return
+        sid = self._approve_by_btn_id.get(btn_id)
+        if sid is not None:
+            event.stop()
+            self.action_approve(sid)
+            return
+        sid = self._reject_by_btn_id.get(btn_id)
+        if sid is not None:
+            event.stop()
+            self.action_reject(sid)
 
     def action_save(self) -> None:
         """``ctrl+s`` (or the save button): write the note back, not awaited."""
         self._spawn(self._save())
+
+    def action_approve(self, suggestion_id) -> None:
+        """A card's Approve button: accept that suggestion, not awaited."""
+        self._spawn(self._approve(suggestion_id))
+
+    def action_reject(self, suggestion_id) -> None:
+        """A card's Reject button: refuse that suggestion, not awaited."""
+        self._spawn(self._reject(suggestion_id))
 
     def action_next_scope(self) -> None:
         """``ctrl+right``: the next scope in the row."""
