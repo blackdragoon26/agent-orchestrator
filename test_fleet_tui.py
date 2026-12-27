@@ -950,7 +950,15 @@ class TestFleetTuiLayout(unittest.TestCase):
                 client=client, projects_file="/tmp/projects.json",
                 refresh=60.0, clock=lambda: 2000.0)
             async with app.run_test(size=(140, 44)) as pilot:
-                await pilot.pause(0.1)
+                # the rows only hold these two tasks once the async refresh has
+                # run: a fixed pause is too short on a loaded machine, and the
+                # cache-first paint can show the previous snapshot's rows, so
+                # wait for the fetch itself to be over
+                self.assertTrue(await _until(
+                    pilot,
+                    lambda: _fetch_idle(app)
+                    and len(app.query(fleet_tui.TaskChip)) == 2,
+                    timeout=5.0))
                 self.assertEqual(app.state_filter, "running")
                 self.assertEqual([row.task_id for row in app.query(fleet_tui.TaskChip)],
                                  ["t-gave-up", "t-old"])
@@ -3803,6 +3811,19 @@ async def _until(pilot, predicate, timeout=3.0):
                 return False
 
 
+def _fetch_idle(app):
+    """True once the dashboard's single-flight background fetch has finished.
+
+    ``FleetTuiApp`` never uses Textual workers: the one background fetch is an
+    ``asyncio`` task (``app._fetch_task``) that makes the client calls in a
+    thread and applies -- and paints -- the result on the UI loop.  The startup
+    paint can come from the local snapshot cache instead, so a row count alone
+    does not prove the startup client calls are over.
+    """
+    task = getattr(app, "_fetch_task", None)
+    return task is not None and task.done()
+
+
 async def _until_sleep(predicate, timeout=3.0):
     """Like ``_until``, but polls with plain sleeps.
 
@@ -6445,10 +6466,18 @@ class TestFleetTuiTaskActions(unittest.TestCase):
     async def _select(self, pilot, app, task_id):
         if app.state_filter != "all":
             await _cycle_filter_to_all(pilot, app)
-        chip = app.query_one("#task-%s" % sanitize(task_id))
+        selector = "#task-%s" % sanitize(task_id)
+        # the chips only mount once the initial loaded snapshot has been
+        # replaced by the finished fetch, which is slow on a busy machine
+        assert await _until(
+            pilot, lambda: _fetch_idle(app) and len(app.query(selector)) == 1,
+            timeout=5.0
+        ), selector
+        chip = app.query_one(selector)
         await pilot.click(chip)
-        await pilot.pause(0.05)
-        assert (app.selected or {}).get("task_id") == task_id, app.selected
+        assert await _until(
+            pilot, lambda: (app.selected or {}).get("task_id") == task_id, timeout=5.0
+        ), app.selected
 
     def test_one_press_prepares_only_and_the_second_press_confirms(self):
         async def _run():
@@ -6641,14 +6670,25 @@ class TestFleetTuiTaskActions(unittest.TestCase):
             async with app.run_test(size=(140, 44)) as pilot:
                 await pilot.pause(0.1)
                 await self._select(pilot, app, "t-ready")
+                # the detail pane is fetched separately from the rows
+                self.assertTrue(await _until(
+                    pilot, lambda: "t-ready" in app.detail_text(), timeout=5.0))
                 detail_before = app.detail_text()
                 await pilot.press("c")
-                self.assertTrue(await _until(pilot, lambda: app._pending_action is not None))
+                self.assertTrue(await _until(
+                    pilot, lambda: app._pending_action is not None, timeout=5.0))
                 await pilot.press("c")
                 self.assertTrue(await _until(
-                    pilot, lambda: len(cockpit.calls_of("confirm_action")) == 1))
+                    pilot, lambda: len(cockpit.calls_of("confirm_action")) == 1,
+                    timeout=5.0))
+                # the error is reported and the pending action dropped; wait for
+                # both so neither assertion races the failing call's handling
                 self.assertTrue(await _until(
-                    pilot, lambda: "unknown or expired pending action" in app._status_text))
+                    pilot,
+                    lambda: "unknown or expired pending action" in app._status_text
+                    and app._pending_action is None,
+                    timeout=5.0,
+                ), app._status_text)
                 self.assertIn("cockpit:", app._status_text)
                 self.assertIsNone(app._pending_action)
                 # the transcript/detail on screen was not lost
@@ -9295,9 +9335,25 @@ class TestPart2bChatProjectsAndTabs(unittest.TestCase):
             client = _SlowClient(delay=0.01)
             app = self._app(client=client)
             async with app.run_test(size=(100, 30)) as pilot:
+                # The startup fetch (status, runners, projects) makes its client
+                # calls in a thread and paints after them, while the first paint
+                # may come from the local snapshot cache; a straggler finishing
+                # after the first sample would look exactly like a call made by
+                # a tab click. So wait for the fetch to be over (no Textual
+                # workers are involved) and for the tabs to be mounted.
                 self.assertTrue(
-                    await _until(pilot, lambda: len(app.query(fleet_tui.TaskChip)) == 2)
+                    await _until(
+                        pilot,
+                        lambda: _fetch_idle(app)
+                        and len(app.query(fleet_tui.TaskChip)) == 2
+                        and len(app.query(fleet_tui.FilterTab)) == 3
+                        and all(self._plain(tab).strip()
+                                for tab in app.query(fleet_tui.FilterTab)),
+                        timeout=6.0,
+                    ),
+                    (client.count(), app._fetch_task),
                 )
+                await pilot.pause()
                 # all three tabs are visible, in cycle order
                 tabs = list(app.query(fleet_tui.FilterTab))
                 self.assertEqual([t.filter_name for t in tabs],
@@ -9313,7 +9369,14 @@ class TestPart2bChatProjectsAndTabs(unittest.TestCase):
                 # clicking "recent" switches the filter and repaints from memory
                 await pilot.click("#ftab-recent")
                 self.assertTrue(
-                    await _until(pilot, lambda: app.state_filter == "recent")
+                    await _until(
+                        pilot,
+                        lambda: app.state_filter == "recent"
+                        and app.query_one("#ftab-recent").has_class("active")
+                        and "f: filter [recent]"
+                        in self._plain(app.query_one("#footer")),
+                        timeout=5.0,
+                    )
                 )
                 self.assertEqual(client.count(), calls,
                                  "a tab click must never call the client")
@@ -9322,27 +9385,50 @@ class TestPart2bChatProjectsAndTabs(unittest.TestCase):
                 self.assertIn("f: filter [recent]",
                               self._plain(app.query_one("#footer")))
                 self.assertTrue(
-                    await _until(pilot, lambda: len(app.query(fleet_tui.TaskChip)) == 3),
+                    await _until(pilot, lambda: len(app.query(fleet_tui.TaskChip)) == 3,
+                                 timeout=5.0),
                     [r.task_id for r in app.query(fleet_tui.TaskChip)],
                 )
                 # "all" is its own tab
                 await pilot.click("#ftab-all")
-                self.assertTrue(await _until(pilot, lambda: app.state_filter == "all"))
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: app.state_filter == "all"
+                        and app.query_one("#ftab-all").has_class("active")
+                        and "f: filter [all]"
+                        in self._plain(app.query_one("#footer")),
+                        timeout=5.0,
+                    )
+                )
                 self.assertTrue(app.query_one("#ftab-all").has_class("active"))
                 self.assertEqual(client.count(), calls)
                 # clicking back to "running" restores the first tab
                 await pilot.click("#ftab-running")
                 self.assertTrue(
-                    await _until(pilot, lambda: app.state_filter == "running")
+                    await _until(
+                        pilot,
+                        lambda: app.state_filter == "running"
+                        and app.query_one("#ftab-running").has_class("active"),
+                        timeout=5.0,
+                    )
                 )
                 self.assertTrue(
-                    await _until(pilot, lambda: len(app.query(fleet_tui.TaskChip)) == 2)
+                    await _until(pilot, lambda: len(app.query(fleet_tui.TaskChip)) == 2,
+                                 timeout=5.0)
                 )
                 # ``f`` cycles those exact three tabs, still with no client call
                 for want in ("recent", "all", "running"):
                     await pilot.press("f")
                     self.assertTrue(
-                        await _until(pilot, lambda want=want: app.state_filter == want),
+                        await _until(
+                            pilot,
+                            lambda want=want: app.state_filter == want
+                            and app.query_one("#ftab-" + want).has_class("active")
+                            and ("f: filter [%s]" % want)
+                            in self._plain(app.query_one("#footer")),
+                            timeout=5.0,
+                        ),
                         want,
                     )
                     self.assertTrue(app.query_one("#ftab-" + want).has_class("active"))
