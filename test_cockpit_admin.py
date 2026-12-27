@@ -2889,6 +2889,37 @@ class _RebaseFixture:
         self.git(other, "push", "-q", "origin", "main")
         return sha
 
+    def cherry_pick_upstream(self, *shas):
+        """Put ``shas``' patches on ``origin/main`` as commits of their own.
+
+        Cherry-picking rewrites the sha and keeps the patch, which is exactly
+        how a commit lands upstream already applied -- by a cherry-pick or a
+        rebase-merge -- while this checkout still holds the original.
+        """
+        other = os.path.join(self.root, "upstream-work")
+        if os.path.isdir(other):
+            self.git(other, "pull", "-q", "origin", "main")
+        else:
+            self.git(self.root, "clone", "-q", self.origin, other)
+        # the commits are unpushed here, so the upstream clone must be handed
+        # them explicitly before it can pick them
+        self.git(other, "fetch", "-q", self.work)
+        picked = []
+        for sha in shas:
+            self.git(other, "-c", "user.name=" + admin.COMMIT_NAME,
+                     "-c", "user.email=" + admin.COMMIT_EMAIL,
+                     "cherry-pick", sha)
+            # The same patch, dated unmistakably differently: a cherry-pick in
+            # the same second as the local commit would otherwise reproduce it
+            # commit for commit, and there would be no divergence to test.
+            self.git(other, "-c", "user.name=" + admin.COMMIT_NAME,
+                     "-c", "user.email=" + admin.COMMIT_EMAIL,
+                     "commit", "--amend", "--no-edit",
+                     "--date=2001-01-01T00:00:00")
+            picked.append(self.rev(other))
+        self.git(other, "push", "-q", "origin", "main")
+        return picked[0] if len(picked) == 1 else picked
+
     def fetch(self):
         self.git(self.work, "fetch", "-q", "origin")
 
@@ -3064,6 +3095,60 @@ class TestRebaseAction(_RebaseFixture, unittest.TestCase):
             ex._require_reviewed_range(self.work, "origin/main", head,
                                        allow_auto_review=True)
         self.assertIn("same model family", caught.exception.message)
+
+    def test_a_commit_already_upstream_as_a_cherry_pick_leaves_the_checkout_up_to_date(self):
+        ours = self.commit_file(self.work, "app.py", "local v2\n",
+                                "fix: local change")
+        upstream = self.cherry_pick_upstream(ours)
+        self.fetch()
+        calls = []
+        out = self.rebase(calls)
+        head = self.rev(self.work)
+        # the replay dropped our commit because its patch is already upstream:
+        # the checkout is on origin/main, which is the whole point
+        self.assertNotEqual(head, ours)
+        self.assertEqual(head, upstream)
+        self.assertEqual(head, self.rev(self.work, "origin/main"))
+        self.assertEqual(self.git(self.work, "rev-list",
+                                  "origin/main..HEAD").strip(), "")
+        self.assertEqual(out, "rebase: already up to date with origin/main "
+                              "(%s; local commits were already upstream)"
+                         % head[:7])
+        # not refused, and not rolled back onto the old diverged commit
+        self.assertEqual([line for line in calls
+                          if "reset" in line or "--force" in line], [])
+        self.assertEqual(self.read(self.work, "app.py"), "local v2\n")
+        self.assertEqual(self.git(self.work, "status", "--porcelain").strip(),
+                         "")
+
+    def test_only_the_commits_that_were_not_upstream_yet_are_reported(self):
+        store = admin.CodeReviewStore(os.path.join(self.root, "reviews.json"))
+        already = self.commit_file(self.work, "app.py", "local v2\n",
+                                   "fix: local change")
+        kept = self.commit_file(self.work, "extra.py", "helper\n",
+                                "feat: new helper")
+        # the model that wrote the commit that survives the replay
+        store.record_writer(tree=self.rev(self.work, "%s^{tree}" % kept),
+                            writer="vibe/mistral-large-4-0", commit=kept)
+        upstream = self.cherry_pick_upstream(already)
+        self.fetch()
+        out = self.rebase(review_store=store)
+        head = self.rev(self.work)
+        self.assertNotEqual(head, kept)
+        # one of the two was already upstream, so exactly one was replayed
+        self.assertEqual(out, "rebase: 1 own commit(s) replayed onto "
+                              "origin/main, now %s" % head[:7])
+        self.assertNotIn("2 own commit(s)", out)
+        # and it is the genuinely new one, on top of origin/main
+        self.assertEqual(self.rev(self.work, "HEAD^"), upstream)
+        self.assertEqual(self.git(self.work, "rev-list", "--count",
+                                  "origin/main..HEAD").strip(), "1")
+        self.assertEqual(self.read(self.work, "app.py"), "local v2\n")
+        self.assertEqual(self.read(self.work, "extra.py"), "helper\n")
+        self.assertEqual(self.git(self.work, "status", "--porcelain").strip(),
+                         "")
+        # the writer of the commit the replay rewrote still travels with it
+        self.assertIn("vibe/mistral-large-4-0", store.writers_for({head}))
 
 
 class TestRebaseResolution(_RebaseFixture, unittest.TestCase):

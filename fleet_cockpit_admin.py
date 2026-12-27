@@ -3663,9 +3663,6 @@ class AdminExecutor:
             raise AdminError(502, "cannot find our commits to rebase onto "
                                   "origin/main")
         self._check_commits(repo, ahead)
-        count = len(self._require(
-            self._local(["git", "-C", repo, "rev-list", "%s..HEAD" % ahead]),
-            "git rev-list").split())
         # Who wrote the commits about to be replayed: the replay gives every
         # one of them a new sha, and the ledger would otherwise forget them.
         pre_writers = self._collect_range_writers(repo, ahead, head)
@@ -3693,6 +3690,20 @@ class AdminExecutor:
             "git rev-parse").strip()
         if not _SHA.fullmatch(head_after):
             raise AdminError(502, "cannot read the rebased commit")
+        # What the replay left of our own commits: the rebase drops a commit
+        # whose patch is already upstream (cherry-picked or rebase-merged), so
+        # this range, not the pre-rebase one, is what the checkout now holds.
+        replayed = self._require(
+            self._local(["git", "-C", repo, "rev-list", "origin/main..HEAD"]),
+            "git rev-list").split()
+        if not replayed:
+            # Every one of our commits was already upstream as an equivalent
+            # patch, so the replay dropped them all and HEAD is origin/main.
+            # That is the answer, not an error: there is nothing of ours left
+            # to check, and putting the old, diverged commits back would leave
+            # the checkout exactly where it started.
+            return ("rebase: already up to date with origin/main (%s; local "
+                    "commits were already upstream)" % head_after[:7])
         try:
             # The same rule as before the replay, now over what was replayed.
             self._check_commits(repo, "origin/main")
@@ -3707,7 +3718,7 @@ class AdminExecutor:
         # the old commits.
         self._carry_writers(repo, "origin/main", pre_writers)
         return ("rebase: %d own commit(s) replayed onto origin/main, now %s"
-                % (count, head_after[:7]))
+                % (len(replayed), head_after[:7]))
 
     def _range_commits(self, repo, span):
         """``span``'s commits, oldest first, as ``(sha, subject)`` pairs.
