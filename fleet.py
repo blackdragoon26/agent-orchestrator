@@ -99,10 +99,17 @@ _LIMIT_WORDING_RE = re.compile(
     r"|overloaded_error"
     r"|please try again in \d",
     re.I)
-# The two shapes a provider limit takes on STDOUT: the CLI's own error prefix,
-# and the CLI's own line-start notice. Anything else on stdout is model prose,
-# which can talk about rate limits without ever hitting one (issue #24).
-_STDOUT_ERROR_PREFIX_RE = re.compile(r"^\s*(?:ERROR|Error|API Error|FATAL|Exception):\s*")
+# A leading ISO date or log timestamp, which a CLI prints in front of its own
+# error prefix: "2026-01-01T00:00:00Z ERROR client: ..." and
+# "[2026-01-01 00:00:00] ERROR: ...".
+_LOG_TS_PREFIX = r"(?:\[?\s*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s*\]?\s+)?"
+# The shapes a provider limit takes on STDOUT: the CLI's own error prefix, a
+# bracketed "[API Error: ...]" beside it, and the CLI's own line-start notice.
+# Anything else on stdout is model prose, which can talk about rate limits
+# without ever hitting one (issue #24).
+_STDOUT_ERROR_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:ERROR|Error|API Error|FATAL|Exception):\s*"
+    r"|\[\s*API\s+Error\s*:\s*)")
 _STDOUT_NOTICE_RE = re.compile(
     r"^\s*(?:(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+(?:[\w -]{1,30}\s+)?limit\b"
     r"|(?:your\s+(?:[\w -]{1,30}\s+)?)?limit\s+will\s+reset\b"
@@ -114,11 +121,14 @@ _STDOUT_NOTICE_RE = re.compile(
 # there, but a worker's traceback, a test failure and a grep hit land there too,
 # so a line counts only when it opens with the CLI's own error prefix, one of
 # the CLI's own notices, or is a whole line of JSON carrying an error. Each
-# prefix needs an explicit colon, a closed bracket or a 429: a bare word
-# followed by prose ("Error handling for rate limit exceeded") is not one.
+# prefix needs an explicit colon, a closed bracket or a 429, after an optional
+# log timestamp: a bare word followed by prose ("Error handling for rate limit
+# exceeded") is not one, and neither is a lowercase "errors.py:12: ...".
 _STDERR_ERROR_PREFIX_RE = re.compile(
-    r"^\s*(?:(?:ERROR|FATAL|API\s+Error|Exception|stream\s+error)\s*:"
-    r"|\[\s*(?:ERROR|FATAL|API\s+Error)\s*\](?:\s*[:\-])?(?:\s|$)"
+    r"^\s*" + _LOG_TS_PREFIX +
+    r"(?:(?:ERROR|FATAL|API\s+Error|Exception|stream\s+error)\s*:"
+    r"|\[\s*(?:ERROR|FATAL|API\s+Error)\s*(?:\](?:\s*[:\-])?(?:\s|$)|:)"
+    r"|(?-i:ERROR|FATAL)\s+[A-Za-z0-9_.\[\]/@-]{1,60}(?:\s+[A-Za-z0-9_.\[\]/@-]{1,40}){0,2}\s*:"
     r"|HTTP(?:/\d+(?:\.\d+)?)?\s+429\b"
     r"|(?:status(?:\s+code)?|error\s+code)\s*[:\s]\s*429\b"
     r"|(?:[A-Za-z_]\w*\.)*(?:RateLimitError|APIStatusError|OverloadedError"
@@ -409,43 +419,65 @@ _SMART_PUNCT_TABLE = str.maketrans({
 _VERDICT_WORD_END = r"(?![A-Za-z0-9])"
 # A bare negative word that *is* the verdict: nothing, punctuation, a table pipe
 # or a dash closes it. "error handling", "invalid input" and "blocked paths"
-# carry on with more letters, so they stay prose about the code.
-_VERDICT_ALONE = r"""[\*_`"']{0,3}(?:\s*(?:$|[.,;:!?)}\]\(\[|]|[-—–](?:\s|$)))"""
+# carry on with more letters, so they stay prose about the code. Horizontal
+# whitespace only, so a run of blank lines is not a value to scan across.
+_VERDICT_ALONE = r"""[\*_`"']{0,3}(?:[ \t]*(?:$|[.,;:!?)}\]\(\[|]|[-—–](?:[ \t]|$)))"""
+# What may sit between a label and its value: a separator -- ':', an arrow, '=',
+# a table pipe, a dash or an "is" -- the emphasis that may close the label, at
+# most one line break, and the emphasis that may open the value. So
+# "**Verdict:**\nReject" and "## Verdict\n- Reject" are labelled verdicts.
+_VERDICT_LABEL_SEP = (
+    r"""(?::|->|=>|=|\||-|\bis[ \t]+to\b|\bis\b)"""
+    r"""[\*_`"']{0,3}(?:[ \t]*\r?\n)?[ \t\*_`"']*"""
+)
+# A verdict word however the sentence runs on: reject, rejected, rejecting,
+# fail, failed, failure, failing, escalate, escalated, and the negations and
+# changes-requested phrasings spelled out in full.
+_VERDICT_HARD_VALUES = (
+    r"""(?:reject(?:ed|ing)?|fail(?:ed|ure|ing)?|escalate(?:d)?"""
+    r"""|not[ \t]+(?:pass(?:ed|ing)?|approv(?:ed|ing)|ready|ok|good)"""
+    r"""|cannot[ \t]+(?:pass|approve|merge)|can'?t[ \t]+(?:pass|approve|merge)"""
+    r"""|do[ \t]+not[ \t]+(?:pass|approve|merge)|don'?t[ \t]+(?:pass|approve|merge)"""
+    r"""|changes?[ \t]+requested|request(?:ing|ed)?[ \t]+changes?"""
+    r"""|needs?[ \t]+(?:work|changes?|fixes?|revision)|must[ \t]+fix"""
+    r"""|den(?:y|ied)|declin(?:e|ed)|disapprov(?:e|ed)"""
+    r"""|unsatisfactory)""" + _VERDICT_WORD_END
+)
+# A word that ends the verdict at its own end, for the labels that judge rather
+# than summarize: "Verdict: error in auth check" says error, so the label alone
+# makes these the answer however the rest of the phrase runs on.
+_VERDICT_SOFT_STRICT = r"""(?:retry|error|no|invalid|incomplete|block(?:ed|ing)?)""" + _VERDICT_WORD_END
+# The same words for a label that introduces a summary -- assessment,
+# recommendation, conclusion: "Assessment: error handling is correct" and "no
+# issues found" are prose about the code, so the word must close the phrase, or
+# be joined to the decision itself ("no-go", "no pass", "no merge").
+_VERDICT_SOFT_PROSE = (
+    r"""(?:retry|error|no|invalid|incomplete|block(?:ed|ing)?)""" + _VERDICT_ALONE
+    + r"""|no(?:[ \t-]+go|[ \t]+(?:pass|merge|approv(?:al|e|ed)))""" + _VERDICT_WORD_END
+)
+# The thumbs-down symbols a reviewer prints instead of the word.
+_VERDICT_EMOJI = r"""❌|✗|✘|✖|👎"""
 _VERDICT_MARKER_RE = re.compile(
     # A quoted or backticked verdict key whose value is anything but pass.
     r"""["'`]verdict["'`]\s*[:=](?!\s*["'`*_]{0,3}pass["'`*_]{0,3}(?![A-Za-z0-9_-]))"""
-    # A labelled verdict -- verdict, decision, assessment, recommendation or
-    # conclusion, with or without markdown emphasis around either side -- behind
-    # a separator or an "is", and in front of a negative verdict value.
-    # The label may not continue a word (a letter or digit in front of it), but
-    # it may sit right against markdown emphasis: '_' is a word character, so a
-    # '\b' here would refuse __Verdict__, _Verdict_ and Verdict__ alike.
-    # Every value alternative below stays inside this one group, so a negative
-    # word with no label in front of it -- "Callers do not pass None here",
-    # "Access is denied for bad tokens" -- is prose about the code, not a
-    # verdict about it.
-    r"""|(?<![A-Za-z0-9])(?:verdict|decision|assessment|recommendation|conclusion)[\*_`]{0,3}\s*"""
-    r"""(?::|->|=>|=|\||-|\bis\s+to\b|\bis\b)[\s\*_`"']*"""
-    # A verdict word however the sentence runs on: reject, rejected, rejecting,
-    # fail, failed, failure, failing, escalate, escalated, and the negations and
-    # changes-requested phrasings spelled out in full.
-    r"""(?:(?:reject(?:ed|ing)?|fail(?:ed|ure|ing)?|escalate(?:d)?"""
-    r"""|not\s+(?:pass(?:ed|ing)?|approv(?:ed|ing)|ready|ok|good)"""
-    r"""|cannot\s+(?:pass|approve|merge)|can'?t\s+(?:pass|approve|merge)"""
-    r"""|do\s+not\s+(?:pass|approve|merge)|don'?t\s+(?:pass|approve|merge)"""
-    r"""|changes?\s+requested|request(?:ing|ed)?\s+changes?"""
-    r"""|needs?\s+(?:work|changes?|fixes?|revision)|must\s+fix"""
-    r"""|den(?:y|ied)|declin(?:e|ed)|disapprov(?:e|ed)"""
-    r"""|unsatisfactory)""" + _VERDICT_WORD_END +
-    # A word that is the verdict only when it stands alone, punctuated or
-    # emphasized: "Verdict: error", "| Verdict | Error |", "Verdict: **NO**".
-    r"""|(?:retry|error|no|invalid|incomplete|block(?:ed|ing)?)""" + _VERDICT_ALONE +
-    # "no" joined to the decision itself: "no-go", "no pass", "no merge".
-    r"""|no(?:[\s-]+go|\s+(?:pass|merge|approv(?:al|e|ed)))""" + _VERDICT_WORD_END +
-    # The thumbs-down symbols a reviewer prints instead of the word.
-    r"""|❌|✗|✘|✖|👎)"""
+    # A verdict or decision -- the labels a reviewer writes to answer -- with or
+    # without markdown emphasis around either side, behind a separator or an
+    # "is", and in front of a negative verdict value. The label may not continue
+    # a word (a letter or digit in front of it), but it may sit right against
+    # markdown emphasis: '_' is a word character, so a '\b' here would refuse
+    # __Verdict__, _Verdict_ and Verdict__ alike.
+    r"""|(?<![A-Za-z0-9])(?:verdict|decision)[\*_`]{0,3}\s*""" + _VERDICT_LABEL_SEP +
+    r"""(?:""" + _VERDICT_HARD_VALUES + r"""|""" + _VERDICT_SOFT_STRICT + r"""|""" + _VERDICT_EMOJI + r""")"""
+    # The same for the labels that introduce a summary. Every value alternative
+    # stays inside this one group, so a negative word with no label in front of
+    # it -- "Callers do not pass None here", "Access is denied for bad tokens"
+    # -- is prose about the code, not a verdict about it.
+    r"""|(?<![A-Za-z0-9])(?:assessment|recommendation|conclusion)[\*_`]{0,3}\s*""" + _VERDICT_LABEL_SEP +
+    r"""(?:""" + _VERDICT_HARD_VALUES + r"""|""" + _VERDICT_SOFT_PROSE + r"""|""" + _VERDICT_EMOJI + r""")"""
     # A whole line that is nothing but a negative verdict, however decorated.
-    r"""|^\s*[#>*_\-\[\]("'`\s]*(?:reject(?:ed)?|fail(?:ed)?|escalate(?:d)?|changes?\s+requested|needs?\s+(?:work|changes?|fixes?)|do\s+not\s+merge|not\s+approved)[*_\-\]\)"'`!.:;\s]*$""",
+    # Horizontal whitespace only, so the scan of a long run of blank lines stays
+    # linear instead of backtracking across them.
+    r"""|^[ \t#>*_\-\[\]("'`]*(?:reject(?:ed)?|fail(?:ed)?|escalate(?:d)?|changes?[ \t]+requested|needs?[ \t]+(?:work|changes?|fixes?)|do[ \t]+not[ \t]+merge|not[ \t]+approved)[ \t*_\-\]\)"'`!.:;]*$""",
     re.IGNORECASE | re.MULTILINE,
 )
 

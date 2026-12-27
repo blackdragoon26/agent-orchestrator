@@ -346,6 +346,35 @@ class LimitWordingTest(unittest.TestCase):
                 with self.subTest(module=module.__name__, stream="stdout", text=text):
                     self.assertEqual(module.limit_error_lines(text, ""), [text])
 
+    def test_bracketed_and_timestamped_prefixes_bench_in_both_modules(self):
+        # A CLI decorates its own limit error however its logger likes: a
+        # bracketed "[API Error: ...]", an ISO stamp in front of a logger name,
+        # a bracketed ERROR behind a stamp, or a bracketed log timestamp.
+        # fleet.py and runner.py read all of them alike, and still refuse the
+        # prose and the traceback that only mention a limit.
+        import runner
+        detected = (
+            "[API Error: 429 Too Many Requests]",
+            "2026-01-01T00:00:00Z ERROR client: rate limit exceeded",
+            "2026-01-01T00:00:00Z [ERROR] 429 Too Many Requests",
+            "[2026-01-01 00:00:00] ERROR: rate limit exceeded",
+        )
+        rejected = (
+            "Error handling for rate limit exceeded: see docs",
+            "raise ValueError('rate limit exceeded')",
+        )
+        for module in (self.f, runner):
+            for text in detected:
+                with self.subTest(module=module.__name__, text=text):
+                    self.assertEqual(module.limit_error_lines("", text), [text])
+            with self.subTest(module=module.__name__, stream="stdout"):
+                text = "[API Error: 429 Too Many Requests]"
+                self.assertEqual(module.limit_error_lines(text, ""), [text])
+            for text in rejected:
+                with self.subTest(module=module.__name__, text=text):
+                    self.assertEqual(module.limit_error_lines("", text), [])
+                    self.assertEqual(module.limit_error_lines(text, ""), [])
+
     def test_a_quoted_bare_limit_notice_is_prose_on_either_stream(self):
         # The same words quoted inside a sentence a worker wrote stay prose, so
         # no provider is benched for them, on either stream.

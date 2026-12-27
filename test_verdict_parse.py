@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -174,6 +175,27 @@ BENIGN_PROSE_WITH_PASS = (
     'Callers do not pass None here\n{"verdict": "pass"}',
     'Access is denied for bad tokens\n{"verdict": "pass"}',
 )
+# A verdict word that opens a phrase about the code is still the verdict: the
+# label says the reviewer is answering, so "no tests cover the new path" and
+# "error in auth check" are the answer even though the phrase runs on.
+PHRASE_VERDICTS_WITH_PASS = (
+    'Verdict: no tests cover the new path\n{"verdict": "pass"}',
+    'Verdict: error in auth check\n{"verdict": "pass"}',
+    'Verdict: retry after fixing\n{"verdict": "pass"}',
+    'Decision: invalid token handling\n{"verdict": "pass"}',
+)
+# The same reject, laid out however a reviewer lays one out: behind emphasis
+# that closes the label, under a heading, behind the thumbs-down symbol, or as a
+# recommendation phrased as a change request.
+LAID_OUT_REJECTS_WITH_PASS = (
+    '**Verdict:**\nReject: missing tests\n{"verdict": "pass"}',
+    '## Verdict\n- Reject: missing tests\n{"verdict": "pass"}',
+    'Verdict: \u274cReject\n{"verdict": "pass"}',
+    'Recommendation: request changes\n{"verdict": "pass"}',
+)
+# A long run of blank lines in front of the JSON: the marker scan must stay
+# linear over it instead of backtracking across the whitespace.
+BLANK_PREFIX = "\n" * 20000 + "   \n" * 5000
 
 
 class ParseVerdictTest(unittest.TestCase):
@@ -271,6 +293,23 @@ class ParseVerdictTest(unittest.TestCase):
                 got = self.f.parse_verdict(text)
                 self.assertIsInstance(got, dict)
                 self.assertEqual(got["verdict"], "pass")
+
+    def test_a_verdict_word_opening_a_phrase_still_blocks(self):
+        for text in PHRASE_VERDICTS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertIsNone(self.f.parse_verdict(text))
+
+    def test_a_laid_out_reject_still_blocks(self):
+        for text in LAID_OUT_REJECTS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertIsNone(self.f.parse_verdict(text))
+
+    def test_a_long_run_of_blank_lines_parses_quickly(self):
+        start = time.monotonic()
+        got = self.f.parse_verdict(BLANK_PREFIX + '{"verdict": "pass"}')
+        self.assertLess(time.monotonic() - start, 1.0, "the marker scan is not linear")
+        self.assertIsInstance(got, dict)
+        self.assertEqual(got["verdict"], "pass")
 
     def test_a_clean_lone_pass_keeps_parsing(self):
         for text in ('thinking...\n{"verdict":"pass"}\nDone.\n',
@@ -415,6 +454,22 @@ class RunnerParseReviewOutputTest(unittest.TestCase):
             with self.subTest(text=text[:50]):
                 self.assertEqual(self.parse(text)[0], "pass")
 
+    def test_a_verdict_word_opening_a_phrase_is_a_retry(self):
+        for text in PHRASE_VERDICTS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "retry")
+
+    def test_a_laid_out_reject_is_a_retry(self):
+        for text in LAID_OUT_REJECTS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "retry")
+
+    def test_a_long_run_of_blank_lines_parses_quickly(self):
+        start = time.monotonic()
+        verdict, _reason = self.parse(BLANK_PREFIX + '{"verdict": "pass"}')
+        self.assertLess(time.monotonic() - start, 1.0, "the marker scan is not linear")
+        self.assertEqual(verdict, "pass")
+
     def test_a_clean_lone_pass_keeps_parsing(self):
         self.assertEqual(self.parse('thinking...\n{"verdict":"pass"}\nDone.\n'), ("pass", ""))
         self.assertEqual(self.parse('{"verdict":"pass"}\n{"tokens": 1234}'), ("pass", ""))
@@ -465,6 +520,22 @@ class ChatParseReviewVerdictTest(unittest.TestCase):
         for text in BENIGN_PROSE_WITH_PASS:
             with self.subTest(text=text[:50]):
                 self.assertEqual(self.parse(text)[0], "pass")
+
+    def test_a_verdict_word_opening_a_phrase_is_an_error(self):
+        for text in PHRASE_VERDICTS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "error")
+
+    def test_a_laid_out_reject_is_an_error(self):
+        for text in LAID_OUT_REJECTS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "error")
+
+    def test_a_long_run_of_blank_lines_parses_quickly(self):
+        start = time.monotonic()
+        verdict, _reason = self.parse(BLANK_PREFIX + '{"verdict": "pass"}')
+        self.assertLess(time.monotonic() - start, 1.0, "the marker scan is not linear")
+        self.assertEqual(verdict, "pass")
 
 
 class AllPassesCleanTest(unittest.TestCase):
