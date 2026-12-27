@@ -1046,9 +1046,9 @@ class TestAutoApproval(unittest.TestCase):
     BOSS = {"id": "c-boss", "pinned": True, "project": admin.PUSH_REPO}
     SHA = "c7dfa73315f2b3871ef9e39362a4c333a451e2ec"
 
-    def test_the_auto_approved_verbs_are_exactly_apply_push_and_activate(self):
+    def test_the_auto_approved_verbs_are_exactly_apply_push_rebase_and_activate(self):
         self.assertEqual(admin.AUTO_APPROVE_ACTIONS,
-                         frozenset({"apply", "push", "activate"}))
+                         frozenset({"apply", "push", "rebase", "activate"}))
         self.assertNotIn("remote", admin.AUTO_APPROVE_ACTIONS)
         self.assertNotIn("restart", admin.AUTO_APPROVE_ACTIONS)
 
@@ -2682,6 +2682,523 @@ class TestAffectedTests(unittest.TestCase):
         got = self.affected(["test_fleet.py", "fleet_tui.py", "fleet_tui.py"])
         self.assertEqual(got, ["test_fleet.py", "test_fleet_tui.py",
                                "test_fleet_tui_cache.py"])
+
+
+class TestTestTimeout(unittest.TestCase):
+    """A post-rebase test rerun gets its own, much longer budget.
+
+    ``self.timeout`` (600s) is sized for one git or ssh command; a rerun over
+    every test file a rebase made relevant is a whole suite, so it is given
+    ``TEST_TIMEOUT`` (1800s, the headroom CI gives it) instead. A rerun killed
+    at ten minutes would fail a push that was in fact sound.
+    """
+
+    def test_the_module_constant_matches_ci_headroom(self):
+        self.assertEqual(admin.TEST_TIMEOUT, 1800.0)
+
+    def test_the_executor_keeps_the_command_timeout_and_its_own_test_budget(self):
+        ex = executor()
+        self.assertEqual(ex.timeout, 600.0)
+        self.assertEqual(ex.test_timeout, 1800.0)
+        self.assertEqual(executor(test_timeout=90.0).test_timeout, 90.0)
+        # the ordinary command budget is untouched by the new default
+        self.assertEqual(executor(test_timeout=90.0).timeout, 600.0)
+
+    def test_run_affected_tests_uses_the_test_budget(self):
+        seen = []
+
+        def test_runner(repo, tests, timeout=None):
+            seen.append((repo, list(tests), timeout))
+            return admin.CommandResult(0, "1 passed")
+
+        ex = executor(test_runner=test_runner)
+        ex._run_affected_tests("/repos/x", ["test_a.py"])
+        self.assertEqual(seen, [("/repos/x", ["test_a.py"], 1800.0)])
+        ex._run_affected_tests("/repos/x", ["test_a.py"], timeout=42.0)
+        self.assertEqual(seen[-1][2], 42.0)
+        # an explicit budget of the executor's own is still the caller's call
+        self.assertEqual(seen[0][2] != ex.timeout, True)
+
+    def test_run_tests_hands_pytest_the_test_budget_not_the_command_timeout(self):
+        original = admin.subprocess.run
+        seen = []
+
+        def recorder(argv, **kwargs):
+            seen.append(kwargs.get("timeout"))
+            return SimpleNamespace(returncode=0, stdout="1 passed", stderr="")
+
+        admin.subprocess.run = recorder
+        self.addCleanup(setattr, admin.subprocess, "run", original)
+        ex = executor()
+        self.assertEqual(ex.run_tests("/repos/x", ["test_a.py"]).returncode, 0)
+        self.assertEqual(seen, [1800.0])
+        ex.run_tests("/repos/x", ["test_a.py"], timeout=45.0)
+        self.assertEqual(seen[-1], 45.0)
+
+
+class TestRebasePolicy(unittest.TestCase):
+    """``rebase`` is risky, and auto-approved for agent-orchestrator only."""
+
+    BOSS = {"pinned": True, "project": admin.PUSH_REPO, "id": "conv-boss"}
+    OTHER = {"pinned": True, "project": "bpfilter", "id": "conv-other"}
+    UNPINNED = {"pinned": False, "project": admin.PUSH_REPO, "id": "conv-chat"}
+
+    def test_rebase_is_a_risky_action(self):
+        self.assertIn("rebase", admin.RISKY_ACTIONS)
+        self.assertIn("rebase", admin.AUTO_APPROVE_ACTIONS)
+        kind, detail = admin.check_action("rebase", {})
+        self.assertEqual(kind, "risky")
+        self.assertEqual(detail, {})
+
+    def test_rebase_is_refused_for_every_other_repository(self):
+        for name in ("bpfilter", "hami", "Myprod", "myprod", "fleet-run"):
+            with self.assertRaises(admin.AdminError) as caught:
+                admin.check_action("rebase", {"repo": name})
+            self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(admin.check_action(
+            "rebase", {"repo": admin.PUSH_REPO})[0], "risky")
+
+    def test_rebase_takes_an_optional_well_formed_sha(self):
+        self.assertEqual(admin.check_action("rebase", {"sha": SHA})[0], "risky")
+        self.assertEqual(admin.check_action("rebase", {"sha": SHA[:7]})[0],
+                         "risky")
+        for bad in ("HEAD", "not-a-sha", SHA + "0"):
+            with self.assertRaises(admin.AdminError) as caught:
+                admin.check_action("rebase", {"sha": bad})
+            self.assertEqual(caught.exception.status, 400)
+
+    def test_rebase_refuses_unexpected_fields_and_other_branches(self):
+        with self.assertRaises(admin.AdminError) as caught:
+            admin.check_action("rebase", {"force": "yes"})
+        self.assertEqual(caught.exception.status, 400)
+        with self.assertRaises(admin.AdminDenied):
+            admin.check_action("rebase", {"branch": "dev"})
+
+    def test_rebase_is_auto_approved_only_in_the_pinned_boss_conversation(self):
+        self.assertTrue(admin.is_auto_approved("rebase", {},
+                                              conversation=self.BOSS))
+        self.assertTrue(admin.is_auto_approved(
+            "rebase", {"repo": admin.PUSH_REPO, "sha": SHA},
+            conversation=self.BOSS))
+        self.assertFalse(admin.is_auto_approved("rebase", {},
+                                               conversation=self.UNPINNED))
+        self.assertFalse(admin.is_auto_approved("rebase", {},
+                                               conversation=self.OTHER))
+        self.assertFalse(admin.is_auto_approved(
+            "rebase", {"repo": "hami"}, conversation=self.BOSS))
+        self.assertFalse(admin.is_auto_approved(
+            "rebase", {"branch": "dev"}, conversation=self.BOSS))
+
+    def test_the_card_still_describes_a_rebase_in_plain_words(self):
+        self.assertIn("origin/main", admin.plain_summary("rebase", {}))
+        self.assertIn(SHA[:7], admin.plain_summary("rebase", {"sha": SHA}))
+
+
+def rebase_git_env(cwd):
+    """The environment a real temp repository is driven in: no user config,
+    no inherited ``GIT_*`` wiring, no credential prompt."""
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("GIT_", "FLEET_ADMIN_"))}
+    env.update(HOME=cwd, GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+    return env
+
+
+class _RebaseFixture:
+    """A real bare origin and a real ``agent-orchestrator`` checkout.
+
+    Only the directory the executor resolves is real: ``repo_root`` names the
+    temp root, so the checkout it works in is ``<root>/agent-orchestrator``. The
+    commands themselves really run (git, not a fake), which is what proves the
+    abort, the fast-forward and the ``reset --keep`` land where they say.
+    """
+
+    def build(self, test):
+        self.test = test
+        self.root = tempfile.mkdtemp(prefix="admin-rebase-action-")
+        test.addCleanup(shutil.rmtree, self.root, True)
+        self.home = temp_home()
+        self.origin = os.path.join(self.root, "origin.git")
+        self.work = os.path.join(self.root, admin.PUSH_REPO)
+        os.makedirs(self.origin)
+        self.git(self.origin, "init", "--bare", "-q", "-b", "main")
+        self.git(self.root, "clone", "-q", self.origin, self.work)
+        self.write(self.work, "app.py", "v1\n")
+        self.write(self.work, "notes.txt", "n1\n")
+        self.commit(self.work, "chore: seed")
+        # a clone of an empty origin tracks nothing: publish the seed and fetch
+        # it, so ``origin/main`` is the ref the action reads
+        self.git(self.work, "push", "-q", "origin", "main")
+        self.fetch()
+
+    # -- building the repository ------------------------------------------
+
+    def git(self, cwd, *args):
+        proc = subprocess.run(["git", "-C", cwd] + list(args),
+                              env=rebase_git_env(cwd), capture_output=True,
+                              text=True)
+        self.test.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        return proc.stdout
+
+    def rev(self, repo, ref="HEAD"):
+        return self.git(repo, "rev-parse", ref).strip()
+
+    def write(self, repo, name, body):
+        path = os.path.join(repo, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(body)
+
+    def read(self, repo, name):
+        with open(os.path.join(repo, name), "r", encoding="utf-8") as handle:
+            return handle.read()
+
+    def commit(self, repo, message, signoff=True):
+        self.git(repo, "add", "-A")
+        args = ["-c", "user.name=" + admin.COMMIT_NAME,
+                "-c", "user.email=" + admin.COMMIT_EMAIL, "commit", "-q"]
+        if signoff:
+            args.append("-s")
+        args += ["-m", message]
+        self.git(repo, *args)
+        return self.rev(repo)
+
+    def commit_file(self, repo, name, body, message, signoff=True):
+        self.write(repo, name, body)
+        return self.commit(repo, message, signoff=signoff)
+
+    def advance_origin(self, name="notes.txt", body="n2\n"):
+        """One commit pushed to ``origin/main`` from another clone."""
+        other = os.path.join(self.root, "upstream-work")
+        if os.path.isdir(other):
+            self.git(other, "pull", "-q", "origin", "main")
+        else:
+            self.git(self.root, "clone", "-q", self.origin, other)
+        sha = self.commit_file(other, name, body, "chore: upstream change")
+        self.git(other, "push", "-q", "origin", "main")
+        return sha
+
+    def fetch(self):
+        self.git(self.work, "fetch", "-q", "origin")
+
+    def merge_base(self):
+        return self.git(self.work, "merge-base", "origin/main", "HEAD").strip()
+
+    # -- driving the action ----------------------------------------------
+
+    def runner(self, calls=None):
+        """A real command runner that also records the argv it ran."""
+        env = rebase_git_env(self.root)
+
+        def run(argv, timeout=None):
+            if calls is not None:
+                calls.append(" ".join(argv))
+            proc = subprocess.run(list(argv), env=env, capture_output=True,
+                                  text=True)
+            return admin.CommandResult(proc.returncode, proc.stdout,
+                                       proc.stderr)
+
+        return run
+
+    def rebase(self, calls=None, detail=None, **kwargs):
+        ex = executor(run=self.runner(calls), repo_root=self.root,
+                      home=self.home, **kwargs)
+        return ex.run_risky("rebase", detail or {})
+
+
+class TestRebaseAction(_RebaseFixture, unittest.TestCase):
+    """``fleet-admin rebase`` on a real checkout: three answers, no force."""
+
+    def setUp(self):
+        self.build(self)
+
+    def test_an_up_to_date_checkout_moves_nothing(self):
+        head = self.rev(self.work)
+        calls = []
+        self.fetch()
+        out = self.rebase(calls)
+        self.assertEqual(
+            out, "rebase: already up to date with origin/main (%s)" % head[:7])
+        self.assertEqual(self.rev(self.work), head)
+        self.assertEqual(self.rev(self.work, "origin/main"), head)
+        # origin was still fetched, and nothing was replayed or merged
+        self.assertIn("git -C %s fetch -q --prune origin" % self.work, calls)
+        self.assertEqual([line for line in calls
+                          if " rebase origin/main" in line
+                          or "merge --ff-only" in line], [])
+        self.assertEqual(self.git(self.work, "status", "--porcelain").strip(),
+                         "")
+
+    def test_a_checkout_behind_origin_main_is_fast_forwarded(self):
+        head = self.rev(self.work)
+        upstream = self.advance_origin()
+        out = self.rebase()
+        new_head = self.rev(self.work)
+        self.assertNotEqual(new_head, head)
+        self.assertEqual(new_head, upstream)
+        self.assertEqual(self.rev(self.work, "origin/main"), upstream)
+        self.assertEqual(out, "rebase: fast-forwarded main to origin/main (%s)"
+                         % new_head[:7])
+        # a fast-forward, not a merge commit and not a replay
+        self.assertEqual(self.git(self.work, "rev-list", "--count",
+                                  "HEAD").strip(), "2")
+        self.assertEqual(self.read(self.work, "notes.txt"), "n2\n")
+        self.assertEqual(self.git(self.work, "status", "--porcelain").strip(),
+                         "")
+
+    def test_a_diverged_checkout_keeps_its_rebased_commit(self):
+        ours = self.commit_file(self.work, "app.py", "local v2\n",
+                                "fix: local change")
+        upstream = self.advance_origin()
+        calls = []
+        out = self.rebase(calls)
+        head = self.rev(self.work)
+        self.assertNotEqual(head, ours)
+        self.assertEqual(out, "rebase: 1 own commit(s) replayed onto "
+                              "origin/main, now %s" % head[:7])
+        # kept: the checkout is on the replayed commit, whose parent is the
+        # upstream commit -- not rolled back, not a merge commit
+        self.assertEqual(self.rev(self.work, "HEAD^"), upstream)
+        self.assertEqual(self.read(self.work, "app.py"), "local v2\n")
+        self.assertEqual(self.read(self.work, "notes.txt"), "n2\n")
+        self.assertEqual(self.git(self.work, "status", "--porcelain").strip(),
+                         "")
+        # the human's own identity and the Signed-off-by trailer survive
+        meta = self.git(self.work, "show", "-s",
+                        "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", "HEAD")
+        fields = meta.split("\x00", 4)
+        self.assertEqual((fields[0], fields[1]),
+                         (admin.COMMIT_NAME, admin.COMMIT_EMAIL))
+        self.assertEqual((fields[2], fields[3]),
+                         (admin.COMMIT_NAME, admin.COMMIT_EMAIL))
+        self.assertIn(admin.SIGN_OFF,
+                      [line.strip() for line in fields[4].splitlines()])
+        # the replay used the human's identity, and nothing was forced
+        self.assertIn("git -C %s -c user.name=%s -c user.email=%s rebase "
+                      "origin/main"
+                      % (self.work, admin.COMMIT_NAME, admin.COMMIT_EMAIL),
+                      calls)
+        self.assertEqual([line for line in calls
+                          if "--force" in line or "reset" in line], [])
+        self.assertEqual(self.merge_base(), upstream)
+
+    def test_a_real_conflict_aborts_cleanly_and_names_what_clashed(self):
+        old_head = self.commit_file(self.work, "app.py", "local v2\n",
+                                    "fix: local change")
+        upstream = self.advance_origin("app.py", "upstream v2\n")
+        self.fetch()
+        base = self.merge_base()
+        calls = []
+        with self.assertRaises(admin.AdminError) as caught:
+            self.rebase(calls)
+        error = caught.exception
+        self.assertEqual(error.status, 409)
+        # everything the boss needs to resolve it elsewhere is in the message
+        self.assertIn("app.py", error.message)
+        self.assertIn(upstream[:7], error.message)
+        self.assertIn(old_head[:7], error.message)
+        self.assertIn(base[:7], error.message)
+        # the rebase was aborted at once: no checkout left mid-rebase
+        self.assertIn("git -C %s rebase --abort" % self.work, calls)
+        self.assertFalse(os.path.exists(os.path.join(self.work, ".git",
+                                                     "rebase-merge")))
+        self.assertFalse(os.path.exists(os.path.join(self.work, ".git",
+                                                     "rebase-apply")))
+        # and the checkout is exactly where it was
+        self.assertEqual(self.rev(self.work), old_head)
+        self.assertEqual(self.read(self.work, "app.py"), "local v2\n")
+        self.assertEqual(self.git(self.work, "status", "--porcelain").strip(),
+                         "")
+        self.assertEqual([line for line in calls
+                          if "merge --ff-only" in line
+                          or "--force" in line], [])
+
+    def test_published_history_is_never_rewritten_by_the_replay(self):
+        before = self.rev(self.work, "origin/main")
+        self.commit_file(self.work, "app.py", "local v2\n", "fix: local change")
+        upstream = self.advance_origin()
+        self.rebase()
+        # origin/main is an ancestor of the rebased HEAD, unchanged on the
+        # remote and in the ref this checkout holds
+        self.assertEqual(self.rev(self.work, "origin/main"), upstream)
+        self.assertNotEqual(before, upstream)
+        self.assertEqual(self.git(self.work, "merge-base", "origin/main",
+                                  "HEAD").strip(), upstream)
+
+    def test_a_replayed_commit_keeps_the_writers_that_wrote_it(self):
+        store = admin.CodeReviewStore(os.path.join(self.root, "reviews.json"))
+        ours = self.commit_file(self.work, "app.py", "local v2\n",
+                                "fix: local change")
+        store.record_writer(tree=self.rev(self.work, "%s^{tree}" % ours),
+                            writer="vibe/mistral-large-4-0", commit=ours)
+        upstream = self.advance_origin()
+        self.rebase(review_store=store)
+        head = self.rev(self.work)
+        self.assertNotEqual(head, ours)
+        # The replay gave the commit a new sha (and a new tree), so the writer
+        # that wrote it must travel with it: the review of the replayed range
+        # would otherwise see no known writers and let that very model approve
+        # its own code.
+        ex = executor(run=self.runner(), repo_root=self.root, home=self.home,
+                      review_store=store, require_review=True,
+                      commit_reviewer=lambda **kwargs: {
+                          "verdict": "pass", "reason": "",
+                          "reviewer": "vibe/mistral-large-4-0"})
+        self.assertIn("vibe/mistral-large-4-0",
+                      ex._collect_range_writers(self.work, upstream, head))
+        with self.assertRaises(admin.AdminDenied) as caught:
+            ex._require_reviewed_range(self.work, "origin/main", head,
+                                       allow_auto_review=True)
+        self.assertIn("same model family", caught.exception.message)
+
+
+class TestRebaseResolution(_RebaseFixture, unittest.TestCase):
+    """``fleet-admin rebase --sha <resolved>``: land a reviewed resolution."""
+
+    def setUp(self):
+        self.build(self)
+        # origin/main moves ahead, so there is something to land a resolution on
+        self.upstream = self.advance_origin("app.py", "upstream v2\n")
+        self.fetch()
+
+    # -- fixtures ---------------------------------------------------------
+
+    def resolution(self, body="resolved v2\n", message="fix: resolve conflict",
+                   signoff=True, extra=None):
+        """A resolution commit on top of ``origin/main``, left on a branch."""
+        self.git(self.work, "checkout", "-q", "-b", "resolution",
+                 "origin/main")
+        if extra is not None:
+            self.write(self.work, extra[0], extra[1])
+        sha = self.commit_file(self.work, "app.py", body, message,
+                               signoff=signoff)
+        self.git(self.work, "checkout", "-q", "main")
+        return sha
+
+    def project_checkout(self):
+        """The project checkout the boss resolved the conflict in.
+
+        It is named by the ``projects.json`` in the executor's own home, with
+        the relative path a real runner writes: exactly what the cockpit-built
+        executor reads, since the server never passes it ``projects_path``.
+        """
+        path = os.path.join(self.home, "project")
+        self.git(self.root, "clone", "-q", self.origin, path)
+        self.git(path, "fetch", "-q", "origin")
+        self.git(path, "checkout", "-q", "-B", "main", "origin/main")
+        sha = self.commit_file(path, "app.py", "resolved v2\n",
+                               "fix: resolve conflict")
+        doc = os.path.join(self.home, "projects.json")
+        with open(doc, "w", encoding="utf-8") as handle:
+            json.dump({"projects": [{"name": admin.PUSH_REPO,
+                                     "path": os.path.basename(path)}]},
+                      handle)
+        return os.path.realpath(path), sha, doc
+
+    # -- the happy path ---------------------------------------------------
+
+    def test_a_resolution_is_fetched_from_the_project_checkout_and_landed(self):
+        proj, resolved, _doc = self.project_checkout()
+        head_before = self.rev(self.work)
+        calls = []
+        # no projects_path: this is the executor the cockpit builds
+        out = self.rebase(calls, detail={"sha": resolved})
+        self.assertEqual(out, "rebase: landed reviewed resolution %s on "
+                              "origin/main" % resolved[:7])
+        self.assertNotEqual(self.rev(self.work), head_before)
+        self.assertEqual(self.rev(self.work), resolved)
+        self.assertEqual(self.read(self.work, "app.py"), "resolved v2\n")
+        self.assertEqual(self.git(self.work, "status", "--porcelain").strip(),
+                         "")
+        # fetched from the checkout that holds the object, then moved with
+        # reset --keep: never --hard, never a force
+        self.assertIn("git -C %s fetch -q %s %s" % (self.work, proj, resolved),
+                      calls)
+        self.assertIn("git -C %s reset --keep %s" % (self.work, resolved),
+                      calls)
+        self.assertEqual([line for line in calls
+                          if "--hard" in line or "--force" in line], [])
+
+    def test_a_resolution_is_found_in_the_folder_the_cockpit_keeps_it_in(self):
+        # No projects list at all, and no projects_path: the checkout the
+        # cockpit keeps under its project root is still searched.
+        path = os.path.join(self.home, "cockpit-projects", admin.PUSH_REPO)
+        os.makedirs(os.path.dirname(path))
+        self.git(self.root, "clone", "-q", self.origin, path)
+        resolved = self.commit_file(path, "app.py", "resolved v3\n",
+                                    "fix: resolve conflict")
+        out = self.rebase(detail={"sha": resolved})
+        self.assertEqual(out, "rebase: landed reviewed resolution %s on "
+                              "origin/main" % resolved[:7])
+        self.assertEqual(self.rev(self.work), resolved)
+        self.assertEqual(self.read(self.work, "app.py"), "resolved v3\n")
+
+    def test_a_resolution_already_in_the_checkout_needs_no_fetch(self):
+        resolved = self.resolution()
+        calls = []
+        out = self.rebase(calls, detail={"sha": resolved})
+        self.assertEqual(out, "rebase: landed reviewed resolution %s on "
+                              "origin/main" % resolved[:7])
+        self.assertEqual(self.rev(self.work), resolved)
+        self.assertEqual([line for line in calls
+                          if "fetch -q %s" % self.root in line], [])
+
+    def test_a_reviewed_resolution_lands_when_review_is_enforced(self):
+        resolved = self.resolution()
+        store = admin.CodeReviewStore(os.path.join(self.root, "reviews.json"))
+        tree = self.git(self.work, "rev-parse", "%s^{tree}" % resolved).strip()
+        store.record_pass(tree=tree, commit=resolved, base=self.upstream,
+                          repo=admin.PUSH_REPO, reviewer="another-model",
+                          source="test", chunks=1)
+        out = self.rebase(detail={"sha": resolved}, require_review=True,
+                          review_store=store)
+        self.assertIn("landed reviewed resolution", out)
+        self.assertEqual(self.rev(self.work), resolved)
+
+    # -- the refusals -----------------------------------------------------
+
+    def test_a_commit_that_does_not_carry_origin_main_is_refused(self):
+        seed = self.git(self.work, "rev-list", "--max-parents=0",
+                        "HEAD").strip()
+        self.git(self.work, "checkout", "-q", "-b", "stale", seed)
+        stale = self.commit_file(self.work, "app.py", "stale v2\n",
+                                 "fix: stale")
+        self.git(self.work, "checkout", "-q", "main")
+        head_before = self.rev(self.work)
+        with self.assertRaises(admin.AdminDenied) as caught:
+            self.rebase(detail={"sha": stale})
+        self.assertIn("origin/main", caught.exception.message)
+        self.assertIn("never rewritten", caught.exception.message)
+        # nothing moved: the resolution was refused before HEAD was touched
+        self.assertEqual(self.rev(self.work), head_before)
+
+    def test_an_unreviewed_resolution_is_refused_when_review_is_enforced(self):
+        resolved = self.resolution()
+        store = admin.CodeReviewStore(os.path.join(self.root, "reviews.json"))
+        head_before = self.rev(self.work)
+        with self.assertRaises(admin.AdminDenied) as caught:
+            self.rebase(detail={"sha": resolved}, require_review=True,
+                        review_store=store)
+        self.assertIn("cross-model code review", caught.exception.message)
+        self.assertEqual(self.rev(self.work), head_before)
+
+    def test_a_commit_without_the_trailer_is_refused(self):
+        resolved = self.resolution(signoff=False)
+        head_before = self.rev(self.work)
+        with self.assertRaises(admin.AdminDenied) as caught:
+            self.rebase(detail={"sha": resolved})
+        self.assertIn("Signed-off-by", caught.exception.message)
+        self.assertEqual(self.rev(self.work), head_before)
+
+    def test_a_resolution_carrying_a_secret_is_refused(self):
+        resolved = self.resolution(extra=("leak.txt",
+                                          "token=%s\n" % DIFF_SECRETS[0][1]))
+        head_before = self.rev(self.work)
+        with self.assertRaises(admin.AdminDenied) as caught:
+            self.rebase(detail={"sha": resolved})
+        self.assertIn("secret-shaped", caught.exception.message)
+        self.assertEqual(self.rev(self.work), head_before)
+        self.assertEqual(self.read(self.work, "app.py"), "v1\n")
 
 
 class TestPushExactSha(unittest.TestCase):

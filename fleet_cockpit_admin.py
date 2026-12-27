@@ -11,10 +11,10 @@ Two kinds of action:
 * safe / read-only (``status``, ``runners``, ``machines``, ``logs``): answered
   immediately, never a confirmation card. Normal coding tasks queued with
   ``fleet-submit`` are not admin actions at all and never need one either.
-* risky (``apply``, ``push``, ``restart``, ``activate``, ``remote``): only ever
-  executed after a human approved a plain-words card (``y``) through
-  ``ConfirmBoard``; a ``n``, an expiry or a timeout cancels without running
-  anything.
+* risky (``apply``, ``push``, ``rebase``, ``restart``, ``activate``,
+  ``remote``): only ever executed after a human approved a plain-words card
+  (``y``) through ``ConfirmBoard``; a ``n``, an expiry or a timeout cancels
+  without running anything.
 
 Hard safety rules, enforced in code (see ``check_action``/``check_text``):
 never touch Myprod; never push ``bpfilter``, ``hami`` or any repo other than
@@ -59,7 +59,7 @@ from fleet_cockpit_chat import resolve_commit_review_base
 
 # The two action classes. Anything not listed is refused outright.
 SAFE_ACTIONS = ("status", "runners", "machines", "logs", "review")
-RISKY_ACTIONS = ("apply", "push", "restart", "activate", "remote")
+RISKY_ACTIONS = ("apply", "push", "rebase", "restart", "activate", "remote")
 
 #: The one repository this fleet may push, and the identity every commit uses.
 PUSH_REPO = "agent-orchestrator"
@@ -73,7 +73,7 @@ FORBIDDEN_REPOS = ("bpfilter", "hami", "myprod")
 #: The only verbs the pinned ``boss`` conversation may run without a y/n card,
 #: and only for :data:`PUSH_REPO` (see :func:`is_auto_approved`). ``remote`` and
 #: ``restart`` are deliberately absent: they always wait for the human.
-AUTO_APPROVE_ACTIONS = frozenset({"apply", "push", "activate"})
+AUTO_APPROVE_ACTIONS = frozenset({"apply", "push", "rebase", "activate"})
 
 #: The fleet user services a restart may name.
 SERVICES = ("fleet-queue", "fleet-runner", "fleet-cockpit",
@@ -182,6 +182,14 @@ ATTRIBUTION = (
 #: is what tells them it is waiting.
 DEFAULT_CONFIRM_TTL = 3600.0
 DEFAULT_POLL_INTERVAL = 0.5
+
+#: How long one post-rebase affected-test rerun may take: half an hour, the
+#: headroom CI gives a full suite. It is deliberately not the executor's
+#: ``timeout`` (600s, sized for one git or ssh command): a rebase onto
+#: ``origin/main`` can make many test files relevant, and a rerun killed at ten
+#: minutes would fail a push that was in fact sound. ``AdminExecutor`` keeps
+#: ``self.timeout`` for every ordinary command and uses this for tests only.
+TEST_TIMEOUT = 1800.0
 
 #: Secret shapes the apply and push scans refuse to see in a diff: ``redact``'s
 #: own definitions, imported rather than restated, so a format the redactor
@@ -1243,6 +1251,8 @@ def check_action(action, detail=None, local_host="vivobook"):
         _check_apply(detail)
     elif verb == "push":
         _check_push(detail)
+    elif verb == "rebase":
+        _check_rebase(detail)
     elif verb == "restart":
         _check_restart(detail, local_host)
     elif verb == "activate":
@@ -1270,9 +1280,9 @@ def is_auto_approved(action, detail=None, conversation=None, ops=None):
     """Whether one risky request may run with no y/n card at all.
 
     Only the pinned ``boss`` conversation, only :data:`PUSH_REPO`, only
-    ``apply``, ``push`` and ``activate`` -- and only on ``main``. Everything
-    else -- every other project, every other verb (``restart`` and ``remote``
-    included) -- keeps the plain-words card and the human's ``y``.
+    ``apply``, ``push``, ``rebase`` and ``activate`` -- and only on ``main``.
+    Everything else -- every other project, every other verb (``restart`` and
+    ``remote`` included) -- keeps the plain-words card and the human's ``y``.
 
     This is *not* a safety check: :func:`check_action` runs first, always, so
     no Myprod push, no force push, no sudo and no protected path ever reaches
@@ -1311,6 +1321,9 @@ def is_auto_approved(action, detail=None, conversation=None, ops=None):
                 if value and value != PUSH_REPO:
                     return False
     if verb == "push":
+        if str(detail.get("branch") or "main") != "main":
+            return False
+    if verb == "rebase":
         if str(detail.get("branch") or "main") != "main":
             return False
     return True
@@ -1409,6 +1422,26 @@ def _check_push(detail):
         raise AdminError(400, "invalid sha")
 
 
+def _check_rebase(detail):
+    """A rebase of :data:`PUSH_REPO` onto ``origin/main``, or a reviewed
+    conflict resolution landed onto it.
+
+    Only the one pushed repository is ever rebased (``_check_repo`` refuses
+    every other name, Myprod included). ``sha`` is optional: absent, the
+    executor replays this checkout's own unpushed commits onto ``origin/main``;
+    present, it lands a conflict resolution a human or a worker task already
+    resolved and reviewed (a commit id, resolved to its full form by the
+    executor before anything moves).
+    """
+    _check_repo(detail.get("repo") or PUSH_REPO)
+    branch = detail.get("branch") or "main"
+    if branch != "main":
+        raise AdminDenied("refused: the cockpit only rebases main")
+    sha = detail.get("sha") or ""
+    if sha and not _SHA.fullmatch(sha):
+        raise AdminError(400, "invalid sha")
+
+
 def _check_restart(detail, local_host="vivobook"):
     service = detail.get("service") or ""
     if service not in SERVICES:
@@ -1456,6 +1489,14 @@ def plain_summary(action, detail=None, local_host=None):
     if verb == "push":
         return ("Push %s commits to main via worker-1 after the privacy scan"
                 % PUSH_REPO)
+    if verb == "rebase":
+        sha = str(detail.get("sha") or "")
+        if sha:
+            return ("Land the reviewed conflict resolution %s onto %s's main "
+                    "(no force, published history untouched)"
+                    % (sha[:7], PUSH_REPO))
+        return ("Rebase %s's own unpushed commits onto origin/main (stops "
+                "cleanly on a conflict, never a force)" % PUSH_REPO)
     if verb == "restart":
         return ("Restart %s on %s" % (detail.get("service") or "a service",
                                       _check_local_host(local_host)))
@@ -2191,6 +2232,7 @@ class AdminExecutor:
 
     def __init__(self, ops=None, run=None, dry_run=False, privacy_scan="",
                  repo_root="", base_sha="", home=None, timeout=600.0,
+                 test_timeout=TEST_TIMEOUT,
                  poll_interval=DEFAULT_POLL_INTERVAL, spawn=None,
                  queue_url="", queue_token_file="", machines_url="",
                  probe_machines=None, projects_path="", notify_url_file="",
@@ -2216,6 +2258,11 @@ class AdminExecutor:
         # names, because ``fleet-submit`` stamps ``base_sha`` from one of them.
         self.projects_path = str(projects_path or "")
         self.timeout = float(timeout)
+        # A rerun after a rebase is not one git command: it is a whole pytest
+        # run over every test file the replayed range made relevant, so it gets
+        # its own, much longer budget (see :data:`TEST_TIMEOUT`). ``self.timeout``
+        # stays what every ordinary git/ssh command is given.
+        self.test_timeout = float(test_timeout)
         self.poll_interval = float(poll_interval)
         # The detached spawn (a restart of the cockpit must outlive the request
         # that asked for it). Tests inject a recorder; see ``_defer``.
@@ -2794,6 +2841,33 @@ class AdminExecutor:
                     keys.add(tsha)
         return self.review_store.writers_for(keys)
 
+    def _carry_writers(self, repo, base_sha, writers):
+        """Re-record ``writers`` against every commit in ``base_sha..HEAD``.
+
+        A replay rewrites every sha it keeps -- and usually each tree too -- so
+        the writers recorded against the commits that were replayed would be
+        invisible to the next ``fleet-admin review``: the ledger would know of
+        no writer for the range, and the model that wrote the code could then
+        approve it. Every replayed commit inherits the whole set, which can
+        only make a review stricter, never looser, and the run is read-only
+        outside the ledger: nothing about the checkout changes.
+        """
+        if self.review_store is None or not writers:
+            return
+        result = self._local(["git", "-C", repo, "rev-list",
+                              "%s..HEAD" % base_sha])
+        commits = [line.strip() for line in (result.text() or "").splitlines()
+                   if _FULL_SHA.fullmatch(line.strip())] if result.ok else []
+        label = ", ".join(writers)
+        for commit in commits:
+            tree = self._local(["git", "-C", repo, "rev-parse",
+                                "%s^{tree}" % commit])
+            tree = (tree.text() or "").strip() if tree.ok else ""
+            if not _FULL_SHA.fullmatch(tree):
+                continue
+            self.review_store.record_writer(tree=tree, writer=label,
+                                            commit=commit)
+
     def _require_reviewed_range(self, repo, base_ref, head_sha="HEAD",
                                 allow_auto_review=False, fetch_if_missing=False,
                                 extra_writers=None):
@@ -2974,6 +3048,8 @@ class AdminExecutor:
             return self._apply(detail)
         if verb == "push":
             return self._push(detail)
+        if verb == "rebase":
+            return self._rebase(detail)
         if verb == "restart":
             return self._restart(detail)
         if verb == "activate":
@@ -3486,6 +3562,179 @@ class AdminExecutor:
                       % (count, head[:7]),
                       test_line]
 
+    # -- the ``rebase`` action ---------------------------------------------
+
+    def _rebase(self, detail):
+        """Rebase :data:`PUSH_REPO` onto ``origin/main``, or land a reviewed
+        conflict resolution onto it.
+
+        The boss never has to ask a human to rebase by hand, and never has to
+        push to get there: the working tree is only ever moved with
+        ``--ff-only``, a replay of its own unpushed commits, or ``reset
+        --keep`` onto a commit already reviewed -- never a force, never
+        ``--hard``, never a rewrite of published history.
+        """
+        name = _check_repo(detail.get("repo") or PUSH_REPO)
+        repo = self.repo_path(name)
+        if not self._clean_tree(repo):
+            raise AdminError(409, "refused: %s has uncommitted changes and a "
+                                  "rebase onto origin/main needs a clean tree"
+                             % repo)
+        self._require(self._local(["git", "-C", repo, "fetch", "-q", "--prune",
+                                   "origin"]), "git fetch origin")
+        sha = str(detail.get("sha") or "").strip()
+        if sha:
+            return self._land_resolution(repo, sha)
+        return self._replay_onto_main(repo)
+
+    def _replay_onto_main(self, repo):
+        """Bring ``repo``'s own unpushed commits onto a moved ``origin/main``.
+
+        Three answers, in the order they are cheap: already up to date, a plain
+        fast-forward when this checkout has no commits of its own, and a replay
+        of our commits when it does. A conflict aborts the rebase at once and
+        names what the boss needs -- the conflicted paths and the three commits
+        -- so it can be resolved in its workspace or by a worker task; the
+        branch is never left mid-rebase.
+        """
+        head = self._require(self._local(["git", "-C", repo, "rev-parse", "HEAD"]),
+                             "git rev-parse").strip()
+        if not _SHA.fullmatch(head):
+            raise AdminError(502, "cannot read the commit to rebase")
+        origin_main = self._commit_at(repo, "origin/main")
+        if not origin_main:
+            return "rebase: already up to date with origin/main (%s)" % head[:7]
+        if self._is_ancestor(repo, "origin/main"):
+            # origin/main is already reachable from HEAD: nothing to replay.
+            return "rebase: already up to date with origin/main (%s)" % head[:7]
+        if self._is_ancestor(repo, "HEAD", of="origin/main"):
+            # Strictly behind: no local commits of our own, so a fast-forward
+            # is the whole answer -- never a merge commit, never a rebase.
+            self._require(self._local(["git", "-C", repo, "merge", "--ff-only",
+                                       "origin/main"]), "git merge --ff-only")
+            new_head = self._require(
+                self._local(["git", "-C", repo, "rev-parse", "HEAD"]),
+                "git rev-parse").strip()
+            if not _SHA.fullmatch(new_head):
+                raise AdminError(502, "cannot read the fast-forwarded commit")
+            return ("rebase: fast-forwarded main to origin/main (%s)"
+                    % new_head[:7])
+        ahead = self._merge_base(repo, "origin/main")
+        if not ahead:
+            raise AdminError(502, "cannot find our commits to rebase onto "
+                                  "origin/main")
+        self._check_commits(repo, ahead)
+        count = len(self._require(
+            self._local(["git", "-C", repo, "rev-list", "%s..HEAD" % ahead]),
+            "git rev-list").split())
+        # Who wrote the commits about to be replayed: the replay gives every
+        # one of them a new sha, and the ledger would otherwise forget them.
+        pre_writers = self._collect_range_writers(repo, ahead, head)
+        result = self._local(["git", "-C", repo,
+                              "-c", "user.name=" + COMMIT_NAME,
+                              "-c", "user.email=" + COMMIT_EMAIL,
+                              "rebase", "origin/main"])
+        if not result.ok:
+            conflicted = self._conflicted(repo)
+            # Never leave the checkout mid-rebase: abort first, report after.
+            self._abort_rebase(repo)
+            raise AdminError(409,
+                             "the rebase onto origin/main did not apply%s; the "
+                             "checkout is back on its own commits at %s, "
+                             "origin/main is %s, merge-base %s -- resolve the "
+                             "conflict in the workspace or with a worker task "
+                             "and land it with `fleet-admin rebase --sha SHA`. "
+                             "%s"
+                             % ((": " + ", ".join(conflicted[:5]))
+                                if conflicted else "",
+                                head[:7], origin_main[:7], ahead[:7],
+                                _brief(result)))
+        head_after = self._require(
+            self._local(["git", "-C", repo, "rev-parse", "HEAD"]),
+            "git rev-parse").strip()
+        if not _SHA.fullmatch(head_after):
+            raise AdminError(502, "cannot read the rebased commit")
+        try:
+            # The same rule as before the replay, now over what was replayed.
+            self._check_commits(repo, "origin/main")
+        except Exception:
+            self._restore_head(repo, head)
+            raise
+        # The replayed commits are new shas, so carry the writers that wrote
+        # them onto the commits that replaced them: the next push's review and
+        # ``fleet-admin review`` must still know which models may not approve
+        # this range. The rebased branch itself is kept -- this action's whole
+        # point is to leave the checkout ready to push, not to put it back on
+        # the old commits.
+        self._carry_writers(repo, "origin/main", pre_writers)
+        return ("rebase: %d own commit(s) replayed onto origin/main, now %s"
+                % (count, head_after[:7]))
+
+    def _land_resolution(self, repo, sha):
+        """Move ``main`` onto a reviewed conflict resolution, without a force.
+
+        ``sha`` is a commit a human or a worker task resolved and committed --
+        normally in the project checkout -- on top of ``origin/main``. It is
+        checked *before* ``HEAD`` moves: it must carry ``origin/main`` (our
+        published history is never rewritten), every commit in
+        ``origin/main..sha`` must be the human's own and signed off, the diff
+        must hold no secret and no AI attribution line, and the range must have
+        passed cross-model review. Only then is the branch moved, with
+        ``reset --keep``.
+        """
+        resolved = self._commit_at(repo, sha)
+        if not resolved:
+            # The resolution usually lives in the project checkout the boss
+            # resolved the conflict in; fetch its object from there. The
+            # cockpit builds this executor without ``projects_path``, so the
+            # checkouts are found exactly the way the post-push sync finds
+            # them: the configured list when there is one, ``projects.json``
+            # in this home, the runner's own lists, and the
+            # ``<home>/<project root>/<name>`` folders.
+            for path in self._project_checkouts(PUSH_REPO, repo):
+                if not self._local(["git", "-C", repo, "fetch", "-q", path,
+                                    sha]).ok:
+                    continue
+                resolved = self._commit_at(repo, sha)
+                if resolved:
+                    break
+        if not resolved or not _FULL_SHA.fullmatch(resolved):
+            raise AdminDenied("refused: cannot resolve %s in %s" % (sha, repo))
+        origin_main = self._commit_at(repo, "origin/main")
+        if not origin_main:
+            raise AdminDenied("refused: %s has no origin/main to land on"
+                              % repo)
+        if not self._is_ancestor(repo, origin_main, of=resolved):
+            raise AdminDenied("refused: %s does not carry origin/main %s; "
+                              "published history is never rewritten"
+                              % (resolved[:7], origin_main[:7]))
+        # Every check below runs against the resolution while the branch still
+        # points at its old commit.
+        self._check_commits(repo, "origin/main", rev=resolved)
+        diff = self._require(self._local(["git", "-C", repo, "diff",
+                                          "origin/main..%s" % resolved]),
+                             "git diff")
+        count, names = scan_diff(diff)
+        if count:
+            raise AdminDenied("refused: the resolution carries %d secret-shaped "
+                              "line(s)%s"
+                              % (count, (": " + ", ".join(names[:5])) if names
+                                 else ""))
+        attributed = scan_attribution_lines(diff)
+        if attributed:
+            raise AdminDenied("refused: the resolution adds %d AI attribution "
+                              "line(s)%s"
+                              % (len(attributed),
+                                 (": " + ", ".join(attributed[:5]))
+                                 if attributed else ""))
+        if self.require_review and not self.dry_run:
+            self._require_reviewed_range(repo, "origin/main", resolved)
+        # ``reset --keep``: the branch, index and working tree follow the
+        # resolution, and any local edit git would have clobbered stops it.
+        self._restore_head(repo, resolved)
+        return ("rebase: landed reviewed resolution %s on origin/main"
+                % resolved[:7])
+
     def _changed_files(self, repo, base):
         """The paths one range touched, relative to the repository root."""
         out = self._require(self._local([
@@ -3541,10 +3790,17 @@ class AdminExecutor:
         return sorted(picked)
 
     def _run_affected_tests(self, repo, tests, timeout=None):
-        """Rerun the affected tests through the hook; a failure stops the push."""
+        """Rerun the affected tests through the hook; a failure stops the push.
+
+        ``timeout`` defaults to :attr:`test_timeout` (:data:`TEST_TIMEOUT`,
+        1800s), never the executor's own 600s command budget: a rebase onto
+        ``origin/main`` can make far more tests relevant than a push normally
+        runs, and a rerun cut short would fail a sound push.
+        """
         if not tests:
             return "affected tests: none to rerun"
-        result = self.test_runner(repo, list(tests), timeout or self.timeout)
+        budget = self.test_timeout if timeout is None else timeout
+        result = self.test_runner(repo, list(tests), budget)
         if not result.ok:
             raise AdminError(502, "the affected tests failed after the rebase; "
                                   "the checkout is back on its old commits and "
@@ -3559,16 +3815,21 @@ class AdminExecutor:
         ``.pytest_cache``), and :meth:`test_env` strips the boss's own shell, so
         a subprocess CLI test can neither read ``FLEET_*`` wiring nor find a
         ``fleet-admin`` in ``<vibe-home>/admin-bin``.
+
+        The budget is :attr:`test_timeout` (1800s) unless the caller passes its
+        own: a rebase-triggered rerun of a large affected set must never be
+        killed at the executor's 600s command budget.
         """
         argv = ([sys.executable, "-m", "pytest", "-q", "-p",
                  "no:cacheprovider"] + list(tests))
         if self.dry_run:
             return CommandResult(0, "would run: " + " ".join(argv))
+        budget = self.test_timeout if timeout is None else timeout
         try:
             proc = subprocess.run(argv, cwd=self.home_path(repo),
                                   capture_output=True, text=True,
                                   env=self.test_env(),
-                                  timeout=timeout or self.timeout)
+                                  timeout=budget)
         except (OSError, subprocess.SubprocessError) as error:
             raise AdminError(502, "cannot run the affected tests: %s" % error)
         return CommandResult(proc.returncode, proc.stdout, proc.stderr)
@@ -3831,23 +4092,28 @@ class AdminExecutor:
             raise AdminError(502, "cannot prepare the bundle: %s" % error)
         return path
 
-    def _check_commits(self, repo, base=""):
+    def _check_commits(self, repo, base="", rev="HEAD"):
         """Every first-parent commit to push: the human's exact identity and
         ``-s``; every commit in the range (including merged PR branches): no
         AI attribution.
+
+        The range is ``base..rev``, and ``rev`` defaults to ``HEAD``: landing a
+        reviewed conflict resolution checks ``origin/main..<sha>`` *before*
+        ``HEAD`` is moved onto it, so a bad commit is refused while the branch
+        still points at the old, good commit.
 
         Both halves are scanned: each message for attribution, and the range
         diff for secret-shaped lines and for attribution lines a patch would
         add.
         """
-        rev = "%s..HEAD" % base if base else "HEAD"
-        shas = self._require(self._local(["git", "-C", repo, "rev-list", rev]),
+        span = "%s..%s" % (base, rev) if base else rev
+        shas = self._require(self._local(["git", "-C", repo, "rev-list", span]),
                              "git rev-list").split()
         if not shas:
             raise AdminDenied("refused: there is nothing new to push")
         if len(shas) > 1:
             first_parents = set(self._require(
-                self._local(["git", "-C", repo, "rev-list", "--first-parent", rev]),
+                self._local(["git", "-C", repo, "rev-list", "--first-parent", span]),
                 "git rev-list --first-parent").split())
         else:
             first_parents = set(shas)
@@ -3874,7 +4140,7 @@ class AdminExecutor:
             else:
                 for pair in (author_pair, committer_pair):
                     check_identity_attribution(pair[0], pair[1])
-        diff = self._require(self._local(["git", "-C", repo, "diff", rev]),
+        diff = self._require(self._local(["git", "-C", repo, "diff", span]),
                              "git diff")
         count, names = scan_diff(diff)
         if count:
@@ -5560,6 +5826,7 @@ Usage:
   fleet-admin status | runners | machines | logs --task ID
   fleet-admin apply  [--task ID] [--sha SHA] [--message TEXT]
   fleet-admin push   [--repo agent-orchestrator] [--sha SHA]
+  fleet-admin rebase [--repo agent-orchestrator] [--sha SHA]
   fleet-admin restart --service fleet-cockpit
   fleet-admin activate --sha SHA
   fleet-admin remote --host oracle-worker-1|oracle-main-fleet --command "..."
@@ -5574,11 +5841,14 @@ prints "Cancelled by user" and nothing was executed. If the human has not
 answered yet it prints the card's confirm id and exits 3: ask again later
 with `fleet-admin wait --confirm-id ID`, one short look at a time.
 `--no-wait` returns after a single look; `--wait N` sets the window (capped).
-apply, push and activate are approved by policy in the boss conversation when
-they target agent-orchestrator: no card, no phone alert, and this helper says
-"auto-approved: <summary>" before reading the running action's outcome.
-Everything else -- every other project, restart and remote included -- still
-waits for the human's y/n.
+apply, push, rebase and activate are approved by policy in the boss
+conversation when they target agent-orchestrator: no card, no phone alert, and
+this helper says "auto-approved: <summary>" before reading the running action's
+outcome. `rebase` replays this checkout's own unpushed commits onto
+origin/main (fast-forwarding when there are none of its own) and, with
+`--sha SHA`, lands a conflict resolution already resolved and reviewed;
+nothing it does is ever a force. Everything else -- every other project,
+restart and remote included -- still waits for the human's y/n.
 The token it presents is the per-conversation one in $FLEET_ADMIN_TOKEN; it 
 is never printed.
 
