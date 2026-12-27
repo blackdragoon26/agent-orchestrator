@@ -1547,13 +1547,18 @@ def resolve_commit_review_base(repo, full_sha, explicit_base=None):
     if explicit_base:
         out = _git_stdout(repo, ["rev-parse", "%s^{commit}" % explicit_base]).lower()
         return out if _SHA_RE.match(out) else ""
+    target = str(full_sha or "").strip().lower()
     best = ""
     best_distance = None
     for rsha in integration_remote_commit_shas(repo):
-        mb = _git_stdout(repo, ["merge-base", rsha, full_sha]).lower()
-        if not _SHA_RE.match(mb) or mb == full_sha:
+        mb = _git_stdout(repo, ["merge-base", rsha, target]).lower()
+        if not _SHA_RE.match(mb):
             continue
-        distance = _commit_distance(repo, mb, full_sha)
+        if mb == target:
+            # Already contained in an integration ref: return "" so callers fall
+            # back to full_sha^ rather than diffing against another, staler ref.
+            return ""
+        distance = _commit_distance(repo, mb, target)
         if distance is None:
             continue
         if best_distance is None or distance < best_distance:

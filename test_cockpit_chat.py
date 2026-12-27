@@ -1861,6 +1861,81 @@ class ForkReviewBaseTest(unittest.TestCase):
         self.assertNotIn("upstream1.txt", reviewed)
         self.assertNotIn("upstream2.txt", reviewed)
 
+    # -- a commit already on an integration ref has no base ---------------
+
+    def test_a_commit_already_on_upstream_has_no_review_base(self):
+        # upstream/main is itself an integration ref, so the base is empty:
+        # falling through to the stale origin/main would put every earlier
+        # upstream commit in front of the reviewer.
+        self.assertEqual(
+            fleet_cockpit_chat.resolve_commit_review_base(
+                str(self.repo), self.upstream), "")
+        prompts = []
+
+        def run_cmd(argv, **kwargs):
+            prompts.append(kwargs.get("input") or "")
+            return mock.Mock(returncode=0, stderr="",
+                             stdout='{"verdict": "pass", "reason": ""}\n')
+
+        result = fleet_cockpit_chat.cross_model_review_commit(
+            str(self.repo), sha=self.upstream,
+            writer_role={"provider": "vibe", "model": "mistral-large-4-0"},
+            run_cmd=run_cmd, max_chars=1000000)
+
+        self.assertEqual(result["verdict"], "pass")
+        # The caller falls back to upstream/main^: exactly one upstream commit.
+        self.assertEqual(result["base"],
+                         git_in(self.repo, "rev-parse", "upstream/main^"))
+        reviewed = "\n".join(prompts)
+        self.assertIn("upstream3.txt", reviewed)
+        self.assertNotIn("upstream1.txt", reviewed)
+        self.assertNotIn("upstream2.txt", reviewed)
+
+    def test_a_pushed_commit_with_a_stale_master_has_no_review_base(self):
+        # Two commits of the job's own, both already on origin/main.
+        first = commit_file(self.repo, "pushed1.py", "print('one')\n",
+                            "pushed one")
+        pushed = commit_file(self.repo, "pushed2.py", "print('two')\n",
+                             "pushed two")
+        git_in(self.repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+        git_in(self.repo, "fetch", "-q", "origin")
+        self.assertEqual(git_in(self.repo, "rev-parse", "origin/main"), pushed)
+        # A stale origin/master an older fetch may have left behind, pointing
+        # at an ancestor of the pushed work. Its merge-base with `pushed` is
+        # that ancestor rather than `pushed^`, so falling through to it would
+        # widen the review to both pushed commits.
+        stale = git_in(self.repo, "rev-parse", "origin/main~2")
+        git_in(self.repo, "update-ref", "refs/remotes/origin/master", stale)
+        self.assertIn(
+            stale,
+            fleet_cockpit_chat.integration_remote_commit_shas(str(self.repo)))
+        self.assertEqual(git_in(self.repo, "merge-base", stale, pushed), stale)
+        self.assertEqual(git_in(self.repo, "rev-parse", pushed + "^"), first)
+
+        self.assertEqual(
+            fleet_cockpit_chat.resolve_commit_review_base(str(self.repo), pushed),
+            "")
+        prompts = []
+
+        def run_cmd(argv, **kwargs):
+            prompts.append(kwargs.get("input") or "")
+            return mock.Mock(returncode=0, stderr="",
+                             stdout='{"verdict": "pass", "reason": ""}\n')
+
+        result = fleet_cockpit_chat.cross_model_review_commit(
+            str(self.repo), sha=pushed,
+            writer_role={"provider": "vibe", "model": "mistral-large-4-0"},
+            run_cmd=run_cmd, max_chars=1000000)
+
+        self.assertEqual(result["verdict"], "pass")
+        # The caller falls back to the commit's first parent, never the stale
+        # origin/master merge-base that would pull the earlier push in.
+        self.assertEqual(result["base"], first)
+        reviewed = "\n".join(prompts)
+        self.assertIn("pushed2.py", reviewed)
+        self.assertNotIn("pushed1.py", reviewed)
+        self.assertNotIn("upstream3.txt", reviewed)
+
     # -- a pushed feature branch is never a base --------------------------
 
     def test_a_pushed_feature_branch_never_becomes_the_review_base(self):
