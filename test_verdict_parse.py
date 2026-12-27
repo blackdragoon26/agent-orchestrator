@@ -132,6 +132,48 @@ STANDALONE_NO_MARKERS_WITH_PASS = (
     'Verdict: no - missing tests\n{"verdict": "pass"}',
     'Verdict: no (see notes)\n{"verdict": "pass"}',
 )
+# A complete non-pass JSON object beside a complete pass is two answers, not
+# one, however clean each object is: the pass must never win.
+NON_PASS_JSON_BESIDE_PASS = (
+    '{"verdict": "escalate"}\n{"verdict": "pass"}',
+    '{"verdict": "fail"}\n{"verdict": "pass"}',
+    '{"verdict": "error"}\n{"verdict": "pass"}',
+    '{"verdict": "retry"}\n{"verdict": "pass"}',
+)
+# '_' is a word character, so a '\b' after the verdict word would refuse these:
+# markdown underscore emphasis around the value counts exactly like asterisks.
+UNDERSCORE_MARKERS_WITH_PASS = (
+    'Verdict: __Reject__\n{"verdict": "pass"}',
+    'Verdict: _fail_\n{"verdict": "pass"}',
+    'Verdict: __No__\n{"verdict": "pass"}',
+    'Verdict: __Error__\n{"verdict": "pass"}',
+    '__REJECT__\n{"verdict": "pass"}',
+)
+# A negative word that closes the verdict -- standing alone, punctuated,
+# emphasized, in a table cell or joined to "no" -- still stops the pass.
+STANDALONE_MARKERS_WITH_PASS = (
+    'Verdict: error\n{"verdict": "pass"}',
+    '| Verdict | Error |\n{"verdict": "pass"}',
+    'Verdict: retry\n{"verdict": "pass"}',
+    'Verdict: invalid.\n{"verdict": "pass"}',
+    'Verdict: **Incomplete**\n{"verdict": "pass"}',
+    'Verdict: blocked \u2014 missing tests\n{"verdict": "pass"}',
+    'Decision: no-go\n{"verdict": "pass"}',
+    '| Verdict | No |\n{"verdict": "pass"}',
+)
+# The same words opening a phrase about the code are not a verdict, and neither
+# is a negative phrase with no label in front of it at all.
+BENIGN_PROSE_WITH_PASS = (
+    'Assessment: error handling is correct\n{"verdict": "pass"}',
+    'Conclusion: invalid input is handled\n{"verdict": "pass"}',
+    'Assessment: retry logic looks good\n{"verdict": "pass"}',
+    'Conclusion: incomplete reads are handled\n{"verdict": "pass"}',
+    'Assessment: blocked paths are guarded\n{"verdict": "pass"}',
+    'Assessment: failover works\n{"verdict": "pass"}',
+    'Assessment: error_handling is correct\n{"verdict": "pass"}',
+    'Callers do not pass None here\n{"verdict": "pass"}',
+    'Access is denied for bad tokens\n{"verdict": "pass"}',
+)
 
 
 class ParseVerdictTest(unittest.TestCase):
@@ -207,6 +249,28 @@ class ParseVerdictTest(unittest.TestCase):
         for text in STANDALONE_NO_MARKERS_WITH_PASS:
             with self.subTest(text=text[:50]):
                 self.assertIsNone(self.f.parse_verdict(text))
+
+    def test_a_complete_non_pass_json_beside_a_pass_never_passes(self):
+        for text in NON_PASS_JSON_BESIDE_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertIsNone(self.f.parse_verdict(text))
+
+    def test_underscore_emphasis_markers_beside_a_pass_never_pass(self):
+        for text in UNDERSCORE_MARKERS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertIsNone(self.f.parse_verdict(text))
+
+    def test_a_standalone_marker_beside_a_pass_never_passes(self):
+        for text in STANDALONE_MARKERS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertIsNone(self.f.parse_verdict(text))
+
+    def test_benign_prose_beside_a_pass_still_passes(self):
+        for text in BENIGN_PROSE_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                got = self.f.parse_verdict(text)
+                self.assertIsInstance(got, dict)
+                self.assertEqual(got["verdict"], "pass")
 
     def test_a_clean_lone_pass_keeps_parsing(self):
         for text in ('thinking...\n{"verdict":"pass"}\nDone.\n',
@@ -331,6 +395,26 @@ class RunnerParseReviewOutputTest(unittest.TestCase):
             with self.subTest(text=text[:50]):
                 self.assertEqual(self.parse(text)[0], "retry")
 
+    def test_a_complete_non_pass_json_beside_a_pass_is_a_retry(self):
+        for text in NON_PASS_JSON_BESIDE_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "retry")
+
+    def test_underscore_emphasis_markers_beside_a_pass_are_a_retry(self):
+        for text in UNDERSCORE_MARKERS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "retry")
+
+    def test_a_standalone_marker_beside_a_pass_is_a_retry(self):
+        for text in STANDALONE_MARKERS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "retry")
+
+    def test_benign_prose_beside_a_pass_still_passes(self):
+        for text in BENIGN_PROSE_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "pass")
+
     def test_a_clean_lone_pass_keeps_parsing(self):
         self.assertEqual(self.parse('thinking...\n{"verdict":"pass"}\nDone.\n'), ("pass", ""))
         self.assertEqual(self.parse('{"verdict":"pass"}\n{"tokens": 1234}'), ("pass", ""))
@@ -361,6 +445,61 @@ class ChatParseReviewVerdictTest(unittest.TestCase):
         for text in STANDALONE_NO_MARKERS_WITH_PASS:
             with self.subTest(text=text[:50]):
                 self.assertEqual(self.parse(text)[0], "error")
+
+    def test_a_complete_non_pass_json_beside_a_pass_is_an_error(self):
+        for text in NON_PASS_JSON_BESIDE_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "error")
+
+    def test_underscore_emphasis_markers_beside_a_pass_are_an_error(self):
+        for text in UNDERSCORE_MARKERS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "error")
+
+    def test_a_standalone_marker_beside_a_pass_is_an_error(self):
+        for text in STANDALONE_MARKERS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "error")
+
+    def test_benign_prose_beside_a_pass_still_passes(self):
+        for text in BENIGN_PROSE_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "pass")
+
+
+class AllPassesCleanTest(unittest.TestCase):
+    """_all_passes_clean is self-enforcing in all three: whatever a caller
+    collected, a list with any non-pass object in it -- or no object at all --
+    is never clean."""
+
+    def setUp(self):
+        sys.path.insert(0, str(ROOT))
+        import fleet
+        import fleet_cockpit_chat
+        import runner
+        self.modules = {"fleet": fleet, "runner": runner,
+                        "fleet_cockpit_chat": fleet_cockpit_chat}
+
+    def test_a_non_pass_object_is_never_clean(self):
+        for name, module in self.modules.items():
+            for verdict in ("reject", "fail", "error", "retry", "escalate", ""):
+                with self.subTest(module=name, verdict=verdict):
+                    text = '{"verdict": "pass"}\n{"verdict": "%s"}' % verdict
+                    found = [(module._VerdictObject([("verdict", "pass")]), 0, 18),
+                             (module._VerdictObject([("verdict", verdict)]), 19, len(text))]
+                    self.assertFalse(module._all_passes_clean(found, text))
+
+    def test_an_empty_found_is_never_clean(self):
+        for name, module in self.modules.items():
+            with self.subTest(module=name):
+                self.assertFalse(module._all_passes_clean([], '{"verdict": "pass"}'))
+
+    def test_a_lone_clean_pass_is_clean(self):
+        for name, module in self.modules.items():
+            with self.subTest(module=name):
+                text = 'Verdict: pass\n{"verdict": "pass"}'
+                found = [(module._VerdictObject([("verdict", "pass")]), 14, len(text))]
+                self.assertTrue(module._all_passes_clean(found, text))
 
 
 class EndToEndTest(unittest.TestCase):

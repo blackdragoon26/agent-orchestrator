@@ -402,30 +402,48 @@ _SMART_PUNCT_TABLE = str.maketrans({
 # pass, | Verdict | Pass | -- is not one of them: only a rejected, failed,
 # escalated, retried, errored, negated or otherwise non-pass verdict counts,
 # however it is spelled, quoted, emphasized or laid out.
+# What may follow a verdict word: anything that is not a letter or digit, since
+# that is where the word ends -- "failover" is not "fail". '_' is a word
+# character, so a '\b' would refuse __Reject__, _fail_ and __No__, the
+# underscore forms markdown emphasis uses.
+_VERDICT_WORD_END = r"(?![A-Za-z0-9])"
+# A bare negative word that *is* the verdict: nothing, punctuation, a table pipe
+# or a dash closes it. "error handling", "invalid input" and "blocked paths"
+# carry on with more letters, so they stay prose about the code.
+_VERDICT_ALONE = r"""[\*_`"']{0,3}(?:\s*(?:$|[.,;:!?)}\]\(\[|]|[-—–](?:\s|$)))"""
 _VERDICT_MARKER_RE = re.compile(
     # A quoted or backticked verdict key whose value is anything but pass.
     r"""["'`]verdict["'`]\s*[:=](?!\s*["'`*_]{0,3}pass["'`*_]{0,3}(?![A-Za-z0-9_-]))"""
     # A labelled verdict -- verdict, decision, assessment, recommendation or
     # conclusion, with or without markdown emphasis around either side -- behind
-    # a separator or an "is", and in front of a negative verdict word or symbol.
+    # a separator or an "is", and in front of a negative verdict value.
     # The label may not continue a word (a letter or digit in front of it), but
     # it may sit right against markdown emphasis: '_' is a word character, so a
     # '\b' here would refuse __Verdict__, _Verdict_ and Verdict__ alike.
+    # Every value alternative below stays inside this one group, so a negative
+    # word with no label in front of it -- "Callers do not pass None here",
+    # "Access is denied for bad tokens" -- is prose about the code, not a
+    # verdict about it.
     r"""|(?<![A-Za-z0-9])(?:verdict|decision|assessment|recommendation|conclusion)[\*_`]{0,3}\s*"""
     r"""(?::|->|=>|=|\||-|\bis\s+to\b|\bis\b)[\s\*_`"']*"""
-    r"""(?:reject(?:ed|ing)?|fail(?:ed|ure|ing)?|escalate(?:d)?|retry|error"""
-    # "no" is a verdict only when it stands on its own ("no", "No.", "no-go",
-    # "no pass"/"no merge"/"no approval"): "no issues found", "no bugs" and
-    # "no changes needed" are prose about the code under review.
-    r"""|no(?:[\*_`"']{0,3}(?:\s*(?:$|[.,;:!?)}\]\(\[|]|[-—–](?:\s|$)))"""
-    r"""|[\s-]+go\b|\s+(?:pass|merge|approv(?:al|e|ed))\b)"""
+    # A verdict word however the sentence runs on: reject, rejected, rejecting,
+    # fail, failed, failure, failing, escalate, escalated, and the negations and
+    # changes-requested phrasings spelled out in full.
+    r"""(?:(?:reject(?:ed|ing)?|fail(?:ed|ure|ing)?|escalate(?:d)?"""
     r"""|not\s+(?:pass(?:ed|ing)?|approv(?:ed|ing)|ready|ok|good)"""
     r"""|cannot\s+(?:pass|approve|merge)|can'?t\s+(?:pass|approve|merge)"""
     r"""|do\s+not\s+(?:pass|approve|merge)|don'?t\s+(?:pass|approve|merge)"""
     r"""|changes?\s+requested|request(?:ing|ed)?\s+changes?"""
     r"""|needs?\s+(?:work|changes?|fixes?|revision)|must\s+fix"""
-    r"""|block(?:ed|ing)?|den(?:y|ied)|declin(?:e|ed)|disapprov(?:e|ed)"""
-    r"""|unsatisfactory|incomplete|invalid|❌|✗|✘|✖|👎)"""
+    r"""|den(?:y|ied)|declin(?:e|ed)|disapprov(?:e|ed)"""
+    r"""|unsatisfactory)""" + _VERDICT_WORD_END +
+    # A word that is the verdict only when it stands alone, punctuated or
+    # emphasized: "Verdict: error", "| Verdict | Error |", "Verdict: **NO**".
+    r"""|(?:retry|error|no|invalid|incomplete|block(?:ed|ing)?)""" + _VERDICT_ALONE +
+    # "no" joined to the decision itself: "no-go", "no pass", "no merge".
+    r"""|no(?:[\s-]+go|\s+(?:pass|merge|approv(?:al|e|ed)))""" + _VERDICT_WORD_END +
+    # The thumbs-down symbols a reviewer prints instead of the word.
+    r"""|❌|✗|✘|✖|👎)"""
     # A whole line that is nothing but a negative verdict, however decorated.
     r"""|^\s*[#>*_\-\[\]("'`\s]*(?:reject(?:ed)?|fail(?:ed)?|escalate(?:d)?|changes?\s+requested|needs?\s+(?:work|changes?|fixes?)|do\s+not\s+merge|not\s+approved)[*_\-\]\)"'`!.:;\s]*$""",
     re.IGNORECASE | re.MULTILINE,
@@ -468,13 +486,19 @@ def _all_passes_clean(found, text):
     agreement around them.
 
     ``found`` holds the top-level verdict objects of ``text`` as
-    ``(obj, start, end)``. Two agreeing passes say what one says, so repeats
-    are fine; a pass that carries a duplicated or nested 'verdict' key, or any
-    non-pass verdict marker outside every one of those objects, is not.
+    ``(obj, start, end)``. An empty ``found`` is not a pass, and neither is a
+    list carrying any non-pass object: every object must itself be ``pass``.
+    Two agreeing passes say what one says, so repeats are fine; a pass that
+    carries a duplicated or nested 'verdict' key, or any non-pass verdict
+    marker outside every one of those objects, is not.
     Smart quotes and dashes are normalized first, so a curly-quoted marker
     counts exactly like an ASCII one.
     """
-    if any(obj.duplicate_verdict or obj.nested_verdict for obj, _start, _end in found):
+    if not found:
+        return False
+    if any(obj.duplicate_verdict or obj.nested_verdict
+           or str(obj.get("verdict") or "").strip().lower() != "pass"
+           for obj, _start, _end in found):
         return False
     outside = []
     cursor = 0
