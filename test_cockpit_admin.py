@@ -2767,6 +2767,17 @@ class TestRebasePolicy(unittest.TestCase):
                 admin.check_action("rebase", {"sha": bad})
             self.assertEqual(caught.exception.status, 400)
 
+    def test_rebase_takes_an_optional_well_formed_base(self):
+        # --base names the HEAD a resolution was resolved against, so a stale
+        # one can be refused: it is optional, and a sha when given.
+        self.assertEqual(admin.check_action("rebase", {"base": SHA})[0], "risky")
+        self.assertEqual(
+            admin.check_action("rebase", {"sha": SHA, "base": SHA})[0], "risky")
+        for bad in ("HEAD", "origin/main", "not-a-sha", SHA + "0"):
+            with self.assertRaises(admin.AdminError) as caught:
+                admin.check_action("rebase", {"base": bad})
+            self.assertEqual(caught.exception.status, 400)
+
     def test_rebase_refuses_unexpected_fields_and_other_branches(self):
         with self.assertRaises(admin.AdminError) as caught:
             admin.check_action("rebase", {"force": "yes"})
@@ -2998,6 +3009,9 @@ class TestRebaseAction(_RebaseFixture, unittest.TestCase):
         self.assertIn(upstream[:7], error.message)
         self.assertIn(old_head[:7], error.message)
         self.assertIn(base[:7], error.message)
+        # including the HEAD to name as --base when the resolution is landed,
+        # since any unpushed commit after it would otherwise be dropped
+        self.assertIn("--base %s" % old_head[:7], error.message)
         # the rebase was aborted at once: no checkout left mid-rebase
         self.assertIn("git -C %s rebase --abort" % self.work, calls)
         self.assertFalse(os.path.exists(os.path.join(self.work, ".git",
@@ -3074,6 +3088,23 @@ class TestRebaseResolution(_RebaseFixture, unittest.TestCase):
                                signoff=signoff)
         self.git(self.work, "checkout", "-q", "main")
         return sha
+
+    def resolve_commits(self, steps):
+        """A resolution on top of ``origin/main``: one commit per step.
+
+        Each step is ``(name, body, message)``, the same shape the local
+        commits in these tests are made with, so a step can replay one of them
+        exactly (same patch id) or change its patch to resolve the conflict
+        (same subject only). The commit is left on its own branch, as a human
+        leaves it, and the checkout goes back to ``main``.
+        """
+        self.git(self.work, "checkout", "-q", "-b", "resolved", "origin/main")
+        try:
+            shas = [self.commit_file(self.work, name, body, message)
+                    for name, body, message in steps]
+        finally:
+            self.git(self.work, "checkout", "-q", "main")
+        return shas
 
     def project_checkout(self):
         """The project checkout the boss resolved the conflict in.
@@ -3199,6 +3230,77 @@ class TestRebaseResolution(_RebaseFixture, unittest.TestCase):
         self.assertIn("secret-shaped", caught.exception.message)
         self.assertEqual(self.rev(self.work), head_before)
         self.assertEqual(self.read(self.work, "app.py"), "v1\n")
+
+    # -- the unpushed commits a resolution must not drop -------------------
+
+    def test_a_resolution_without_a_base_is_refused_when_local_commits_exist(self):
+        # A resolution built from origin/main alone says nothing about the
+        # commit this checkout has and nobody pushed: without --base naming
+        # HEAD there is no way to tell that commit was meant to survive.
+        ours = self.commit_file(self.work, "a.txt", "one\n", "feat: a one")
+        resolved = self.resolution()
+        with self.assertRaises(admin.AdminError) as caught:
+            self.rebase(detail={"sha": resolved})
+        error = caught.exception
+        self.assertEqual(error.status, 400)
+        self.assertIn("--base", error.message)
+        # nothing moved: the refusal came before HEAD was touched
+        self.assertEqual(self.rev(self.work), ours)
+        self.assertEqual(self.read(self.work, "a.txt"), "one\n")
+
+    def test_a_resolution_against_a_stale_base_is_refused(self):
+        # The conflict was reported at one HEAD, then another apply landed a
+        # commit here: landing the resolution now would drop that commit, so
+        # the stale --base is refused and HEAD stays exactly where it is.
+        self.commit_file(self.work, "a.txt", "one\n", "feat: a one")
+        stale = self.rev(self.work)
+        self.commit_file(self.work, "b.txt", "two\n", "feat: b two")
+        head_now = self.rev(self.work)
+        resolved = self.resolution()
+        with self.assertRaises(admin.AdminError) as caught:
+            self.rebase(detail={"sha": resolved, "base": stale})
+        error = caught.exception
+        self.assertEqual(error.status, 409)
+        self.assertIn(stale[:7], error.message)
+        self.assertIn(head_now[:7], error.message)
+        self.assertEqual(self.rev(self.work), head_now)
+        self.assertEqual(self.read(self.work, "b.txt"), "two\n")
+
+    def test_a_resolution_that_drops_a_local_commit_is_refused(self):
+        # Two unpushed commits, a resolution that replays only the first: the
+        # one it forgot is named, and HEAD is still the commit holding it.
+        first = self.commit_file(self.work, "a.txt", "one\n", "feat: a one")
+        second = self.commit_file(self.work, "b.txt", "two\n", "feat: b two")
+        head_before = self.rev(self.work)
+        resolved, = self.resolve_commits([("a.txt", "one\n", "feat: a one")])
+        with self.assertRaises(admin.AdminError) as caught:
+            self.rebase(detail={"sha": resolved, "base": head_before})
+        error = caught.exception
+        self.assertEqual(error.status, 409)
+        self.assertIn("%s feat: b two" % second[:7], error.message)
+        self.assertNotIn(first[:7], error.message)
+        self.assertEqual(self.rev(self.work), head_before)
+        self.assertEqual(self.read(self.work, "b.txt"), "two\n")
+
+    def test_a_resolution_that_replays_every_local_commit_lands(self):
+        # The first local commit is replayed unchanged (same patch id); the
+        # second had to change its patch to resolve the conflict, so it is
+        # matched by its subject. Both are represented, so the resolution
+        # lands and the checkout ends up on it.
+        self.commit_file(self.work, "a.txt", "one\n", "feat: a one")
+        self.commit_file(self.work, "app.py", "local app\n", "feat: local app")
+        head_before = self.rev(self.work)
+        resolved = self.resolve_commits([("a.txt", "one\n", "feat: a one"),
+                                         ("app.py", "resolved app\n",
+                                          "feat: local app")])[-1]
+        out = self.rebase(detail={"sha": resolved, "base": head_before})
+        self.assertEqual(out, "rebase: landed reviewed resolution %s on "
+                              "origin/main" % resolved[:7])
+        self.assertEqual(self.rev(self.work), resolved)
+        self.assertEqual(self.read(self.work, "a.txt"), "one\n")
+        self.assertEqual(self.read(self.work, "app.py"), "resolved app\n")
+        self.assertEqual(self.git(self.work, "status", "--porcelain").strip(),
+                         "")
 
 
 class TestPushExactSha(unittest.TestCase):

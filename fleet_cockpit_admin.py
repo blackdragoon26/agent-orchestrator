@@ -1432,6 +1432,11 @@ def _check_rebase(detail):
     present, it lands a conflict resolution a human or a worker task already
     resolved and reviewed (a commit id, resolved to its full form by the
     executor before anything moves).
+
+    ``base`` is optional too, and only meaningful with ``sha``: it names the
+    ``HEAD`` the resolution was resolved against, so a checkout that gained an
+    unpushed commit since (another ``apply`` landed) is refused instead of
+    having that commit silently dropped.
     """
     _check_repo(detail.get("repo") or PUSH_REPO)
     branch = detail.get("branch") or "main"
@@ -1440,6 +1445,9 @@ def _check_rebase(detail):
     sha = detail.get("sha") or ""
     if sha and not _SHA.fullmatch(sha):
         raise AdminError(400, "invalid sha")
+    base = detail.get("base") or ""
+    if base and not _SHA.fullmatch(base):
+        raise AdminError(400, "invalid base sha")
 
 
 def _check_restart(detail, local_host="vivobook"):
@@ -3584,7 +3592,8 @@ class AdminExecutor:
                                    "origin"]), "git fetch origin")
         sha = str(detail.get("sha") or "").strip()
         if sha:
-            return self._land_resolution(repo, sha)
+            return self._land_resolution(repo, sha,
+                                         str(detail.get("base") or "").strip())
         return self._replay_onto_main(repo)
 
     def _replay_onto_main(self, repo):
@@ -3640,14 +3649,14 @@ class AdminExecutor:
             self._abort_rebase(repo)
             raise AdminError(409,
                              "the rebase onto origin/main did not apply%s; the "
-                             "checkout is back on its own commits at %s, "
+                             "checkout is back on its own commits at HEAD %s, "
                              "origin/main is %s, merge-base %s -- resolve the "
                              "conflict in the workspace or with a worker task "
-                             "and land it with `fleet-admin rebase --sha SHA`. "
-                             "%s"
+                             "and land it with `fleet-admin rebase --sha SHA "
+                             "--base %s`. %s"
                              % ((": " + ", ".join(conflicted[:5]))
                                 if conflicted else "",
-                                head[:7], origin_main[:7], ahead[:7],
+                                head[:7], origin_main[:7], ahead[:7], head[:7],
                                 _brief(result)))
         head_after = self._require(
             self._local(["git", "-C", repo, "rev-parse", "HEAD"]),
@@ -3670,16 +3679,90 @@ class AdminExecutor:
         return ("rebase: %d own commit(s) replayed onto origin/main, now %s"
                 % (count, head_after[:7]))
 
-    def _land_resolution(self, repo, sha):
+    def _range_commits(self, repo, span):
+        """``span``'s commits, oldest first, as ``(sha, subject)`` pairs.
+
+        ``--reverse`` so a range reads in the order it happened, and a NUL
+        between the sha and the subject so a subject is never cut on a space.
+        """
+        out = self._require(self._local(["git", "-C", repo, "log", "--reverse",
+                                         "--format=%H%x00%s", span]),
+                            "git log --format")
+        commits = []
+        for line in out.splitlines():
+            sha, _sep, subject = line.partition("\x00")
+            sha = sha.strip()
+            if _FULL_SHA.fullmatch(sha):
+                commits.append((sha, subject.strip()))
+        return commits
+
+    def _patch_id(self, repo, sha):
+        """One commit's ``git patch-id --stable``, or ``""`` when it has none.
+
+        This is the only shell in this module: ``git patch-id`` reads its input
+        on stdin, so the patch has to be piped into it. The pipeline is built
+        from a full sha and a quoted path, never from request text.
+        """
+        if self.dry_run:
+            return ""
+        result = self._local(["sh", "-c",
+                              "git -C %s show --format= --patch %s"
+                              " | git patch-id --stable"
+                              % (shlex.quote(repo), shlex.quote(sha))])
+        fields = (result.text() or "").split() if result.ok else []
+        return fields[0] if fields and _FULL_SHA.fullmatch(fields[0]) else ""
+
+    def _dropped_local_commits(self, repo, local_commits, resolved_commits):
+        """The local commits ``resolved_commits`` does not represent.
+
+        A local commit is represented by one commit of the resolution carrying
+        the same ``git patch-id --stable`` -- the same change, whatever it was
+        rebased onto -- or, when its patch had to change to resolve the
+        conflict, the same normalized subject. Patch ids are matched first for
+        the whole range, then subjects, so a subject-only match can never take
+        the commit a later local one matches by patch. Every matched commit is
+        consumed, so two identical commits need two commits to vouch for them.
+        """
+        remaining = list(resolved_commits)
+        unmatched = []
+        for local_sha, local_subject in local_commits:
+            patch = self._patch_id(repo, local_sha)
+            taken = None
+            for position, (resolved_sha, _subject) in enumerate(remaining):
+                if patch and self._patch_id(repo, resolved_sha) == patch:
+                    taken = position
+                    break
+            if taken is None:
+                unmatched.append((local_sha, local_subject))
+            else:
+                remaining.pop(taken)
+        dropped = []
+        for local_sha, local_subject in unmatched:
+            subject = local_subject.strip()
+            taken = None
+            for position, (_sha, resolved_subject) in enumerate(remaining):
+                if subject and resolved_subject.strip() == subject:
+                    taken = position
+                    break
+            if taken is None:
+                dropped.append("%s %s" % (local_sha[:7], subject))
+            else:
+                remaining.pop(taken)
+        return dropped
+
+    def _land_resolution(self, repo, sha, expected_base=""):
         """Move ``main`` onto a reviewed conflict resolution, without a force.
 
         ``sha`` is a commit a human or a worker task resolved and committed --
         normally in the project checkout -- on top of ``origin/main``. It is
         checked *before* ``HEAD`` moves: it must carry ``origin/main`` (our
-        published history is never rewritten), every commit in
-        ``origin/main..sha`` must be the human's own and signed off, the diff
-        must hold no secret and no AI attribution line, and the range must have
-        passed cross-model review. Only then is the branch moved, with
+        published history is never rewritten), it must represent every unpushed
+        commit this checkout has (``expected_base`` names the ``HEAD`` the
+        resolution was resolved against, and a checkout that moved since is
+        refused rather than stripped of the commit that arrived), every commit
+        in ``origin/main..sha`` must be the human's own and signed off, the
+        diff must hold no secret and no AI attribution line, and the range must
+        have passed cross-model review. Only then is the branch moved, with
         ``reset --keep``.
         """
         resolved = self._commit_at(repo, sha)
@@ -3708,6 +3791,44 @@ class AdminExecutor:
             raise AdminDenied("refused: %s does not carry origin/main %s; "
                               "published history is never rewritten"
                               % (resolved[:7], origin_main[:7]))
+        # A resolution is built from origin/main, so landing it is where this
+        # checkout's own unpushed commits can be silently dropped: every one of
+        # them must be represented in ``origin/main..resolved`` before the
+        # branch moves.
+        cur_head = self._require(
+            self._local(["git", "-C", repo, "rev-parse", "HEAD"]),
+            "git rev-parse").strip()
+        if not _SHA.fullmatch(cur_head):
+            raise AdminError(502, "cannot read the commit to land the "
+                                  "resolution on")
+        local_base = self._merge_base(repo, "origin/main")
+        if not local_base:
+            raise AdminError(502, "cannot find the commits %s has on top of "
+                                  "origin/main" % repo)
+        local_commits = self._range_commits(
+            repo, "%s..%s" % (local_base, cur_head))
+        if local_commits:
+            if not expected_base:
+                raise AdminError(400, "rebase --sha requires --base naming the "
+                                      "current HEAD so no concurrent local "
+                                      "commit is dropped")
+            if not same_sha(expected_base, cur_head):
+                raise AdminError(409, "refused: the resolution was resolved "
+                                      "against %s but HEAD is now %s -- another "
+                                      "apply landed since, so landing it would "
+                                      "drop that commit; resolve again on the "
+                                      "current HEAD and rebase onto it"
+                                 % (expected_base[:7], cur_head[:7]))
+            dropped = self._dropped_local_commits(
+                repo, local_commits,
+                self._range_commits(repo, "origin/main..%s" % resolved))
+            if dropped:
+                raise AdminError(409, "refused: the resolution drops %d unpushed "
+                                      "commit(s) nobody else has -- %s; HEAD is "
+                                      "still %s, so replay them onto the "
+                                      "resolution and land it again"
+                                 % (len(dropped), ", ".join(dropped),
+                                    cur_head[:7]))
         # Every check below runs against the resolution while the branch still
         # points at its old commit.
         self._check_commits(repo, "origin/main", rev=resolved)
@@ -5826,7 +5947,7 @@ Usage:
   fleet-admin status | runners | machines | logs --task ID
   fleet-admin apply  [--task ID] [--sha SHA] [--message TEXT]
   fleet-admin push   [--repo agent-orchestrator] [--sha SHA]
-  fleet-admin rebase [--repo agent-orchestrator] [--sha SHA]
+  fleet-admin rebase [--repo agent-orchestrator] [--sha SHA] [--base SHA]
   fleet-admin restart --service fleet-cockpit
   fleet-admin activate --sha SHA
   fleet-admin remote --host oracle-worker-1|oracle-main-fleet --command "..."
@@ -5846,8 +5967,12 @@ conversation when they target agent-orchestrator: no card, no phone alert, and
 this helper says "auto-approved: <summary>" before reading the running action's
 outcome. `rebase` replays this checkout's own unpushed commits onto
 origin/main (fast-forwarding when there are none of its own) and, with
-`--sha SHA`, lands a conflict resolution already resolved and reviewed;
-nothing it does is ever a force. Everything else -- every other project,
+`--sha SHA`, lands a conflict resolution already resolved and reviewed. When
+this checkout still holds unpushed commits, that resolution must carry every
+one of them and `--base SHA` must name its current HEAD (the conflict error
+prints it): a resolution that drops one of them, or a HEAD that moved since
+another apply landed, is refused instead of silently losing that commit.
+Nothing it does is ever a force. Everything else -- every other project,
 restart and remote included -- still waits for the human's y/n.
 The token it presents is the per-conversation one in $FLEET_ADMIN_TOKEN; it 
 is never printed.

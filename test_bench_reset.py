@@ -346,6 +346,33 @@ class LimitWordingTest(unittest.TestCase):
                 with self.subTest(module=module.__name__, stream="stdout", text=text):
                     self.assertEqual(module.limit_error_lines(text, ""), [text])
 
+    def test_unprefixed_qualified_reset_notices_bench_in_both_modules(self):
+        # A CLI prints the qualifier in front of "limit" without any "your":
+        # "Weekly limit will reset at 3pm", "Usage limit will reset at 3pm",
+        # "5-hour limit will reset at 3pm". fleet.py and runner.py read every
+        # one of them on both streams, and a sentence that merely mentions one
+        # stays prose on both.
+        import runner
+        notices = (
+            "Weekly limit will reset at 3pm",
+            "Usage limit will reset at 3pm",
+            "5-hour limit will reset at 3pm",
+            "Your weekly limit will reset at 3pm",
+            "Limit will reset at 3pm",
+        )
+        prose = "I think the API limit will reset at 3pm"
+        for module in (self.f, runner):
+            for text in notices:
+                with self.subTest(module=module.__name__, stream="stdout",
+                                  text=text):
+                    self.assertEqual(module.limit_error_lines(text, ""), [text])
+                with self.subTest(module=module.__name__, stream="stderr",
+                                  text=text):
+                    self.assertEqual(module.limit_error_lines("", text), [text])
+            with self.subTest(module=module.__name__, prose=prose):
+                self.assertEqual(module.limit_error_lines(prose, ""), [])
+                self.assertEqual(module.limit_error_lines("", prose), [])
+
     def test_bracketed_and_timestamped_prefixes_bench_in_both_modules(self):
         # A CLI decorates its own limit error however its logger likes: a
         # bracketed "[API Error: ...]", an ISO stamp in front of a logger name,
