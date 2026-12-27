@@ -36,6 +36,7 @@ from fleet_cockpit_chat import (
 import cockpit_server
 import fleet_ai_config
 import fleet_cockpit_admin
+import fleet_notes
 from fleet_cockpit_store import CockpitStore
 from fleet_cockpit_vibe import ProviderUnavailableError, TurnResult, VibeFailure
 
@@ -793,6 +794,121 @@ class PreambleTest(EngineFixture):
         engine, vibe = self.engine([finished("ok")], preamble=False)
         engine.run(conversation["id"], "hello")
         self.assertEqual(vibe.calls[0]["prompt"], "hello")
+
+
+class NotesHeaderTest(EngineFixture):
+    """The fleet notes reach the header of every fresh session.
+
+    ``notes_provider`` here is the server's real reader (``fleet_notes``), so a
+    note written between two messages is exactly what a rollover's or a
+    provider switch's fresh session is told: the header is rebuilt from disk on
+    every fresh session, never cached from the first turn.
+    """
+
+    def notes_provider(self, project):
+        return fleet_notes.format_notes_block(self.store.home, project)
+
+    def engine_with_notes(self, results, notes_provider=None, config=None,
+                          **kwargs):
+        vibe = FakeVibe(results)
+        engine = ChatEngine(
+            store=self.store, vibe=vibe, turns_dir=str(self.turns),
+            preamble=lambda name, repo, is_boss=False: "PREAMBLE %s" % name,
+            config=config or ChatConfig(), board=self.board, clock=self.clock,
+            notes_provider=(self.notes_provider if notes_provider is None
+                            else notes_provider),
+            **kwargs)
+        return engine, vibe
+
+    def test_the_first_turn_carries_the_global_and_the_project_notes(self):
+        fleet_notes.write_notes(self.store.home, "global", "always sign off\n")
+        fleet_notes.write_notes(self.store.home, "proj", "run one test file\n")
+        conversation = self.conversation()
+        engine, vibe = self.engine_with_notes([finished("ok")])
+        engine.run(conversation["id"], "hello")
+
+        prompt = vibe.calls[0]["prompt"]
+        self.assertIn("PREAMBLE proj", prompt)
+        self.assertIn("## Global Fleet Notes (all projects)", prompt)
+        self.assertIn("always sign off", prompt)
+        self.assertIn("## Project Notes (proj)", prompt)
+        self.assertIn("run one test file", prompt)
+        # the header comes first, the notes follow it, then the user's message
+        self.assertLess(prompt.index("PREAMBLE proj"),
+                        prompt.index("Global Fleet Notes"))
+        self.assertLess(prompt.index("Global Fleet Notes"),
+                        prompt.index("run one test file"))
+        self.assertTrue(prompt.endswith("hello"))
+        # the notes are context only: the transcript keeps what the human typed
+        self.assertEqual(self.messages(conversation)[0]["text"], "hello")
+        self.assertNotIn("Fleet Notes",
+                         "".join(row["text"] for row in self.messages(conversation)))
+
+    def test_a_rollover_reads_the_notes_again(self):
+        fleet_notes.write_notes(self.store.home, "proj", "FIRST VERSION\n")
+        conversation = self.conversation()
+        engine, vibe = self.engine_with_notes(
+            [finished("one", total=100), finished("two", total=10)],
+            config=ChatConfig(rollover_tokens=100))
+        engine.run(conversation["id"], "one")
+        self.assertIn("FIRST VERSION", vibe.calls[0]["prompt"])
+
+        fleet_notes.write_notes(self.store.home, "proj", "SECOND VERSION\n")
+        engine.run(conversation["id"], "two")
+
+        # the second message really is a fresh session ...
+        self.assertEqual([call["kind"] for call in vibe.calls],
+                         ["create", "create"])
+        self.assertNotEqual(vibe.calls[0]["session"], vibe.calls[1]["session"])
+        # ... and it carries the notes as they read now, not the ones it had
+        self.assertIn("SECOND VERSION", vibe.calls[1]["prompt"])
+        self.assertNotIn("FIRST VERSION", vibe.calls[1]["prompt"])
+
+    def test_a_provider_switch_reads_the_notes_again(self):
+        fleet_notes.write_notes(self.store.home, "proj", "BEFORE SWITCH\n")
+        current = {"provider": "vibe", "model": "mistral-large-4-0",
+                   "effort": "high"}
+        vibe = FakeVibe([finished("one"), finished("two")])
+        engine = ChatEngine(
+            store=self.store, vibe=vibe, turns_dir=str(self.turns),
+            preamble=lambda name, repo, is_boss=False: "PREAMBLE %s" % name,
+            config=ChatConfig(), board=self.board, clock=self.clock,
+            resolve=lambda project: dict(current),
+            runner_factory=lambda role: vibe,
+            notes_provider=self.notes_provider)
+        conversation = self.store.create_conversation(
+            "proj", "session-1", model="mistral-large-4-0", provider="vibe")
+        engine.run(conversation["id"], "one")
+        self.assertIn("BEFORE SWITCH", vibe.calls[0]["prompt"])
+
+        current.update({"provider": "antigravity", "model": "Gemini Neon (High)"})
+        fleet_notes.write_notes(self.store.home, "proj", "AFTER SWITCH\n")
+        engine.run(conversation["id"], "two")
+
+        self.assertEqual([call["kind"] for call in vibe.calls],
+                         ["create", "create"])
+        self.assertIn("AFTER SWITCH", vibe.calls[1]["prompt"])
+        self.assertNotIn("BEFORE SWITCH", vibe.calls[1]["prompt"])
+
+    def test_a_broken_notes_lookup_never_kills_chat(self):
+        def boom(project):
+            raise OSError("the notes directory vanished")
+
+        conversation = self.conversation()
+        engine, vibe = self.engine_with_notes([finished("answered")],
+                                              notes_provider=boom)
+        run = engine.run(conversation["id"], "hello")
+
+        self.assertEqual(run.message["text"], "answered")
+        self.assertIn("PREAMBLE proj", vibe.calls[0]["prompt"])
+        self.assertNotIn("Fleet Notes", vibe.calls[0]["prompt"])
+        self.assertTrue(vibe.calls[0]["prompt"].endswith("hello"))
+
+    def test_no_notes_leaves_the_header_exactly_as_it_was(self):
+        conversation = self.conversation()
+        engine, vibe = self.engine_with_notes([finished("ok")])
+        engine.run(conversation["id"], "hello")
+        self.assertEqual(vibe.calls[0]["prompt"], "PREAMBLE proj\n\nhello")
 
 
 class LiveTurnTest(EngineFixture):

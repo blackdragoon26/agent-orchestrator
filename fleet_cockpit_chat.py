@@ -2725,6 +2725,11 @@ class ChatEngine:
     context without the queue-submission instructions. The pinned admin boss
     never gets it -- ``admin_boss_role`` keeps that conversation on Neon.
 
+    ``notes_provider(project_name)`` answers the fleet notes block the header
+    carries (``""`` when there are none): the notes live on worker1 and may
+    change between two messages, so every header -- the first turn's, a
+    rollover's and a provider switch's -- reads them again.
+
     Swappable AI: ``resolve(project_name)`` answers the ``boss`` role's
     ``{"provider", "model", "effort"}`` for this message and
     ``runner_factory(role)`` builds the runner that serves it, so a settings
@@ -2740,7 +2745,7 @@ class ChatEngine:
                  board=None, clock=time.time, waits=None, resolve=None,
                  runner_factory=None, fallback=None, plan_preamble=None,
                  sleep=None, code_reviewer=None, review_store=None,
-                 worker_waiting=None):
+                 worker_waiting=None, notes_provider=None):
         self.store = store
         self.vibe = vibe
         self.turns_dir = str(turns_dir)
@@ -2751,6 +2756,11 @@ class ChatEngine:
         # instead of the coding/queue-submission one, which tells an agent to
         # call fleet-submit -- a helper a read-only planner does not have.
         self.plan_preamble = plan_preamble
+        # Optional ``notes_provider(project_name) -> str``: the fleet notes
+        # block the header carries. It is called on every header -- the first
+        # message, a rollover and a provider switch -- so a note edited between
+        # two messages reaches the next fresh session.
+        self.notes_provider = notes_provider
         self.config = config if config is not None else ChatConfig()
         self.board = board if board is not None else TurnBoard()
         self._clock = clock
@@ -2796,15 +2806,49 @@ class ChatEngine:
         the project holds more than one (see :func:`multi_repos`), so a
         single-repo project keeps the exact header -- and the exact
         ``preamble(project, repo, is_boss=...)`` call -- it has always had.
+
+        The fleet notes (``notes_provider``) are appended last, one paragraph
+        after the header, and are read from disk on every call: a note written
+        between two messages reaches the next fresh session.
         """
         if (not is_boss and self.plan_preamble is not None and role
                 and is_read_only_planner(role.get("provider"))):
             if repos:
-                return self.plan_preamble(project_name, repo, repos=repos)
-            return self.plan_preamble(project_name, repo)
-        if repos:
-            return self.preamble(project_name, repo, is_boss=is_boss, repos=repos)
-        return self.preamble(project_name, repo, is_boss=is_boss)
+                header = self.plan_preamble(project_name, repo, repos=repos)
+            else:
+                header = self.plan_preamble(project_name, repo)
+        elif repos:
+            header = self.preamble(project_name, repo, is_boss=is_boss, repos=repos)
+        else:
+            header = self.preamble(project_name, repo, is_boss=is_boss)
+        return self._with_notes(project_name, header)
+
+    def _with_notes(self, project_name, header):
+        """``header`` with the project's fleet notes appended, or header alone."""
+        notes = self._notes_block(project_name)
+        if not notes:
+            return header
+        if not header:
+            return notes
+        return "%s\n\n%s" % (header, notes)
+
+    def _notes_block(self, project_name):
+        """The fleet notes block for one project, or ``""``.
+
+        The notes live on worker1, outside any repository, so this is a read
+        from disk on every call. A provider that raises -- a half-written note
+        file, an unreadable notes directory -- reads as no notes at all: a
+        broken notes lookup must never kill a chat.
+        """
+        if self.notes_provider is None:
+            return ""
+        try:
+            notes = self.notes_provider(project_name)
+        except Exception:
+            return ""
+        if not isinstance(notes, str):
+            return ""
+        return notes.strip()
 
     def role_for(self, project_name):
         """The boss role for this project, or None when the server handed the

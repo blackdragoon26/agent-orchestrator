@@ -38,6 +38,8 @@ import queue_commits
 import queue_server
 import queue_store
 import fleet_ai_config
+import fleet_cockpit_client
+import fleet_notes
 from fleet_cockpit_pending import PendingStore, is_pending_id
 from fleet_cockpit_store import CockpitStore, CorruptState, UnknownProject
 
@@ -2907,6 +2909,17 @@ class StartupTest(unittest.TestCase):
             # TestChatReplyPing).
             ("POST", "/v1/conversations/{id}/stop"),
             ("POST", "/v1/viewing"),
+            # The fleet notes: the scopes, one scope's text, and the
+            # suggestions a person still has to approve. The suggestion list
+            # is registered before the scope route, so "suggestions" is never
+            # read as a scope (covered by NotesTest).
+            ("GET", "/v1/notes"),
+            ("GET", "/v1/notes/suggestions"),
+            ("GET", "/v1/notes/{scope}"),
+            ("PUT", "/v1/notes/{scope}"),
+            ("POST", "/v1/notes/{scope}/suggestions"),
+            ("POST", "/v1/notes/suggestions/{id}/approve"),
+            ("POST", "/v1/notes/suggestions/{id}/reject"),
         })
 
 
@@ -7607,6 +7620,332 @@ class RelinkRollbackTest(RelinkHarness):
         # the row this add made is gone and nothing was stored
         self.assertEqual(self.queue.projects(), [])
         self.assertEqual(self.store.list_projects(), [])
+
+
+class NotesTest(unittest.TestCase):
+    """The fleet notes over HTTP: the routes, the client and the session helper.
+
+    The notes live under ``<home>/notes`` on this machine and never in a
+    repository, a suggestion changes nothing until a person approves it, and the
+    installed ``fleet-note-suggest`` helper can propose one and nothing else.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(cls._tmp.name)
+        cls.srv = Cockpit(tmp / "notes", seed=False)
+        cls.srv.wait_listening()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.stop()
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        # Every test starts from no notes at all, so global and project scopes
+        # never leak into each other.
+        notes_dir = self.srv.home / "notes"
+        if notes_dir.exists():
+            shutil.rmtree(notes_dir)
+
+    def notes_file(self, scope):
+        name = "_global.md" if scope == "global" else "%s.md" % scope
+        return self.srv.home / "notes" / name
+
+    def client(self):
+        token_file = self.srv.tmp / "notes-client.token"
+        token_file.write_text(self.srv.chat + "\n")
+        os.chmod(token_file, 0o600)
+        return fleet_cockpit_client.CockpitClient(self.srv.base, str(token_file))
+
+    # -- the routes ----------------------------------------------------------
+
+    def test_the_scope_listing_names_global_first(self):
+        s = self.srv
+        self.assertEqual(s.call("PUT", "/v1/notes/alpha", token=s.chat,
+                                body={"content": "one line\n"})[0], 200)
+        status, doc = s.call("GET", "/v1/notes", token=s.chat)
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc["scopes"][0]["scope"], "global")
+        self.assertEqual(doc["scopes"][0]["content_len"], 0)
+        alpha = [row for row in doc["scopes"] if row["scope"] == "alpha"][0]
+        self.assertEqual(alpha["content_len"], len("one line\n"))
+        self.assertTrue(alpha["has_content"])
+        self.assertEqual(alpha["pending_suggestions"], 0)
+        # the actions role reaches the notes exactly like the chat role
+        self.assertEqual(s.call("GET", "/v1/notes", token=s.actions)[0], 200)
+
+    def test_put_and_get_round_trip_one_scope(self):
+        s = self.srv
+        status, doc = s.call("PUT", "/v1/notes/alpha", token=s.chat,
+                             body={"content": "keep tests small"})
+        self.assertEqual(status, 200, doc)
+        # the text as written, with the trailing newline the note file carries
+        self.assertEqual(doc, {"scope": "alpha", "content": "keep tests small\n"})
+        status, doc = s.call("GET", "/v1/notes/alpha", token=s.chat)
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc, {"scope": "alpha", "content": "keep tests small\n",
+                              "suggestions": []})
+        self.assertEqual(self.notes_file("alpha").read_text(),
+                         "keep tests small\n")
+        # global is a scope like any other
+        status, doc = s.call("PUT", "/v1/notes/global", token=s.chat,
+                             body={"content": "sign every commit off\n"})
+        self.assertEqual((status, doc["scope"]), (200, "global"))
+        self.assertEqual(s.call("GET", "/v1/notes/global", token=s.chat)[1]["content"],
+                         "sign every commit off\n")
+        self.assertEqual(self.notes_file("global").read_text(),
+                         "sign every commit off\n")
+
+    def test_an_invalid_scope_or_body_is_a_400(self):
+        s = self.srv
+        for scope in ("_global", ".."):
+            self.assertEqual(s.call("GET", "/v1/notes/" + scope,
+                                    token=s.chat)[0], 400)
+            self.assertEqual(s.call("PUT", "/v1/notes/" + scope, token=s.chat,
+                                    body={"content": "x"})[0], 400)
+        self.assertEqual(s.call("PUT", "/v1/notes/alpha", token=s.chat,
+                                body={"content": 5})[0], 400)
+        self.assertEqual(s.call("PUT", "/v1/notes/alpha", token=s.chat,
+                                body={"extra": "x"})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/notes/alpha/suggestions",
+                                token=s.chat, body={})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/notes/alpha/suggestions",
+                                token=s.chat, body={"text": ""})[0], 400)
+        self.assertEqual(s.call("POST", "/v1/notes/alpha/suggestions",
+                                token=s.chat,
+                                body={"text": "x", "mode": "rewrite"})[0], 400)
+
+    def test_a_suggestion_is_pending_until_a_person_approves_it(self):
+        s = self.srv
+        status, doc = s.call("POST", "/v1/notes/alpha/suggestions", token=s.chat,
+                             body={"text": "the parser test is flaky at night",
+                                   "reason": "seen twice this week",
+                                   "mode": "append", "author": "chat"})
+        self.assertEqual(status, 201, doc)
+        suggestion = doc["suggestion"]
+        self.assertEqual((suggestion["scope"], suggestion["status"]),
+                         ("alpha", "pending"))
+        self.assertEqual(suggestion["reason"], "seen twice this week")
+
+        # the note file itself is untouched: a person still has to decide
+        self.assertFalse(self.notes_file("alpha").exists())
+        status, doc = s.call("GET", "/v1/notes/alpha", token=s.chat)
+        self.assertEqual(doc["content"], "")
+        self.assertEqual([item["id"] for item in doc["suggestions"]],
+                         [suggestion["id"]])
+
+        status, doc = s.call("GET", "/v1/notes/suggestions", token=s.chat)
+        self.assertEqual(status, 200, doc)
+        self.assertEqual([item["id"] for item in doc["suggestions"]],
+                         [suggestion["id"]])
+        # ... and a status filter says what it means
+        self.assertEqual(
+            s.call("GET", "/v1/notes/suggestions?status=pending",
+                   token=s.chat)[1]["suggestions"][0]["id"], suggestion["id"])
+        self.assertEqual(
+            s.call("GET", "/v1/notes/suggestions?status=approved",
+                   token=s.chat)[1]["suggestions"], [])
+        status, doc = s.call("GET", "/v1/notes/suggestions?scope=beta",
+                             token=s.chat)
+        self.assertEqual(doc["suggestions"], [])
+
+        status, doc = s.call(
+            "POST", "/v1/notes/suggestions/%s/approve" % suggestion["id"],
+            token=s.chat, body={})
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc["suggestion"]["status"], "approved")
+        self.assertEqual(doc["content"], "the parser test is flaky at night\n")
+        self.assertEqual(self.notes_file("alpha").read_text(),
+                         "the parser test is flaky at night\n")
+        status, doc = s.call("GET", "/v1/notes/alpha", token=s.chat)
+        self.assertEqual(doc["content"], "the parser test is flaky at night\n")
+        self.assertEqual(doc["suggestions"], [])
+
+        # a second approval of the same suggestion changes nothing
+        status, doc = s.call(
+            "POST", "/v1/notes/suggestions/%s/approve" % suggestion["id"],
+            token=s.chat, body={})
+        self.assertEqual(status, 409, doc)
+        self.assertEqual(self.notes_file("alpha").read_text(),
+                         "the parser test is flaky at night\n")
+
+    def test_a_rejected_suggestion_leaves_the_note_alone(self):
+        s = self.srv
+        self.assertEqual(s.call("PUT", "/v1/notes/beta", token=s.chat,
+                                body={"content": "current note\n"})[0], 200)
+        status, doc = s.call("POST", "/v1/notes/beta/suggestions", token=s.chat,
+                             body={"text": "never mind", "mode": "replace"})
+        self.assertEqual(status, 201, doc)
+        suggestion = doc["suggestion"]
+        status, doc = s.call(
+            "POST", "/v1/notes/suggestions/%s/reject" % suggestion["id"],
+            token=s.chat, body={})
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc["suggestion"]["status"], "rejected")
+        self.assertEqual(self.notes_file("beta").read_text(), "current note\n")
+        status, doc = s.call("GET", "/v1/notes/beta", token=s.chat)
+        self.assertEqual(doc["content"], "current note\n")
+        self.assertEqual(doc["suggestions"], [])
+        # a rejected suggestion cannot be approved afterwards
+        status, _doc = s.call(
+            "POST", "/v1/notes/suggestions/%s/approve" % suggestion["id"],
+            token=s.chat, body={})
+        self.assertEqual(status, 409)
+        self.assertEqual(self.notes_file("beta").read_text(), "current note\n")
+
+    def test_an_actions_token_writes_and_approves_like_chat(self):
+        s = self.srv
+        self.assertEqual(s.call("PUT", "/v1/notes/eps", token=s.actions,
+                                body={"content": "one line\n"})[0], 200)
+        status, doc = s.call("POST", "/v1/notes/eps/suggestions", token=s.actions,
+                             body={"text": "second line"})
+        self.assertEqual(status, 201, doc)
+        status, doc = s.call("POST", "/v1/notes/suggestions/%s/approve"
+                             % doc["suggestion"]["id"], token=s.actions, body={})
+        self.assertEqual(status, 200, doc)
+        self.assertEqual(doc["content"], "one line\n\nsecond line\n")
+        self.assertEqual(self.notes_file("eps").read_text(),
+                         "one line\n\nsecond line\n")
+
+    def test_an_unknown_suggestion_is_a_404(self):
+        s = self.srv
+        for verb in ("approve", "reject"):
+            status, doc = s.call("POST",
+                                 "/v1/notes/suggestions/ns_nope/%s" % verb,
+                                 token=s.chat, body={})
+            self.assertEqual(status, 404, doc)
+
+    # -- the client ----------------------------------------------------------
+
+    def test_the_client_round_trips_notes_and_suggestions(self):
+        client = self.client()
+        self.assertEqual(client.list_notes()[0]["scope"], "global")
+
+        client.put_notes("gamma", "first line\n")
+        self.assertEqual(client.get_notes("gamma")["content"], "first line\n")
+
+        suggestion = client.propose_note_suggestion(
+            "gamma", "second line", reason="because", author="chat")
+        self.assertEqual((suggestion["scope"], suggestion["status"]),
+                         ("gamma", "pending"))
+        self.assertEqual([row["id"] for row in
+                          client.list_note_suggestions(scope="gamma")],
+                         [suggestion["id"]])
+        # status=None sends no filter, so the server's own default (pending)
+        # applies: it never turns into "every suggestion"
+        self.assertEqual([row["id"] for row in
+                          client.list_note_suggestions(scope="gamma", status=None)],
+                         [suggestion["id"]])
+        # nothing is written until a person approves it
+        self.assertEqual(client.get_notes("gamma")["content"], "first line\n")
+
+        doc = client.approve_note_suggestion(suggestion["id"])
+        self.assertEqual(doc["suggestion"]["status"], "approved")
+        self.assertEqual(doc["content"], "first line\n\nsecond line\n")
+        self.assertEqual(client.get_notes("gamma")["content"],
+                         "first line\n\nsecond line\n")
+
+        other = client.propose_note_suggestion("gamma", "never mind")
+        doc = client.reject_note_suggestion(other["id"])
+        self.assertEqual(doc["suggestion"]["status"], "rejected")
+        self.assertEqual(client.get_notes("gamma")["content"],
+                         "first line\n\nsecond line\n")
+
+        # the statuses the routes answer with reach the caller unchanged
+        for call, expected in (
+                (lambda: client.get_notes("_bad"), 400),
+                (lambda: client.approve_note_suggestion(suggestion["id"]), 409),
+                (lambda: client.approve_note_suggestion("ns_nope"), 404),
+                (lambda: client.reject_note_suggestion("ns_nope"), 404)):
+            with self.assertRaises(fleet_cockpit_client.CockpitError) as caught:
+                call()
+            self.assertEqual(caught.exception.status, expected)
+
+    # -- the helper a session is given ---------------------------------------
+
+    def test_the_helper_is_installed_beside_fleet_submit(self):
+        helper = self.srv.vibe_home / "bin" / "fleet-note-suggest"
+        self.assertTrue(helper.exists())
+        self.assertEqual(stat.S_IMODE(helper.stat().st_mode), 0o755)
+        self.assertEqual(helper.read_text(),
+                         cockpit_server.FLEET_NOTE_SUGGEST_SCRIPT)
+        self.assertTrue((self.srv.vibe_home / "bin" / "fleet-submit").exists())
+
+    def test_the_helper_proposes_a_suggestion_without_writing_the_note(self):
+        helper = self.srv.vibe_home / "bin" / "fleet-note-suggest"
+        self.client().put_notes("delta", "current note\n")
+        env = dict(os.environ)
+        env.update({"FLEET_NOTES_URL": self.srv.base,
+                    "FLEET_NOTES_TOKEN": self.srv.chat})
+        proc = subprocess.run(
+            [sys.executable, str(helper), "--scope", "delta",
+             "--reason", "the helper may not write the note",
+             "--text", "propose me", "--mode", "append"],
+            capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        suggestion_id = proc.stdout.strip()
+        self.assertTrue(suggestion_id.startswith("ns_"), proc.stdout)
+
+        # the note file is exactly as it was, and the suggestion waits
+        self.assertEqual(self.notes_file("delta").read_text(), "current note\n")
+        status, doc = self.srv.call("GET", "/v1/notes/delta", token=self.srv.chat)
+        self.assertEqual(doc["content"], "current note\n")
+        self.assertEqual([item["id"] for item in doc["suggestions"]],
+                         [suggestion_id])
+        self.assertEqual(doc["suggestions"][0]["text"], "propose me")
+
+    def test_the_helpers_own_token_can_only_propose(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        store = CockpitStore(root / "home")
+        state = cockpit_server.CockpitState(store=store, vibe=None,
+                                            projects_root=str(root / "projects"),
+                                            turns_dir=str(root / "turns"))
+        srv = cockpit_server.CockpitHTTPServer(("127.0.0.1", 0),
+                                               cockpit_server.Handler, state,
+                                               [(h("chat-token"), "chat")],
+                                               30.0, 60.0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+
+        token = state.note_tokens.token_for("conv-1")
+        status, doc = http_call(base, "POST", "/v1/notes/proj/suggestions",
+                                token=token, body={"text": "propose me"})
+        self.assertEqual(status, 201, doc)
+        suggestion_id = doc["suggestion"]["id"]
+
+        # ... and nothing else. The token a session can read out of its own
+        # environment proposes and never writes, never reads, and never
+        # approves its own suggestion.
+        self.assertEqual(http_call(base, "GET", "/v1/notes", token=token)[0], 403)
+        self.assertEqual(http_call(base, "GET", "/v1/notes/proj",
+                                   token=token)[0], 403)
+        self.assertEqual(http_call(base, "GET", "/v1/notes/suggestions",
+                                   token=token)[0], 403)
+        self.assertEqual(http_call(base, "PUT", "/v1/notes/proj", token=token,
+                                   body={"content": "overwritten"})[0], 403)
+        for verb in ("approve", "reject"):
+            self.assertEqual(
+                http_call(base, "POST",
+                          "/v1/notes/suggestions/%s/%s" % (suggestion_id, verb),
+                          token=token, body={})[0], 403, verb)
+        # the 403s changed nothing: no note file, and the suggestion still
+        # waits for a person
+        self.assertFalse((root / "home" / "notes" / "proj.md").exists())
+        self.assertEqual([row["status"] for row in
+                          fleet_notes.list_suggestions(store.home)],
+                         ["pending"])
+        # a chat, actions or admin route stays closed too
+        self.assertEqual(http_call(base, "GET", "/v1/health", token=token)[0], 403)
+        self.assertEqual(http_call(base, "GET", "/v1/conversations",
+                                   token=token)[0], 403)
+        self.assertEqual(http_call(base, "PUT", "/v1/settings/ai", token=token,
+                                   body={})[0], 403)
 
 
 if __name__ == "__main__":

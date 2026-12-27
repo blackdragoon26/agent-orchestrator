@@ -90,6 +90,7 @@ from fleet_cockpit_vibe import (ConfirmWaits, ProviderUnavailableError,
                                 SessionEnvMixin, VibeFailure, VibeRunner, tail)
 import fleet_ai_config
 import fleet_cockpit_chat
+import fleet_notes
 import redact
 
 AGY_SESSIONS_NAME = "agy_sessions.json"
@@ -715,7 +716,10 @@ def build_preamble(project_name, repo, is_boss=False, repos=None):
         lines.append("Repository: %s" % (repo or "(none)"))
         lines.append("Branch: %s" % (git_branch(repo) if usable else "unknown"))
     lines.append("The fleet queue is available through this cockpit server "
-                 "(projects and tasks over HTTP).")
+                 "(projects and tasks over HTTP). Fleet notes live here too: "
+                 "propose one with fleet-note-suggest --scope <project|global> "
+                 "--reason \"...\" --text \"...\", never by editing the notes "
+                 "file yourself.")
     lines.append("Queue the work with fleet-submit. When the user asks to create "
                  "or queue a task, call it on your very first tool call, exactly "
                  "like this, and always pass a short human-readable --title "
@@ -785,7 +789,9 @@ def _boss_preamble(project_name, repo, repos=None):
     lines.extend([
         "You are the boss conversation, the only one with admin powers; normal "
         "coding tasks still go through fleet-submit exactly as below and never "
-        "need a confirmation.",
+        "need a confirmation, and a lasting note is proposed with "
+        "fleet-note-suggest --scope <project|global> --reason \"...\" --text "
+        "\"...\" (never edit a notes file yourself).",
         "Admin work goes through fleet-admin: status, runners, machines, logs "
         "(read-only, answered at once), and apply, push, restart, activate, "
         "remote (risky; --task accepts a task name or ID). A risky call shows "
@@ -2588,6 +2594,195 @@ def install_fleet_submit(vibe_home):
         return None
 
 
+# -- fleet-note-suggest: the guarded notes helper inside the session ----------
+#
+# Deployed by the server next to fleet-submit as <vibe-home>/bin/fleet-note-suggest
+# (0755). A session may propose a note through it, and nothing else: the helper
+# never writes a notes file, because a note only changes when a person approves
+# the suggestion in the cockpit. It reads the cockpit url and its own token from
+# the turn's environment ($FLEET_NOTES_URL / $FLEET_NOTES_TOKEN, minted once and
+# kept in memory only), never from argv or a prompt.
+
+FLEET_NOTE_SUGGEST_SCRIPT = r'''#!/usr/bin/env python3
+"""fleet-note-suggest -- propose a fleet note for a person to approve.
+
+Usage: fleet-note-suggest --scope <project|global> --reason "..." --text "..."
+                          [--mode append|replace] [--author NAME]
+                          [--url URL] [--token-file PATH]
+
+POSTs the suggestion to the cockpit named by $FLEET_NOTES_URL (or
+$FLEET_ADMIN_URL, or --url) with this turn's own token ($FLEET_NOTES_TOKEN,
+$FLEET_ADMIN_TOKEN, or --token-file), and prints only the new suggestion id on
+stdout. It NEVER writes a notes file: a note changes only when a person
+approves the suggestion in the cockpit. Use it for what is worth remembering
+across sessions -- a build quirk, a reviewer preference, an environment fact --
+and put the evidence in --reason so the human can judge it. --text "-" reads
+the note from stdin. --mode replace asks for the note to become exactly this
+text once approved; the default, append, adds it as one more paragraph.
+"""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+MODES = ("append", "replace")
+
+
+class RedirectRefused(Exception):
+    """Raised instead of following a redirect: the token stays put."""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect handler that refuses every redirect.
+
+    urllib re-issues the request with the same headers on a 301/302/303/307, so
+    following one would hand this turn's bearer token to whatever host the
+    answer named. The cockpit never redirects, and the helper never follows.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RedirectRefused("%d to %s" % (code, newurl))
+
+
+def fail(message):
+    sys.stderr.write("fleet-note-suggest: %s\n" % message)
+    raise SystemExit(2)
+
+
+def cockpit_url(raw):
+    """The cockpit base url, without a trailing slash."""
+    url = str(raw or "").strip().rstrip("/")
+    if not url:
+        fail("no cockpit url: set $FLEET_NOTES_URL")
+    if not url.startswith(("http://", "https://")):
+        fail("the cockpit url must be http:// or https://")
+    return url
+
+
+def cockpit_token(args):
+    """The turn's own notes token, from the environment or a token file."""
+    if args.token_file:
+        path = os.path.expanduser(str(args.token_file))
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                token = handle.read().strip()
+        except OSError as error:
+            fail("cannot read %s: %s" % (path, error.strerror))
+        except UnicodeDecodeError:
+            fail("cannot read %s: not UTF-8 text" % path)
+        if not token:
+            fail("%s is empty" % path)
+        return token
+    token = (os.environ.get("FLEET_NOTES_TOKEN")
+             or os.environ.get("FLEET_ADMIN_TOKEN") or "").strip()
+    if not token:
+        fail("no cockpit token: set $FLEET_NOTES_TOKEN")
+    return token
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="fleet-note-suggest",
+        description="propose a fleet note for a person to approve")
+    parser.add_argument("--scope", required=True,
+                        help="a project name, or 'global' for every project")
+    parser.add_argument("--text", required=True,
+                        help="the note itself, or '-' to read it from stdin")
+    parser.add_argument("--reason", default="",
+                        help="why the note is worth keeping (the evidence)")
+    parser.add_argument("--mode", default="append", choices=MODES,
+                        help="append a paragraph (default) or replace the note")
+    parser.add_argument("--author", default="", help="who proposes it")
+    parser.add_argument("--url", default="", help="cockpit base url")
+    parser.add_argument("--token-file", default="",
+                        help="file holding the cockpit token ($FLEET_NOTES_TOKEN)")
+    args = parser.parse_args()
+
+    text = sys.stdin.read() if args.text == "-" else args.text
+    if not text.strip():
+        fail("--text must not be empty")
+    scope = str(args.scope or "").strip()
+    if not scope or "/" in scope or "\\" in scope or "\x00" in scope:
+        fail("--scope must be one project name, or global")
+    body = json.dumps({"text": text, "reason": args.reason,
+                       "mode": args.mode, "author": args.author}).encode("utf-8")
+    url = cockpit_url(args.url or os.environ.get("FLEET_NOTES_URL")
+                      or os.environ.get("FLEET_ADMIN_URL"))
+    request = urllib.request.Request(
+        url + "/v1/notes/%s/suggestions" % urllib.parse.quote(scope, safe=""),
+        data=body, method="POST",
+        headers={"Authorization": "Bearer " + cockpit_token(args),
+                 "Content-Type": "application/json"})
+    # No proxy from the environment and no redirect is ever followed: the
+    # token stays on the one host this turn was handed.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                        NoRedirect())
+    try:
+        with opener.open(request, timeout=30) as answer:
+            raw = answer.read()
+    except RedirectRefused as error:
+        fail("the cockpit answered a redirect (%s); not following it" % error)
+    except urllib.error.HTTPError as error:
+        try:
+            detail = error.read().decode("utf-8", "replace")
+        except Exception:
+            detail = ""
+        try:
+            error.close()
+        except Exception:
+            pass
+        fail("the cockpit refused the suggestion: %s"
+             % (" ".join(detail.split())[:300] or "HTTP %d" % error.code))
+    except (urllib.error.URLError, OSError) as error:
+        fail("cannot reach the cockpit: %s" % getattr(error, "reason", error))
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        fail("the cockpit answered something that is not JSON")
+    suggestion = doc.get("suggestion") if isinstance(doc, dict) else None
+    if not isinstance(suggestion, dict) or not suggestion.get("id"):
+        fail("the cockpit answered no suggestion")
+    # Only the new suggestion id goes to stdout.
+    sys.stdout.write(str(suggestion["id"]) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def install_fleet_note_suggest(vibe_home):
+    """Deploy <vibe_home>/bin/fleet-note-suggest (0755), beside fleet-submit.
+
+    Returns its path, or None when the vibe home cannot be written (the server
+    still serves; the sessions simply have no notes helper).
+    """
+    try:
+        bin_dir = os.path.join(str(vibe_home), "bin")
+        os.makedirs(bin_dir, mode=0o700, exist_ok=True)
+        os.chmod(bin_dir, 0o700)
+        path = os.path.join(bin_dir, "fleet-note-suggest")
+        current = None
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                current = handle.read()
+        except (OSError, UnicodeDecodeError):
+            current = None
+        if current != FLEET_NOTE_SUGGEST_SCRIPT:
+            atomic_write_bytes(path, FLEET_NOTE_SUGGEST_SCRIPT.encode("utf-8"))
+        os.chmod(path, 0o755)
+        return path
+    except OSError as error:
+        sys.stderr.write("cockpit_server: cannot install fleet-note-suggest into "
+                         "%s: %s\n" % (vibe_home, error))
+        sys.stderr.flush()
+        return None
+
+
 ADMIN_BIN_NAME = "admin-bin"
 #: What ``--admin-repo-root`` defaults to: the operator's own checkout.
 DEFAULT_ADMIN_REPO_ROOT = "~/agent-orchestrator"
@@ -4260,6 +4455,47 @@ class MessageQueueDispatcher:
 # -- state -------------------------------------------------------------------
 
 
+#: The key the installed fleet-note-suggest helper's own token is minted under.
+NOTE_HELPER_TOKEN_KEY = "fleet-note-suggest"
+
+
+class NoteHelperTokens:
+    """The internal token the installed ``fleet-note-suggest`` helper presents.
+
+    One random token, generated on demand and kept in memory only; the server
+    compares digests, so the raw value is never stored in a file and never
+    appears in an answer or a log line. It resolves to the ``notes`` role and
+    nothing else, and that role reaches the one propose route: a session may
+    suggest a note, and never read one, replace one, approve its own
+    suggestion, or reach a chat, actions or admin route with it.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._tokens = {}
+        self._by_digest = {}
+
+    @staticmethod
+    def digest(token):
+        return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
+    def token_for(self, key):
+        """The (stable) notes token of one key; created once, then reused."""
+        key = str(key)
+        with self._lock:
+            token = self._tokens.get(key)
+            if token is None:
+                token = os.urandom(32).hex()
+                self._tokens[key] = token
+                self._by_digest[self.digest(token)] = key
+            return token
+
+    def owner_for(self, digest):
+        """The key a token digest belongs to, or None."""
+        with self._lock:
+            return self._by_digest.get(str(digest))
+
+
 class CockpitState:
     """Everything the handlers need; injected so tests can fake the queue and
     the vibe runner. Holds one lock per conversation id so only one turn per
@@ -4316,6 +4552,10 @@ class CockpitState:
         self.chat = chat
         self.code_reviewer = code_reviewer
         self.chat_config = chat_config
+        # The token the installed fleet-note-suggest helper presents, in
+        # memory only: proposing a note is every chat's job, and the token
+        # reaches nothing but the notes routes.
+        self.note_tokens = NoteHelperTokens()
         # Where ai_settings.json (and the optional ai_catalog.json overlay)
         # live, and how to build a runner per provider. With no factory for a
         # provider the engine keeps the single runner it was built with, so an
@@ -4464,9 +4704,33 @@ class CockpitState:
                     runner_factory=self.runner_for,
                     fallback=self.fallback_role,
                     code_reviewer=self.code_reviewer,
+                    notes_provider=self.notes_block,
                     worker_waiting=lambda cid: conversation_has_active_worker_tasks(
                         self, cid, use_cache=True))
             return self.chat
+
+    # -- fleet notes ---------------------------------------------------------
+
+    def notes_block(self, project_name):
+        """The fleet notes block a chat header carries for one project, or "".
+
+        The notes live on worker1, outside every repository, and are read from
+        disk on every call, so a note edited between two messages reaches the
+        next fresh session. ``projects_doc`` is the current project list, so a
+        repository of a multi-repo project (``hami``'s ``hami-dcu-exporter``,
+        say) resolves to its project's notes, and ``cockpit_projects_dir``
+        lets a project with no note yet seed from its first-version
+        ``NOTES.md``. A lookup that fails -- an unusable notes directory, a
+        project name that is not a scope -- reads as no notes: a broken notes
+        read never kills a chat.
+        """
+        try:
+            return fleet_notes.format_notes_block(
+                self.store.home, project_name,
+                projects_doc=self.store.projects_path,
+                cockpit_projects_dir=self.projects_root)
+        except (OSError, ValueError, UnicodeError):
+            return ""
 
     # -- swappable AI -------------------------------------------------------
 
@@ -7343,6 +7607,170 @@ def list_projects(handler, body, role, groups):
     handler._reply(200, {"projects": projects})
 
 
+# -- fleet notes ------------------------------------------------------------
+#
+# The notes live on worker1 under <home>/notes and never in a repository. A
+# suggestion is a note a person still has to approve, so a session can only
+# propose one; the note file itself changes on approve. Every route takes a
+# chat or actions token, exactly like /v1/projects; the propose route alone also
+# takes the ``notes`` role, the one a session's own helper token resolves to.
+
+#: The roles every notes route accepts, exactly like /v1/projects. Reading a
+#: note, replacing it, and approving or rejecting a suggestion all need one of
+#: these: the ``notes`` role a session's own helper token resolves to is not in
+#: this set, so no coding chat ever writes a note or approves a suggestion.
+NOTE_ROLES = {"chat", "actions"}
+#: The one route a session may reach: proposing. The installed
+#: fleet-note-suggest helper's token resolves to the ``notes`` role, which
+#: appears here and nowhere else -- a session suggests a note, a person decides.
+NOTE_PROPOSE_ROLES = NOTE_ROLES | {"notes"}
+
+
+def notes_state(handler):
+    """The state whose notes these are, and the home they live under."""
+    state = handler.server.state
+    return state, state.store.home
+
+
+def note_scope(groups):
+    """The scope named in the url path, percent-decoded."""
+    return urllib.parse.unquote(str(groups[0]))
+
+
+def note_project_names(state):
+    """Every registered project's name, for the scope listing."""
+    try:
+        projects = state.store.list_projects()
+    except StoreError:
+        return []
+    names = []
+    for project in projects:
+        name = project.get("name") if isinstance(project, dict) else None
+        if isinstance(name, str) and name.strip():
+            names.append(name)
+    return names
+
+
+@route("GET", "/v1/notes", r"/v1/notes", NOTE_ROLES)
+def list_note_scopes(handler, body, role, groups):
+    """``{"scopes": [...]}``: every scope with its size and waiting count."""
+    state, home = notes_state(handler)
+    handler._reply(200, {"scopes": fleet_notes.list_scopes(
+        home, projects=note_project_names(state),
+        cockpit_projects_dir=state.projects_root)})
+
+
+@route("GET", "/v1/notes/suggestions", r"/v1/notes/suggestions", NOTE_ROLES)
+def list_note_suggestions(handler, body, role, groups):
+    """``{"suggestions": [...]}``; ``?scope=`` and ``?status=`` filter it.
+
+    ``status`` defaults to ``pending``, the suggestions a person still has to
+    decide on.
+    """
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query)
+    scope = (query.get("scope") or [None])[0]
+    status = (query.get("status") or ["pending"])[0] or "pending"
+    _, home = notes_state(handler)
+    handler._reply(200, {"suggestions": fleet_notes.list_suggestions(
+        home, scope=scope, status=status)})
+
+
+@route("POST", "/v1/notes/suggestions/{id}/approve",
+       r"/v1/notes/suggestions/([^/]+)/approve", NOTE_ROLES)
+def approve_note_suggestion(handler, body, role, groups):
+    """Apply one pending suggestion to its note: the note's new content too.
+
+    An id no suggestion carries is a 404; one already approved or rejected is a
+    409, so a double tap changes nothing.
+    """
+    state, home = notes_state(handler)
+    suggestion_id = urllib.parse.unquote(str(groups[0]))
+    try:
+        suggestion, content = fleet_notes.approve_suggestion(
+            home, suggestion_id, cockpit_projects_dir=state.projects_root)
+    except KeyError:
+        raise HttpError(404, "unknown suggestion")
+    except ValueError as error:
+        raise HttpError(409, str(error))
+    handler._reply(200, {"suggestion": suggestion, "content": content})
+
+
+@route("POST", "/v1/notes/suggestions/{id}/reject",
+       r"/v1/notes/suggestions/([^/]+)/reject", NOTE_ROLES)
+def reject_note_suggestion(handler, body, role, groups):
+    """Mark one pending suggestion rejected; the note file is never touched."""
+    _, home = notes_state(handler)
+    suggestion_id = urllib.parse.unquote(str(groups[0]))
+    try:
+        suggestion = fleet_notes.reject_suggestion(home, suggestion_id)
+    except KeyError:
+        raise HttpError(404, "unknown suggestion")
+    except ValueError as error:
+        raise HttpError(409, str(error))
+    handler._reply(200, {"suggestion": suggestion})
+
+
+@route("POST", "/v1/notes/{scope}/suggestions",
+       r"/v1/notes/([^/]+)/suggestions", NOTE_PROPOSE_ROLES)
+def propose_note_suggestion(handler, body, role, groups):
+    """Record a suggestion a person still has to approve (201).
+
+    The only notes route a session's own token reaches: proposing writes no
+    note and approves nothing.
+    """
+    error = require_keys(body or {}, {"text", "reason", "mode", "author"},
+                         {"text"})
+    if error:
+        raise HttpError(400, error)
+    text = body["text"]
+    if not isinstance(text, str):
+        raise HttpError(400, "text must be a string")
+    reason = body.get("reason", "")
+    mode = body.get("mode", "append")
+    author = body.get("author", "")
+    for key, value in (("reason", reason), ("mode", mode), ("author", author)):
+        if not isinstance(value, str):
+            raise HttpError(400, "%s must be a string" % key)
+    _, home = notes_state(handler)
+    scope = fleet_notes.validate_scope(note_scope(groups))
+    suggestion = fleet_notes.propose_suggestion(
+        home, scope, text, reason=reason, mode=mode, author=author)
+    handler._reply(201, {"suggestion": suggestion})
+
+
+@route("GET", "/v1/notes/{scope}", r"/v1/notes/([^/]+)", NOTE_ROLES)
+def get_notes(handler, body, role, groups):
+    """One scope's notes, their pending suggestions, and the scope itself.
+
+    A project with no note yet is seeded from its own ``NOTES.md`` on this
+    first read, so a project's existing notes are never lost.
+    """
+    state, home = notes_state(handler)
+    scope = fleet_notes.validate_scope(note_scope(groups))
+    handler._reply(200, {
+        "scope": scope,
+        "content": fleet_notes.read_notes(
+            home, scope, cockpit_projects_dir=state.projects_root),
+        "suggestions": fleet_notes.list_suggestions(home, scope=scope,
+                                                    status="pending"),
+    })
+
+
+@route("PUT", "/v1/notes/{scope}", r"/v1/notes/([^/]+)", NOTE_ROLES)
+def put_notes(handler, body, role, groups):
+    """Replace one scope's notes with ``{"content": "..."}``."""
+    error = require_keys(body or {}, {"content"}, {"content"})
+    if error:
+        raise HttpError(400, error)
+    content = body["content"]
+    if not isinstance(content, str):
+        raise HttpError(400, "content must be a string")
+    _, home = notes_state(handler)
+    scope = fleet_notes.validate_scope(note_scope(groups))
+    written = fleet_notes.write_notes(home, scope, content)
+    handler._reply(200, {"scope": scope, "content": written})
+
+
 @route("POST", "/v1/projects", r"/v1/projects", {"chat", "actions"})
 def create_project(handler, body, role, groups):
     error = require_keys(body, {"name", "url"}, {"name", "url"})
@@ -8856,6 +9284,13 @@ class Handler(BaseHTTPRequestHandler):
             if conversation_id is not None:
                 self._admin_conversation = conversation_id
                 return "admin"
+        # The per-conversation notes token the installed fleet-note-suggest
+        # helper presents: it resolves to the ``notes`` role, which reaches the
+        # one propose route and nothing else -- never a read, a write, an
+        # approval or any chat, actions or admin route.
+        notes = getattr(state, "note_tokens", None)
+        if notes is not None and notes.owner_for(digest) is not None:
+            return "notes"
         return None
 
 
@@ -9170,6 +9605,10 @@ def main(argv=None):
             bin_dir = os.path.dirname(helper)
             submit_bin = bin_dir
             turn_environ["PATH"] = bin_dir + os.pathsep + turn_environ.get("PATH", "")
+        # The guarded notes helper sits beside fleet-submit, in the same bin
+        # directory the turn's PATH already names: a session proposes a note
+        # through it and never writes a notes file.
+        install_fleet_note_suggest(vibe_home)
     if args.queue and submit_token and args.queue_submit_token:
         submit_env["FLEET_QUEUE_URL"] = str(args.queue)
         submit_env["FLEET_QUEUE_SUBMIT_TOKEN_FILE"] = os.path.abspath(
@@ -9404,6 +9843,7 @@ def main(argv=None):
                             fallback=state.fallback_role,
                             code_reviewer=live_code_reviewer,
                             review_store=code_review_store,
+                            notes_provider=state.notes_block,
                             worker_waiting=lambda cid: conversation_has_active_worker_tasks(
                                 state, cid, use_cache=True))
     admin_executor.ops = QueueAdminOps(state)
@@ -9528,6 +9968,13 @@ def main(argv=None):
                      if str(server.server_address[0]).startswith("127.")), servers[0])
     admin_url["base"] = "http://%s:%d" % (
         dialable(loopback.server_address[0]), loopback.server_address[1])
+    # The installed fleet-note-suggest helper runs in a session on this machine
+    # too, so it dials the same loopback base. Its token is minted here and
+    # kept in memory only: it resolves to the ``notes`` role and nothing else,
+    # so every conversation can propose a note and never write one.
+    submit_env["FLEET_NOTES_URL"] = admin_url["base"]
+    submit_env["FLEET_NOTES_TOKEN"] = state.note_tokens.token_for(
+        NOTE_HELPER_TOKEN_KEY)
     admin_executor.machines_url = admin_url["base"] + "/v1/machines"
     admin_executor.probe_machines = probe_machines
     # The first address serves the foreground; every other one gets a thread.

@@ -489,6 +489,107 @@ class CockpitClient:
             body["roles"] = [str(r) for r in roles]
         return self._request("POST", "/v1/settings/ai/switch-queued", body)
 
+    # -- fleet notes (global + per project, live on worker1 only) -------------
+
+    @staticmethod
+    def _note_scope(scope):
+        """One scope name, percent-encoded for a url path."""
+        name = str(scope or "").strip()
+        if not name:
+            raise ValueError("notes scope must not be empty")
+        return urllib.parse.quote(name, safe="")
+
+    def list_notes(self):
+        """GET /v1/notes -> [{"scope", "content_len", "has_content",
+        "pending_suggestions"}, ...], the fleet-wide ``global`` scope first."""
+        return self._list(self._request("GET", "/v1/notes"), "scopes",
+                          "GET /v1/notes")
+
+    def get_notes(self, scope):
+        """GET /v1/notes/{scope} -> {"scope", "content", "suggestions"}.
+
+        ``content`` is the note text ("" when there is none yet) and
+        ``suggestions`` the pending ones waiting for a person's decision. An
+        invalid scope is a CockpitError(400, ...).
+        """
+        path = "/v1/notes/" + self._note_scope(scope)
+        doc = self._request("GET", path)
+        if not isinstance(doc, dict) or not isinstance(doc.get("content"), str):
+            raise CockpitError(0, self._clean("malformed answer from GET " + path))
+        suggestions = doc.get("suggestions")
+        return {"scope": str(doc.get("scope") or scope),
+                "content": doc["content"],
+                "suggestions": suggestions if isinstance(suggestions, list) else []}
+
+    def put_notes(self, scope, content):
+        """PUT /v1/notes/{scope} {"content"} -> {"scope", "content"}.
+
+        ``content`` replaces the whole note; the answer carries the text as
+        written (a trailing newline is added server-side).
+        """
+        if not isinstance(content, str):
+            raise ValueError("content must be a string")
+        return self._request("PUT", "/v1/notes/" + self._note_scope(scope),
+                             {"content": content})
+
+    def list_note_suggestions(self, scope=None, status="pending"):
+        """GET /v1/notes/suggestions[?scope=&status=] -> [suggestion, ...].
+
+        Oldest first. ``status`` defaults to ``pending``, the suggestions a
+        person still has to decide; pass ``"approved"`` or ``"rejected"`` for
+        the resolved ones. ``status=None`` sends no filter at all, and the
+        server's own default (``pending``) then applies -- so it is the same
+        answer as ``"pending"``, never every suggestion.
+        """
+        params = []
+        if scope is not None:
+            params.append(("scope", str(scope)))
+        if status is not None:
+            params.append(("status", str(status)))
+        path = "/v1/notes/suggestions"
+        if params:
+            path += "?" + urllib.parse.urlencode(params)
+        return self._list(self._request("GET", path), "suggestions", path)
+
+    def propose_note_suggestion(self, scope, text, reason="", mode="append",
+                                author=""):
+        """POST /v1/notes/{scope}/suggestions -> the new suggestion dict.
+
+        A suggestion changes nothing by itself: it waits for a person to
+        approve it. ``mode`` is ``"append"`` (one more paragraph) or
+        ``"replace"`` (the note becomes exactly ``text``).
+        """
+        body = {"text": str(text), "mode": str(mode or "append")}
+        if reason:
+            body["reason"] = str(reason)
+        if author:
+            body["author"] = str(author)
+        path = "/v1/notes/%s/suggestions" % self._note_scope(scope)
+        doc = self._request("POST", path, body)
+        if not isinstance(doc, dict) or not isinstance(doc.get("suggestion"), dict):
+            raise CockpitError(0, self._clean("malformed answer from POST " + path))
+        return doc["suggestion"]
+
+    def approve_note_suggestion(self, suggestion_id):
+        """POST /v1/notes/suggestions/{id}/approve -> {"suggestion", "content"}.
+
+        The note is updated and ``content`` is what it now holds. An unknown id
+        is a CockpitError(404, ...); one already approved or rejected is a 409.
+        """
+        return self._request("POST", "/v1/notes/suggestions/%s/approve"
+                             % urllib.parse.quote(str(suggestion_id), safe=""),
+                             {})
+
+    def reject_note_suggestion(self, suggestion_id):
+        """POST /v1/notes/suggestions/{id}/reject -> {"suggestion"}.
+
+        The suggestion is marked rejected and the note file is left untouched;
+        the same 404/409 mapping as approve applies.
+        """
+        return self._request("POST", "/v1/notes/suggestions/%s/reject"
+                             % urllib.parse.quote(str(suggestion_id), safe=""),
+                             {})
+
     def resolve_confirm(self, conversation_id, confirm_id, decision):
         """POST /v1/conversations/{id}/confirm {"confirm_id", "decision"} ->
         {"ok": true, "status": "approved"|"cancelled", "confirm": None}.
