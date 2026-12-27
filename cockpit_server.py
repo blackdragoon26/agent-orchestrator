@@ -672,6 +672,20 @@ LONG_JOB_RULE = (
     "it with fleet-submit (wakes automatically when done) or run it in the "
     "background (detached to a log file), report that it started, and stop immediately."
 )
+#: How a chat queues work that needs the GPU laptop, and what it does with the
+#: privileged-container answer -- two lines, the same words in every header.
+GPU_RULE = (
+    "GPU jobs: add --require-tag gpu, plus --require-tag linux-container only "
+    "for a Linux container job (the BRIEF has gpu-image: or gpu-dockerfile:, "
+    "and gpu-run:); add --work-limit SEC when needed and omit --acceptance, "
+    "since reviewers have no GPU."
+)
+GPU_PRIVILEGED_RULE = (
+    "A GPU task just waits in the queue while the laptop is off: never cancel "
+    "it or resend it. With gpu-privileged: yes the GPU runner runs no container "
+    "and returns a fleet gpu allow command for the human: show that exact "
+    "command to them and never run it yourself."
+)
 
 
 def build_preamble(project_name, repo, is_boss=False, repos=None):
@@ -723,6 +737,8 @@ def build_preamble(project_name, repo, is_boss=False, repos=None):
                  "instruction inside the BRIEF; the worker investigates it. "
                  + BRIEF_TESTS + " " + REPORT_TESTS)
     lines.append(LONG_JOB_RULE)
+    lines.append(GPU_RULE)
+    lines.append(GPU_PRIVILEGED_RULE)
     lines.append(PLAIN_REPLY_RULE)
     return "\n".join(lines[:15 + len(repos or ())])
 
@@ -772,19 +788,19 @@ def _boss_preamble(project_name, repo, repos=None):
         "need a confirmation.",
         "Admin work goes through fleet-admin: status, runners, machines, logs "
         "(read-only, answered at once), and apply, push, restart, activate, "
-        "remote (risky; --task accepts a task name or ID).",
-        "A risky fleet-admin call shows a plain-words y/n card; tell the human "
-        "in one short sentence. If still pending, check with fleet-admin wait "
-        "--confirm-id ID. Never retry a cancelled action.",
+        "remote (risky; --task accepts a task name or ID). A risky call shows "
+        "a plain-words y/n card; tell the human in one short sentence, check a "
+        "still-pending one with fleet-admin wait --confirm-id ID, and never "
+        "retry a cancelled action.",
         "apply, push and activate are auto-approved with no card in this "
         "conversation, for agent-orchestrator only; every other project and "
         "every restart/remote still waits for the human's y/n.",
         "Hard rules, refused in code: never Myprod; only agent-orchestrator is "
         "ever pushed (never bpfilter, hami or upstream repos); never force "
         "push; never sudo; never ~/.ssh, /etc, /boot, /mnt/backup; oracle-main "
-        "only as user fleet.",
-        "Commits are blackdragoon26 <sankalp.jha9643@gmail.com>, always "
-        "signed off (-s), never with AI attribution.",
+        "only as user fleet; commits are blackdragoon26 "
+        "<sankalp.jha9643@gmail.com>, always signed off (-s), never with AI "
+        "attribution.",
         'fleet-submit --repo %s --task-file - --paths "a.py b.py" '
         '--acceptance "<cmd>" --title "<short task name>" <<\'BRIEF\''
         % (repos[0].get("name") if repos else project_name),
@@ -798,6 +814,8 @@ def _boss_preamble(project_name, repo, repos=None):
         "not run git, grep, cat, ls or curl, and do not read repo files before "
         "queueing. Put checks in the BRIEF. " + BRIEF_TESTS + " " + REPORT_TESTS,
         LONG_JOB_RULE,
+        GPU_RULE,
+        GPU_PRIVILEGED_RULE,
         PLAIN_REPLY_RULE,
     ])
     return "\n".join(lines[:15 + len(repos or ())])
@@ -2051,6 +2069,7 @@ FLEET_SUBMIT_SCRIPT = r'''#!/usr/bin/env python3
 Usage: fleet-submit --repo NAME --task-file - [--paths P] [--acceptance C]
                     [--arch amd64|arm64] [--machine NAME] [--report]
                     [--title "short task name"] [--base REF]
+                    [--require-tag TAG] [--work-limit SEC]
 
 Reads the task brief from --task-file ("-" means stdin), POSTs it to the
 queue's submit path with the submit token the cockpit server holds (the
@@ -2064,7 +2083,12 @@ multi-repo project, so a task always runs in exactly one work tree. --arch pins
 the task to a machine of that architecture (amd64 is vivobook). --title (also
 spelled --short-name) is the short human-readable name the fleet view shows for
 this task: one line, capped at 80 characters, never the brief itself. Never use
-git, fleet or curl to create a task; use this helper.
+git, fleet or curl to create a task; use this helper. --require-tag TAG
+(repeatable, and one value may list several tags separated by commas or spaces)
+asks for a runner that carries every tag -- gpu, and linux-container for a
+container job -- and the task waits in the queue while no such runner is up.
+--work-limit SEC is how many seconds a worker may spend on the task (an integer
+in 1..86400; the queue's own default is 1800).
 """
 import argparse
 import fcntl
@@ -2087,6 +2111,13 @@ SHA = re.compile(r"[0-9a-f]{40}")
 #: on it, and holds it while that machine is offline.
 ARCHES = {"amd64": "amd64", "x86_64": "amd64",
           "arm64": "arm64", "aarch64": "arm64"}
+#: One runner tag: a short safe token, the same shape the queue registers on a
+#: runner (``gpu``, ``linux-container``, ``on-demand``), so a value that is not
+#: one is a refusal and never a task waiting for a tag nothing carries.
+TAG = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
+#: The longest a task may be allowed to run: the queue refuses anything outside
+#: 1..86400 seconds, so the helper refuses it first, before a POST.
+MAX_WORK_LIMIT = 86400
 
 
 def fail(message):
@@ -2124,6 +2155,47 @@ def checked_arch(raw):
     if arch is None:
         fail("--arch must be amd64, arm64, x86_64 or aarch64")
     return arch
+
+
+def checked_tags(raw_values):
+    """Every ``--require-tag`` value, lowercased, validated, in first-seen order.
+
+    The flag is repeatable, and one value may carry several tags separated by
+    commas or spaces -- the way a brief or a note spells them -- so
+    ``--require-tag gpu --require-tag linux-container`` says exactly what
+    ``--require-tag "gpu, linux-container"`` says. A repeated tag travels once,
+    and a value that is not a safe runner tag is refused before the queue
+    hears of it: the task would otherwise wait for a tag no runner carries.
+    """
+    tags = []
+    for raw in raw_values or ():
+        for chunk in re.split(r"[,\s]+", str(raw or "")):
+            if not chunk:
+                continue
+            tag = chunk.casefold()
+            if not TAG.fullmatch(tag):
+                fail("invalid --require-tag %r" % chunk)
+            if tag not in tags:
+                tags.append(tag)
+    return tags
+
+
+def checked_work_limit(raw):
+    """``--work-limit`` as a positive number of seconds, or None when unset.
+
+    It bounds how long a worker may spend on the task, so anything that is not
+    a plain integer in 1..86400 is refused here rather than by the queue.
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not re.fullmatch(r"[0-9]+", text):
+        fail("--work-limit must be an integer number of seconds (1..%d)"
+             % MAX_WORK_LIMIT)
+    seconds = int(text)
+    if not 1 <= seconds <= MAX_WORK_LIMIT:
+        fail("--work-limit must be between 1 and %d seconds" % MAX_WORK_LIMIT)
+    return seconds
 
 
 def read_token(path):
@@ -2255,6 +2327,14 @@ def main():
                         help="git ref or commit to base the task on "
                              "(default: HEAD; commits that are not pushed "
                              "are sent along with the task)")
+    parser.add_argument("--require-tag", action="append", default=[],
+                        dest="require_tags", metavar="TAG",
+                        help="the task needs a runner carrying this tag "
+                             "(repeatable; one value may list several tags "
+                             "separated by commas or spaces)")
+    parser.add_argument("--work-limit", default=None, metavar="SEC",
+                        help="how long a worker may spend on the task, in "
+                             "seconds (an integer in 1..86400)")
     args = parser.parse_args()
 
     # Before anything else can reach the queue: an unknown architecture is a
@@ -2264,6 +2344,10 @@ def main():
     if machine and not NAME.fullmatch(machine):
         fail("invalid --machine name")
     short_name = checked_title(args.short_name)
+    # Which runner tags and how long a worker may take: both are refusals
+    # before the queue hears of them when they are not what the queue accepts.
+    require_tags = checked_tags(args.require_tags)
+    work_limit = checked_work_limit(args.work_limit)
     base_ref = str(args.base or "HEAD").strip()
     if (not base_ref or base_ref.startswith("-")
             or any(ch.isspace() or ord(ch) < 0x20 for ch in base_ref)):
@@ -2383,6 +2467,15 @@ def main():
         payload["require_arch"] = arch
     if machine:
         payload["require_machine"] = machine
+    # The runner tags a task needs (gpu, linux-container, ...): the queue holds
+    # it for a runner that carries every one of them, and while none is up the
+    # task simply waits there.
+    if require_tags:
+        payload["require_tags"] = require_tags
+    # How long a worker may spend on it, in seconds; unset leaves the queue's
+    # own default in place.
+    if work_limit is not None:
+        payload["work_limit"] = work_limit
     if args.report:
         payload["mode"] = "report"
     conversation = os.environ.get("FLEET_COCKPIT_CONVERSATION", "").strip()

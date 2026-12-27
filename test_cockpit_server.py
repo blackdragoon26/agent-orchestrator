@@ -4890,6 +4890,68 @@ class FleetSubmitScriptArchTest(_FleetSubmitHarness):
         self.assertNotIn("require_arch", self.bodies()[-1])
 
 
+class FleetSubmitGpuFlagsTest(_FleetSubmitHarness):
+    """``--require-tag`` and ``--work-limit``: how a GPU job is queued.
+
+    The GPU laptop is a runner with the ``gpu`` tag, so a task that needs it
+    travels with ``require_tags`` and waits in the queue while that runner is
+    offline. Both fields are the queue's own (``require_tags`` / ``work_limit``),
+    and both values are checked here, before a POST.
+    """
+
+    def submitted(self, *extra, expect=0):
+        proc = subprocess.run(self.argv(*extra), capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, env=self.env, timeout=120)
+        self.assertEqual(proc.returncode, expect, proc.stderr)
+        return proc
+
+    def bodies(self):
+        return [json.loads(call["body"]) for call in self.queue.calls()
+                if call["path"] == "/v1/tasks"]
+
+    def test_gpu_tags_and_work_limit_reach_the_queue(self):
+        proc = self.submitted("--require-tag", "gpu",
+                              "--require-tag", "linux-container",
+                              "--work-limit", "3600")
+        self.assertEqual(proc.stdout, "t_new\n")
+        body = self.bodies()[-1]
+        self.assertEqual(body["require_tags"], ["gpu", "linux-container"])
+        self.assertEqual(body["work_limit"], 3600)
+
+    def test_one_value_may_carry_several_tags_lowercased_and_deduplicated(self):
+        self.submitted("--require-tag", "GPU, Linux-Container gpu",
+                       "--require-tag", "linux-container")
+        self.assertEqual(self.bodies()[-1]["require_tags"],
+                         ["gpu", "linux-container"])
+
+    def test_without_the_flags_neither_field_is_sent(self):
+        self.submitted()
+        body = self.bodies()[-1]
+        self.assertNotIn("require_tags", body)
+        self.assertNotIn("work_limit", body)
+
+    def test_an_unsafe_tag_is_refused_before_the_queue_hears_of_it(self):
+        for bad in ("gpu/x", "gpu!", "-gpu", "a" * 33, "gpu:x"):
+            proc = self.submitted("--require-tag", "gpu",
+                                  "--require-tag", bad, expect=2)
+            self.assertEqual(proc.stdout, "")
+            self.assertIn("--require-tag", proc.stderr)
+        self.assertEqual(self.bodies(), [])
+
+    def test_an_impossible_work_limit_is_refused_before_the_queue_hears_of_it(self):
+        for bad in ("0", "-1", "-3600", "abc", "3600.5", "86401", "1e3", ""):
+            proc = self.submitted("--work-limit", bad, expect=2)
+            self.assertEqual(proc.stdout, "")
+            self.assertIn("--work-limit", proc.stderr)
+        self.assertEqual(self.bodies(), [])
+
+    def test_the_limits_of_the_work_limit_are_accepted(self):
+        self.submitted("--work-limit", "1")
+        self.assertEqual(self.bodies()[-1]["work_limit"], 1)
+        self.submitted("--work-limit", "86400")
+        self.assertEqual(self.bodies()[-1]["work_limit"], 86400)
+
+
 class TestCockpitCLIDefaults(unittest.TestCase):
     """The defaults the shipped unit files depend on, read from the parser."""
 
@@ -5014,6 +5076,56 @@ class TestPreambleArchLine(unittest.TestCase):
         self.assertIn("--arch amd64", preamble)
         self.assertIn("offline", preamble)
         self.assertLessEqual(len(preamble.splitlines()), 15)
+
+
+class TestPreambleGpuLines(unittest.TestCase):
+    """Every header teaches a GPU job: the tags, the wait, the human's allow.
+
+    The GPU laptop is a runner with the ``gpu`` tag, so a GPU task is queued
+    with ``--require-tag gpu`` and simply waits while that machine is off. A
+    ``gpu-privileged: yes`` job is not run by the GPU runner at all: it hands
+    back a ``fleet gpu allow`` command for the human, and no chat may run it.
+    """
+
+    def preambles(self):
+        return (cockpit_server.build_preamble("proj", ""),
+                cockpit_server.build_preamble("proj", "", is_boss=True))
+
+    def test_both_headers_name_the_gpu_tags_and_the_work_limit(self):
+        for preamble in self.preambles():
+            self.assertIn("--require-tag gpu", preamble)
+            self.assertIn("--require-tag linux-container", preamble)
+            self.assertIn("gpu-image:", preamble)
+            self.assertIn("--work-limit SEC", preamble)
+            # reviewers have no GPU, so a GPU task carries no --acceptance
+            self.assertIn("omit --acceptance", preamble)
+            self.assertLessEqual(len(preamble.splitlines()), 15)
+
+    def test_both_headers_tag_linux_container_only_for_container_jobs(self):
+        # gpu-run: alone is a native GPU job on the host, so a runner carrying
+        # gpu runs it: adding linux-container there would park plain GPU jobs
+        # on a container runner that never claims them. Only gpu-image: or
+        # gpu-dockerfile: make the job a Linux container job.
+        for preamble in self.preambles():
+            self.assertIn("only for a Linux container job", preamble)
+            self.assertIn("gpu-image: or gpu-dockerfile:", preamble)
+            self.assertIn("and gpu-run:", preamble)
+            self.assertNotIn("or gpu-run:", preamble)
+            self.assertNotIn("gpu-image:/gpu-dockerfile:/gpu-run:", preamble)
+            self.assertLessEqual(len(preamble.splitlines()), 15)
+
+    def test_both_headers_say_a_gpu_task_waits_instead_of_being_resent(self):
+        for preamble in self.preambles():
+            self.assertIn("waits in the queue while the laptop is off", preamble)
+            self.assertIn("never cancel it or resend it", preamble)
+            self.assertNotIn("cancel the task", preamble)
+
+    def test_both_headers_leave_the_privileged_allow_command_to_the_human(self):
+        for preamble in self.preambles():
+            self.assertIn("gpu-privileged: yes", preamble)
+            self.assertIn("fleet gpu allow", preamble)
+            self.assertIn("show that exact command", preamble)
+            self.assertIn("never run it yourself", preamble)
 
 
 class TestPreambleTitleLine(unittest.TestCase):
