@@ -9478,7 +9478,15 @@ class NotesScreen(ModalScreen):
 
     Text typed but not saved is a *draft*: switching scope keeps it (the way
     the chat keeps an unsent message), coming back to that scope shows it
-    again, and reverting the text to what the server last sent drops it.
+    again, reverting the text to what the server last sent drops it -- and
+    ``escape`` keeps it too, because the dict holding the drafts belongs to the
+    app, not to this screen.  A ``put_notes`` answering after that close still
+    reports: on the dashboard's status line, through ``_report_status``.
+
+    Saves are serialized on the app's own lock, so two quick ``ctrl+s`` presses
+    queue instead of racing and the newer text always lands last; and the
+    editor's document is only reloaded when the server really changed the text,
+    which keeps the cursor and the undo history across the save.
 
     The scope row is ``HorizontalScroll`` of one-row borderless buttons: labels
     are truncated *before* the ``(N)`` badge is appended, so a long project name
@@ -9518,7 +9526,8 @@ class NotesScreen(ModalScreen):
         Binding("ctrl+right", "next_scope", "Next scope", show=False, priority=True),
     ]
 
-    def __init__(self, cockpit, initial_scope="global", ascii_only=False, **kwargs):
+    def __init__(self, cockpit, initial_scope="global", ascii_only=False,
+                 drafts=None, save_lock=None, scope_gen=None, **kwargs):
         super().__init__(**kwargs)
         self.cockpit = cockpit
         scope = str(initial_scope or "").strip() or "global"
@@ -9530,8 +9539,19 @@ class NotesScreen(ModalScreen):
         self._loaded_scope = None
         #: The text the server last gave (or accepted) for ``_loaded_scope``.
         self._saved_text = ""
-        #: Text typed and not saved, per scope, kept across scope switches.
-        self._drafts = {}
+        #: Text typed and not saved, per scope, kept across scope switches -- and
+        #: across a close/reopen: the app hands in its own dict, so a draft
+        #: survives ``escape`` the way an unsent chat message does.  A bare
+        #: screen (a test, a standalone harness) gets a fresh one.
+        self._drafts = drafts if isinstance(drafts, dict) else {}
+        #: One ``put_notes`` at a time (the app's own lock when it hands one in),
+        #: so a second ``ctrl+s`` waits for the first write to answer and the
+        #: newest text is always the one that lands last on the server.
+        self._save_lock = save_lock if save_lock is not None else asyncio.Lock()
+        #: Set by ``escape``: this screen is closing.  It has no status line to
+        #: talk to any more, so a late answer reports on the dashboard instead.
+        #: (Never ``_closed``: ``MessagePump`` owns that name.)
+        self._notes_closed = False
         self.ascii_only = bool(ascii_only)
         #: ``[{"scope", "pending_suggestions"}, ...]``, ``global`` first.
         self._scopes = []
@@ -9541,7 +9561,7 @@ class NotesScreen(ModalScreen):
         self._load_seq = 0
         #: Bumped by every successful save, per scope: a read that started
         #: before the save answered stale text and has to read again.
-        self._scope_gen = {}
+        self._scope_gen = scope_gen if isinstance(scope_gen, dict) else {}
         #: One repaint of the scope row at a time (see ``_render_scopes``).
         self._render_lock = asyncio.Lock()
         #: Why ``list_notes()`` failed, kept on the status line while it stays.
@@ -9588,9 +9608,10 @@ class NotesScreen(ModalScreen):
 
         ``is_mounted`` -- never ``app.screen is self`` -- is the liveness test:
         the command palette (``ctrl+p``) pushes another screen on top, and an
-        answer landing under it must still reach this screen's editor.
+        answer landing under it must still reach this screen's editor.  A screen
+        that ``escape`` has closed, on the other hand, wants nothing more.
         """
-        if not self.is_mounted:
+        if self._notes_closed or not self.is_mounted:
             return False
         if seq is not None and seq != self._load_seq:
             return False
@@ -9649,6 +9670,50 @@ class NotesScreen(ModalScreen):
             return
         try:
             widget.update(Text(_clean(text)))
+        except Exception:
+            pass
+
+    def _app_ref(self):
+        """The app this screen belongs to, captured before an await.
+
+        Once ``escape`` has popped the screen the widget tree is gone, so the
+        reference has to be taken while it still resolves; a screen built off
+        the app (a unit test) simply gets ``None``.
+        """
+        try:
+            return self.app
+        except Exception:
+            return None
+
+    def _report_status(self, app, text) -> None:
+        """Say ``text`` on this screen's line, or on the dashboard once it's shut.
+
+        A ``put_notes`` (or a decision) that answers *after* ``escape`` has no
+        editable screen left to talk to, and the news still matters: the draft
+        was either saved or is still local.  It goes to the app's own status
+        line, on the reference captured when the call started.
+        """
+        if not self._notes_closed and self.is_mounted:
+            self._set_status(text)
+            return
+        try:
+            app._set_status(text)
+        except Exception:
+            pass
+
+    def _restore_cursor(self, editor, cursor) -> None:
+        """Put ``cursor`` back on ``editor``, clamped to the document it holds."""
+        try:
+            row, col = cursor
+            row = int(row)
+            col = int(col)
+        except (TypeError, ValueError):
+            return
+        lines = str(editor.text or "").split("\n") or [""]
+        row = max(0, min(row, len(lines) - 1))
+        col = max(0, min(col, len(lines[row])))
+        try:
+            editor.cursor_location = (row, col)
         except Exception:
             pass
 
@@ -9986,7 +10051,22 @@ class NotesScreen(ModalScreen):
         return [dict(entry) for entry in suggestions if isinstance(entry, dict)]
 
     async def _save(self) -> None:
-        """Write the editor's text back to the loaded scope."""
+        """Write the editor's text back to the loaded scope.
+
+        ``target`` and ``text`` are read *before* the lock is awaited, so the
+        two quick ``ctrl+s`` presses of a keyboard repeat queue up: the second
+        ``put_notes`` only leaves after the first has answered, and the newer
+        text is therefore always the one that lands last on the server.  The
+        lock belongs to the app, so a screen reopened mid-save queues behind it
+        rather than racing it.
+
+        The document is only reloaded when the server actually changed the text
+        (a normalizing server adding a trailing newline): the ``TextArea.text``
+        setter resets the cursor to the top and throws the undo history away, so
+        an echo of the text that is already in the editor is left alone.  When
+        the text really is replaced, the cursor is put back where it was.
+        """
+        app = self._app_ref()
         target = self._loaded_scope
         editor = self._editor()
         if target is None or target != self._scope or editor is None:
@@ -9994,33 +10074,40 @@ class NotesScreen(ModalScreen):
             return
         text = str(editor.text or "")
         self._set_status("saving %s" % target)
-        try:
-            res = await asyncio.to_thread(self.cockpit.put_notes, target, text)
-        except Exception as exc:
-            # The typed text stays exactly where it is (in the editor, or as the
-            # scope's draft); a failed save never writes over it.
-            if not self.is_mounted:
+        async with self._save_lock:
+            try:
+                res = await asyncio.to_thread(self.cockpit.put_notes, target, text)
+            except Exception as exc:
+                # The typed text stays exactly where it is (in the editor, or as
+                # the scope's draft); a failed save never writes over it.  After
+                # ``escape`` that draft is the app's, and the dashboard is the
+                # line that can still say the save failed.
+                self._report_status(app, "could not save %s: %s" % (
+                    target, _clean(str(exc)) or "put_notes failed"))
                 return
-            self._set_status("could not save %s: %s" % (
-                target, _clean(str(exc)) or "put_notes failed"))
-            return
-        self._scope_gen[target] = self._scope_gen.get(target, 0) + 1
-        saved = text
-        if isinstance(res, dict) and isinstance(res.get("content"), str):
-            saved = res["content"]
-        if self._loaded_scope == target:
-            self._saved_text = saved
-            current = self._editor()
-            if current is not None and str(current.text or "") == text:
-                try:
-                    current.text = saved
-                except Exception:
-                    pass
-        elif self._drafts.get(target) == text:
-            # The scope was left while the save ran: the draft it came from is
-            # now on the server, so it is not a draft any more.
-            self._drafts.pop(target, None)
-        self._set_status("saved %s" % target)
+            self._scope_gen[target] = self._scope_gen.get(target, 0) + 1
+            saved = text
+            if isinstance(res, dict) and isinstance(res.get("content"), str):
+                saved = res["content"]
+            if (not self._notes_closed and self.is_mounted
+                    and self._loaded_scope == target):
+                self._saved_text = saved
+                current = self._editor()
+                if (current is not None and saved != text
+                        and str(current.text or "") == text):
+                    cursor = current.cursor_location
+                    try:
+                        current.text = saved
+                    except Exception:
+                        pass
+                    else:
+                        self._restore_cursor(current, cursor)
+            elif self._drafts.get(target) == text:
+                # The scope was left (or the screen closed) while the save ran:
+                # the draft it came from is now on the server, so it is not a
+                # draft any more.
+                self._drafts.pop(target, None)
+            self._report_status(app, "saved %s" % target)
 
     # ------------------------------------------------------------------
     # Deciding a suggestion
@@ -10040,6 +10127,7 @@ class NotesScreen(ModalScreen):
         sid = str(suggestion_id or "")
         if not sid or sid in self._inflight_suggestions:
             return
+        app = self._app_ref()
         self._inflight_suggestions.add(sid)
         target = self._scope
         res = None
@@ -10051,17 +10139,16 @@ class NotesScreen(ModalScreen):
             error = exc
         finally:
             self._inflight_suggestions.discard(sid)
-        if not self.is_mounted:
-            return
         if error is not None:
-            self._set_status("could not approve: %s" % (
+            self._report_status(app, "could not approve: %s" % (
                 _clean(str(error)) or "approve failed"))
             # The card was painted *disabled and unmapped* while this call was
             # in flight (a repaint that ran meanwhile, of another card or from
             # a scope switch, sees the id as busy).  The guard is released now,
             # so repaint: without this the card left on screen would keep dead
             # Approve/Reject buttons until the scope were reloaded.
-            await self._render_suggestions()
+            if not self._notes_closed and self.is_mounted:
+                await self._render_suggestions()
             return
         doc = res if isinstance(res, dict) else {}
         suggestion = doc.get("suggestion")
@@ -10071,10 +10158,15 @@ class NotesScreen(ModalScreen):
         # From here to the first ``await`` everything is applied at once.
         self._scope_gen[mut_scope] = self._scope_gen.get(mut_scope, 0) + 1
         self._decrement_pending(mut_scope)
-        need_reload = False
         # The server's text is now the truth for that scope: a draft that was
-        # typed against the pre-approval note would silently shadow it.
+        # typed against the pre-approval note would silently shadow it.  That
+        # holds after ``escape`` too -- the draft is the app's, and it is stale
+        # either way -- so the pop comes before the liveness check.
         self._drafts.pop(mut_scope, None)
+        if self._notes_closed or not self.is_mounted:
+            self._report_status(app, "approved %s in %s" % (sid, mut_scope))
+            return
+        need_reload = False
         if self._scope == mut_scope and self._loaded_scope == mut_scope:
             self._load_seq += 1
             if isinstance(new_content, str):
@@ -10106,6 +10198,7 @@ class NotesScreen(ModalScreen):
         sid = str(suggestion_id or "")
         if not sid or sid in self._inflight_suggestions:
             return
+        app = self._app_ref()
         self._inflight_suggestions.add(sid)
         target = self._scope
         res = None
@@ -10117,13 +10210,12 @@ class NotesScreen(ModalScreen):
             error = exc
         finally:
             self._inflight_suggestions.discard(sid)
-        if not self.is_mounted:
-            return
         if error is not None:
-            self._set_status("could not reject: %s" % (
+            self._report_status(app, "could not reject: %s" % (
                 _clean(str(error)) or "reject failed"))
             # Same reason as ``_approve``: hand the card its buttons back.
-            await self._render_suggestions()
+            if not self._notes_closed and self.is_mounted:
+                await self._render_suggestions()
             return
         doc = res if isinstance(res, dict) else {}
         suggestion = doc.get("suggestion")
@@ -10133,6 +10225,10 @@ class NotesScreen(ModalScreen):
         self._decrement_pending(mut_scope)
         need_reload = False
         # A rejection changes no note, so neither the editor nor a draft moves.
+        # The news still has somewhere to go after ``escape``: the dashboard.
+        if self._notes_closed or not self.is_mounted:
+            self._report_status(app, "rejected %s in %s" % (sid, mut_scope))
+            return
         if self._scope == mut_scope and self._loaded_scope == mut_scope:
             self._suggestions = [item for item in self._suggestions
                                  if str(item.get("id") or "") != sid]
@@ -10192,7 +10288,17 @@ class NotesScreen(ModalScreen):
         self._cycle_scope(-1)
 
     def action_back(self) -> None:
-        """``escape``: close the screen, in-flight loads and all."""
+        """``escape``: keep the draft, then close the screen, in-flight calls and all.
+
+        Typed-but-unsaved text is stashed first, on the dict the app owns, so
+        reopening the notes (``n``) shows it again -- and a call still in flight
+        reports on the dashboard instead of a screen that no longer exists.
+        ``_loaded_scope`` goes to ``None`` so nothing can mistake the closed
+        screen for one that still holds a note.
+        """
+        self._stash_draft()
+        self._notes_closed = True
+        self._loaded_scope = None
         self.app.pop_screen()
 
 
@@ -11482,6 +11588,17 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # here for the same reason as the queues, so Esc, another chat or a
         # restart of the screen never loses a long paste that was not sent.
         self._chat_drafts = {}
+        # The notes drafts, one per scope, and the clock of their saves: owned
+        # here for the same reason as the chat's, so pressing escape -- or
+        # reopening with ``n`` while a ``put_notes`` is still on the wire -- can
+        # never lose text that was typed but not saved.
+        self._notes_drafts = {}
+        #: One ``put_notes`` at a time across every notes screen this app opens,
+        #: so two quick ``ctrl+s`` presses can never land older text last.
+        self._notes_save_lock = asyncio.Lock()
+        #: Bumped per scope on every save (and approval), shared with each notes
+        #: screen: a read that started before the write answered stale text.
+        self._notes_scope_gen = {}
         self._frame = 0
         self._apply_result = None
         # Two-step apply confirmation: (task_id, armed_at) or None, plus the
@@ -11961,7 +12078,14 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         name = fleet_tui_model.project_name(self._active_project)
         scope = name if name and name != fleet_tui_model.ALL_PROJECT else "global"
         self.push_screen(
-            NotesScreen(cockpit, initial_scope=scope, ascii_only=self.ascii_only)
+            NotesScreen(
+                cockpit,
+                initial_scope=scope,
+                ascii_only=self.ascii_only,
+                drafts=self._notes_drafts,
+                save_lock=self._notes_save_lock,
+                scope_gen=self._notes_scope_gen,
+            )
         )
 
     def action_new_project(self) -> None:

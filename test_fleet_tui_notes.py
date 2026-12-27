@@ -14,6 +14,7 @@ now on screen -- no stale note in the editor, no card of a scope already left.
 import asyncio
 import shutil
 import tempfile
+import threading
 import unittest
 
 # test_fleet_tui goes first: without Textual it puts stand-ins in place.
@@ -58,6 +59,12 @@ class _NotesCockpit:
         self.put_errors = {}
         self.put_gate = None
         self.put_replies = {}
+        #: How many ``put_notes`` calls are inside this fake right now, and the
+        #: high-water mark over the whole test: the screen serializes its saves,
+        #: so a second write must wait and the mark must stay at 1.
+        self.put_concurrent = 0
+        self.put_max_concurrent = 0
+        self._put_count_lock = threading.Lock()
         self.approve_gates = {}
         self.approve_errors = {}
         self.reject_gates = {}
@@ -127,16 +134,24 @@ class _NotesCockpit:
     def put_notes(self, scope, content):
         scope = str(scope)
         self._record("put_notes", (scope, content))
-        self._wait(self.put_gate)
-        error = self.put_errors.get(scope)
-        if error is not None:
-            raise error
-        doc = self.notes.setdefault(scope, {"content": "", "suggestions": []})
-        doc["content"] = str(content)
-        reply = self.put_replies.get(scope)
-        if callable(reply):
-            return reply(content)
-        return {"scope": scope, "content": str(content)}
+        with self._put_count_lock:
+            self.put_concurrent += 1
+            self.put_max_concurrent = max(self.put_max_concurrent,
+                                          self.put_concurrent)
+        try:
+            self._wait(self.put_gate)
+            error = self.put_errors.get(scope)
+            if error is not None:
+                raise error
+            doc = self.notes.setdefault(scope, {"content": "", "suggestions": []})
+            doc["content"] = str(content)
+            reply = self.put_replies.get(scope)
+            if callable(reply):
+                return reply(content)
+            return {"scope": scope, "content": str(content)}
+        finally:
+            with self._put_count_lock:
+                self.put_concurrent -= 1
 
     # -- the two decisions -------------------------------------------------
     def _take_suggestion(self, suggestion_id):
@@ -1499,6 +1514,249 @@ class TestNotesSuggestionRaces(_NotesCase):
                 self.assertEqual(len(self._pane_children(screen)), 1)
                 self.assertEqual(self._pane_notice(screen), "No pending suggestions")
                 self.assertEqual(self._labels(screen)[0], "Global")
+
+        asyncio.run(_run())
+
+
+class TestNotesDraftsAcrossClose(_NotesCase):
+    """``escape`` keeps the drafts (the app owns them); late saves report there.
+
+    The drafts, the save lock and the per-scope generation counters belong to
+    ``FleetTuiApp``, so closing the screen never loses typed text and reopening
+    it with ``n`` shows that text again.  A ``put_notes`` that answers after the
+    close has no screen left to talk to: its news goes to the dashboard's
+    ``#status`` line instead.
+    """
+
+    @staticmethod
+    def _dashboard_status(app):
+        return _widget_plain(app.query_one("#status"))
+
+    def test_escape_keeps_the_draft_of_every_scope_and_n_shows_it_again(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {"content": "fleet note"},
+                                     "alpha": {"content": "alpha note"}})
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                screen.query_one("#notes-editor").text = "global draft"
+                await pilot.press("ctrl+right")
+                self.assertTrue(await self._loaded(pilot, screen, "alpha"))
+                screen.query_one("#notes-editor").text = "alpha draft"
+                await pilot.press("escape")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.NotesScreen),
+                    )
+                )
+                # both drafts are the app's now, not the closed screen's
+                self.assertIs(screen._drafts, app._notes_drafts)
+                self.assertEqual(app._notes_drafts,
+                                 {"global": "global draft",
+                                  "alpha": "alpha draft"})
+                self.assertEqual(cockpit.names("put_notes"), [])
+                # ``n`` again: global first, its draft already in the editor
+                again = await self._open(pilot, app)
+                self.assertIsNotNone(again)
+                self.assertIsNot(again, screen)
+                self.assertTrue(await self._loaded(pilot, again, "global"))
+                self.assertEqual(self._editor_text(again), "global draft")
+                await pilot.press("ctrl+right")
+                self.assertTrue(await self._loaded(pilot, again, "alpha"))
+                self.assertEqual(self._editor_text(again), "alpha draft")
+
+        asyncio.run(_run())
+
+    def test_a_save_failing_after_escape_reports_on_the_dashboard(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {"content": "note"}})
+            cockpit.put_gate = asyncio.Event()
+            cockpit.put_errors["global"] = _notes_error("disk full")
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await self._bind_loop(cockpit)
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                screen.query_one("#notes-editor").text = "unsaved work"
+                await pilot.press("ctrl+s")
+                self.assertTrue(
+                    await _until(pilot, lambda: bool(cockpit.names("put_notes")))
+                )
+                await pilot.press("escape")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.NotesScreen),
+                    )
+                )
+                self.assertEqual(app._notes_drafts.get("global"), "unsaved work")
+                cockpit.put_gate.set()
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: "could not save global"
+                        in self._dashboard_status(app),
+                    ),
+                    "a save failing after escape must report on the dashboard",
+                )
+                self.assertIn("disk full", self._dashboard_status(app))
+                # the text is still a draft, and reopening brings it back
+                self.assertEqual(app._notes_drafts.get("global"), "unsaved work")
+                self.assertEqual(cockpit.notes["global"]["content"], "note")
+                again = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, again, "global"))
+                self.assertEqual(self._editor_text(again), "unsaved work")
+
+        asyncio.run(_run())
+
+    def test_a_save_landing_after_escape_clears_the_draft_and_reports_it(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {"content": "note"}})
+            cockpit.put_gate = asyncio.Event()
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await self._bind_loop(cockpit)
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                screen.query_one("#notes-editor").text = "kept by the server"
+                await pilot.press("ctrl+s")
+                self.assertTrue(
+                    await _until(pilot, lambda: bool(cockpit.names("put_notes")))
+                )
+                await pilot.press("escape")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: not isinstance(app.screen, fleet_tui.NotesScreen),
+                    )
+                )
+                self.assertEqual(app._notes_drafts.get("global"),
+                                 "kept by the server")
+                cockpit.put_gate.set()
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: app._notes_drafts.get("global") is None,
+                    ),
+                    "a save that landed must drop the draft it came from",
+                )
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: "saved global" in self._dashboard_status(app),
+                    ),
+                    "a save landing after escape must report on the dashboard",
+                )
+                self.assertEqual(cockpit.notes["global"]["content"],
+                                 "kept by the server")
+                # nothing is left as a draft, so ``n`` shows the server's text
+                again = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, again, "global"))
+                self.assertEqual(self._editor_text(again), "kept by the server")
+
+        asyncio.run(_run())
+
+
+class TestNotesSaveKeepsTheCursor(_NotesCase):
+    """A save must not reload the document, which would jump the cursor home."""
+
+    def test_an_echoed_save_leaves_the_cursor_where_it_was(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {"content": "one\ntwo\nthree"}})
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                editor = screen.query_one("#notes-editor")
+                editor.text = "one\nchanged two\nthree"
+                editor.cursor_location = (1, 7)
+                await pilot.press("ctrl+s")
+                self.assertTrue(
+                    await _until(pilot, lambda: "saved" in self._status(screen))
+                )
+                # the server echoed the text back: no reload, no jumped cursor
+                self.assertEqual(editor.cursor_location, (1, 7))
+                self.assertEqual(editor.text, "one\nchanged two\nthree")
+                self.assertEqual(cockpit.notes["global"]["content"],
+                                 "one\nchanged two\nthree")
+
+        asyncio.run(_run())
+
+    def test_a_normalized_save_puts_the_cursor_back_after_the_reload(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {"content": "one\ntwo\nthree"}})
+            # a server that normalizes: every note it stores ends in a newline
+            cockpit.put_replies["global"] = lambda content: {
+                "scope": "global", "content": content + "\n"}
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                editor = screen.query_one("#notes-editor")
+                editor.text = "one\ntwo three\nfour"
+                editor.cursor_location = (1, 3)
+                await pilot.press("ctrl+s")
+                self.assertTrue(
+                    await _until(pilot, lambda: "saved" in self._status(screen))
+                )
+                # the server really changed the text, so the document reloads --
+                # but the cursor goes back to where it was, not to (0, 0)
+                self.assertEqual(editor.text, "one\ntwo three\nfour\n")
+                self.assertEqual(editor.cursor_location, (1, 3))
+                self.assertEqual(screen._saved_text, "one\ntwo three\nfour\n")
+
+        asyncio.run(_run())
+
+
+class TestNotesSaveSerialization(_NotesCase):
+    """Two quick ``ctrl+s`` presses queue: the newer text always lands last."""
+
+    def test_two_quick_saves_wait_for_each_other_and_the_newer_text_wins(self):
+        async def _run():
+            cockpit = _NotesCockpit({"global": {"content": ""}})
+            cockpit.put_gate = asyncio.Event()
+            app = self._app(cockpit)
+            async with app.run_test(size=(140, 44)) as pilot:
+                await self._bind_loop(cockpit)
+                await pilot.pause(0.1)
+                screen = await self._open(pilot, app)
+                self.assertTrue(await self._loaded(pilot, screen, "global"))
+                editor = screen.query_one("#notes-editor")
+                editor.text = "first"
+                await pilot.press("ctrl+s")
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: cockpit.names("put_notes") == [("global", "first")],
+                    )
+                )
+                # the first write is held open; a second press queues behind it
+                editor.text = "second"
+                await pilot.press("ctrl+s")
+                await pilot.pause(0.15)
+                self.assertEqual(cockpit.names("put_notes"),
+                                 [("global", "first")])
+                self.assertEqual(cockpit.put_concurrent, 1)
+                cockpit.put_gate.set()
+                self.assertTrue(
+                    await _until(
+                        pilot,
+                        lambda: cockpit.notes["global"]["content"] == "second",
+                    ),
+                    "the newer text must be the one left on the server",
+                )
+                self.assertEqual(cockpit.names("put_notes"),
+                                 [("global", "first"), ("global", "second")])
+                self.assertEqual(cockpit.put_max_concurrent, 1)
+                self.assertEqual(screen._saved_text, "second")
+                self.assertIn("saved", self._status(screen))
 
         asyncio.run(_run())
 
