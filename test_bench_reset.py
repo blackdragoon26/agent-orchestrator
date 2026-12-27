@@ -349,18 +349,27 @@ class LimitWordingTest(unittest.TestCase):
     def test_unprefixed_qualified_reset_notices_bench_in_both_modules(self):
         # A CLI prints the qualifier in front of "limit" without any "your":
         # "Weekly limit will reset at 3pm", "Usage limit will reset at 3pm",
-        # "5-hour limit will reset at 3pm". fleet.py and runner.py read every
-        # one of them on both streams, and a sentence that merely mentions one
-        # stays prose on both.
+        # "5-hour limit will reset at 3pm", and the multi-word "your" forms a
+        # CLI prints with a long qualifier ("Your Claude Opus weekly limit will
+        # reset at 3pm"). fleet.py and runner.py read every one of them on both
+        # streams, and ordinary prose that merely mentions one stays prose.
         import runner
         notices = (
+            "Your 5 hour usage limit will reset at 3pm",
+            "Your Claude Opus weekly limit will reset at 3pm",
             "Weekly limit will reset at 3pm",
             "Usage limit will reset at 3pm",
             "5-hour limit will reset at 3pm",
-            "Your weekly limit will reset at 3pm",
+            "5 hour usage limit will reset at 3pm",
+            "Session limit will reset at 3pm",
             "Limit will reset at 3pm",
         )
-        prose = "I think the API limit will reset at 3pm"
+        prose = (
+            "The limit will reset at 3pm",
+            "The API limit will reset at 3pm",
+            "This rate limit will reset at 3pm",
+            "I think the API limit will reset at 3pm",
+        )
         for module in (self.f, runner):
             for text in notices:
                 with self.subTest(module=module.__name__, stream="stdout",
@@ -369,9 +378,13 @@ class LimitWordingTest(unittest.TestCase):
                 with self.subTest(module=module.__name__, stream="stderr",
                                   text=text):
                     self.assertEqual(module.limit_error_lines("", text), [text])
-            with self.subTest(module=module.__name__, prose=prose):
-                self.assertEqual(module.limit_error_lines(prose, ""), [])
-                self.assertEqual(module.limit_error_lines("", prose), [])
+            for text in prose:
+                with self.subTest(module=module.__name__, stream="stdout",
+                                  prose=text):
+                    self.assertEqual(module.limit_error_lines(text, ""), [])
+                with self.subTest(module=module.__name__, stream="stderr",
+                                  prose=text):
+                    self.assertEqual(module.limit_error_lines("", text), [])
 
     def test_bracketed_and_timestamped_prefixes_bench_in_both_modules(self):
         # A CLI decorates its own limit error however its logger likes: a

@@ -112,7 +112,8 @@ _STDOUT_ERROR_PREFIX_RE = re.compile(
     r"|\[\s*API\s+Error\s*:\s*)")
 _STDOUT_NOTICE_RE = re.compile(
     r"^\s*(?:(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+(?:[\w -]{1,30}\s+)?limit\b"
-    r"|(?:your\s+)?(?:[\w-]{1,20}\s+){0,2}limit\s+will\s+reset\b"
+    r"|(?:your\s+(?:[\w -]{1,30}\s+)?)?limit\s+will\s+reset\b"
+    r"|(?:(?:session|weekly|daily|monthly|usage|rate|token|message|plan|account|5[- ]hour|five[- ]hour)\s+){1,2}limit\s+will\s+reset\b"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|(?:429\s+too many requests|too many requests|rate[- ]?limit\s+(?:exceeded|reached))"
     r"\s*(?:[:.\-·(].*)?$)",
@@ -136,7 +137,8 @@ _STDERR_ERROR_PREFIX_RE = re.compile(
     re.I)
 _STDERR_NOTICE_RE = re.compile(
     r"^\s*(?:(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+(?:[\w -]{1,30}\s+)?limit\b"
-    r"|(?:your\s+)?(?:[\w-]{1,20}\s+){0,2}limit\s+will\s+reset\b"
+    r"|(?:your\s+(?:[\w -]{1,30}\s+)?)?limit\s+will\s+reset\b"
+    r"|(?:(?:session|weekly|daily|monthly|usage|rate|token|message|plan|account|5[- ]hour|five[- ]hour)\s+){1,2}limit\s+will\s+reset\b"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|429\s+too\s+many\s+requests\b"
     r"|too\s+many\s+requests\b"
