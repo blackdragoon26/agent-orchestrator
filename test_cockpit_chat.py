@@ -1891,12 +1891,14 @@ class ForkReviewBaseTest(unittest.TestCase):
         git_in(pusher, "config", "user.email", "me@e.invalid")
         commit_file(pusher, "fork.txt", "fork\n", "fork change")
         git_in(pusher, "push", "-q", "origin", "main")
+        # Fetched BEFORE the turn: the new fork tip is a remote commit the
+        # baseline already knows about, and the turn only moves onto it.
+        git_in(self.repo, "fetch", "-q", "origin")
 
         conversation = self.conversation()
         calls = []
 
         def script(record):
-            git_in(record["workdir"], "fetch", "-q", "origin")
             git_in(record["workdir"], "merge", "-q", "--ff-only", "origin/main")
             return finished("Fast-forwarded onto origin/main.")
 
@@ -1912,6 +1914,94 @@ class ForkReviewBaseTest(unittest.TestCase):
         self.assertFalse(run.review_failed)
         self.assertNotIn("Not done yet", self.transcript(conversation))
         self.assertIsNone(engine._pending_reviews.get(conversation["id"]))
+
+    def test_a_pushed_commit_is_not_mistaken_for_a_remote_only_move(self):
+        # The turn commits and pushes: refs/remotes/origin/main now holds its
+        # own commit, but the pre-turn baseline did not, so it must be
+        # reviewed instead of skipped as a clean fast-forward.
+        baseline = git_in(self.repo, "rev-parse", "HEAD")
+        conversation = self.conversation()
+        seen = []
+
+        def script(record):
+            workdir = record["workdir"]
+            commit_file(workdir, "a.py", "a = 1\n", "job change a")
+            git_in(workdir, "push", "-q", "origin", "main")
+            return finished("Committed and pushed a.py.")
+
+        self.engine(script, self.reviewing_critic(seen)).run(
+            conversation["id"], "commit and push a.py")
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["error"], "")
+        self.assertEqual(seen[0]["paths"], ["a.py"])
+        # The receipt's base is the turn's own baseline, never the commit the
+        # turn pushed.
+        self.assertEqual(self.receipt_bases(), [baseline])
+
+    def test_a_commit_written_to_a_remote_ref_is_still_reviewed(self):
+        baseline = git_in(self.repo, "rev-parse", "HEAD")
+        conversation = self.conversation()
+        seen = []
+
+        def script(record):
+            workdir = record["workdir"]
+            commit_file(workdir, "a.py", "a = 1\n", "job change a")
+            git_in(workdir, "update-ref", "refs/remotes/origin/fake", "HEAD")
+            return finished("Committed a.py and pointed a remote ref at it.")
+
+        self.engine(script, self.reviewing_critic(seen)).run(
+            conversation["id"], "commit a.py, move a remote ref")
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["error"], "")
+        self.assertEqual(seen[0]["paths"], ["a.py"])
+        self.assertEqual(self.receipt_bases(), [baseline])
+
+    def test_a_pushed_commit_followed_by_a_second_commit_reviews_both(self):
+        baseline = git_in(self.repo, "rev-parse", "HEAD")
+        conversation = self.conversation()
+        seen = []
+
+        def script(record):
+            workdir = record["workdir"]
+            commit_file(workdir, "a.py", "a = 1\n", "job change a")
+            git_in(workdir, "push", "-q", "origin", "main")
+            commit_file(workdir, "b.py", "b = 1\n", "job change b")
+            return finished("Pushed a.py, then committed b.py.")
+
+        self.engine(script, self.reviewing_critic(seen)).run(
+            conversation["id"], "commit a.py, push, commit b.py")
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["error"], "")
+        # A pushed intermediate commit must not become the base: it would
+        # hide a.py from the reviewer.
+        self.assertEqual(seen[0]["paths"], ["a.py", "b.py"])
+        self.assertEqual(self.receipt_bases(), [baseline])
+
+    def test_a_turn_on_upstream_that_moves_a_remote_ref_reviews_its_commits(self):
+        conversation = self.conversation()
+        seen = []
+
+        def script(record):
+            workdir = record["workdir"]
+            git_in(workdir, "checkout", "-q", "upstream/main")
+            commit_file(workdir, "a.py", "a = 1\n", "job change a")
+            git_in(workdir, "update-ref", "refs/remotes/origin/fake", "HEAD")
+            commit_file(workdir, "b.py", "b = 1\n", "job change b")
+            return finished("Checked out upstream, then two commits.")
+
+        self.engine(script, self.reviewing_critic(seen)).run(
+            conversation["id"], "two commits on top of upstream")
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["error"], "")
+        self.assertEqual(seen[0]["paths"], ["a.py", "b.py"])
+        self.assertNotIn("upstream1.txt", seen[0]["diff"])
+        self.assertNotIn("upstream2.txt", seen[0]["diff"])
+        # The base is the pre-turn remote tip, not the commit the turn made.
+        self.assertEqual(self.receipt_bases(), [self.upstream])
 
     def test_an_edit_on_top_of_a_clean_fast_forward_is_still_reviewed(self):
         conversation = self.conversation()

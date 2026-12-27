@@ -1510,6 +1510,26 @@ def resolve_commit_review_base(repo, full_sha, explicit_base=None):
     return best
 
 
+def _pre_turn_remote_shas(before_baseline):
+    """The remote tracking commits a turn's baseline recorded BEFORE it ran.
+
+    Only such a commit may become a turn's review base: a commit created and
+    pushed (or written to ``refs/remotes/*``) DURING the turn is the job's own
+    work, and using it as the base would hide it from the reviewer. An empty
+    list fails closed: the base then stays on the turn's own baseline.
+    """
+    if not isinstance(before_baseline, dict):
+        return []
+    shas = []
+    seen = set()
+    for raw in before_baseline.get("remote_shas") or ():
+        sha = str(raw or "").strip().lower()
+        if _SHA_RE.match(sha) and sha not in seen:
+            seen.add(sha)
+            shas.append(sha)
+    return shas
+
+
 def _effective_turn_review_base(repo, before_baseline):
     """The ref one chat turn's own work should be diffed against.
 
@@ -1520,6 +1540,10 @@ def _effective_turn_review_base(repo, before_baseline):
     arrived with the checkout. A clean move of ``HEAD`` onto a remote commit
     leaves the job's edits (uncommitted or untracked) to be diffed against
     that commit. Local branches are never used as a base.
+
+    Only the remote commits the baseline recorded BEFORE the turn started are
+    candidates: a commit this turn pushed, or wrote to ``refs/remotes/*``,
+    must never become its own review base.
     """
     if isinstance(before_baseline, dict):
         before_head = str(before_baseline.get("head") or "").strip().lower()
@@ -1532,7 +1556,7 @@ def _effective_turn_review_base(repo, before_baseline):
     cur_head = _git_stdout(repo, ["rev-parse", "HEAD"]).lower()
     if not _SHA_RE.match(cur_head) or cur_head == before_head:
         return before_ref
-    remotes = remote_commit_shas(repo)
+    remotes = _pre_turn_remote_shas(before_baseline)
     if not remotes:
         return before_ref
     if cur_head in set(remotes):
@@ -1565,6 +1589,10 @@ def _remote_only_head_move(repo, before_baseline):
     is not code the job wrote. With no working-tree edit against ``HEAD`` and
     no new or modified untracked file since the baseline, there is nothing of
     the job's own to review.
+
+    ``HEAD`` counts as a remote commit only when the pre-turn baseline already
+    listed it: a commit the turn created and then pushed satisfies the clean
+    tree test too, and must still be reviewed.
     """
     if isinstance(before_baseline, dict):
         before_head = str(before_baseline.get("head") or "").strip().lower()
@@ -1577,7 +1605,7 @@ def _remote_only_head_move(repo, before_baseline):
     cur_head = _git_stdout(repo, ["rev-parse", "HEAD"]).lower()
     if not _SHA_RE.match(cur_head) or cur_head == before_head:
         return False
-    if cur_head not in set(remote_commit_shas(repo)):
+    if cur_head not in set(_pre_turn_remote_shas(before_baseline)):
         return False
     try:
         diff_proc = subprocess.run(
@@ -1604,7 +1632,14 @@ def _remote_only_head_move(repo, before_baseline):
 
 
 def repo_code_signature(repo):
-    """Snapshot a git repo's HEAD, pre-existing tracked baseline, and untracked file hashes."""
+    """Snapshot a git repo's HEAD, pre-existing tracked baseline, untracked
+    file hashes, and the remote tracking commits it holds right now.
+
+    ``remote_shas`` is deliberately kept OUT of ``sig``: a no-op ``git fetch``
+    that leaves HEAD and the working tree alone is not a code change. It is
+    recorded so a later turn can tell a remote commit that already existed
+    from one the turn itself pushed.
+    """
     if not repo or not os.path.isdir(repo):
         return None
     try:
@@ -1638,6 +1673,9 @@ def repo_code_signature(repo):
     status_raw, untracked = _untracked_files(repo)
     if status_raw is None:
         return None
+    # Taken BEFORE the turn can push or move refs/remotes/*: this is the only
+    # set of remote commits a later review may use as a base.
+    remote_shas = list(remote_commit_shas(repo))
     hasher = hashlib.sha256()
     hasher.update(head.encode("utf-8", "replace"))
     hasher.update(b"\x00")
@@ -1690,6 +1728,7 @@ def repo_code_signature(repo):
         "tree": tree_sha,
         "sig": hasher.hexdigest(),
         "untracked_hashes": untracked_hashes,
+        "remote_shas": remote_shas,
     }
 
 
