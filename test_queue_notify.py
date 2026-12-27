@@ -697,6 +697,216 @@ class QueueNotifyTest(unittest.TestCase):
             if proc.stderr:
                 proc.stderr.close()
 
+    # ---- GPU-needed alerts -------------------------------------------------
+
+    def _set_runner(self, runner, last_seen, tags=("gpu",), opt_in_tags=(), providers=()):
+        db_path = self.home / "queue.db"
+        if not db_path.exists():
+            self._make_store()
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO runners (runner, last_seen, tags, opt_in_tags, providers) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    runner,
+                    last_seen,
+                    json.dumps(list(tags)),
+                    json.dumps(list(opt_in_tags)),
+                    json.dumps(list(providers)),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _submit_gpu_task(self, task_id="t1", project="hami", require_tags=("gpu",)):
+        store = self._make_store()
+        store.submit(
+            project=project,
+            base_sha=SHA,
+            task="work",
+            task_id=task_id,
+            require_tags=list(require_tags) if require_tags is not None else None,
+        )
+        self._set_task_status(task_id, "queued")
+        return store
+
+    def _gpu_requests(self, srv):
+        return [r for r in srv.requests if r.get("headers", {}).get("title") == "fleet gpu needed"]
+
+    def test_11_gpu_needed_alert_sent_once_when_runner_offline(self):
+        self.assertEqual(queue_notify.RUNNER_ONLINE_SEC, 120.0)
+        srv = self._start_server()
+        self._submit_gpu_task()
+
+        # Runner absent entirely -> alert fires on the first (notify-existing) cycle.
+        err = io.StringIO()
+        ok = queue_notify.run_cycle(self.home, srv.url, self.state_path, notify_existing=True, err=err)
+        self.assertTrue(ok, err.getvalue())
+        gpu_requests = self._gpu_requests(srv)
+        self.assertEqual(len(gpu_requests), 1, [r.get("body") for r in srv.requests])
+        self.assertEqual(gpu_requests[0]["body"], "hami needs the GPU, please turn on the icon")
+        self.assertEqual(gpu_requests[0]["headers"]["tags"], "computer")
+        self.assertEqual(gpu_requests[0]["headers"]["priority"], "default")
+        self.assertEqual(len(srv.requests), 1)
+        state_doc = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertIn("t1", state_doc["gpu_notified"])
+
+        # Second cycle: never a second GPU alert.
+        err2 = io.StringIO()
+        self.assertTrue(queue_notify.run_cycle(self.home, srv.url, self.state_path, err=err2))
+        self.assertEqual(len(self._gpu_requests(srv)), 1)
+
+        # A stale runner does not count as online either -> still exactly one alert.
+        self._set_runner("gpu-laptop", time.time() - 5 * queue_notify.RUNNER_ONLINE_SEC)
+        self.assertTrue(queue_notify.run_cycle(self.home, srv.url, self.state_path, err=io.StringIO()))
+        self.assertEqual(len(self._gpu_requests(srv)), 1)
+
+    def test_11b_first_run_without_notify_existing_stays_quiet(self):
+        srv = self._start_server()
+        self._submit_gpu_task()
+        self._set_runner("gpu-laptop", time.time() - 5 * queue_notify.RUNNER_ONLINE_SEC)
+
+        err = io.StringIO()
+        ok = queue_notify.run_cycle(self.home, srv.url, self.state_path, notify_existing=False, err=err)
+        self.assertTrue(ok, err.getvalue())
+        self.assertEqual(len(srv.requests), 0)
+        state_doc = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state_doc["sent"], {"t1": "queued"})
+        self.assertIn("t1", state_doc["gpu_notified"])
+
+        # And still quiet on the next cycles.
+        self.assertTrue(queue_notify.run_cycle(self.home, srv.url, self.state_path, err=io.StringIO()))
+        self.assertEqual(len(srv.requests), 0)
+
+    def test_12_no_alert_while_gpu_runner_is_online(self):
+        srv = self._start_server()
+        self._submit_gpu_task()
+        self._set_runner("gpu-laptop", time.time(), tags=["gpu"])
+
+        err = io.StringIO()
+        ok = queue_notify.run_cycle(self.home, srv.url, self.state_path, notify_existing=True, err=err)
+        self.assertTrue(ok, err.getvalue())
+        self.assertEqual(self._gpu_requests(srv), [])
+        self.assertNotIn("gpu_notified", json.loads(self.state_path.read_text(encoding="utf-8")))
+
+        # The runner goes away before picking the job up -> the alert fires once.
+        self._set_runner("gpu-laptop", time.time() - 5 * queue_notify.RUNNER_ONLINE_SEC)
+        self.assertTrue(queue_notify.run_cycle(self.home, srv.url, self.state_path, err=io.StringIO()))
+        self.assertEqual(len(self._gpu_requests(srv)), 1)
+        self.assertTrue(queue_notify.run_cycle(self.home, srv.url, self.state_path, err=io.StringIO()))
+        self.assertEqual(len(self._gpu_requests(srv)), 1)
+
+        # A non-gpu runner online does not silence the alert.
+        self._set_runner("cpu-laptop", time.time(), tags=["cpu"])
+        self._set_runner("gpu-laptop", time.time() - 5 * queue_notify.RUNNER_ONLINE_SEC)
+        other_state = self.tmp / "state_other.json"
+        self.assertTrue(
+            queue_notify.run_cycle(self.home, srv.url, other_state, notify_existing=True, err=io.StringIO())
+        )
+        self.assertEqual(len(self._gpu_requests(srv)), 2)
+
+    def test_13_non_gpu_task_never_alerts(self):
+        srv = self._start_server()
+        self._submit_gpu_task(require_tags=None)
+        self._set_runner("gpu-laptop", time.time() - 5 * queue_notify.RUNNER_ONLINE_SEC)
+
+        self.assertTrue(
+            queue_notify.run_cycle(self.home, srv.url, self.state_path, notify_existing=True, err=io.StringIO())
+        )
+        # Legacy DBs with no require_tags at all stay quiet too.
+        conn = sqlite3.connect(str(self.home / "queue.db"))
+        try:
+            conn.execute("UPDATE tasks SET require_tags = NULL")
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertTrue(queue_notify.run_cycle(self.home, srv.url, self.state_path, err=io.StringIO()))
+        self.assertEqual(self._gpu_requests(srv), [])
+
+    def test_14_non_queued_gpu_task_never_alerts(self):
+        srv = self._start_server()
+        self._submit_gpu_task()
+        self._set_runner("gpu-laptop", time.time() - 5 * queue_notify.RUNNER_ONLINE_SEC)
+
+        for status in ("running", "ready", "done", "escalated", "rejected"):
+            with self.subTest(status=status):
+                self._set_task_status("t1", status)
+                state_path = self.tmp / f"state_{status}.json"
+                self.assertTrue(
+                    queue_notify.run_cycle(
+                        self.home, srv.url, state_path, notify_existing=True, err=io.StringIO()
+                    )
+                )
+                self.assertEqual(self._gpu_requests(srv), [])
+
+    def test_15_gpu_alert_gives_up_after_max_tries(self):
+        calls = []
+
+        def failing_gpu_send(url, task_id, project):
+            calls.append((task_id, project))
+            return False, "500"
+
+        srv = self._start_server()
+        self._submit_gpu_task()
+        gpu_tries = {}
+        for _ in range(queue_notify.MAX_SEND_TRIES):
+            self.assertFalse(
+                queue_notify.run_cycle(
+                    self.home,
+                    srv.url,
+                    self.state_path,
+                    notify_existing=True,
+                    err=io.StringIO(),
+                    send_gpu_fn=failing_gpu_send,
+                    gpu_tries=gpu_tries,
+                )
+            )
+        self.assertEqual(len(calls), queue_notify.MAX_SEND_TRIES)
+        state_doc = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertIn("t1", state_doc["gpu_notified"])
+
+        # Recorded after giving up -> no further attempts.
+        self.assertEqual(gpu_tries, {})
+        self.assertTrue(queue_notify.run_cycle(self.home, srv.url, self.state_path, err=io.StringIO()))
+        self.assertEqual(len(calls), queue_notify.MAX_SEND_TRIES)
+
+    def test_16_state_file_backwards_compatible(self):
+        path = self.tmp / "legacy_state.json"
+        path.write_text('{"sent": {"t1": "ready"}}\n', encoding="utf-8")
+
+        self.assertEqual(queue_notify.load_state(str(path)), {"t1": "ready"})
+        self.assertEqual(queue_notify.load_state(Path(path)), {"t1": "ready"})
+        self.assertEqual(queue_notify.load_gpu_notified(str(path)), {})
+
+        # save_state(path, sent) keeps writing the legacy shape, byte for byte.
+        queue_notify.save_state(str(path), {"t2": "escalated"})
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"sent": {"t2": "escalated"}})
+        self.assertEqual(queue_notify.load_state(str(path)), {"t2": "escalated"})
+
+        # And it can carry the new key when asked.
+        queue_notify.save_state(str(path), {"t2": "escalated"}, {"t3": 1.5})
+        self.assertEqual(
+            json.loads(path.read_text(encoding="utf-8")),
+            {"sent": {"t2": "escalated"}, "gpu_notified": {"t3": 1.5}},
+        )
+        self.assertEqual(queue_notify.load_state(str(path)), {"t2": "escalated"})
+        self.assertEqual(queue_notify.load_gpu_notified(str(path)), {"t3": 1.5})
+
+        # Missing file: both loaders report nothing new.
+        missing = str(self.tmp / "nope.json")
+        self.assertIsNone(queue_notify.load_state(missing))
+        self.assertEqual(queue_notify.load_gpu_notified(missing), {})
+
+        # A legacy state file still drives run_cycle without surprises.
+        srv = self._start_server()
+        self._submit_gpu_task(task_id="t9")
+        self.assertTrue(
+            queue_notify.run_cycle(self.home, srv.url, path, err=io.StringIO())
+        )
+        self.assertEqual(queue_notify.load_state(str(path)).get("t9"), "queued")
+
 
 if __name__ == "__main__":
     unittest.main()

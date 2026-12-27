@@ -35,6 +35,10 @@ DEFAULT_INTERVAL = 20.0
 HTTP_TIMEOUT = 10
 DB_TIMEOUT = 1.0
 MAX_SEND_TRIES = 3
+# Same window the queue server uses to call a runner online.
+RUNNER_ONLINE_SEC = 120.0
+_GPU_TAG = "gpu"
+_GPU_TRY = "gpu_needed"
 NOTIFY_STATUSES = frozenset({"ready", "escalated", "rejected"})
 _LOCAL_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost"})
 # Plain http is only acceptable where the transport is already private: loopback
@@ -192,8 +196,96 @@ def read_tasks(home, timeout=DB_TIMEOUT):
         conn.close()
 
 
-def load_state(path):
-    """Load recorded task statuses from PATH, or return None if PATH does not exist."""
+def _parse_json_list(raw):
+    """Decode a JSON list column (tags/opt_in_tags/providers) into strings."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        return [str(item) for item in raw]
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return [item.strip() for item in str(raw).split(",") if item.strip()]
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value]
+    return []
+
+
+def _has_gpu_tag(raw):
+    return any(tag.casefold() == _GPU_TAG for tag in _parse_json_list(raw))
+
+
+def read_gpu_waiting_state(home, timeout=DB_TIMEOUT, now=None):
+    """Read (gpu_runner_online, {task_id: needs_gpu}) from home/queue.db read-only.
+
+    A runner counts as an online GPU runner when it carries the "gpu" tag and
+    reported in within RUNNER_ONLINE_SEC. Legacy databases without the
+    ``runners`` or ``require_tags`` columns simply report nothing.
+    """
+    now = time.time() if now is None else float(now)
+    db_path = os.path.join(os.fspath(home), "queue.db")
+    if not os.path.isfile(db_path):
+        raise FileNotFoundError("queue.db not found")
+    conn = sqlite3.connect(_read_only_uri(db_path), uri=True, timeout=timeout)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        gpu_online = False
+        if "runners" in tables:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(runners)").fetchall()}
+            wanted = [
+                name
+                for name in ("last_seen", "tags", "opt_in_tags", "providers")
+                if name in cols
+            ]
+            if "last_seen" in cols and len(wanted) > 1:
+                for row in conn.execute(
+                    "SELECT %s FROM runners" % ", ".join(wanted)
+                ).fetchall():
+                    record = dict(zip(wanted, row))
+                    try:
+                        last_seen = float(record.get("last_seen"))
+                    except (TypeError, ValueError):
+                        continue
+                    if (now - last_seen) > RUNNER_ONLINE_SEC:
+                        continue
+                    if any(
+                        _has_gpu_tag(record.get(name))
+                        for name in ("tags", "opt_in_tags", "providers")
+                    ):
+                        gpu_online = True
+                        break
+
+        needs_gpu = {}
+        if "tasks" in tables:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "require_tags" in cols:
+                for task_id, raw in conn.execute(
+                    "SELECT id, require_tags FROM tasks ORDER BY id"
+                ).fetchall():
+                    needs_gpu[str(task_id)] = _has_gpu_tag(raw)
+            else:
+                for (task_id,) in conn.execute("SELECT id FROM tasks ORDER BY id").fetchall():
+                    needs_gpu[str(task_id)] = False
+        return gpu_online, needs_gpu
+    finally:
+        conn.close()
+
+
+def _parse_gpu_notified(raw):
+    if isinstance(raw, dict):
+        return {str(k): v for k, v in raw.items()}
+    if isinstance(raw, (list, tuple)):
+        return {str(k): True for k in raw}
+    return {}
+
+
+def _load_full_state(path):
+    """Load (sent, gpu_notified) from PATH, or return None if PATH does not exist."""
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -201,16 +293,32 @@ def load_state(path):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("sent"), dict):
         raise ValueError("invalid state format")
-    return {str(k): str(v) for k, v in data["sent"].items()}
+    sent = {str(k): str(v) for k, v in data["sent"].items()}
+    return sent, _parse_gpu_notified(data.get("gpu_notified"))
 
 
-def save_state(path, sent):
+def load_state(path):
+    """Load recorded task statuses from PATH, or return None if PATH does not exist."""
+    loaded = _load_full_state(path)
+    return None if loaded is None else loaded[0]
+
+
+def load_gpu_notified(path):
+    """Load the task ids already alerted about a missing GPU runner from PATH."""
+    loaded = _load_full_state(path)
+    return {} if loaded is None else loaded[1]
+
+
+def save_state(path, sent, gpu_notified=None):
     """Write state JSON atomically in the same directory with mode 0600."""
     abs_path = os.path.abspath(os.fspath(path))
     parent = os.path.dirname(abs_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    payload = (json.dumps({"sent": sent}, sort_keys=True) + "\n").encode("utf-8")
+    document = {"sent": sent}
+    if gpu_notified:
+        document["gpu_notified"] = gpu_notified
+    payload = (json.dumps(document, sort_keys=True) + "\n").encode("utf-8")
     fd, tmp_path = tempfile.mkstemp(prefix=".queue_notify.", suffix=".tmp", dir=parent)
     try:
         os.fchmod(fd, 0o600)
@@ -260,6 +368,14 @@ def build_notification(task_id, project, status, short_name=None):
     return body.encode("utf-8"), headers
 
 
+def build_gpu_needed_notification(task_id, project, short_name=None):
+    """Build (body_bytes, headers_dict) for a queued GPU job with no GPU runner up."""
+    safe_project = sanitize_field(project)
+    body = f"{safe_project} needs the GPU, please turn on the icon"
+    headers = {"Title": "fleet gpu needed", "Tags": "computer", "Priority": "default"}
+    return body.encode("utf-8"), headers
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse all HTTP redirects without ever contacting the target."""
 
@@ -288,6 +404,18 @@ def send_notification(url, task_id, project, status, timeout=HTTP_TIMEOUT,
                       short_name=None):
     """POST one notification to URL. Returns (ok, status_or_error_class)."""
     body, headers = build_notification(task_id, project, status, short_name=short_name)
+    return _post(url, body, headers, timeout)
+
+
+def send_gpu_needed_notification(url, task_id, project, timeout=HTTP_TIMEOUT,
+                                 short_name=None):
+    """POST the one-time "a queued GPU job needs the GPU" alert. Returns (ok, detail)."""
+    body, headers = build_gpu_needed_notification(task_id, project, short_name=short_name)
+    return _post(url, body, headers, timeout)
+
+
+def _post(url, body, headers, timeout=HTTP_TIMEOUT):
+    """POST body/headers to URL without proxies or redirects. Returns (ok, detail)."""
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _NoRedirectHandler(),
@@ -327,6 +455,16 @@ def _clear_tries(tries, task_id, keep_status=None):
         del tries[key]
 
 
+def _accepts_keyword(fn, name):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 def run_cycle(
     home,
     url,
@@ -337,11 +475,17 @@ def run_cycle(
     err=None,
     send_fn=send_notification,
     db_timeout=DB_TIMEOUT,
+    now=None,
+    send_gpu_fn=send_gpu_needed_notification,
+    gpu_tries=None,
 ):
     """Run one poll-and-notify cycle. Returns True if DB read and all sends succeeded."""
     err = err if err is not None else sys.stderr
     if tries is None:
         tries = {}
+    if gpu_tries is None:
+        gpu_tries = {}
+    now = time.time() if now is None else float(now)
 
     try:
         tasks = read_tasks(home, timeout=db_timeout)
@@ -351,17 +495,36 @@ def run_cycle(
         return False
 
     try:
-        sent = load_state(state_path)
+        gpu_online, needs_gpu = read_gpu_waiting_state(home, timeout=db_timeout, now=now)
+    except (OSError, sqlite3.Error) as exc:
+        err.write(f"queue db error: {_one_line(exc)}\n")
+        err.flush()
+        return False
+
+    try:
+        loaded = _load_full_state(state_path)
     except (OSError, ValueError) as exc:
         err.write(f"state file error: {_one_line(exc)}\n")
         err.flush()
         return False
 
+    if loaded is None:
+        sent, gpu_notified = None, {}
+    else:
+        sent, gpu_notified = loaded
+
     if sent is None and not notify_existing:
         sent = {row[0]: row[2] for row in tasks}
+        # A fresh daemon must not alert about GPU jobs it never saw queued.
+        gpu_notified = {
+            row[0]: now
+            for row in tasks
+            if row[2] == "queued" and needs_gpu.get(row[0])
+        }
         tries.clear()
+        gpu_tries.clear()
         try:
-            save_state(state_path, sent)
+            save_state(state_path, sent, gpu_notified)
         except OSError as exc:
             err.write(f"state file error: {_one_line(exc)}\n")
             err.flush()
@@ -377,15 +540,11 @@ def run_cycle(
     current_ids = {row[0] for row in tasks}
     for key in [k for k in tries if k[0] not in current_ids]:
         del tries[key]
+    for key in [k for k in gpu_tries if k not in current_ids]:
+        del gpu_tries[key]
 
-    try:
-        sig = inspect.signature(send_fn)
-        accepts_short_name = (
-            "short_name" in sig.parameters
-            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        )
-    except (TypeError, ValueError):
-        accepts_short_name = False
+    accepts_short_name = _accepts_keyword(send_fn, "short_name")
+    gpu_accepts_short_name = _accepts_keyword(send_gpu_fn, "short_name")
 
     for row in tasks:
         task_id, project, status = row[0], row[1], row[2]
@@ -411,7 +570,7 @@ def run_cycle(
             _clear_tries(tries, task_id)
             sent[task_id] = status
             try:
-                save_state(state_path, sent)
+                save_state(state_path, sent, gpu_notified)
             except OSError as exc:
                 err.write(f"state file error: {_one_line(exc)}\n")
                 err.flush()
@@ -430,7 +589,7 @@ def run_cycle(
                 _clear_tries(tries, task_id)
                 sent[task_id] = status
                 try:
-                    save_state(state_path, sent)
+                    save_state(state_path, sent, gpu_notified)
                 except OSError as exc:
                     err.write(f"state file error: {_one_line(exc)}\n")
                     err.flush()
@@ -439,9 +598,62 @@ def run_cycle(
                 err.write(f"gave up: {safe_id} {status}\n")
                 err.flush()
 
+    waiting = [row for row in tasks if row[2] == "queued" and needs_gpu.get(row[0])]
+    waiting_ids = {row[0] for row in waiting}
+    for key in [k for k in gpu_tries if k not in waiting_ids]:
+        del gpu_tries[key]
+
+    for row in waiting:
+        task_id, project = row[0], row[1]
+        short_name = row[3] if len(row) > 3 else ""
+        if task_id in gpu_notified:
+            gpu_tries.pop(task_id, None)
+            continue
+        # A GPU runner is up: stay quiet, and stay unrecorded so the alert can
+        # still fire once if that runner goes away before taking the job.
+        if gpu_online:
+            gpu_tries.pop(task_id, None)
+            continue
+
+        safe_id = sanitize_field(task_id)
+        if gpu_accepts_short_name:
+            ok, detail = send_gpu_fn(url, task_id, project, short_name=short_name)
+        else:
+            ok, detail = send_gpu_fn(url, task_id, project)
+        if ok:
+            gpu_notified[task_id] = now
+            gpu_tries.pop(task_id, None)
+            try:
+                save_state(state_path, sent, gpu_notified)
+            except OSError as exc:
+                err.write(f"state file error: {_one_line(exc)}\n")
+                err.flush()
+                return False
+            dirty = False
+            err.write(f"sent {safe_id} {_GPU_TRY}\n")
+            err.flush()
+        else:
+            had_failure = True
+            count = gpu_tries.get(task_id, 0) + 1
+            gpu_tries[task_id] = count
+            err.write(f"send failed: {safe_id} {_GPU_TRY} {detail}\n")
+            err.flush()
+            if count >= MAX_SEND_TRIES:
+                gpu_notified[task_id] = now
+                gpu_tries.pop(task_id, None)
+                try:
+                    save_state(state_path, sent, gpu_notified)
+                except OSError as exc:
+                    err.write(f"state file error: {_one_line(exc)}\n")
+                    err.flush()
+                    return False
+                dirty = False
+                err.write(f"gave up: {safe_id} {_GPU_TRY}\n")
+                err.flush()
+
     if dirty:
         try:
-            save_state(state_path, sent)
+            save_state(state_path, sent, gpu_notified)
         except OSError as exc:
             err.write(f"state file error: {_one_line(exc)}\n")
             err.flush()
@@ -459,12 +671,14 @@ def run_loop(
     notify_existing=False,
     err=None,
     send_fn=send_notification,
+    send_gpu_fn=send_gpu_needed_notification,
     sleep_fn=None,
     db_timeout=DB_TIMEOUT,
 ):
     """Poll forever, sleeping interval between cycles; exit 0 after current cycle on SIGTERM."""
     err = err if err is not None else sys.stderr
     tries = {}
+    gpu_tries = {}
     stop = {"flag": False}
     wake_r = wake_w = -1
     prev_handler = None
@@ -516,7 +730,9 @@ def run_loop(
                 tries=tries,
                 err=err,
                 send_fn=send_fn,
+                send_gpu_fn=send_gpu_fn,
                 db_timeout=db_timeout,
+                gpu_tries=gpu_tries,
             )
             if stop["flag"]:
                 return 0
@@ -561,7 +777,8 @@ def _build_parser():
     return parser
 
 
-def main(argv=None, *, out=None, err=None, send_fn=send_notification, sleep_fn=None):
+def main(argv=None, *, out=None, err=None, send_fn=send_notification,
+         send_gpu_fn=send_gpu_needed_notification, sleep_fn=None):
     out = out if out is not None else sys.stdout
     err = err if err is not None else sys.stderr
     parser = _build_parser()
@@ -616,6 +833,7 @@ def main(argv=None, *, out=None, err=None, send_fn=send_notification, sleep_fn=N
             notify_existing=args.notify_existing,
             err=err,
             send_fn=send_fn,
+            send_gpu_fn=send_gpu_fn,
         )
         return 0 if ok else 1
 
@@ -627,6 +845,7 @@ def main(argv=None, *, out=None, err=None, send_fn=send_notification, sleep_fn=N
         notify_existing=args.notify_existing,
         err=err,
         send_fn=send_fn,
+        send_gpu_fn=send_gpu_fn,
         sleep_fn=sleep_fn,
     )
 
