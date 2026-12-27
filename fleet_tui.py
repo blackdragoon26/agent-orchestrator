@@ -10797,6 +10797,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # when a bench's reset time passes and it leaves the line by itself.
         self._provider_benches = {}
         self._provider_bench_rendered = ""
+        # The GPU line last painted into `#status` ("" while no GPU runner is
+        # registered): a machine that comes up, goes offline or starts a task
+        # is news, so the refresh that sees the change repaints the line.
+        self._gpu_status_rendered = ""
         # The two-press pending (c/r/e on a task, P/U on a machine):
         # {"kind": "task"|"machine", "key", "task_id"/"runner", "action",
         # "pending", "summary", "armed_at"} or None. Armed by a prepare
@@ -11556,6 +11560,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             # reset time passes: the line is rebuilt from the benches on every
             # paint, never kept as stale text.
             line = ("%s %s %s" % (bench_line, sep, line)) if line else bench_line
+        gpu_line = fleet_tui_model.gpu_status_line(
+            self._runners_raw, self._tasks_raw)
+        if gpu_line:
+            # Whether the one expensive machine is up, and whether it is
+            # already working, sits beside the rest of the news.  With no GPU
+            # runner registered this is "" and the line is unchanged.
+            line = ("%s %s %s" % (gpu_line, sep, line)) if line else gpu_line
         if self._cockpit_updating:
             note = "fleet is updating"
             line = ("%s %s %s" % (note, sep, line)) if line else note
@@ -11584,6 +11595,10 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         # time passes, even though the fetched figures did not move).
         self._provider_bench_rendered = fleet_tui_model.provider_bench_line(
             self._provider_benches)
+        # ...and what it said about the GPU, so a machine that comes up, goes
+        # away or picks up a task repaints the line on the refresh that says so.
+        self._gpu_status_rendered = fleet_tui_model.gpu_status_line(
+            self._runners_raw, self._tasks_raw)
 
     # ------------------------------------------------------------------
     # The autonomous boss watcher's badge and quiet switch
@@ -12010,6 +12025,13 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         self._tasks_raw = list(payload.get("tasks") or [])
         self._runners_raw = list(payload.get("runners") or [])
         self._projects_raw = list(payload.get("projects") or [])
+        # The GPU line reads the fresh runners and tasks: a machine that just
+        # came up, went away or picked up a task is news, so the line repaints
+        # on the refresh that sees it (and only then -- an unchanged state is
+        # not repainted).
+        if (fleet_tui_model.gpu_status_line(self._runners_raw, self._tasks_raw)
+                != self._gpu_status_rendered):
+            self._render_status()
         # New runner data: one fresh cpu reading for the map's sparkline (the
         # animation tick never samples).
         self._record_map_history()

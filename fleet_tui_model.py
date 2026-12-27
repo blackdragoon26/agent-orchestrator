@@ -1536,6 +1536,173 @@ def provider_bench_line(benches, now=None):
 
 
 # ---------------------------------------------------------------------------
+# The GPU machine: on, off, or busy with a task
+# ---------------------------------------------------------------------------
+
+#: The tag that marks the machine which does the GPU work (a runner may also
+#: advertise it as a provider, so both fields are read the same way).
+GPU_TAG = "gpu"
+
+#: What the status line calls it.  Short and fixed, so the eye finds it in the
+#: line however much else is being said beside it.
+GPU_LABEL = "GPU"
+
+
+def _tag_words(value):
+    """``value`` as casefolded words: a list, JSON text, or plain text.
+
+    The runner rows reach the TUI as lists from the queue, but the same data
+    comes as raw JSON text from an older server and from the on-disk snapshot
+    cache, and a hand-built dict in a test may carry a bare ``"gpu"``.  All of
+    them are understood, and nothing unreadable ever raises.
+    """
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, list):
+            value = parsed
+        elif isinstance(parsed, str):
+            value = [parsed]
+        else:
+            value = re.split(r"[\s,]+", text)
+    elif isinstance(value, dict):
+        value = list(value)
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    words = []
+    for item in value:
+        word = str(item).strip().casefold()
+        if word:
+            words.append(word)
+    return words
+
+
+def is_gpu_runner(runner):
+    """True when ``runner`` is the GPU machine: tagged or advertising ``gpu``."""
+    if not isinstance(runner, dict):
+        return False
+    return any(GPU_TAG in _tag_words(runner.get(key))
+               for key in ("tags", "opt_in_tags", "providers"))
+
+
+def _runner_online(runner):
+    """Whether one runner row says it is up.
+
+    ``online`` is the queue's own answer and wins whenever it is a bool.  When
+    it is absent (an older server, a hand-built row) ``status``/``state``
+    stands in: anything but ``offline``/``dead`` is up.  A row that says
+    nothing at all about being up is not counted as up -- the queue lists
+    every machine it has *ever* seen, so silence is not a heartbeat.
+    """
+    online = runner.get("online")
+    if isinstance(online, bool):
+        return online
+    for key in ("status", "state"):
+        value = runner.get(key)
+        if value is None:
+            continue
+        return str(value).strip().casefold() not in ("offline", "dead")
+    return False
+
+
+def _runner_busy(runner):
+    """Whether one runner row says it is working on something right now."""
+    for key in ("current_task", "task"):
+        value = runner.get(key)
+        if value and str(value).strip().casefold() != "idle":
+            return True
+    if runner.get("busy"):
+        return True
+    # The queue's real rows name the attempt they are launching instead.
+    for key in ("task_id", "attempt_id"):
+        if runner.get(key):
+            return True
+    return bool(runner.get("active_attempts"))
+
+
+def _running_gpu_tasks(tasks, names):
+    """The running tasks that belong to one of the ``names`` GPU runners.
+
+    A task belongs to the GPU box when it is ``running`` and its
+    ``worker_runner``/``runner`` is that box, or when it asks for the ``gpu``
+    tag in ``require_tags`` -- the pin that sent it there in the first place.
+    """
+    if not isinstance(tasks, (list, tuple)):
+        return []
+    wanted = {str(name).strip().casefold() for name in names if str(name or "").strip()}
+    found = []
+    for task in tasks:
+        if not isinstance(task, dict) or task.get("status") != "running":
+            continue
+        owners = set()
+        for key in ("worker_runner", "runner"):
+            value = task.get(key)
+            if value:
+                owners.add(str(value).strip().casefold())
+        if (owners & wanted) or GPU_TAG in _tag_words(task.get("require_tags")):
+            found.append(task)
+    return found
+
+
+def _gpu_report(runners, tasks=None):
+    """``(status, task)``: status is ""/"on"/"off"/"busy", task the busy one.
+
+    "" means there is no GPU machine to talk about: with none registered the
+    status line says nothing at all, so a fleet without a GPU reads exactly as
+    it did before this line existed.
+    """
+    if not isinstance(runners, (list, tuple)):
+        return "", None
+    gpu_runners = [runner for runner in runners if is_gpu_runner(runner)]
+    if not gpu_runners:
+        return "", None
+    online = [runner for runner in gpu_runners if _runner_online(runner)]
+    if not online:
+        return "off", None
+    if any(_runner_busy(runner) for runner in online):
+        return "busy", None
+    running = _running_gpu_tasks(tasks, [runner.get("runner") for runner in online])
+    if running:
+        # One task, one project worth naming: two would only fit as a list
+        # nobody can read in a status line.
+        return "busy", running[0] if len(running) == 1 else None
+    return "on", None
+
+
+def gpu_status(runners, tasks=None):
+    """``""``, ``"on"``, ``"off"`` or ``"busy"``: the GPU machine's state.
+
+    Pure: it reads the runner rows (and, when given, the task list) and never
+    touches the clock, the network or the screen.
+    """
+    return _gpu_report(runners, tasks)[0]
+
+
+def gpu_status_line(runners, tasks=None):
+    """``GPU: off`` / ``GPU: on`` / ``GPU: busy (project)``, or "".
+
+    The status line prepends this beside the bench and cap notices: whether
+    the one expensive machine in the fleet is up, and whether it is already
+    working, is the question those lines answer for everything else.  With no
+    GPU runner registered the line is empty, so a fleet without one is
+    untouched.
+    """
+    status, task = _gpu_report(runners, tasks)
+    if not status:
+        return ""
+    line = "%s: %s" % (GPU_LABEL, status)
+    project = ""
+    if status == "busy" and isinstance(task, dict):
+        project = str(task.get("project") or "").strip()
+    return "%s (%s)" % (line, project) if project else line
+
+
+# ---------------------------------------------------------------------------
 # The chat's queue: messages typed while a turn is already running
 # ---------------------------------------------------------------------------
 
