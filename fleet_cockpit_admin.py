@@ -380,7 +380,8 @@ class CodeReviewStore:
         return found
 
     @classmethod
-    def _entry_valid_pass(cls, entry, tree, commit="", required_base="", is_ancestor=None):
+    def _entry_valid_pass(cls, entry, tree, commit="", required_base="",
+                          is_ancestor=None, extra_writers=None):
         if not isinstance(entry, dict):
             return False
         if str(entry.get("verdict") or "").lower() != "pass":
@@ -391,7 +392,12 @@ class CodeReviewStore:
         if not reviewer:
             return False
         rev_fam = _review_model_family(reviewer)
-        for w in cls._normalize_writers(entry.get("writer") or "", entry.get("writers")):
+        known_writers = cls._normalize_writers(
+            entry.get("writer") or "", entry.get("writers"))
+        if extra_writers:
+            known_writers = cls._normalize_writers(
+                writers=list(known_writers) + list(extra_writers))
+        for w in known_writers:
             if rev_fam == _review_model_family(w):
                 return False
         if required_base:
@@ -460,9 +466,16 @@ class CodeReviewStore:
             self._save_doc_unlocked(entries, writers_map)
         return rec
 
-    def find_pass(self, tree, commit="", required_base="", is_ancestor=None):
+    def find_pass(self, tree, commit="", required_base="", is_ancestor=None,
+                  extra_writers=None):
         """Return the newest valid passed review receipt matching ``tree``
-        (and covering ``required_base`` when specified), or None."""
+        (and covering ``required_base`` when specified), or None.
+
+        ``extra_writers`` names models known to have written the code even when
+        this receipt does not record them (a rebase rewrites every sha and tree,
+        so the receipt of a resolved commit may name no writer at all): a
+        receipt whose reviewer shares a family with any of them is rejected.
+        """
         tree_clean = str(tree or "").strip().lower()
         commit_clean = str(commit or "").strip().lower()
         req_base = str(required_base or "").strip().lower()
@@ -477,7 +490,8 @@ class CodeReviewStore:
         for entry in reversed(entries):
             if not self._entry_valid_pass(entry, tree_clean, commit_clean,
                                           required_base=req_base,
-                                          is_ancestor=is_ancestor):
+                                          is_ancestor=is_ancestor,
+                                          extra_writers=extra_writers):
                 continue
             entry_commit = str(entry.get("commit") or "").lower()
             if commit_clean and entry_commit == commit_clean:
@@ -487,10 +501,16 @@ class CodeReviewStore:
                 tree_only = dict(entry)
         return exact or tree_only
 
-    def find_stepping_pass(self, tree, commit="", is_strict_ancestor=None):
+    def find_stepping_pass(self, tree, commit="", is_strict_ancestor=None,
+                           extra_writers=None):
         """Return the newest valid passed review receipt for ``(tree, commit)``
         whose ``base`` is a valid 40-char SHA satisfying ``is_strict_ancestor(base)``,
-        used to chain adjacent range receipts backwards across a commit range."""
+        used to chain adjacent range receipts backwards across a commit range.
+
+        ``extra_writers`` is enforced exactly as in ``find_pass``: a chained
+        receipt is no more able to let a range writer's own family approve the
+        code than a whole-range one.
+        """
         tree_clean = str(tree or "").strip().lower()
         commit_clean = str(commit or "").strip().lower()
         if not _FULL_SHA.fullmatch(tree_clean):
@@ -500,7 +520,8 @@ class CodeReviewStore:
         exact = None
         tree_only = None
         for entry in reversed(entries):
-            if not self._entry_valid_pass(entry, tree_clean, commit_clean):
+            if not self._entry_valid_pass(entry, tree_clean, commit_clean,
+                                          extra_writers=extra_writers):
                 continue
             ebase = str(entry.get("base") or "").strip().lower()
             if not _FULL_SHA.fullmatch(ebase):
@@ -2919,6 +2940,13 @@ class AdminExecutor:
                 "refused: cannot determine review base for commit %s" % full_sha[:7]
             )
         anc_fn = lambda anc, desc: self._is_ancestor(repo, anc, of=desc)
+        # The models the caller knows wrote this code even though no receipt
+        # names them -- a rebase or a resolution replaced every sha and usually
+        # every tree. Both the whole-range lookup and the stepping chain refuse
+        # a receipt whose reviewer shares their family, so neither a whole-range
+        # receipt nor a chained one can let a writer approve its own code.
+        blocked_writers = CodeReviewStore._normalize_writers(
+            writers=list(extra_writers or ()))
         # Walk backwards from full_sha to base_sha, chaining adjacent range
         # receipts (e.g. base0..c2 + c2..c3) as well as per-commit receipts.
         cur_sha = full_sha
@@ -2930,12 +2958,14 @@ class AdminExecutor:
             rec = self.review_store.find_pass(
                 tree=cur_tree, commit=cur_commit,
                 required_base=base_sha, is_ancestor=anc_fn,
+                extra_writers=blocked_writers,
             )
             if rec is not None:
                 return tip_receipt or rec
             step_rec = self.review_store.find_stepping_pass(
                 tree=cur_tree, commit=cur_commit,
                 is_strict_ancestor=lambda b, c=cur_commit: b != c and anc_fn(b, c),
+                extra_writers=blocked_writers,
             )
             if step_rec is None:
                 break
@@ -3807,6 +3837,7 @@ class AdminExecutor:
                                   "origin/main" % repo)
         local_commits = self._range_commits(
             repo, "%s..%s" % (local_base, cur_head))
+        pre_writers = []
         if local_commits:
             if not expected_base:
                 raise AdminError(400, "rebase --sha requires --base naming the "
@@ -3829,6 +3860,11 @@ class AdminExecutor:
                                       "resolution and land it again"
                                  % (len(dropped), ", ".join(dropped),
                                     cur_head[:7]))
+            # Who wrote the commits the resolution replaces: it gives every one
+            # of them a new sha and usually a new tree, so the ledger alone
+            # would no longer know them -- and their own model could then
+            # approve the resolution.
+            pre_writers = self._collect_range_writers(repo, local_base, cur_head)
         # Every check below runs against the resolution while the branch still
         # points at its old commit.
         self._check_commits(repo, "origin/main", rev=resolved)
@@ -3849,10 +3885,15 @@ class AdminExecutor:
                                  (": " + ", ".join(attributed[:5]))
                                  if attributed else ""))
         if self.require_review and not self.dry_run:
-            self._require_reviewed_range(repo, "origin/main", resolved)
+            self._require_reviewed_range(repo, "origin/main", resolved,
+                                         extra_writers=pre_writers)
         # ``reset --keep``: the branch, index and working tree follow the
         # resolution, and any local edit git would have clobbered stops it.
         self._restore_head(repo, resolved)
+        # The landed commits carry new shas and usually new trees: record the
+        # original writers on all of them, so a later ``review`` or ``push``
+        # still knows which models may not approve this code.
+        self._carry_writers(repo, "origin/main", pre_writers)
         return ("rebase: landed reviewed resolution %s on origin/main"
                 % resolved[:7])
 

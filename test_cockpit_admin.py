@@ -3302,6 +3302,61 @@ class TestRebaseResolution(_RebaseFixture, unittest.TestCase):
         self.assertEqual(self.git(self.work, "status", "--porcelain").strip(),
                          "")
 
+    # -- the writers the resolution replaced --------------------------------
+
+    def test_a_resolution_reviewed_within_the_writers_family_is_refused(self):
+        # The unpushed commit was written by claude/opus-4. The resolution
+        # replaced its sha and its tree, so only the ledger still knows that --
+        # and a pass receipt from another opus model is the same family
+        # approving its own code, which must never be accepted for the landed
+        # range. Both the writer's receipt and the resolution stay put.
+        local = self.commit_file(self.work, "a.txt", "one\n", "feat: a one")
+        resolved, = self.resolve_commits([("a.txt", "one\n", "feat: a one")])
+        store = admin.CodeReviewStore(os.path.join(self.root, "reviews.json"))
+        store.record_writer(
+            tree=self.git(self.work, "rev-parse", "%s^{tree}" % local).strip(),
+            writer="claude/opus-4", commit=local)
+        store.record_pass(
+            tree=self.git(self.work, "rev-parse",
+                          "%s^{tree}" % resolved).strip(),
+            commit=resolved, base=self.upstream, repo=admin.PUSH_REPO,
+            reviewer="claude/opus-3", source="test", chunks=1)
+        with self.assertRaises(admin.AdminDenied) as caught:
+            self.rebase(detail={"sha": resolved, "base": local},
+                        require_review=True, review_store=store)
+        self.assertIn("cross-model code review", caught.exception.message)
+        # nothing moved: HEAD is still the commit the writer wrote
+        self.assertEqual(self.rev(self.work), local)
+        self.assertEqual(self.read(self.work, "a.txt"), "one\n")
+        self.assertEqual(store.writers_for([resolved]), [])
+
+    def test_a_landed_resolution_carries_its_original_writers(self):
+        # gemini/pro reviewed code claude/opus wrote: a different family, so
+        # the resolution lands. The landed commit and its tree then have to
+        # name claude/opus in the ledger -- were the writers dropped with the
+        # shas the resolution replaced, the next review and push would know of
+        # no writer for the range and opus could approve its own code.
+        local = self.commit_file(self.work, "a.txt", "one\n", "feat: a one")
+        resolved, = self.resolve_commits([("a.txt", "one\n", "feat: a one")])
+        store = admin.CodeReviewStore(os.path.join(self.root, "reviews.json"))
+        store.record_writer(
+            tree=self.git(self.work, "rev-parse", "%s^{tree}" % local).strip(),
+            writer="claude/opus", commit=local)
+        store.record_pass(
+            tree=self.git(self.work, "rev-parse",
+                          "%s^{tree}" % resolved).strip(),
+            commit=resolved, base=self.upstream, repo=admin.PUSH_REPO,
+            reviewer="gemini/pro", source="test", chunks=1)
+        out = self.rebase(detail={"sha": resolved, "base": local},
+                          require_review=True, review_store=store)
+        self.assertEqual(out, "rebase: landed reviewed resolution %s on "
+                              "origin/main" % resolved[:7])
+        self.assertEqual(self.rev(self.work), resolved)
+        landed_tree = self.git(self.work, "rev-parse",
+                               "%s^{tree}" % resolved).strip()
+        self.assertEqual(store.writers_for([resolved]), ["claude/opus"])
+        self.assertEqual(store.writers_for([landed_tree]), ["claude/opus"])
+
 
 class TestPushExactSha(unittest.TestCase):
     """Real git: a bundle carries the commit unchanged, a patch rewrite cannot.
