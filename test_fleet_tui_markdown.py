@@ -567,12 +567,13 @@ class ChatMarkdownRenderTest(unittest.TestCase):
                 rows = list(app.screen.query(fleet_tui.ChatMessage))
                 # The plain row grows as plain text...
                 rows[1].set_text("one, two")
-                await pilot.pause(0.1)
-                self.assertIn("one, two", base._painted_text(app))
+                self.assertTrue(await base._until(
+                    pilot, lambda: "one, two" in base._painted_text(app)))
                 self.assertFalse(list(rows[1].query(fleet_tui.ChatMarkdown)))
                 # ...and the Markdown row grows as Markdown.
                 rows[2].set_text("## a report\n\n| k | v |\n|---|---|\n| a | 1 |")
-                await pilot.pause(0.2)
+                self.assertTrue(await base._until(
+                    pilot, lambda: "a report" in base._painted_text(app)))
                 painted = base._painted_text(app)
                 self.assertIn("a report", painted)
                 self.assertNotIn("## ", painted)

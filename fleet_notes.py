@@ -99,6 +99,32 @@ def _home_path(home):
     return Path(os.path.expanduser(str(home)))
 
 
+def _notes_dir_path(home):
+    """``<home>/notes`` as a path, creating and checking nothing."""
+    return _home_path(home) / NOTES_DIR_NAME
+
+
+def _readonly_notes_dir(home):
+    """``<home>/notes`` verified like :func:`notes_dir`, but never created.
+
+    Read-only helpers use this instead of :func:`notes_dir`, so a plain read of
+    a note that does not exist never leaves an empty notes folder -- or its
+    lock -- behind. ``None`` means the folder is not there, which reads as
+    "no notes"; a symlink or a file where the folder belongs is refused exactly
+    as :func:`notes_dir` refuses it.
+    """
+    path = _notes_dir_path(home)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError("Notes directory is not usable: %s" % path) from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Notes directory is not a real directory: %s" % path)
+    return path
+
+
 def notes_dir(home):
     """``<home>/notes``, created ``0700`` and verified to be a real directory.
 
@@ -220,10 +246,9 @@ def _atomic_write(path, text, mode=0o600):
                 pass
 
 
-def note_path(home, scope):
-    """The file of one scope, refusing a symlinked directory or note file."""
+def _note_path_in(directory, scope):
+    """The file of one scope inside an already-checked notes directory."""
     name = validate_scope(scope)
-    directory = notes_dir(home)
     path = directory / (GLOBAL_NOTE_NAME if name == GLOBAL_SCOPE else "%s.md" % name)
     try:
         info = os.lstat(path)
@@ -238,6 +263,11 @@ def note_path(home, scope):
     return path
 
 
+def note_path(home, scope):
+    """The file of one scope, refusing a symlinked directory or note file."""
+    return _note_path_in(notes_dir(home), scope)
+
+
 def _read_note_file(path):
     """The note's text, or None when the file does not exist yet."""
     data = _read_bytes(path, "Notes file")
@@ -248,6 +278,18 @@ def _read_note_file(path):
     except UnicodeDecodeError as exc:
         raise ValueError("Notes file is not valid UTF-8: %s" % path) from exc
     return _validate_text(text, "note content")
+
+
+def _read_note(home, scope):
+    """One scope's text read-only, or None when there is no note file yet.
+
+    Nothing is created along the way: a missing notes folder reads as "no note
+    file", so a read can never leave ``<home>/notes`` or its lock behind.
+    """
+    directory = _readonly_notes_dir(home)
+    if directory is None:
+        return None
+    return _read_note_file(_note_path_in(directory, scope))
 
 
 def _write_note_locked(home, scope, text):
@@ -267,6 +309,20 @@ def _projects_root(cockpit_projects_dir):
 
 def _seed_path(project, cockpit_projects_dir=None):
     return _projects_root(cockpit_projects_dir) / project / "NOTES.md"
+
+
+def _seed_exists(project, cockpit_projects_dir=None):
+    """True when something sits at the seed path; the checks come later.
+
+    ``lstat`` is deliberate: it never follows a symlink and never creates or
+    touches anything, so a read can decide whether importing is even worth the
+    lock without leaving a mark on the seed or on ``home``.
+    """
+    try:
+        os.lstat(_seed_path(project, cockpit_projects_dir))
+    except OSError:
+        return False
+    return True
 
 
 def _read_seed_file(path):
@@ -339,12 +395,18 @@ def read_notes(home, scope, *, cockpit_projects_dir=None):
     Reading a project scope whose note does not exist yet copies
     ``<cockpit_projects_dir>/<scope>/NOTES.md`` into it, under the lock. A
     missing, unreadable or unusable seed reads as empty notes, never an error.
+
+    A note file that does not exist and no seed file to import is the common
+    case on a clean home, and it is answered before the lock: taking the lock
+    would create ``<home>/notes`` and its lock file just to read nothing.
     """
     name = validate_scope(scope)
-    content = _read_note_file(note_path(home, name))
+    content = _read_note(home, name)
     if content is not None:
         return content
     if name == GLOBAL_SCOPE:
+        return ""
+    if not _seed_exists(name, cockpit_projects_dir):
         return ""
     with _notes_lock(home):
         return _current_note_locked(home, name, cockpit_projects_dir)
@@ -399,11 +461,13 @@ def list_scopes(home, projects=None, *, cockpit_projects_dir=None):
     add(GLOBAL_SCOPE)
     for candidate in _project_names(projects):
         add(candidate)
-    directory = notes_dir(home)
-    try:
-        entries = sorted(os.listdir(directory))
-    except OSError:
-        entries = []
+    directory = _readonly_notes_dir(home)
+    entries = []
+    if directory is not None:
+        try:
+            entries = sorted(os.listdir(directory))
+        except OSError:
+            entries = []
     for entry in entries:
         if not entry.endswith(".md") or entry == GLOBAL_NOTE_NAME:
             continue
@@ -512,12 +576,16 @@ def resolve_project_scope(project_or_repo, projects_doc=None):
 
 
 def _suggestions_path(home):
-    return notes_dir(home) / SUGGESTIONS_NAME
+    """The suggestion file's path, creating and checking nothing."""
+    return _notes_dir_path(home) / SUGGESTIONS_NAME
 
 
 def _load_suggestions(home):
     """The suggestion list, oldest first as stored; [] when there is none."""
-    path = _suggestions_path(home)
+    directory = _readonly_notes_dir(home)
+    if directory is None:
+        return []
+    path = directory / SUGGESTIONS_NAME
     try:
         data = _read_bytes(path, "Suggestions file")
     except FileNotFoundError:

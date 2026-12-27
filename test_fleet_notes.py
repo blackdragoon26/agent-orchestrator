@@ -523,6 +523,44 @@ class ListScopesTest(NotesTestCase):
                          "seed while listing\n")
 
 
+class ReadCreatesNothingTest(NotesTestCase):
+    """A read that finds no note and no seed leaves the home exactly as it was.
+
+    The queue server reads the notes block on every lease, so a lease on a
+    clean home must not create ``<home>/notes`` (or the lock inside it) just to
+    report that there is nothing to say.
+    """
+
+    def fresh_home(self):
+        home = self.root / "fresh-home"
+        self.assertFalse(home.exists())
+        return home
+
+    def left(self, home):
+        return sorted(str(path.relative_to(home)) for path in home.rglob("*"))
+
+    def test_an_empty_read_of_a_missing_home_creates_nothing(self):
+        home = self.fresh_home()
+        self.assertEqual(fleet_notes.read_notes(
+            home, "demo", cockpit_projects_dir=self.projects), "")
+        self.assertEqual(fleet_notes.format_notes_block(
+            home, "demo", cockpit_projects_dir=self.projects), "")
+        self.assertEqual(fleet_notes.list_scopes(
+            home, ["demo"], cockpit_projects_dir=self.projects)[1]["content_len"], 0)
+        self.assertEqual(fleet_notes.list_suggestions(home), [])
+        self.assertFalse(home.exists())
+        self.assertEqual(self.left(home), [])
+
+    def test_an_empty_read_of_an_existing_home_creates_nothing(self):
+        self.assertEqual(self.left(self.home), [])
+        self.assertEqual(fleet_notes.read_notes(
+            self.home, "demo", cockpit_projects_dir=self.projects), "")
+        self.assertEqual(fleet_notes.format_notes_block(
+            self.home, "demo", cockpit_projects_dir=self.projects), "")
+        self.assertEqual(self.left(self.home), [])
+        self.assertFalse((self.notes() / ".notes.lock").exists())
+
+
 class ResolveProjectScopeTest(NotesTestCase):
     DOC = {"projects": [
         {"name": "hami", "repos": [
