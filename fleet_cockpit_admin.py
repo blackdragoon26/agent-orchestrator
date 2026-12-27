@@ -765,8 +765,36 @@ def check_text(*parts):
             raise AdminDenied("refused: AI attribution is never committed")
 
 
+#: The one privileged GPU verb: ``fleet gpu allow``. It starts a privileged
+#: container job on the operator's own laptop, and only ever because a human
+#: typed it there -- so no admin action may ever run it, confirmed or not.
+GPU_ALLOW_REFUSAL = ("refused: privileged GPU jobs are only ever allowed by "
+                     "the human on their own machine")
+#: The GPU runner's own script, as ``python3 .../fleet_gpu.py allow`` spells it.
+_GPU_SCRIPT_NAMES = ("fleet_gpu.py", "fleet_gpu", "fleet-gpu")
+
+
+def _check_gpu_allow(words):
+    """Refuse ``gpu allow`` however the command line spells it.
+
+    Every simple command is read word by word, so the fleet binary's own
+    subcommand (``fleet gpu allow``, ``bin/fleet gpu allow``, a quoted
+    ``sh -c 'fleet gpu allow ...'``) and the script the subcommand calls
+    (``python3 fleet_gpu.py allow``, ``python3 -m fleet_gpu allow``) are the
+    same refusal. Options between the two verbs do not hide it: a ``gpu`` word
+    with an ``allow`` after it is the privileged verb either way.
+    """
+    names = [os.path.basename(word).casefold() for word in words]
+    if "gpu" in names and "allow" in names[names.index("gpu") + 1:]:
+        raise AdminDenied(GPU_ALLOW_REFUSAL)
+    for index, name in enumerate(names):
+        if name in _GPU_SCRIPT_NAMES and "allow" in names[index + 1:]:
+            raise AdminDenied(GPU_ALLOW_REFUSAL)
+
+
 def _check_command(words, depth):
     """Inspect one simple command: every word that names a guarded command."""
+    _check_gpu_allow(words)
     for index, word in enumerate(words):
         name = os.path.basename(word)
         if name in ("sudo", "doas"):
@@ -4700,6 +4728,11 @@ class AdminExecutor:
             "activation_sha": str(sha or ""),
             "rollback_sha": str(prev_sha),
             "rollback_tree": os.path.join(self.home, "fleet-run"),
+            # worker-1's GPU checkout moves with the same commit, so a rollback
+            # puts it back too -- its own ``.pre-<tag>`` copy, its own queue
+            # database, and only when no GPU job is running.
+            "gpu_tree": os.path.join(self.home, "fleet-gpu-run"),
+            "gpu_queue_db": os.path.join(self.home, ".fleet-queue", "queue.db"),
             # The cockpit's own host is put back by the helper's *local* step
             # (its tree above, its own queue and runner), so only the other
             # hosts are reached over ssh.
@@ -4767,6 +4800,13 @@ def activation_steps(sha, home=None, local_host="vivobook"):
     backup = "%s.pre-%s" % (tree, tag)
     remote_tree = "~/fleet-run"
     remote_backup = "%s.pre-%s" % (remote_tree, tag)
+    # ``~/fleet-gpu-run`` is worker-1's own checkout, run by fleet-gpu.service:
+    # a separate tree that follows the same commit, but only while no GPU job is
+    # running. The queue database it is checked against lives there too.
+    gpu_tree = os.path.join(home, "fleet-gpu-run")
+    remote_gpu_tree = "~/fleet-gpu-run"
+    queue_db = os.path.join(home, ".fleet-queue", "queue.db")
+    remote_queue_db = "~/.fleet-queue/queue.db"
 
     def local(host):
         """True for the host this cockpit itself runs on."""
@@ -4781,6 +4821,12 @@ def activation_steps(sha, home=None, local_host="vivobook"):
 
     def host_backup(host):
         return backup if local(host) else remote_backup
+
+    def host_gpu_tree(host):
+        return gpu_tree if local(host) else remote_gpu_tree
+
+    def host_queue_db(host):
+        return queue_db if local(host) else remote_queue_db
 
     steps = [Step(0, "pre-flight: every runner online, healthy and idle",
                   ops_action="preflight")]
@@ -4816,6 +4862,14 @@ def activation_steps(sha, home=None, local_host="vivobook"):
     steps.append(Step(4, "fleet-queue is active", host=queue_host,
                       argv=["systemctl", "--user", "is-active",
                             "fleet-queue.service"]))
+    # worker-1's GPU checkout follows the same commit as fleet-run, but only
+    # while no GPU job is running: the script leaves the tree and
+    # fleet-gpu.service untouched otherwise (and when queue.db cannot be read).
+    steps.append(Step(4, "update fleet-gpu-run on worker1 if no GPU job runs",
+                      host=queue_host,
+                      argv=["python3", "-c", _UPDATE_GPU_RUN_SCRIPT, sha, tag,
+                            host_gpu_tree("oracle-worker-1"),
+                            host_queue_db("oracle-worker-1")]))
     steps.append(Step(4, "restart companion fleet services on worker1",
                       host=queue_host,
                       argv=["python3", "-c", _RESTART_COMPANION_SERVICES_SCRIPT,
@@ -4854,7 +4908,8 @@ def activation_steps(sha, home=None, local_host="vivobook"):
 _RESTART_COMPANION_SERVICES_SCRIPT = r"""
 import os, subprocess, sys
 tree = os.path.realpath(os.path.expanduser(sys.argv[1]))
-skip = {'fleet-queue.service', 'fleet-runner.service', 'fleet-cockpit.service'}
+skip = {'fleet-queue.service', 'fleet-runner.service', 'fleet-cockpit.service',
+        'fleet-gpu.service'}
 
 
 def systemctl(*args):
@@ -4909,6 +4964,180 @@ for unit in sorted(units):
         raise SystemExit('%s is not active after restart: %s' % (unit, act.stdout.strip()))
     restarted.append(unit)
 print('  restarted companion services: %s' % (', '.join(restarted) or 'none'))
+"""
+
+
+#: Move ``~/fleet-gpu-run`` -- worker-1's own checkout, the one
+#: ``fleet-gpu.service`` runs from -- on every activation, and put it back on
+#: rollback. Only ever while no GPU job is running: a privileged container job
+#: in flight must not have the code under it swapped, so a running GPU task (or
+#: a queue.db that cannot be read, which is the same thing as far as safety
+#: goes) leaves the tree and the service exactly as they are.
+#:
+#: ``sys.argv``: ``sha``, ``tag``, ``gpu_tree``, ``queue_db`` and an optional
+#: mode -- ``update`` (the default) or ``rollback``.
+_UPDATE_GPU_RUN_SCRIPT = r"""
+import json, os, sqlite3, subprocess, sys
+sha = sys.argv[1].strip().lower()
+tag = sys.argv[2].strip().lower()[:7]
+tree = os.path.realpath(os.path.expanduser(sys.argv[3]))
+queue_db = os.path.expanduser(sys.argv[4])
+mode = (sys.argv[5] if len(sys.argv) > 5 else 'update').strip().lower()
+service = 'fleet-gpu.service'
+
+
+def systemctl(*args):
+    return subprocess.run(['systemctl', '--user'] + list(args),
+                          capture_output=True, text=True, timeout=60,
+                          stdin=subprocess.DEVNULL)
+
+
+def git(*args):
+    return subprocess.run(['git', '-C', tree] + list(args),
+                          capture_output=True, text=True, timeout=300,
+                          stdin=subprocess.DEVNULL)
+
+
+def tags(value):
+    '''The tags one JSON list column holds, casefolded.'''
+    if not value:
+        return set()
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError):
+        return set()
+    if not isinstance(parsed, list):
+        return set()
+    return {str(item).strip().casefold() for item in parsed if str(item).strip()}
+
+
+def is_gpu(values):
+    '''True when any of these JSON list columns names a GPU tag.'''
+    for value in values:
+        for tag_name in tags(value):
+            if tag_name.startswith('gpu'):
+                return True
+    return False
+
+
+def columns(con, table):
+    return {str(row[1]) for row in con.execute('PRAGMA table_info(%s)' % table)}
+
+
+def table_exists(con, table):
+    row = con.execute("SELECT name FROM sqlite_master WHERE type = 'table' "
+                      "AND name = ?", (table,)).fetchone()
+    return row is not None
+
+
+def running_gpu_in(con):
+    '''True while a GPU job runs: a GPU task, or an open attempt on a GPU runner.'''
+    if table_exists(con, 'tasks'):
+        cols = columns(con, 'tasks')
+        if 'status' in cols and 'require_tags' in cols:
+            for row in con.execute("SELECT require_tags FROM tasks "
+                                   "WHERE status = 'running'"):
+                if is_gpu(row):
+                    return True
+    if table_exists(con, 'attempts') and table_exists(con, 'runners'):
+        attempts = columns(con, 'attempts')
+        runners = columns(con, 'runners')
+        closed = 'ended' if 'ended' in attempts else 'finished'
+        if closed in attempts and 'runner' in attempts and 'runner' in runners:
+            tag_cols = [name for name in ('tags', 'opt_in_tags', 'providers')
+                        if name in runners]
+            gpu_runners = set()
+            if tag_cols:
+                for row in con.execute('SELECT runner, %s FROM runners'
+                                       % ', '.join(tag_cols)):
+                    if is_gpu(row[1:]):
+                        gpu_runners.add(str(row[0]))
+            if gpu_runners:
+                for row in con.execute('SELECT runner FROM attempts '
+                                       'WHERE %s IS NULL' % closed):
+                    if str(row[0]) in gpu_runners:
+                        return True
+    return False
+
+
+def gpu_job_running():
+    '''True when any GPU job runs; a queue.db that cannot be read counts too.'''
+    if not os.path.exists(queue_db):
+        return False
+    try:
+        con = sqlite3.connect('file:%s?mode=ro' % queue_db, uri=True, timeout=10)
+    except sqlite3.Error:
+        return True
+    try:
+        return running_gpu_in(con)
+    except sqlite3.Error:
+        # Never mistake a database this script cannot read for an idle fleet.
+        return True
+    finally:
+        con.close()
+
+
+def restart_service():
+    '''Restart fleet-gpu.service when it is running or installed; else nothing.'''
+    if (systemctl('is-active', '-q', service).returncode != 0
+            and systemctl('is-enabled', '-q', service).returncode != 0):
+        return False
+    res = systemctl('restart', service)
+    if res.returncode != 0:
+        raise SystemExit('gpu-run: restart %s failed: %s'
+                         % (service, (res.stderr or res.stdout).strip()[:200]))
+    act = systemctl('is-active', service)
+    if act.stdout.strip() not in ('active', 'activating', 'reloading'):
+        raise SystemExit('gpu-run: %s is not active after restart: %s'
+                         % (service, act.stdout.strip()))
+    return True
+
+
+if not os.path.exists(tree) or not os.path.exists(os.path.join(tree, '.git')):
+    print('gpu-run: not installed, skipped')
+    raise SystemExit(0)
+
+backup = tree + '.pre-' + tag
+if gpu_job_running():
+    print('gpu-run: skipped (GPU job running)')
+    raise SystemExit(0)
+
+if mode == 'rollback':
+    if not os.path.exists(backup):
+        print('gpu-run: no backup for %s, skipped' % tag)
+        raise SystemExit(0)
+    prev = subprocess.run(['git', '-C', backup, 'rev-parse', 'HEAD'],
+                          capture_output=True, text=True, timeout=60,
+                          stdin=subprocess.DEVNULL)
+    commit = (prev.stdout or '').strip()
+    if prev.returncode != 0 or not commit:
+        raise SystemExit('gpu-run: cannot read the pre-%s commit: %s'
+                         % (tag, (prev.stderr or prev.stdout).strip()[:200]))
+    head = git('rev-parse', 'HEAD')
+    if (head.stdout or '').strip() != commit:
+        res = git('checkout', '-q', '--detach', commit)
+        if res.returncode != 0:
+            raise SystemExit('gpu-run: restoring %s failed: %s'
+                             % (commit[:7], (res.stderr or res.stdout).strip()[:200]))
+    restart_service()
+    print('gpu-run: restored to %s' % commit[:7])
+    raise SystemExit(0)
+
+if not os.path.exists(backup):
+    res = subprocess.run(['cp', '-a', tree, backup], capture_output=True,
+                         text=True, timeout=600, stdin=subprocess.DEVNULL)
+    if res.returncode != 0:
+        raise SystemExit('gpu-run: backup failed: %s'
+                         % (res.stderr or res.stdout).strip()[:200])
+for args in (('fetch', '-q', 'origin'),
+             ('cat-file', '-e', sha + '^{commit}'),
+             ('checkout', '-q', '--detach', sha)):
+    res = git(*args)
+    if res.returncode != 0:
+        raise SystemExit('gpu-run: git %s failed: %s'
+                         % (' '.join(args), (res.stderr or res.stdout).strip()[:200]))
+restart_service()
+print('gpu-run: updated to %s' % tag)
 """
 
 
@@ -4982,7 +5211,11 @@ for line in (listed.stdout or '').splitlines():
 
 verified = []
 for unit in sorted(set(units)):
-    if unit == 'fleet-cockpit.service':
+    # fleet-cockpit restarts in Phase 6. fleet-gpu runs from its own
+    # ``~/fleet-gpu-run`` checkout, whose path also reads as ``fleet-run``, so
+    # it is skipped here by name too: only the GPU updater restarts it, and
+    # only while no GPU job is running.
+    if unit in ('fleet-cockpit.service', 'fleet-gpu.service'):
         continue
     props = show_props(unit)
     if props.get('LoadState') != 'loaded' or props.get('Type') == 'oneshot':
@@ -5112,6 +5345,7 @@ def deferred_script(steps, delay=DEFERRED_DELAY, rollback=None, activation=None)
     # that is a boolean, a null, a quote or a newline stays inside the literal
     # instead of turning into python source.
     program = _DEFERRED_PROGRAM.replace("__RUNNERS__", repr(ACTIVATION_RUNNERS))
+    program = program.replace("__GPU_RUN_SCRIPT__", repr(_UPDATE_GPU_RUN_SCRIPT))
     return program.replace("__PAYLOAD__",
                            json.dumps(json.dumps(payload, sort_keys=True)))
 
@@ -5144,6 +5378,7 @@ commit may be retried.
 import base64
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -5154,6 +5389,10 @@ import urllib.request
 
 PAYLOAD = json.loads(__PAYLOAD__)
 RUNNERS = __RUNNERS__
+#: The GPU checkout updater, carried in whole: this helper never has the
+#: cockpit module next to it, and that script is what knows how to read
+#: queue.db for a GPU job in flight.
+GPU_RUN_SCRIPT = __GPU_RUN_SCRIPT__
 POLL = 1.0
 ACTIVE = ("active", "activating", "reloading")
 #: Every resume is retried a few times with a short backoff: this helper is
@@ -5709,6 +5948,21 @@ def alert(plan, message):
     return True
 
 
+def gpu_run_rollback_command(sha, gpu_tree, queue_db):
+    '''The shell command that puts worker-1's GPU checkout back in place.
+
+    It restores ``gpu_tree`` to the commit its ``.pre-<tag>`` copy remembers,
+    and restarts ``fleet-gpu.service`` only if that unit is active or enabled --
+    and never at all while a GPU job is running. Best effort by construction:
+    the caller reports a failure instead of raising, so a GPU checkout that
+    cannot be put back never blocks the fleet-run rollback it rides along with.
+    '''
+    return "python3 -c %s %s %s %s %s rollback" % (
+        shlex.quote(GPU_RUN_SCRIPT), shlex.quote(str(sha)),
+        shlex.quote(str(sha)[:7]), shlex.quote(str(gpu_tree)),
+        shlex.quote(str(queue_db)))
+
+
 def rollback(plan, reason):
     '''Put every tree back and bring the cockpit back on the good commit.
 
@@ -5754,6 +6008,11 @@ def rollback(plan, reason):
             # does it: a runner that reconnects to a dead queue is no better
             # off than a paused one. Companion services follow if active.
             commands.insert(0, "systemctl --user restart fleet-queue.service")
+            if failed:
+                # worker-1's GPU checkout goes back with the same commit, from
+                # its own ``.pre-<tag>`` copy, and only when no GPU job runs.
+                commands.insert(0, gpu_run_rollback_command(
+                    failed, "~/fleet-gpu-run", "~/.fleet-queue/queue.db"))
             for extra in ("fleet-notify.service", "fleet-report.service"):
                 commands.append(
                     "(systemctl --user is-active -q %s || systemctl --user is-enabled -q %s) "
@@ -5766,7 +6025,18 @@ def rollback(plan, reason):
     if str(plan.get("local_host") or "vivobook") == "oracle-worker-1":
         # The cockpit's own host runs the queue and a runner too, and it is
         # never dialled over ssh: they come back here, queue first, in the same
-        # order the activation restarts them.
+        # order the activation restarts them. Its GPU checkout comes back first
+        # of all, from its own ``.pre-<tag>`` copy.
+        gpu_tree = str(plan.get("gpu_tree") or "")
+        gpu_queue_db = str(plan.get("gpu_queue_db") or "")
+        if failed and gpu_tree and gpu_queue_db:
+            gpu_code, gpu_text = run(["python3", "-c", GPU_RUN_SCRIPT, failed,
+                                      str(failed)[:7], gpu_tree, gpu_queue_db,
+                                      "rollback"])
+            if gpu_code != 0:
+                log("could not put %s back: %s" % (gpu_tree, gpu_text))
+            else:
+                log("gpu-run: %s" % (gpu_text or "put back"))
         for service in ("fleet-queue", "fleet-runner"):
             try:
                 restart(service)

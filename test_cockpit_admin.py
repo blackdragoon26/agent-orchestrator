@@ -634,6 +634,26 @@ class TestHardRules(unittest.TestCase):
                         "doas pkg upgrade"):
             self.refused_remote(command)
 
+    def test_the_privileged_gpu_allow_is_only_the_humans_own_command(self):
+        """``fleet gpu allow`` starts one privileged container job on the
+        operator's laptop, and only ever because a human typed it there: no
+        admin action runs it, whatever spelling the command line uses."""
+        for command in ("fleet gpu allow --ssh me@laptop CODE",
+                        "bin/fleet gpu allow --ssh me@laptop CODE",
+                        "cd ~/fleet-run && bin/fleet gpu allow --ssh me@laptop CODE",
+                        "python3 fleet_gpu.py allow --ssh me@laptop CODE",
+                        "python3 -m fleet_gpu allow --ssh me@laptop CODE",
+                        "sh -c 'bin/fleet gpu allow --ssh me@laptop CODE'",
+                        "ssh me@laptop 'fleet gpu allow CODE'"):
+            message = self.refuse("remote", {"host": "oracle-worker-1",
+                                             "command": command})
+            self.assertEqual(message, "refused: privileged GPU jobs are only "
+                                     "ever allowed by the human on their own "
+                                     "machine")
+        # The GPU runner's other verbs are not the privileged one.
+        self.remote("bin/fleet gpu status")
+        self.remote("bin/fleet gpu plug")
+
     def test_a_recursive_delete_is_checked_on_every_target(self):
         for command in ("rm -rf /",
                         "rm -fr ~/fleet-run",
@@ -3859,6 +3879,54 @@ class TestActivation(unittest.TestCase):
                          ["restart", "wait_active", "machines", "resume",
                           "resume", "resume", "runners"])
 
+    def test_the_gpu_checkout_on_worker1_follows_the_same_commit(self):
+        """~/fleet-gpu-run is worker-1's own checkout, run by fleet-gpu.service:
+        it moves with the activation, right after fleet-queue answers again."""
+        steps = admin.activation_steps(SHA, "/home/op")
+        gpu = [step for step in steps
+               if any(arg == admin._UPDATE_GPU_RUN_SCRIPT for arg in step.argv)]
+        self.assertEqual(len(gpu), 1)
+        step = gpu[0]
+        self.assertEqual(step.host, "oracle-worker-1")
+        self.assertEqual(step.phase, 4)
+        self.assertEqual(step.argv[:3], ["python3", "-c",
+                                         admin._UPDATE_GPU_RUN_SCRIPT])
+        # the whole commit, the seven characters every backup carries, and the
+        # ssh spelling of worker-1's own tree and queue database
+        self.assertEqual(step.argv[3:], [SHA, SHA[:7], "~/fleet-gpu-run",
+                                         "~/.fleet-queue/queue.db"])
+        whats = [other.what for other in steps]
+        self.assertEqual(whats.index(step.what),
+                         whats.index("fleet-queue is active") + 1)
+        # a cockpit that runs on worker-1 swaps its own GPU checkout here, with
+        # no literal ~ in an argv that never sees a shell
+        local = [other for other in admin.activation_steps(
+                     SHA, "/home/op", "oracle-worker-1")
+                 if any(arg == admin._UPDATE_GPU_RUN_SCRIPT for arg in other.argv)]
+        self.assertEqual(len(local), 1)
+        self.assertIsNone(local[0].host)
+        self.assertEqual(local[0].argv[3:],
+                         [SHA, SHA[:7], "/home/op/fleet-gpu-run",
+                          "/home/op/.fleet-queue/queue.db"])
+
+    def test_the_companion_restart_never_touches_the_gpu_service(self):
+        """fleet-gpu.service runs from ~/fleet-gpu-run, and ``fleet-run`` is a
+        substring of that path: the companion restart must skip it by name, or
+        it could restart the service out from under a GPU job."""
+        script = admin._RESTART_COMPANION_SERVICES_SCRIPT
+        skip = None
+        for node in ast.parse(script).body:
+            if (isinstance(node, ast.Assign)
+                    and getattr(node.targets[0], "id", "") == "skip"):
+                skip = set(ast.literal_eval(node.value))
+        self.assertIsNotNone(skip)
+        for unit in ("fleet-gpu.service", "fleet-queue.service",
+                     "fleet-runner.service", "fleet-cockpit.service"):
+            self.assertIn(unit, skip)
+        # the Phase 5 verify walks the same ``fleet-*.service`` glob and matches
+        # ``fleet-run`` inside ``fleet-gpu-run`` too: it skips it by name as well
+        self.assertIn("'fleet-gpu.service'", admin._VERIFY_HOST_SERVICES_SCRIPT)
+
     def test_the_restarts_are_in_the_required_order(self):
         run = FakeRunner()
         ops = FakeOps()
@@ -4216,11 +4284,13 @@ class TestActivationBackupNames(unittest.TestCase):
         """The tree backups -- the ones whose argv *is* a backup command.
 
         The queue db's own step carries the backup script's source as one argv
-        element, so it is tested by its tag argument instead.
+        element, and so does the GPU checkout's, so each of them is tested by
+        its tag argument instead.
         """
         return [step for step in admin.activation_steps(sha, home)
                 if any(".pre-" in arg for arg in step.argv)
-                and admin._QUEUE_BACKUP_SCRIPT not in step.argv]
+                and admin._QUEUE_BACKUP_SCRIPT not in step.argv
+                and admin._UPDATE_GPU_RUN_SCRIPT not in step.argv]
 
     def test_a_whole_sha_never_names_a_backup(self):
         steps = self.backups(self.FULL)
@@ -4243,6 +4313,17 @@ class TestActivationBackupNames(unittest.TestCase):
         argv = steps[0].argv
         self.assertEqual(argv[-1], self.FULL[:7])
         self.assertNotIn(self.FULL, argv)
+
+    def test_the_gpu_checkout_is_given_the_short_sha_too(self):
+        # The script names its own backup ``<tree>.pre-<tag>`` from the second
+        # argument: the whole commit it checks out, the seven characters every
+        # backup carries.
+        steps = [step for step in admin.activation_steps(self.FULL, "/home/op")
+                 if any(arg == admin._UPDATE_GPU_RUN_SCRIPT for arg in step.argv)]
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0].argv[3:], [self.FULL, self.FULL[:7],
+                                             "~/fleet-gpu-run",
+                                             "~/.fleet-queue/queue.db"])
 
 
 class TestDeferredScript(unittest.TestCase):
@@ -4657,6 +4738,273 @@ class TestQueueBackupScript(unittest.TestCase):
                 os.path.join(self.queue, "%s.pre-%s" % (name, SHA[:7]))))
             self.assertFalse(os.path.exists(
                 os.path.join(self.queue, "%s.pre-%s" % (name, SHA))))
+
+
+class TestGpuRunUpdate(unittest.TestCase):
+    """worker-1's GPU checkout moves with the commit, but only while idle.
+
+    The script is run for real against a bare origin, a real clone standing in
+    for ``~/fleet-gpu-run``, a temp ``queue.db`` and a fake ``systemctl`` on
+    ``PATH``: what matters is that a GPU job in flight leaves both the tree and
+    ``fleet-gpu.service`` exactly as they are.
+    """
+
+    def setUp(self):
+        import sqlite3
+        self.sqlite3 = sqlite3
+        self.root = tempfile.mkdtemp(prefix="gpu-run-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.bin = os.path.join(self.root, "bin")
+        os.makedirs(self.bin)
+        self.log = os.path.join(self.root, "systemctl.log")
+        self.fake_systemctl()
+        self.origin = os.path.join(self.root, "origin.git")
+        os.makedirs(self.origin)
+        git(["init", "--bare", "-q", "-b", "main"], self.origin)
+        seed = os.path.join(self.root, "seed")
+        os.makedirs(seed)
+        git(["init", "-q", "-b", "main"], seed)
+        self.first = self.commit(seed, "one\n", "chore: one")
+        git(["push", "-q", self.origin, "main"], seed)
+        # worker-1's GPU checkout, cloned and left on the commit it runs now
+        self.gpu = os.path.join(self.root, "fleet-gpu-run")
+        git(["clone", "-q", self.origin, self.gpu], self.root)
+        # the commit the activation moves it to, pushed only now, so the script
+        # has to fetch it there itself
+        self.second = self.commit(seed, "one\ntwo\n", "chore: two")
+        git(["push", "-q", self.origin, "main"], seed)
+        self.queue = os.path.join(self.root, ".fleet-queue")
+        os.makedirs(self.queue)
+        self.queue_db = os.path.join(self.queue, "queue.db")
+
+    def fake_systemctl(self):
+        """A ``systemctl --user`` that records its argv and answers like an
+        active, enabled unit: is-active prints ``active``, the rest exit 0."""
+        path = os.path.join(self.bin, "systemctl")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n"
+                         "echo \"$@\" >> '%s'\n"
+                         "for arg in \"$@\"; do\n"
+                         "  case \"$arg\" in\n"
+                         "    is-active) echo active; exit 0 ;;\n"
+                         "    is-enabled) exit 0 ;;\n"
+                         "    restart) exit 0 ;;\n"
+                         "  esac\n"
+                         "done\n"
+                         "exit 0\n" % self.log)
+        os.chmod(path, 0o755)
+
+    def commit(self, repo, content, message):
+        with open(os.path.join(repo, "gpu_job.py"), "w", encoding="utf-8") as handle:
+            handle.write(content)
+        git(["add", "gpu_job.py"], repo)
+        git(["-c", "user.name=Test", "-c", "user.email=test@example.com",
+             "commit", "-q", "-m", message], repo)
+        return git(["rev-parse", "HEAD"], repo).strip()
+
+    def make_queue(self, task_tags=None, runner_tags=None, open_attempt=False):
+        """A queue.db shaped the way the runner writes it: JSON list columns."""
+        con = self.sqlite3.connect(self.queue_db)
+        try:
+            with con:
+                con.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, "
+                            "status TEXT, require_tags TEXT)")
+                con.execute("CREATE TABLE IF NOT EXISTS attempts (id TEXT PRIMARY "
+                            "KEY, runner TEXT, ended REAL)")
+                con.execute("CREATE TABLE IF NOT EXISTS runners (runner TEXT "
+                            "PRIMARY KEY, tags TEXT, opt_in_tags TEXT, "
+                            "providers TEXT)")
+                for index, tags in enumerate(task_tags or ()):
+                    con.execute("INSERT INTO tasks VALUES (?, 'running', ?)",
+                                ("t%d" % index, json.dumps(tags)))
+                if runner_tags is not None:
+                    con.execute("INSERT INTO runners VALUES (?, ?, ?, ?)",
+                                ("gpu-laptop", json.dumps(runner_tags), "[]", "[]"))
+                if open_attempt:
+                    con.execute("INSERT INTO attempts VALUES ('a1', 'gpu-laptop', "
+                                "NULL)")
+        finally:
+            con.close()
+
+    def run_script(self, tree=None, mode=None):
+        argv = [sys.executable, "-c", admin._UPDATE_GPU_RUN_SCRIPT,
+                self.second, self.second[:7], tree or self.gpu, self.queue_db]
+        if mode:
+            argv.append(mode)
+        env = dict(os.environ)
+        env["PATH"] = self.bin + os.pathsep + env.get("PATH", "")
+        return subprocess.run(argv, capture_output=True, text=True, env=env,
+                              timeout=120)
+
+    def calls(self):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log, "r", encoding="utf-8") as handle:
+            return [line.strip() for line in handle if line.strip()]
+
+    def restarts(self):
+        return [line for line in self.calls() if "restart" in line]
+
+    def head(self, tree):
+        return git(["rev-parse", "HEAD"], tree).strip()
+
+    def backup(self):
+        return "%s.pre-%s" % (self.gpu, self.second[:7])
+
+    def test_a_missing_gpu_checkout_is_skipped_cleanly(self):
+        proc = self.run_script(tree=os.path.join(self.root, "nowhere"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("gpu-run: not installed, skipped", proc.stdout)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_running_gpu_task_leaves_the_tree_and_the_service_alone(self):
+        self.make_queue(task_tags=[["gpu"]])
+        before = self.head(self.gpu)
+        proc = self.run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("gpu-run: skipped (GPU job running)", proc.stdout)
+        self.assertEqual(self.head(self.gpu), before)
+        self.assertEqual(self.restarts(), [])
+        self.assertFalse(os.path.exists(self.backup()))
+
+    def test_an_open_attempt_on_a_gpu_runner_also_holds_the_tree(self):
+        self.make_queue(runner_tags=["gpu", "linux"], open_attempt=True)
+        before = self.head(self.gpu)
+        proc = self.run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("gpu-run: skipped (GPU job running)", proc.stdout)
+        self.assertEqual(self.head(self.gpu), before)
+        self.assertEqual(self.restarts(), [])
+
+    def test_an_unreadable_queue_db_is_never_taken_for_an_idle_fleet(self):
+        with open(self.queue_db, "wb") as handle:
+            handle.write(b"this is not a queue database\n")
+        before = self.head(self.gpu)
+        proc = self.run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("gpu-run: skipped (GPU job running)", proc.stdout)
+        self.assertEqual(self.head(self.gpu), before)
+        self.assertEqual(self.restarts(), [])
+
+    def test_an_idle_fleet_updates_the_tree_and_restarts_the_service(self):
+        # a running task that is not a GPU one, and a runner without the tag
+        self.make_queue(task_tags=[["cpu", "linux"]], runner_tags=["cpu"])
+        proc = self.run_script()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("gpu-run: updated to %s" % self.second[:7], proc.stdout)
+        self.assertEqual(self.head(self.gpu), self.second)
+        # the backup is the tree as it was, and it is only made once
+        self.assertTrue(os.path.isdir(self.backup()))
+        self.assertEqual(self.head(self.backup()), self.first)
+        self.assertTrue([line for line in self.restarts()
+                         if "fleet-gpu.service" in line])
+        again = self.run_script()
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(self.head(self.gpu), self.second)
+
+    def test_a_rollback_puts_the_tree_back_and_restarts_the_service(self):
+        self.make_queue()
+        self.assertEqual(self.run_script().returncode, 0)
+        proc = self.run_script(mode="rollback")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("gpu-run: restored to %s" % self.first[:7], proc.stdout)
+        self.assertEqual(self.head(self.gpu), self.first)
+        self.assertTrue([line for line in self.restarts()
+                         if "fleet-gpu.service" in line])
+
+    def test_the_helper_carries_the_gpu_rollback_in_whole(self):
+        """The detached helper has no cockpit module next to it: it carries the
+        GPU updater itself, quoted into one shell command per host."""
+        plan = {"rollback_sha": self.first, "activation_sha": self.second,
+                "rollback_tree": "/home/op/fleet-run", "rollback_hosts": [],
+                "local_host": "vivobook", "gpu_tree": "/home/op/fleet-gpu-run",
+                "gpu_queue_db": "/home/op/.fleet-queue/queue.db"}
+        script = admin.deferred_script([], delay=0, rollback=plan)
+        namespace = {"__name__": "fleet_deferred_helper"}
+        exec(compile(script, "deferred", "exec"), namespace)
+        self.assertEqual(namespace["GPU_RUN_SCRIPT"], admin._UPDATE_GPU_RUN_SCRIPT)
+        command = namespace["gpu_run_rollback_command"](
+            self.second, "~/fleet-gpu-run", "~/.fleet-queue/queue.db")
+        self.assertTrue(command.startswith("python3 -c "))
+        self.assertTrue(command.endswith(" rollback"))
+        self.assertIn("~/fleet-gpu-run", command)
+        self.assertIn("~/.fleet-queue/queue.db", command)
+        self.assertIn(self.second[:7], command)
+
+
+class TestDeferredGpuRollback(unittest.TestCase):
+    """A rollback puts worker-1's GPU checkout back before its services.
+
+    The generated helper is exec'd as a module with its own ``run``,
+    ``systemctl``, ``restart`` and notice/alert calls replaced by recorders: the
+    order of the commands is what is asserted, never a real host.
+    """
+
+    FAILED = "a" * 40
+    PREV = "b" * 40
+
+    def plan(self, **overrides):
+        plan = {"activation_sha": self.FAILED, "rollback_sha": self.PREV,
+                "rollback_tree": "/home/op/fleet-run",
+                "rollback_hosts": [], "local_host": "oracle-worker-1",
+                "gpu_tree": "/home/op/fleet-gpu-run",
+                "gpu_queue_db": "/home/op/.fleet-queue/queue.db"}
+        plan.update(overrides)
+        return plan
+
+    def program(self, plan):
+        script = admin.deferred_script([], delay=0, rollback=plan)
+        namespace = {"__name__": "fleet_deferred_helper"}
+        exec(compile(script, "deferred", "exec"), namespace)
+        self.calls = []
+
+        def fake_run(argv, timeout=None):
+            self.calls.append(list(argv))
+            return 0, ""
+
+        namespace["run"] = fake_run
+        namespace["systemctl"] = lambda *args: admin.CommandResult(0, "active")
+        namespace["restart"] = lambda service: self.calls.append(
+            ["restart", service])
+        namespace["wait_active"] = lambda service: "active"
+        namespace["record_rollback"] = lambda plan, reason: None
+        namespace["write_notices"] = lambda payload: None
+        namespace["alert"] = lambda plan, message: False
+        return namespace
+
+    def gpu_call(self):
+        for call in self.calls:
+            if admin._UPDATE_GPU_RUN_SCRIPT in call:
+                return call
+        return None
+
+    def test_a_worker_one_cockpit_puts_the_gpu_checkout_back_first(self):
+        namespace = self.program(self.plan())
+        namespace["rollback"](self.plan(), "the machines check failed")
+        gpu = self.gpu_call()
+        self.assertIsNotNone(gpu)
+        self.assertEqual(gpu[:5], ["python3", "-c", admin._UPDATE_GPU_RUN_SCRIPT,
+                                   self.FAILED, self.FAILED[:7]])
+        self.assertEqual(gpu[5:], ["/home/op/fleet-gpu-run",
+                                   "/home/op/.fleet-queue/queue.db", "rollback"])
+        self.assertLess(self.calls.index(gpu),
+                        self.calls.index(["restart", "fleet-queue"]))
+
+    def test_a_remote_worker_one_is_told_to_put_it_back_before_its_services(self):
+        plan = self.plan(local_host="vivobook", rollback_hosts=["oracle-worker-1"])
+        namespace = self.program(plan)
+        namespace["rollback"](plan, "the machines check failed")
+        queue = "systemctl --user restart fleet-queue.service"
+        ssh = [call for call in self.calls if call[0] == "ssh"]
+        self.assertTrue([call for call in ssh if queue in call[2]])
+        gpu = [call for call in ssh if " rollback" in call[2]]
+        self.assertEqual(len(gpu), 1)
+        self.assertEqual(gpu[0][1], "oracle-worker-1")
+        self.assertIn("~/fleet-gpu-run", gpu[0][2])
+        self.assertIn("~/.fleet-queue/queue.db", gpu[0][2])
+        self.assertLess(self.calls.index(gpu[0]),
+                        self.calls.index([call for call in ssh
+                                          if queue in call[2]][0]))
 
 
 class TestDryRun(unittest.TestCase):
