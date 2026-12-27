@@ -3781,8 +3781,9 @@ class AdminExecutor:
         fields = (result.text() or "").split() if result.ok else []
         return fields[0] if fields and _FULL_SHA.fullmatch(fields[0]) else ""
 
-    def _dropped_local_commits(self, repo, local_commits, resolved_commits):
-        """The local commits ``resolved_commits`` does not represent.
+    def _dropped_local_commits(self, repo, local_commits, resolved_commits,
+                               upstream_commits=()):
+        """The local commits neither the resolution nor ``origin/main`` has.
 
         A local commit is represented by one commit of the resolution carrying
         the same ``git patch-id --stable`` -- the same change, whatever it was
@@ -3791,6 +3792,12 @@ class AdminExecutor:
         the whole range, then subjects, so a subject-only match can never take
         the commit a later local one matches by patch. Every matched commit is
         consumed, so two identical commits need two commits to vouch for them.
+
+        ``upstream_commits`` -- what ``origin/main`` gained since the merge
+        base -- vouches for a local commit whose patch is already published:
+        a commit that was cherry-picked or rebase-merged upstream is one a
+        rebase legitimately drops, so landing a resolution that drops it too
+        is not the loss of a commit nobody else has.
         """
         remaining = list(resolved_commits)
         unmatched = []
@@ -3805,8 +3812,19 @@ class AdminExecutor:
                 unmatched.append((local_sha, local_subject))
             else:
                 remaining.pop(taken)
-        dropped = []
+        # A patch ``origin/main`` already carries is not a commit this
+        # checkout would lose: the same replay would have dropped it anyway.
+        upstream_patches = [self._patch_id(repo, sha)
+                            for sha, _subject in upstream_commits]
+        lost = []
         for local_sha, local_subject in unmatched:
+            patch = self._patch_id(repo, local_sha)
+            if patch and patch in upstream_patches:
+                upstream_patches.remove(patch)
+                continue
+            lost.append((local_sha, local_subject))
+        dropped = []
+        for local_sha, local_subject in lost:
             subject = local_subject.strip()
             taken = None
             for position, (_sha, resolved_subject) in enumerate(remaining):
@@ -3826,7 +3844,8 @@ class AdminExecutor:
         normally in the project checkout -- on top of ``origin/main``. It is
         checked *before* ``HEAD`` moves: it must carry ``origin/main`` (our
         published history is never rewritten), it must represent every unpushed
-        commit this checkout has (``expected_base`` names the ``HEAD`` the
+        commit this checkout has that ``origin/main`` does not already carry
+        (``expected_base`` names the ``HEAD`` the
         resolution was resolved against, and a checkout that moved since is
         refused rather than stripped of the commit that arrived), every commit
         in ``origin/main..sha`` must be the human's own and signed off, the
@@ -3889,9 +3908,14 @@ class AdminExecutor:
                                       "drop that commit; resolve again on the "
                                       "current HEAD and rebase onto it"
                                  % (expected_base[:7], cur_head[:7]))
+            # What this checkout would lose is what neither the resolution nor
+            # origin/main itself carries: a local commit whose patch already
+            # landed upstream is one the replay drops as well, so landing the
+            # resolution on it is not a loss.
             dropped = self._dropped_local_commits(
                 repo, local_commits,
-                self._range_commits(repo, "origin/main..%s" % resolved))
+                self._range_commits(repo, "origin/main..%s" % resolved),
+                self._range_commits(repo, "%s..origin/main" % local_base))
             if dropped:
                 raise AdminError(409, "refused: the resolution drops %d unpushed "
                                       "commit(s) nobody else has -- %s; HEAD is "

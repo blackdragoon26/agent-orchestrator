@@ -3407,6 +3407,45 @@ class TestRebaseResolution(_RebaseFixture, unittest.TestCase):
         self.assertEqual(self.git(self.work, "status", "--porcelain").strip(),
                          "")
 
+    def test_a_local_commit_already_upstream_is_not_dropped(self):
+        # One unpushed commit is already on origin/main as an equal patch
+        # (cherry-picked there), the other still has to be resolved onto
+        # origin/main: a replay would legitimately drop the first, so a
+        # resolution that drops it too is not the loss of anyone's work, and
+        # only the commit nobody else has may refuse it.
+        already = self.commit_file(self.work, "a.txt", "one\n", "feat: a one")
+        self.commit_file(self.work, "app.py", "local app\n", "feat: local app")
+        head_before = self.rev(self.work)
+        self.cherry_pick_upstream(already)
+        self.fetch()
+        resolved, = self.resolve_commits([("app.py", "resolved app\n",
+                                           "feat: local app")])
+        out = self.rebase(detail={"sha": resolved, "base": head_before})
+        self.assertEqual(out, "rebase: landed reviewed resolution %s on "
+                              "origin/main" % resolved[:7])
+        self.assertEqual(self.rev(self.work), resolved)
+        self.assertEqual(self.read(self.work, "a.txt"), "one\n")
+        self.assertEqual(self.read(self.work, "app.py"), "resolved app\n")
+        self.assertEqual(self.git(self.work, "status", "--porcelain").strip(),
+                         "")
+
+    def test_a_resolution_that_drops_a_commit_upstream_lacks_is_refused(self):
+        # The commit missing from the resolution is on nobody's origin/main:
+        # a moved origin/main must not vouch for a patch it does not carry.
+        self.commit_file(self.work, "a.txt", "one\n", "feat: a one")
+        missing = self.commit_file(self.work, "b.txt", "two\n", "feat: b two")
+        head_before = self.rev(self.work)
+        self.advance_origin()
+        self.fetch()
+        resolved, = self.resolve_commits([("a.txt", "one\n", "feat: a one")])
+        with self.assertRaises(admin.AdminError) as caught:
+            self.rebase(detail={"sha": resolved, "base": head_before})
+        error = caught.exception
+        self.assertEqual(error.status, 409)
+        self.assertIn("%s feat: b two" % missing[:7], error.message)
+        self.assertEqual(self.rev(self.work), head_before)
+        self.assertEqual(self.read(self.work, "b.txt"), "two\n")
+
     # -- the writers the resolution replaced --------------------------------
 
     def test_a_resolution_reviewed_within_the_writers_family_is_refused(self):
