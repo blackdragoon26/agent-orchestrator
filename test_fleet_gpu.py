@@ -1025,6 +1025,17 @@ class ContainerJobTest(unittest.TestCase):
                        linux._CLAIM, linux._CLAIM_BY_HAND, linux._PREPARE, linux._BASE, linux._KEEP_BASE):
             self.assertLess(len(linux.encoded(script)), 7000)
 
+    def test_a_wsl_that_will_not_import_is_no_lost_connection(self):
+        """wsl.exe fails with a negative code, which ssh turns into 255 - the code for a dropped
+        connection. A machine that cannot have a Linux at all (virtualization off in the BIOS,
+        a pending reboot) then looks lost, and gpu_run.sh queues the task again for ever."""
+        for name in ("_PREPARE", "_BASE"):
+            script = getattr(linux, name)
+            with self.subTest(script=name):
+                self.assertIn("--import", script)
+                self.assertNotRegex(script, r"exit \$LASTEXITCODE")
+                self.assertTrue(script.endswith("if ($LASTEXITCODE) { exit 1 }\nexit 0\n"))
+
     def test_linux_gets_no_windows_drives(self):
         self.assertIn("hostFileSystemAccess=false", linux._PREPARE)
         self.assertIn("Set-Content .wslconfig -Encoding ascii -ErrorAction Stop", linux._PREPARE)

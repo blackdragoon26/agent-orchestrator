@@ -319,14 +319,17 @@ $base = "$dir\base-@KEY@.vhdx"
 if (-not (Test-Path $base)) { exit @NO_BASE@ }
 Copy-Item $base "$job\fleet-job.vhdx"
 '' | & $wsl --import-in-place @DISTRO@ "$job\fleet-job.vhdx" *> $null
-exit $LASTEXITCODE
+# wsl.exe fails with a negative code, which ssh would carry as 255: never let it look lost.
+if ($LASTEXITCODE) { exit 1 }
+exit 0
 """
 _BASE = _HEAD + r"""
 Remove-Item "$dir\base-*.vhdx"
 curl.exe -sSL --fail -o "$job\base.tgz" @URL@
 if ((Get-FileHash "$job\base.tgz").Hash -ne '@SUM@') { exit 1 }
 '' | & $wsl --import @DISTRO@ $job "$job\base.tgz" --version 2 *> $null
-exit $LASTEXITCODE
+if ($LASTEXITCODE) { exit 1 }
+exit 0
 """
 _KEEP_BASE = _HEAD + r"""
 '' | & $wsl --shutdown *> $null
