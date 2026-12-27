@@ -112,7 +112,13 @@ def _smi_there(argv, host):
     if proc.returncode == 255:
         raise GpuError(_ssh_reason(proc.stderr))
     if proc.returncode == _BY_HAND:
-        raise GpuError("the GPU machine is busy with a job started by hand")
+        # nvidia-smi has run and answered already: only the mark needs another look.
+        live = linux.by_hand_live(host)
+        if live is None:  # it went away, or its lock could not be had: nothing is known
+            raise GpuError("the GPU machine could not be asked whether a job by hand still runs")
+        if live:
+            raise GpuError("the GPU machine is busy with a job started by hand")
+        return proc.stdout  # the mark was left by a dropped session: the machine is free
     if proc.returncode == _NO_SMI:
         raise GpuError("the GPU machine is on, but has no nvidia-smi; install the NVIDIA driver")
     if proc.returncode:

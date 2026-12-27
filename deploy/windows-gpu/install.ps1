@@ -39,8 +39,13 @@ function Remove-Linux {
     # WSL's own uninstaller leaves its virtual network behind.
     Get-HnsNetwork -ErrorAction SilentlyContinue | Where-Object Name -like 'WSL*' | Remove-HnsNetwork
     # rd takes a link away without following it: that user could have made one.
-    cmd /c rd /s /q "$env:SystemDrive\Users\$user\.fleet-gpu-linux" 2>$null
-    cmd /c del /q "$env:SystemDrive\Users\$user\.wslconfig" 2>$null
+    # Without a job yet there is nothing here, and rd and del then write to stderr. That
+    # would stop this script: so the redirect is cmd's own, and each runs only when there
+    # is something to take away.
+    $linuxDir = "$env:SystemDrive\Users\$user\.fleet-gpu-linux"
+    if (Test-Path $linuxDir) { cmd /c "rd /s /q `"$linuxDir`" 2>nul" }
+    $wslCfg = "$env:SystemDrive\Users\$user\.wslconfig"
+    if (Test-Path $wslCfg) { cmd /c "del /q `"$wslCfg`" 2>nul" }
     Remove-Item "$dir\linux.txt"
     'WSL and the container jobs are gone.'
 }

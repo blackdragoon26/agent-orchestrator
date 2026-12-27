@@ -222,10 +222,28 @@ for ($i = 0; -not $lock; $i++) {
     catch { if ($i -gt 100) { exit %d }; Start-Sleep -Milliseconds 200 }
 }
 """ % BUSY
-# A task from the queue never stops a job that a person started.
-NOT_BY_HAND = r"""
-if (Test-Path "$HOME\%s") { exit %d }
-""" % (HAND, BUSY)
+# Is a job that nobody leased from the queue still running there? Its mark counts only
+# while it is recent (starting and clearing a Linux takes minutes) or while its own Linux
+# still runs. An ssh session that dropped in the middle of such a job leaves the mark
+# behind: then the machine is free, and the mark goes here, so that it cannot block the
+# queue for good. $wsl is set here too: not every caller sends _HEAD along.
+_LIVE = r"""
+$wsl = '%s'
+$hand = "$HOME\%s"
+$live = $false
+if (Test-Path $hand) {
+    $live = (Get-Item $hand).LastWriteTime -gt (Get-Date).AddMinutes(-10)
+    if (-not $live -and (Test-Path $wsl)) {
+        $env:WSL_UTF8 = 1
+        $live = ('' | & $wsl -l --running -q 2>$null) -contains '%s'
+    }
+    if (-not $live) { Remove-Item $hand -Force -ErrorAction SilentlyContinue }
+}
+""" % (WSL, HAND, DISTRO)
+# A task from the queue never stops a job that a person started, as long as that is live.
+NOT_BY_HAND = _LIVE + r"""
+if ($live) { exit %d }
+""" % BUSY
 # The job's Linux goes, with all that is in it.
 CLEAR = _HEAD + r"""
 if (Test-Path $job) {
@@ -242,10 +260,25 @@ Remove-Item "$HOME\%s" -ErrorAction SilentlyContinue
 exit 0
 """ % HAND
 # For what the queue started. If a person has the machine now, nothing of that is left there.
-KEEP_BY_HAND = LOCK + r"""
-if (Test-Path "$HOME\%s") { exit 0 }
-""" % HAND
+KEEP_BY_HAND = LOCK + _LIVE + r"""
+if ($live) { exit 0 }
+"""
 STOP = KEEP_BY_HAND + CLEAR + "exit 0\n"
+
+
+def by_hand_live(host):
+    """True while a job started by hand really runs there, False when there is none or its
+    stale mark has just been removed, None when the machine could not say.
+
+    Only a plain 1 means that nothing is marked. Anything else - LOST, the lock that could
+    not be had, a script that failed - is no answer: reading it as False would put a task
+    from the queue beside a job that a person is running."""
+    code = powershell(host, LOCK + _LIVE + "if ($live) { exit 0 }\nexit 1\n")
+    if code == 0:
+        return True
+    if code == 1:
+        return False
+    return None
 _MINE = "New-Item -ItemType Directory -Force $job | Out-Null\n"
 _HAS_WSL = "if (-not (Test-Path $wsl)) { exit %d }\n" % _NO_WSL
 # Is anything running there, or just about to? Then a job started by hand has to wait.

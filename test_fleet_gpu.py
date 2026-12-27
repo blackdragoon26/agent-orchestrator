@@ -358,6 +358,8 @@ class PlugTest(Machine):
 FAKE_SSH = r"""#!/usr/bin/env bash
 cmd="${@: -1}"
 cd "$FAKE_LAPTOP" || exit 255
+# A job by hand counts while its mark is recent, or while its Linux still runs.
+live() { [ -e by-hand ] && { [ -d linux ] || [ -n "$(find by-hand -mmin -10)" ]; }; }
 [ -e off ] && { echo "ssh: connect to host laptop port 22: Operation timed out" >&2; exit 255; }
 [ -e ssh-error ] && { cat ssh-error >&2; exit 255; }
 case "$cmd" in
@@ -388,11 +390,20 @@ case "$cmd" in
                 mkdir linux; exit ;;
             *base.tgz*) mkdir linux; exit ;;
             *new.vhdx*) echo ready >> base; rm -rf linux; exit ;;
-            *"-l --running"*) [ -d linux ] && exit 46; [ -e stuck ] && exit 1; touch by-hand; exit 0 ;;
-            *.fleet-gpu-lock*'by-hand") { exit 0 }'*) [ -e by-hand ] && exit 0 ;;&
-            *.fleet-gpu-lock*) [ -e by-hand ] && exit 46 ;;&
-            *.fleet-gpu-lock*'Force $job'*) [ -e stuck ] && exit 1; rm -rf linux; exit 0 ;;
+            # A job by hand marks the machine, unless the queue's Linux is running there.
+            *Set-Content*by-hand*) [ -d linux ] && exit 46; [ -e stuck ] && exit 1
+                touch by-hand; exit 0 ;;
         esac
+        # The queue asks whether a job by hand runs (exit 46), a stop asks the same and
+        # goes on to clear (exit 0), and the question alone answers 0 for live, 1 for not.
+        if [[ "$script" == *'if ($live) { exit 46 }'* ]]; then
+            live && exit 46
+            rm -f by-hand
+        elif [[ "$script" == *'if ($live) { exit 0 }'* ]]; then
+            live && exit 0
+            rm -f by-hand
+            [[ "$script" == *'rd /s /q'* ]] || exit 1
+        fi
         if [[ "$script" != *run.cmd* ]]; then
             rm -rf linux by-hand
             [ -e stuck ] && exit 1
@@ -568,6 +579,69 @@ class SshTest(Machine):
                 (self.laptop / "no-smi").unlink()
                 (self.bin / "nvidia-smi").write_text("#!/bin/sh\nexec sleep 5\n")
                 self.assertIn("nvidia-smi does not finish", reason())
+
+    def test_a_job_started_by_hand_keeps_the_queue_waiting(self):
+        """Its mark is fresh and its Linux runs there: this is a job, not a leftover."""
+        self.with_linux()
+        (self.laptop / "linux").mkdir()
+        (self.laptop / "by-hand").touch()
+        with mock.patch.dict(os.environ, self.gpu_env):
+            with self.assertRaisesRegex(fleet_gpu.GpuError, "busy with a job started by hand"):
+                fleet_gpu.detect("me@laptop")
+            self.assertTrue(linux.by_hand_live("me@laptop"))
+        self.assertTrue((self.laptop / "by-hand").exists())
+
+    def test_a_mark_left_by_a_dropped_ssh_session_is_cleared(self):
+        """Its Linux is gone and the mark is old: nothing runs there, so the mark goes."""
+        self.with_linux()
+        mark = self.laptop / "by-hand"
+        mark.touch()
+        old = time.time() - 3600
+        os.utime(mark, (old, old))
+        with mock.patch.dict(os.environ, self.gpu_env):
+            self.assertFalse(linux.by_hand_live("me@laptop"))
+        self.assertFalse(mark.exists())
+
+    def test_a_stale_mark_does_not_hide_the_cards(self):
+        """nvidia-smi answered before the mark was seen, so the queue gets that answer:
+        the mark is cleared and the cards are told, without a second nvidia-smi."""
+        self.with_linux()
+        mark = self.laptop / "by-hand"
+        mark.touch()
+        old = time.time() - 3600
+        os.utime(mark, (old, old))
+        runs = self.tmp / "smi-runs.txt"
+        (self.bin / "nvidia-smi").write_text(
+            '#!/bin/sh\necho run >> "%s"\ncat "%s"\n' % (runs, self.bin / "nvidia-smi.out"))
+        with mock.patch.dict(os.environ, self.gpu_env):
+            self.assertEqual(fleet_gpu.detect("me@laptop"), ("nvidia", [("Test Card", 8188)]))
+        # The mark went, and nvidia-smi ran once: detect met the mark itself.
+        self.assertFalse(mark.exists())
+        self.assertEqual(runs.read_text().split(), ["run"])
+
+    def test_a_mark_that_could_not_be_checked_is_not_called_free(self):
+        """Only a plain 1 says that nothing is marked: a lost machine, a lock that could
+        not be had (46, as busy) or a script that failed leave the machine unknown."""
+        for code in (linux.BUSY, linux.LOST, 2):
+            with self.subTest(code=code), mock.patch.object(linux, "powershell", return_value=code):
+                self.assertIsNone(linux.by_hand_live("me@laptop"))
+        with mock.patch.object(linux, "powershell", return_value=0):
+            self.assertTrue(linux.by_hand_live("me@laptop"))
+        with mock.patch.object(linux, "powershell", return_value=1):
+            self.assertFalse(linux.by_hand_live("me@laptop"))
+
+    def test_a_machine_lost_while_the_mark_is_checked_is_no_job(self):
+        (self.laptop / "off").touch()
+        with mock.patch.dict(os.environ, self.gpu_env):
+            self.assertIsNone(linux.by_hand_live("me@laptop"))
+
+    def test_losing_the_machine_while_the_mark_is_checked_is_said(self):
+        self.with_linux()
+        (self.laptop / "by-hand").touch()
+        with mock.patch.dict(os.environ, self.gpu_env), \
+                mock.patch.object(linux, "by_hand_live", return_value=None), \
+                self.assertRaisesRegex(fleet_gpu.GpuError, "could not be asked whether a job"):
+            fleet_gpu.detect("me@laptop")
 
     def test_links_become_files_that_windows_can_create(self):
         """A user who is no administrator cannot make links there: the copy failed."""
@@ -955,6 +1029,19 @@ class ContainerJobTest(unittest.TestCase):
         self.assertIn("hostFileSystemAccess=false", linux._PREPARE)
         self.assertIn("Set-Content .wslconfig -Encoding ascii -ErrorAction Stop", linux._PREPARE)
 
+    def test_a_job_by_hand_counts_only_while_it_is_alive(self):
+        """A mark left by a dropped ssh session is no job: it must not block the queue."""
+        for script in (linux.NOT_BY_HAND, linux.KEEP_BY_HAND):
+            with self.subTest(script=script[:30]):
+                # fleet_gpu.py sends these without _HEAD, so each sets what it uses.
+                self.assertIn("$wsl = '%s'" % linux.WSL, script)
+                self.assertIn('.fleet-gpu-linux\\by-hand', script)
+                self.assertIn("(Get-Item $hand).LastWriteTime -gt (Get-Date).AddMinutes(-10)", script)
+                self.assertIn("-l --running -q 2>$null) -contains 'fleet-job'", script)
+                self.assertIn("if (-not $live) { Remove-Item $hand", script)
+        self.assertIn("if ($live) { exit %d }" % linux.BUSY, linux.NOT_BY_HAND)
+        self.assertIn("if ($live) { exit 0 }", linux.KEEP_BY_HAND)
+
 
 class InstallerTest(unittest.TestCase):
     def test_window_lock_is_held_by_a_user_who_may_write(self):
@@ -977,6 +1064,19 @@ class InstallerTest(unittest.TestCase):
         text = (Path(__file__).parent / "deploy" / "windows-gpu" / "install.ps1").read_text(encoding="utf-8")
         removal = text.split("function Remove-Linux {")[1].split("\n}\n")[0]
         self.assertRegex(removal, r"Get-HnsNetwork .*Name -like 'WSL\*' \| Remove-HnsNetwork")
+
+    def test_removing_linux_survives_folders_that_are_not_there(self):
+        """Without a container job yet there is neither .fleet-gpu-linux nor .wslconfig.
+        rd and del then write to stderr, which under $ErrorActionPreference = 'Stop' would
+        end Remove-Linux before linux.txt goes: -Remove Linux and -Remove All break."""
+        text = (Path(__file__).parent / "deploy" / "windows-gpu" / "install.ps1").read_text(encoding="utf-8")
+        removal = text.split("function Remove-Linux {")[1].split("\n}\n")[0]
+        self.assertNotIn("2>$null", removal)  # a PowerShell redirect here would end it
+        self.assertRegex(removal, r'if \(Test-Path \$linuxDir\) \{ cmd /c "rd /s /q .* 2>nul" \}')
+        self.assertRegex(removal, r'if \(Test-Path \$wslCfg\) \{ cmd /c "del /q .* 2>nul" \}')
+        # rd takes a link away without following it: that user could have made one.
+        self.assertIn(r'"$env:SystemDrive\Users\$user\.fleet-gpu-linux"', removal)
+        self.assertRegex(removal, r"Remove-Item \"\$dir\\linux\.txt\"")
 
 
 class RunnerTest(unittest.TestCase):
