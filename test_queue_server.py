@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import fleet_notes
 import queue_server
 
 ROOT = Path(os.getcwd())
@@ -1402,3 +1403,108 @@ class ShortTaskNameServerTest(ServerTest):
         code, _ = self.submit(short_name="x" * 500)
         self.assertEqual(code, 201)
         self.assertEqual(len(self.task("x")["short_name"]), 80)
+
+
+class NotesLeaseServerTest(ServerTest):
+    """A work lease carries the fleet notes of its project.
+
+    The notes live on this machine, outside every repository, and are read
+    fresh for each lease: nothing is stored in the queue database, so an edit
+    is on the very next task and on every retry.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.notes_home = Path(tmp.name) / "notes-home"
+        self.EXTRA = ("--notes-home", str(self.notes_home))
+        super().setUp()
+
+    def note(self, scope, text):
+        fleet_notes.write_notes(self.notes_home, scope, text)
+
+    def projects(self, doc):
+        self.notes_home.mkdir(parents=True, exist_ok=True)
+        (self.notes_home / "projects.json").write_text(json.dumps(doc))
+
+    def lease(self, runner=None, providers=("codex",), review_providers=()):
+        """A work lease: the review half is switched off so it is unambiguous."""
+        code, lease = self.srv.call("POST", "/v1/lease", runner or self.VM,
+                                    {"providers": list(providers),
+                                     "review_providers": list(review_providers)})
+        self.assertEqual(code, 200, lease)
+        return lease
+
+    def test_a_work_lease_carries_the_global_and_the_project_notes(self):
+        self.note("global", "NOTES-SENTINEL run the full suite.")
+        self.note("sandbox", "NOTES-SENTINEL sandbox needs sqlite3.")
+        self.assertEqual(self.submit()[0], 201)
+        lease = self.lease()
+        self.assertEqual(lease["kind"], "worker")
+        self.assertIn("## Global Fleet Notes (all projects)", lease["notes"])
+        self.assertIn("run the full suite.", lease["notes"])
+        self.assertIn("## Project Notes (sandbox)", lease["notes"])
+        self.assertIn("sandbox needs sqlite3.", lease["notes"])
+        # nothing was copied into the queue database
+        self.assertNotIn(b"NOTES-SENTINEL", (self.srv.tmp / "home" / "queue.db").read_bytes())
+
+    def test_a_sub_repo_task_gets_its_parent_project_notes(self):
+        self.projects({"projects": [
+            {"name": "hami", "repos": [{"name": "hami-dcu-exporter"},
+                                       {"name": "hami-core"}]},
+        ]})
+        self.note("hami", "NOTES-SENTINEL build with DCU=1.")
+        self.assertEqual(self.submit(project="hami-dcu-exporter")[0], 201)
+        lease = self.lease()
+        self.assertEqual(lease["project"], "hami-dcu-exporter")
+        self.assertIn("## Project Notes (hami)", lease["notes"])
+        self.assertIn("build with DCU=1.", lease["notes"])
+
+    def test_no_note_means_no_notes_key_at_all(self):
+        self.note("global", "")
+        self.note("sandbox", "")
+        self.assertEqual(self.submit()[0], 201)
+        lease = self.lease()
+        self.assertEqual(lease["kind"], "worker")
+        self.assertNotIn("notes", lease)
+
+    def test_another_projects_note_is_not_attached(self):
+        self.note("elsewhere", "NOTES-SENTINEL another project only.")
+        self.assertEqual(self.submit()[0], 201)
+        self.assertNotIn("notes", self.lease())
+
+    def test_an_edited_note_reaches_the_next_lease_at_once(self):
+        self.note("sandbox", "NOTES-SENTINEL first version.")
+        self.submit("a")
+        first = self.lease()
+        self.assertIn("first version.", first["notes"])
+        code, _ = self.srv.call("POST", "/v1/attempts/%s/result" % first["attempt_id"],
+                                self.VM, self.result_body())
+        self.assertEqual(code, 200)
+        self.note("sandbox", "NOTES-SENTINEL second version.")
+        self.submit("b")
+        second = self.lease()
+        self.assertIn("second version.", second["notes"])
+        self.assertNotIn("first version.", second["notes"])
+
+    def test_a_review_lease_carries_no_notes(self):
+        self.note("global", "NOTES-SENTINEL run the full suite.")
+        self.submit()
+        work = self.lease()
+        self.assertIn("run the full suite.", work["notes"])
+        code, _ = self.srv.call("POST", "/v1/attempts/%s/result" % work["attempt_id"],
+                                self.VM, self.result_body())
+        self.assertEqual(code, 200)
+        code, review = self.srv.call("POST", "/v1/lease", self.VIVO,
+                                     {"providers": ["codex"],
+                                      "review_providers": ["claude"]})
+        self.assertEqual((code, review["kind"]), (200, "review"))
+        self.assertNotIn("notes", review)
+
+    def test_a_broken_notes_folder_never_costs_the_task(self):
+        self.notes_home.mkdir(parents=True, exist_ok=True)
+        (self.notes_home / "notes").write_text("not a directory\n")
+        self.assertEqual(self.submit()[0], 201)
+        lease = self.lease()
+        self.assertEqual(lease["kind"], "worker")
+        self.assertNotIn("notes", lease)

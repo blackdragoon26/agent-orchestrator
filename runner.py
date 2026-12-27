@@ -220,6 +220,39 @@ REPORT_WORKER_PROMPT = (
 REPORT_MAX_CHARS = 32000
 
 
+def lease_notes(lease):
+    """The notes block a work lease carries, or "" when it carries none."""
+    notes = lease.get("notes") if isinstance(lease, dict) else None
+    return notes.strip() if isinstance(notes, str) else ""
+
+
+#: Worker providers that read their prompt file as data rather than as prose,
+#: so a notes block is never put in it. The GPU worker has no AI at all: it
+#: takes the ``gpu-run:`` command and the ``gpu-image:``/``gpu-repo:``/
+#: ``gpu-privileged:`` directives out of the whole prompt file (workers/
+#: gpu_run.sh greps it, fleet_gpu_linux.parse_task fills every directive the
+#: task omits from a later line), so a note that merely contained a line
+#: starting with ``gpu-image:`` would turn a plain gpu-run task into a
+#: container job, and ``gpu-privileged:``/``gpu-repo:`` would leak into one.
+#: Putting the notes first or last cannot fix that: omission, not order, is
+#: what parse_task fills in.
+NOTES_FREE_PROVIDERS = frozenset({"gpu"})
+
+
+def prompt_with_notes(prompt, notes, provider=None):
+    """``prompt`` with the fleet notes block in front, or ``prompt`` unchanged.
+
+    The notes are the fleet's global and per-project notes, which the queue
+    read on worker1 at lease time and which stay there: they travel in the
+    prompt file, never into the worktree. Nothing is added when there are no
+    notes, and nothing is added for a provider in ``NOTES_FREE_PROVIDERS``,
+    whose worker parses the prompt file instead of reading it.
+    """
+    if not notes or provider in NOTES_FREE_PROVIDERS:
+        return prompt
+    return notes + "\n\n" + prompt
+
+
 def clean_git_env(environ=None):
     """Copy environ with every GIT_* variable removed and GIT_TERMINAL_PROMPT=0."""
     src = os.environ if environ is None else environ
@@ -3842,6 +3875,13 @@ class Runner:
                            "Reviewer feedback: %s\n"
                            "Fix specifically that problem%s."
                            % (feedback, "; keep the rest" if continued else ""))
+            # The fleet notes of this task's project, read by the queue on
+            # worker1 at lease time: every attempt carries them, the first one
+            # and every fix round, on whichever AI provider. A provider whose
+            # worker parses the prompt file gets none (see
+            # NOTES_FREE_PROVIDERS), and a task with no notes is untouched.
+            prompt = prompt_with_notes(prompt, lease_notes(lease),
+                                       lease.get("provider"))
             with open(prompt_path, "w", encoding="utf-8") as handle:
                 handle.write(prompt)
 

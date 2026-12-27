@@ -24,6 +24,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import queue_commits
 from queue_store import ProjectConflict, QueueStore, StaleAttempt, UnknownTask
 
+try:
+    import fleet_notes
+except Exception:  # notes are an optional extra; leasing is not
+    fleet_notes = None
+
 MAX_BODY = 32 * 1024 * 1024
 DRAIN_CAP = 64 * 1024 * 1024
 # How long a closing connection may take to drain what the peer still sends.
@@ -45,6 +50,48 @@ _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _RUNNER_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _METHODS = {"GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"}
 _WILDCARD_HOSTS = ("", "0.0.0.0", "::", "*")
+#: Where worker1 keeps the fleet notes, outside every repository.
+DEFAULT_NOTES_HOME = "~/.fleet-cockpit"
+#: The project list, when the deployment keeps one next to the notes.
+PROJECTS_FILE_NAME = "projects.json"
+
+
+def default_notes_home():
+    """This machine's notes folder: ``$FLEET_NOTES_HOME``, else the default."""
+    return os.environ.get("FLEET_NOTES_HOME") or os.path.expanduser(DEFAULT_NOTES_HOME)
+
+
+def default_projects_path(notes_home):
+    """``<notes_home>/projects.json`` when that file exists, else None."""
+    if not notes_home:
+        return None
+    path = os.path.join(os.path.expanduser(str(notes_home)), PROJECTS_FILE_NAME)
+    return path if os.path.isfile(path) else None
+
+
+def notes_for_lease(notes_home, projects_path, project):
+    """The notes block a work lease carries, or "" when there is nothing to say.
+
+    Read fresh from ``notes_home`` on every lease, so a note edited in the TUI
+    is on the very next task (and on every retry) and nothing is copied into
+    the queue database. Every failure is soft on purpose: a broken or missing
+    notes folder must never cost a runner its task.
+    """
+    if fleet_notes is None or not notes_home:
+        return ""
+    wanted = project.strip() if isinstance(project, str) else ""
+    if not wanted:
+        # No project named: the fleet-wide note still applies to every task.
+        wanted = fleet_notes.GLOBAL_SCOPE
+    try:
+        text = fleet_notes.format_notes_block(notes_home, wanted,
+                                              projects_doc=projects_path)
+    except Exception as error:
+        sys.stderr.write("queue_server: notes unavailable (%s)\n"
+                         % type(error).__name__)
+        sys.stderr.flush()
+        return ""
+    return text if isinstance(text, str) else ""
 
 
 def fail(reason):
@@ -273,12 +320,22 @@ class QueueHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, address, handler, store, token_entries, lease_seconds,
                  client_timeout, request_deadline, require_known_project=None,
-                 upload_deadline=None):
+                 upload_deadline=None, notes_home=None, projects_path=None):
         self.store = store
         self.token_entries = token_entries
         self.lease_seconds = lease_seconds
         self.client_timeout = client_timeout
         self.request_deadline = request_deadline
+        # The folder the fleet notes live in, on this machine and outside every
+        # repository: a work lease is answered with the notes of its project,
+        # read fresh at lease time. It is never stored in the queue database,
+        # so an edit in the TUI reaches the next task and every retry. A
+        # ``projects.json`` next to the notes (or one named explicitly) maps a
+        # multi-repo sub-repo name to its parent project's notes.
+        self.notes_home = (default_notes_home() if notes_home is None
+                           else str(notes_home))
+        self.projects_path = projects_path
+
         # An authenticated upload may take longer than any other request: the
         # runner posts a whole patch, and a deadline of 60 s cut it off. The
         # value is never below --request-deadline, so the flag can only widen
@@ -292,6 +349,17 @@ class QueueHTTPServer(ThreadingHTTPServer):
         else:
             self.require_known_project = bool(require_known_project)
         super().__init__(address, handler)
+
+    def notes_projects_doc(self):
+        """The project list a lease resolves a sub-repo name against.
+
+        Read on every lease, so a ``projects.json`` written next to the notes
+        after the server started is honoured without a restart; None when the
+        deployment keeps none.
+        """
+        if self.projects_path is not None:
+            return self.projects_path
+        return default_projects_path(self.notes_home)
 
     def handle_error(self, request, client_address):
         # Tracebacks can contain request data (paths, headers); never print
@@ -871,13 +939,23 @@ def lease(handler, body, runner, groups):
     if lease_dict is None:
         handler._reply(204, headers=extra_headers)
     else:
+        # The bytes of a patch or a commit pack travel as base64, and the
+        # answer is built on a copy: what the store handed back is not ours to
+        # change, and the notes below are read for this answer only.
+        lease_dict = dict(lease_dict)
         if "patch" in lease_dict:
-            lease_dict = dict(lease_dict)
             lease_dict["patch_b64"] = base64.b64encode(lease_dict.pop("patch")).decode("ascii")
         if "commits" in lease_dict:
-            lease_dict = dict(lease_dict)
             lease_dict["commits_b64"] = base64.b64encode(
                 lease_dict.pop("commits")).decode("ascii")
+        # A work lease is the only kind that carries notes: the store calls it
+        # "worker", and this also answers a store that spells it "work".
+        if lease_dict.get("kind") in ("work", "worker"):
+            notes_text = notes_for_lease(handler.server.notes_home,
+                                         handler.server.notes_projects_doc(),
+                                         lease_dict.get("project"))
+            if notes_text:
+                lease_dict["notes"] = notes_text
         handler._reply(200, lease_dict, headers=extra_headers)
 
 
@@ -1130,6 +1208,10 @@ def main(argv=None):
                         help="comma-separated providers allowed to review their own output")
     parser.add_argument("--require-known-project", action="store_true",
                         help="refuse tasks for projects neither registered nor served by any runner")
+    parser.add_argument("--notes-home", default=None,
+                        help="folder of the fleet notes handed to every work lease "
+                             "($FLEET_NOTES_HOME, else ~/.fleet-cockpit); a "
+                             "projects.json next to it maps a sub-repo to its project")
     args = parser.parse_args(argv)
 
     if args.client_timeout <= 0:
@@ -1162,7 +1244,8 @@ def main(argv=None):
                              args.lease_seconds, args.client_timeout,
                              args.request_deadline,
                              require_known_project=args.require_known_project,
-                             upload_deadline=args.upload_deadline)
+                             upload_deadline=args.upload_deadline,
+                             notes_home=args.notes_home)
     port = server.server_address[1]
     sys.stdout.write("listening on http://%s:%d\n" % (args.host, port))
     sys.stdout.flush()

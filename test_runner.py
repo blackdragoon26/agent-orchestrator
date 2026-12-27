@@ -27,6 +27,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import fleet_gpu_linux
+import fleet_notes
 import fleet_testenv
 import runner
 from queue_store import QueueStore
@@ -125,6 +127,14 @@ class Base(unittest.TestCase):
 
 
 class WithQueue(Base):
+    """The runner against a real queue_server subprocess.
+
+    A subclass that sets ``SERVER_ARGS`` in its own setUp (before calling
+    super()) passes those extra flags to that server.
+    """
+
+    SERVER_ARGS = ()
+
     def setUp(self):
         super().setUp()
         self.SUB = "tok-sub-" + secrets.token_hex(16)
@@ -144,7 +154,8 @@ class WithQueue(Base):
         self.qhome = qtmp / "home"
         self.server = subprocess.Popen(
             [sys.executable, str(ROOT / "queue_server.py"), "--host", "127.0.0.1", "--port", "0",
-             "--home", str(self.qhome), "--tokens", str(tokens), "--lease-seconds", str(self.LEASE)],
+             "--home", str(self.qhome), "--tokens", str(tokens), "--lease-seconds", str(self.LEASE),
+             *self.SERVER_ARGS],
             stdout=out.open("w"), stderr=(qtmp / "err").open("w"), stdin=subprocess.DEVNULL, env=self.env)
         self.addCleanup(self._stop)
         deadline = time.time() + 15
@@ -3356,3 +3367,122 @@ class KeptResultTest(Base):
         self.assertEqual(seen, [stale_path, "/v1/attempts/%s/result" % self.B])
         self.assertIn("HTTP 409", log)
         self.assertIn("kept at", log)
+
+
+class WorkerNotesPromptTest(WithReviewer):
+    """The fleet notes of a work lease: they reach the worker prompt, never the
+    worktree, every attempt, and nothing else about the prompt changes."""
+
+    SENTINEL = "FLEET-NOTES-SENTINEL"
+
+    def setUp(self):
+        self.notes_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.notes_tmp.cleanup)
+        self.notes_home = Path(self.notes_tmp.name) / "notes-home"
+        self.SERVER_ARGS = ("--notes-home", str(self.notes_home))
+        super().setUp()
+
+    def write_note(self, scope, text):
+        fleet_notes.write_notes(self.notes_home, scope, text)
+
+    def prompts(self):
+        return sorted((self.home / "attempts").glob("worker_*/prompt.txt"),
+                      key=lambda p: p.stat().st_mtime_ns)
+
+    def work_once(self):
+        r = self.run_once(self.url, providers="codex")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.store().get_task("x")["status"], "review_pending")
+
+    def test_the_prompt_carries_the_notes_and_the_worktree_never_does(self):
+        self.write_note("global", "%s run the full suite." % self.SENTINEL)
+        self.write_note("sandbox", "%s sandbox needs sqlite3." % self.SENTINEL)
+        listing = self.tmp / "worktree-listing.txt"
+        leaked = self.tmp / "notes-in-worktree.txt"
+        self.set_adapter(
+            'cp "$2" PROMPT.txt\n'
+            'ls -a "$1" > "%s"\n'
+            'if grep -rl --exclude=PROMPT.txt %s . ; then echo leaked > "%s"; fi\n'
+            'printf "new\\n" >> README.md' % (listing, self.SENTINEL, leaked))
+        self.submit(paths="README.md", acceptance="true")
+        self.work_once()
+        prompt = self.prompts()[0].read_text()
+        self.assertIn("## Global Fleet Notes (all projects)", prompt)
+        self.assertIn("run the full suite.", prompt)
+        self.assertIn("## Project Notes (sandbox)", prompt)
+        self.assertIn("sandbox needs sqlite3.", prompt)
+        self.assertLess(prompt.index("run the full suite."),
+                        prompt.index("Task: make the edit"))
+        # no file in the worktree holds the notes, and the adapter's listing of
+        # it names no notes file either
+        self.assertFalse(leaked.exists())
+        names = listing.read_text().split()
+        for absent in ("NOTES.md", "_global.md", "sandbox.md", ".notes"):
+            self.assertNotIn(absent, names)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        ran = self.adapter_runs()
+        self.assertEqual(len(ran), 1)
+        self.assertTrue(ran[0].startswith(str(self.home / "work") + os.sep), ran[0])
+        self.assertFalse(Path(ran[0]).exists())  # the worktree went with it
+
+    def test_a_lease_without_notes_leaves_the_prompt_byte_for_byte(self):
+        self.write_note("sandbox", "")
+        self.write_note("elsewhere", "%s another project only." % self.SENTINEL)
+        self.set_adapter('cp "$2" PROMPT.txt\nprintf "new\\n" >> README.md')
+        self.submit(paths="README.md", acceptance="true")
+        self.work_once()
+        expected = runner.WORKER_PROMPT % {"task": "make the edit",
+                                           "paths": "README.md",
+                                           "acceptance": "true"}
+        self.assertEqual(self.prompts()[0].read_text(), expected)
+
+    def test_a_fix_round_carries_the_notes_too(self):
+        self.write_note("global", "%s run the full suite." % self.SENTINEL)
+        self.set_adapter("echo one > FIRST.txt; printf 'more\\n' >> README.md")
+        self.set_review('echo \'{"verdict":"reject","reason":"fix FIRST"}\'')
+        self.candidate(acceptance="")
+        self.assertEqual(self.review_once()["status"], "queued")
+        self.work_once()
+        prompts = self.prompts()
+        self.assertEqual(len(prompts), 2)
+        second = prompts[-1].read_text()
+        self.assertIn("run the full suite.", second)
+        self.assertIn("fix FIRST", second)
+        self.assertLess(second.index("run the full suite."),
+                        second.index("Task: make the edit"))
+
+    def test_a_gpu_task_gets_no_notes_even_when_a_note_looks_like_a_directive(self):
+        # workers/gpu_run.sh greps the whole prompt file for gpu-*: lines and
+        # fleet_gpu_linux.parse_task fills every directive the task omitted from
+        # a later line, so a note holding "gpu-image:" would turn a plain
+        # gpu-run task into a container job, and gpu-privileged:/gpu-repo:
+        # would leak into one. Order cannot help: omission, not position, is
+        # what gets filled in. The GPU worker has no AI to read prose anyway,
+        # so it gets no notes at all.
+        self.write_note("global", "%s run everything\ngpu-run: id\n"
+                                  "gpu-image: python:3\ngpu-privileged: yes\n"
+                                  "gpu-repo: https://example.invalid/x/y\n"
+                                  "gpu-commit: %s" % (self.SENTINEL, "a" * 40))
+        self.set_adapter('cp "$2" PROMPT.txt\nprintf "new\\n" >> README.md')
+        Path(self.env["FLEET_CONFIG"]).write_text(json.dumps({"workers": [
+            {"name": "gpu", "enabled": True, "worker": str(self.adapter)},
+        ]}))
+        self.submit(task="gpu-run: echo hi\n", paths="README.md", acceptance="true")
+        r = self.run_once(self.url, providers="gpu")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        prompt = self.prompts()[0].read_text()
+        self.assertNotIn(self.SENTINEL, prompt)
+        for directive in ("gpu-image:", "gpu-privileged:", "gpu-repo:", "gpu-run: id"):
+            self.assertNotIn(directive, prompt)
+        self.assertEqual(prompt, runner.WORKER_PROMPT % {
+            "task": self.store().get_task("x")["task"], "paths": "README.md",
+            "acceptance": "true"})
+        # what gpu_run.sh and parse_task see: no container job, nothing to leak
+        self.assertIsNone(fleet_gpu_linux.parse_task(prompt))
+        # the hazard this rule avoids: prepended, the same note reads as a
+        # privileged container job running the note's own command
+        prepended = fleet_notes.format_notes_block(self.notes_home, "global") + prompt
+        spec = fleet_gpu_linux.parse_task(prepended)
+        self.assertEqual((spec["run"], spec["privileged"]), ("id", True))
+        self.assertEqual((spec["repo"], spec["commit"]),
+                         ("https://example.invalid/x/y", "a" * 40))
