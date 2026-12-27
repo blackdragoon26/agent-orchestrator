@@ -4517,6 +4517,26 @@ class ForkReviewBaseTest(unittest.TestCase):
         self.assertIn("job.py", reviewed)
         self.assertNotIn("upstream1.txt", reviewed)
 
+    def test_review_commit_ignores_a_pushed_feature_branch(self):
+        first = self.rev("HEAD")
+        git(["push", "-q", "origin", "HEAD:refs/heads/feature"], self.repo)
+        git(["fetch", "-q", "origin"], self.repo)
+        git(["update-ref", "refs/remotes/origin/x", first], self.repo)
+        self.commit(self.repo, "later.py", "print('later')\n", "later work")
+        prompts = []
+        reviewer = self.single_commit_reviewer(prompts)
+
+        out = self.executor(reviewer)._review_commit(
+            {"repo": admin.PUSH_REPO, "sha": "HEAD"})
+
+        self.assertIn("review: pass", out)
+        # Basing the review on the pushed feature-branch commit would have
+        # hidden the first commit from the reviewer and the receipt alike.
+        self.assertEqual(self.receipt_bases(), [self.upstream])
+        reviewed = "\n".join(prompts)
+        self.assertIn("job.py", reviewed)
+        self.assertIn("later.py", reviewed)
+
     def test_review_commit_collects_writers_only_from_upstream_onwards(self):
         head = self.rev("HEAD")
         self.store.record_writer(tree=self.rev("upstream/main^{tree}"),
@@ -4563,6 +4583,36 @@ class ForkReviewBaseTest(unittest.TestCase):
             admin.resolve_commit_review_base(self.repo, self.rev("HEAD"),
                                              explicit_base="origin/main"),
             self.stale)
+
+    def test_a_pushed_feature_branch_is_not_the_required_base(self):
+        first = self.rev("HEAD")
+        git(["push", "-q", "origin", "HEAD:refs/heads/feature"], self.repo)
+        git(["fetch", "-q", "origin"], self.repo)
+        git(["update-ref", "refs/remotes/origin/x", first], self.repo)
+        head = self.commit(self.repo, "later.py", "print('later')\n",
+                           "later work")
+        tree = self.rev("HEAD^{tree}")
+
+        # The pushed feature-branch commit is never the required base.
+        self.assertEqual(
+            admin.resolve_commit_review_base(self.repo, head), self.upstream)
+
+        # So a receipt that only covers what came after it -- a review based on
+        # the feature-branch commit -- does not satisfy the range.
+        self.store.record_pass(tree=tree, commit=head, base=first,
+                               reviewer="claude/sonnet", repo=admin.PUSH_REPO,
+                               source="admin-review")
+        with self.assertRaises(admin.AdminDenied):
+            self.executor(None)._require_reviewed_range(
+                self.repo, None, "HEAD")
+
+        # A receipt based on upstream/main covers both commits.
+        self.store.record_pass(tree=tree, commit=head, base=self.upstream,
+                               reviewer="claude/sonnet", repo=admin.PUSH_REPO,
+                               source="admin-review")
+        receipt = self.executor(None)._require_reviewed_range(
+            self.repo, None, "HEAD")
+        self.assertEqual(str(receipt.get("base") or ""), self.upstream)
 
 
 def admin_chat_reviewer(run_cmd, **kwargs):

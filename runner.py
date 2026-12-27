@@ -1385,7 +1385,12 @@ _VERDICT_MARKER_RE = re.compile(
     # '\b' here would refuse __Verdict__, _Verdict_ and Verdict__ alike.
     r"""|(?<![A-Za-z0-9])(?:verdict|decision|assessment|recommendation|conclusion)[\*_`]{0,3}\s*"""
     r"""(?::|->|=>|=|\||-|\bis\s+to\b|\bis\b)[\s\*_`"']*"""
-    r"""(?:reject(?:ed|ing)?|fail(?:ed|ure|ing)?|escalate(?:d)?|retry|error|no\b"""
+    r"""(?:reject(?:ed|ing)?|fail(?:ed|ure|ing)?|escalate(?:d)?|retry|error"""
+    # "no" is a verdict only when it stands on its own ("no", "No.", "no-go",
+    # "no pass"/"no merge"/"no approval"): "no issues found", "no bugs" and
+    # "no changes needed" are prose about the code under review.
+    r"""|no(?:[\*_`"']{0,3}(?:\s*(?:$|[.,;:!?)}\]\(\[|]|[-—–](?:\s|$)))"""
+    r"""|[\s-]+go\b|\s+(?:pass|merge|approv(?:al|e|ed))\b)"""
     r"""|not\s+(?:pass(?:ed|ing)?|approv(?:ed|ing)|ready|ok|good)"""
     r"""|cannot\s+(?:pass|approve|merge)|can'?t\s+(?:pass|approve|merge)"""
     r"""|do\s+not\s+(?:pass|approve|merge)|don'?t\s+(?:pass|approve|merge)"""

@@ -1456,6 +1456,55 @@ def remote_commit_shas(repo):
     return shas
 
 
+#: The remotes whose default branch may serve as an automatic review base.
+#: A fork's ``origin`` is the user's own fork and ``upstream`` the project it
+#: forked, so one of the two always holds the integration branch.
+_INTEGRATION_REMOTES = ("origin", "upstream")
+
+#: The branch names tried, in order, for an integration remote's default.
+_INTEGRATION_BRANCHES = ("main", "master")
+
+
+def integration_remote_commit_shas(repo):
+    """The commits of the trusted INTEGRATION branches of ``repo``, in order.
+
+    Only ``origin`` and ``upstream`` are read, and only each one's ``main``,
+    ``master`` or -- when neither exists -- the branch its
+    ``refs/remotes/<remote>/HEAD`` points at. A pushed feature branch
+    (``origin/feature``, ``origin/x``) is never an automatic review base: it
+    would hide every commit behind it from the reviewer, and an unknown remote
+    is not trusted either. Deduplicated, order preserved.
+    """
+    shas = []
+    seen = set()
+    for remote in _INTEGRATION_REMOTES:
+        found = []
+        for branch in _INTEGRATION_BRANCHES:
+            out = _git_stdout(repo, [
+                "rev-parse", "--verify", "--quiet",
+                "refs/remotes/%s/%s^{commit}" % (remote, branch),
+            ]).lower()
+            if _SHA_RE.match(out):
+                found.append(out)
+        if not found:
+            # No main and no master: the remote's own default branch, whatever
+            # it is called, is its integration branch.
+            target = _git_stdout(repo, [
+                "symbolic-ref", "--quiet", "refs/remotes/%s/HEAD" % remote,
+            ])
+            if target.startswith("refs/remotes/%s/" % remote):
+                out = _git_stdout(repo, [
+                    "rev-parse", "--verify", "--quiet", "%s^{commit}" % target,
+                ]).lower()
+                if _SHA_RE.match(out):
+                    found.append(out)
+        for sha in found:
+            if sha not in seen:
+                seen.add(sha)
+                shas.append(sha)
+    return shas
+
+
 def _is_ancestor_commit(repo, ancestor, descendant):
     """Whether ``ancestor`` is an ancestor of (or equal to) ``descendant``."""
     if not _SHA_RE.match(str(ancestor or "")) or not _SHA_RE.match(str(descendant or "")):
@@ -1484,21 +1533,23 @@ def resolve_commit_review_base(repo, full_sha, explicit_base=None):
     """The ref a review of ``full_sha`` should be diffed against.
 
     ``explicit_base`` is resolved with ``^{commit}`` exactly as a caller that
-    names a base always did. Otherwise the base is the CLOSEST remote tracking
-    ref ancestor of ``full_sha``: in a fork, ``origin/main`` is the user's own
-    fork (often hundreds of commits behind ``upstream/main``), so a merge-base
-    with ``origin/main`` alone would pull other people's upstream commits into
-    the review. ``full_sha`` itself is never returned -- a commit that is
-    already pushed is reviewed against its own parent.
+    names a base always did. Otherwise the base is the CLOSEST integration
+    remote branch ancestor of ``full_sha``: in a fork, ``origin/main`` is the
+    user's own fork (often hundreds of commits behind ``upstream/main``), so a
+    merge-base with ``origin/main`` alone would pull other people's upstream
+    commits into the review. Only ``origin`` and ``upstream`` default branches
+    count: a pushed feature branch would hide the commits behind it.
+    ``full_sha`` itself is never returned -- a commit that is already pushed is
+    reviewed against its own parent.
 
-    Returns ``""`` when nothing resolves, and reads only ``refs/remotes/*``.
+    Returns ``""`` when nothing resolves.
     """
     if explicit_base:
         out = _git_stdout(repo, ["rev-parse", "%s^{commit}" % explicit_base]).lower()
         return out if _SHA_RE.match(out) else ""
     best = ""
     best_distance = None
-    for rsha in remote_commit_shas(repo):
+    for rsha in integration_remote_commit_shas(repo):
         mb = _git_stdout(repo, ["merge-base", rsha, full_sha]).lower()
         if not _SHA_RE.match(mb) or mb == full_sha:
             continue
@@ -2038,7 +2089,12 @@ _VERDICT_MARKER_RE = re.compile(
     # '\b' here would refuse __Verdict__, _Verdict_ and Verdict__ alike.
     r"""|(?<![A-Za-z0-9])(?:verdict|decision|assessment|recommendation|conclusion)[\*_`]{0,3}\s*"""
     r"""(?::|->|=>|=|\||-|\bis\s+to\b|\bis\b)[\s\*_`"']*"""
-    r"""(?:reject(?:ed|ing)?|fail(?:ed|ure|ing)?|escalate(?:d)?|retry|error|no\b"""
+    r"""(?:reject(?:ed|ing)?|fail(?:ed|ure|ing)?|escalate(?:d)?|retry|error"""
+    # "no" is a verdict only when it stands on its own ("no", "No.", "no-go",
+    # "no pass"/"no merge"/"no approval"): "no issues found", "no bugs" and
+    # "no changes needed" are prose about the code under review.
+    r"""|no(?:[\*_`"']{0,3}(?:\s*(?:$|[.,;:!?)}\]\(\[|]|[-—–](?:\s|$)))"""
+    r"""|[\s-]+go\b|\s+(?:pass|merge|approv(?:al|e|ed))\b)"""
     r"""|not\s+(?:pass(?:ed|ing)?|approv(?:ed|ing)|ready|ok|good)"""
     r"""|cannot\s+(?:pass|approve|merge)|can'?t\s+(?:pass|approve|merge)"""
     r"""|do\s+not\s+(?:pass|approve|merge)|don'?t\s+(?:pass|approve|merge)"""

@@ -1752,6 +1752,34 @@ def fork_checkout(root):
     return repo
 
 
+def trunk_checkout(root):
+    """A checkout whose remote's default branch is neither main nor master.
+
+    ``origin``'s only branch is ``trunk``, so neither ``origin/main`` nor
+    ``origin/master`` exists and only ``refs/remotes/origin/HEAD`` names the
+    integration branch.
+    """
+    root = Path(root)
+    seed = root / "seed"
+    seed.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "trunk", str(seed)], check=True)
+    git_in(seed, "config", "user.name", "Seed")
+    git_in(seed, "config", "user.email", "seed@e.invalid")
+    (seed / "app.py").write_text("x = 1\n", encoding="utf-8")
+    git_in(seed, "add", "app.py")
+    git_in(seed, "commit", "-q", "-m", "init")
+
+    origin = root / "origin.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(seed), str(origin)],
+                   check=True, capture_output=True)
+    repo = root / "repo"
+    subprocess.run(["git", "clone", "-q", str(origin), str(repo)],
+                   check=True, capture_output=True)
+    git_in(repo, "config", "user.name", "Me")
+    git_in(repo, "config", "user.email", "me@e.invalid")
+    return repo
+
+
 class ForkReviewBaseTest(unittest.TestCase):
     """A fork's ``origin/main`` is the user's own fork, often far behind
     ``upstream/main``: a review must be based on the closest remote tracking
@@ -1832,6 +1860,77 @@ class ForkReviewBaseTest(unittest.TestCase):
         self.assertIn("job.py", reviewed)
         self.assertNotIn("upstream1.txt", reviewed)
         self.assertNotIn("upstream2.txt", reviewed)
+
+    # -- a pushed feature branch is never a base --------------------------
+
+    def test_a_pushed_feature_branch_never_becomes_the_review_base(self):
+        first = self.job_commit()
+        git_in(self.repo, "push", "-q", "origin", "HEAD:refs/heads/feature")
+        git_in(self.repo, "fetch", "-q", "origin")
+        # A stray remote tracking ref of the job's own first commit, written
+        # the way a fetch or a push of a throwaway branch would.
+        git_in(self.repo, "update-ref", "refs/remotes/origin/x", first)
+        second = commit_file(self.repo, "later.py", "print('later')\n",
+                             "later work")
+
+        # A pushed feature-branch commit is not an integration base, so both
+        # commits are still reviewed against upstream/main.
+        self.assertEqual(
+            fleet_cockpit_chat.resolve_commit_review_base(str(self.repo), second),
+            self.upstream)
+        self.assertEqual(
+            fleet_cockpit_chat.resolve_commit_review_base(str(self.repo), first),
+            self.upstream)
+        self.assertEqual(
+            fleet_cockpit_chat.integration_remote_commit_shas(str(self.repo)),
+            [git_in(self.repo, "rev-parse", "origin/main"), self.upstream])
+
+    def test_a_commit_after_a_pushed_one_is_reviewed_from_upstream(self):
+        self.job_commit()
+        git_in(self.repo, "push", "-q", "origin", "HEAD:refs/heads/feature")
+        git_in(self.repo, "fetch", "-q", "origin")
+        second = commit_file(self.repo, "later.py", "print('later')\n",
+                             "later work")
+        prompts = []
+
+        def run_cmd(argv, **kwargs):
+            prompts.append(kwargs.get("input") or "")
+            return mock.Mock(returncode=0, stderr="",
+                             stdout='{"verdict": "pass", "reason": ""}\n')
+
+        result = fleet_cockpit_chat.cross_model_review_commit(
+            str(self.repo), sha=second,
+            writer_role={"provider": "vibe", "model": "mistral-large-4-0"},
+            run_cmd=run_cmd, max_chars=1000000)
+
+        self.assertEqual(result["verdict"], "pass")
+        # Basing the review on the pushed feature-branch commit would hide the
+        # commit behind it from the reviewer.
+        self.assertEqual(result["base"], self.upstream)
+        reviewed = "\n".join(prompts)
+        self.assertIn("job.py", reviewed)
+        self.assertIn("later.py", reviewed)
+
+    def test_a_remote_default_branch_that_is_not_main_still_works(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        repo = trunk_checkout(root)
+        for missing in ("main", "master"):
+            proc = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+                 "refs/remotes/origin/%s" % missing],
+                capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0,
+                                "origin/%s must not exist" % missing)
+        tip = git_in(repo, "rev-parse", "origin/trunk")
+        job = commit_file(repo, "job.py", "print('job')\n", "job work")
+
+        # With no main and no master, the branch refs/remotes/origin/HEAD
+        # points at is the integration branch.
+        self.assertEqual(
+            fleet_cockpit_chat.integration_remote_commit_shas(str(repo)), [tip])
+        self.assertEqual(
+            fleet_cockpit_chat.resolve_commit_review_base(str(repo), job), tip)
 
     # -- a chat turn ------------------------------------------------------
 

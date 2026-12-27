@@ -112,6 +112,26 @@ NEGATIVE_MARKERS_WITH_PASS = (
     '### REJECTED\n{"verdict": "pass"}',
     'Verdict: \u274c\n{"verdict": "pass"}',
 )
+# "no" in front of a noun is prose about the code under review -- no issues, no
+# bugs, no changes needed, a no-op change -- not a verdict, so the JSON's pass
+# stands.
+BENIGN_NO_PROSE_WITH_PASS = (
+    'Assessment: no issues found\n{"verdict": "pass"}',
+    'Conclusion: no bugs\n{"verdict": "pass"}',
+    'Recommendation: no changes needed\n{"verdict": "pass"}',
+    'Assessment: no-op change\n{"verdict": "pass"}',
+)
+# A "no" that IS the verdict -- standing alone, punctuated, emphasized, in a
+# table cell, or joined to a negative decision -- still stops the pass.
+STANDALONE_NO_MARKERS_WITH_PASS = (
+    'Verdict: no\n{"verdict": "pass"}',
+    'Verdict: **NO**\n{"verdict": "pass"}',
+    '| Verdict | No |\n{"verdict": "pass"}',
+    'Decision: no-go\n{"verdict": "pass"}',
+    'Verdict: no, missing tests\n{"verdict": "pass"}',
+    'Verdict: no - missing tests\n{"verdict": "pass"}',
+    'Verdict: no (see notes)\n{"verdict": "pass"}',
+)
 
 
 class ParseVerdictTest(unittest.TestCase):
@@ -173,6 +193,18 @@ class ParseVerdictTest(unittest.TestCase):
 
     def test_a_non_pass_marker_outside_the_json_never_passes(self):
         for text in NEGATIVE_MARKERS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertIsNone(self.f.parse_verdict(text))
+
+    def test_no_in_front_of_a_noun_keeps_the_pass(self):
+        for text in BENIGN_NO_PROSE_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                got = self.f.parse_verdict(text)
+                self.assertIsInstance(got, dict)
+                self.assertEqual(got["verdict"], "pass")
+
+    def test_a_standalone_no_verdict_never_passes(self):
+        for text in STANDALONE_NO_MARKERS_WITH_PASS:
             with self.subTest(text=text[:50]):
                 self.assertIsNone(self.f.parse_verdict(text))
 
@@ -289,6 +321,16 @@ class RunnerParseReviewOutputTest(unittest.TestCase):
             with self.subTest(text=text[:50]):
                 self.assertEqual(self.parse(text)[0], "retry")
 
+    def test_no_in_front_of_a_noun_keeps_the_pass(self):
+        for text in BENIGN_NO_PROSE_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "pass")
+
+    def test_a_standalone_no_verdict_is_still_a_retry(self):
+        for text in STANDALONE_NO_MARKERS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "retry")
+
     def test_a_clean_lone_pass_keeps_parsing(self):
         self.assertEqual(self.parse('thinking...\n{"verdict":"pass"}\nDone.\n'), ("pass", ""))
         self.assertEqual(self.parse('{"verdict":"pass"}\n{"tokens": 1234}'), ("pass", ""))
@@ -299,6 +341,26 @@ class RunnerParseReviewOutputTest(unittest.TestCase):
     def test_a_real_conflict_still_names_the_conflict(self):
         self.assertEqual(self.parse('{"verdict": "reject"}\n{"verdict": "pass"}'),
                          ("reject", "conflicting verdicts in reviewer output"))
+
+
+class ChatParseReviewVerdictTest(unittest.TestCase):
+    """fleet_cockpit_chat.py's own parser: the same "no" marker cases as the
+    other two, where a blocked pass is an error rather than a retry."""
+
+    def setUp(self):
+        sys.path.insert(0, str(ROOT))
+        import fleet_cockpit_chat
+        self.parse = fleet_cockpit_chat._parse_review_verdict
+
+    def test_no_in_front_of_a_noun_keeps_the_pass(self):
+        for text in BENIGN_NO_PROSE_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "pass")
+
+    def test_a_standalone_no_verdict_is_still_an_error(self):
+        for text in STANDALONE_NO_MARKERS_WITH_PASS:
+            with self.subTest(text=text[:50]):
+                self.assertEqual(self.parse(text)[0], "error")
 
 
 class EndToEndTest(unittest.TestCase):
