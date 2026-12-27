@@ -1271,6 +1271,14 @@ AGREEING_MARKERS_WITH_PASS = (
     'Summary: "verdict": "pass"\n{"verdict": "pass"}',
     'Verdict: **pass**\n{"verdict": "pass"}',
     'Verdict: pass\n{"verdict": "pass"}\n{"verdict": "pass"}',
+    'Verdict: **Pass**\n{"verdict": "pass"}',
+    '**Verdict:** Pass\n{"verdict": "pass"}',
+    '| Verdict | Pass |\n{"verdict": "pass"}',
+    'Verdict: \u201cpass\u201d\n{"verdict": "pass"}',
+    # A passing review's own prose says "rejected" and "error" about the code it
+    # read, never about the verdict, so it keeps the pass.
+    'Verdict: pass\nVerified invalid input is rejected and returns error cleanly\n'
+    '{"verdict": "pass"}',
 )
 # A negative or non-pass marker outside the JSON still means the reviewer did
 # not simply pass, however clean the JSON object is.
@@ -1290,6 +1298,36 @@ NEGATIVE_MARKERS_WITH_PASS = (
     '"verdict": "retry"\n{"verdict": "pass"}',
     '"verdict": "error"\n{"verdict": "pass"}',
     '"verdict": "no"\n{"verdict": "pass"}',
+    # However a reviewer spells it, quotes it or lays it out -- with markdown
+    # emphasis, curly quotes, backticks, another separator, or as a bare line of
+    # its own -- a negative verdict beside the pass JSON is never a pass.
+    '**Verdict:** Reject\n{"verdict": "pass"}',
+    '**Verdict**: Reject\n{"verdict": "pass"}',
+    'Verdict: **Reject**\n{"verdict": "pass"}',
+    '**Verdict:**\nReject\n{"verdict": "pass"}',
+    # Underscore emphasis counts exactly like asterisks, around the label as
+    # well as the value: '_' is a word character, so the label may not demand a
+    # word boundary next to it.
+    '__Verdict__: Reject\n{"verdict": "pass"}',
+    '__Verdict:__ Reject\n{"verdict": "pass"}',
+    '_Verdict_: Reject\n{"verdict": "pass"}',
+    'Verdict__: reject\n{"verdict": "pass"}',
+    '\u201cverdict\u201d: \u201creject\u201d\n{"verdict": "pass"}',
+    '{\u201cverdict\u201d: \u201creject\u201d, \u201creason\u201d: \u201cbad\u201d}\n{"verdict": "pass"}',
+    '\u2018verdict\u2019: \u2018reject\u2019\n{"verdict": "pass"}',
+    'Verdict: \u201creject\u201d\n{"verdict": "pass"}',
+    '`verdict`: reject\n{"verdict": "pass"}',
+    'Verdict - Reject\n{"verdict": "pass"}',
+    'Verdict \u2014 Reject\n{"verdict": "pass"}',
+    'Verdict -> Reject\n{"verdict": "pass"}',
+    'Verdict is reject\n{"verdict": "pass"}',
+    'Verdict: changes requested\n{"verdict": "pass"}',
+    'Verdict: needs work\n{"verdict": "pass"}',
+    '| Verdict | Reject |\n{"verdict": "pass"}',
+    'Decision: reject\n{"verdict": "pass"}',
+    '**REJECT**\n{"verdict": "pass"}',
+    '### REJECTED\n{"verdict": "pass"}',
+    'Verdict: \u274c\n{"verdict": "pass"}',
 )
 
 

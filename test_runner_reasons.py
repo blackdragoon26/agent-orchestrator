@@ -674,6 +674,36 @@ class RunnerReasonsTest(unittest.TestCase):
             with self.subTest(stream="stdout", text=text):
                 self.assertEqual(runner.limit_error_lines(text, ""), [text])
 
+    def test_10b_a_bare_youve_hit_your_limit_benches_on_either_stream(self):
+        """The CLI's own notice has no word between "your" and "limit": it still
+        names a real provider limit on stderr and as the CLI's whole-line stdout
+        notice, in runner.py and in fleet.py alike."""
+        import fleet
+        wordings = (
+            "You've hit your limit \u00b7 resets 3pm",
+            "You\u2019ve hit your limit \u00b7 resets 3pm",
+            "You have hit your limit \u00b7 resets 3pm",
+            "You've reached your limit \u00b7 resets 3pm",
+            "You've hit your limit",
+        )
+        for module in (runner, fleet):
+            for text in wordings:
+                with self.subTest(module=module.__name__, stream="stderr", text=text):
+                    self.assertEqual(module.limit_error_lines("", text), [text])
+                with self.subTest(module=module.__name__, stream="stdout", text=text):
+                    self.assertEqual(module.limit_error_lines(text, ""), [text])
+
+    def test_10c_a_quoted_bare_limit_notice_is_prose(self):
+        """The same words quoted in a sentence a worker wrote stay prose on both
+        streams, so no provider is benched for them."""
+        import fleet
+        prose = 'The mock says "You\'ve hit your limit" in api.py'
+        for module in (runner, fleet):
+            with self.subTest(module=module.__name__, stream="stdout"):
+                self.assertEqual(module.limit_error_lines(prose, ""), [])
+            with self.subTest(module=module.__name__, stream="stderr"):
+                self.assertEqual(module.limit_error_lines("", prose), [])
+
     def test_11_stdout_prose_about_the_reset_notice_does_not_bench(self):
         """The same words inside a sentence on stdout are model prose: the
         notice has to start the line, so a quoted or discussed wording never

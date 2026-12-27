@@ -92,7 +92,7 @@ _LIMIT_WORDING_RE = re.compile(
     r"|too many requests"
     r"|rate[- ]?limit(?:ed| exceeded| reached|error)\b"
     r"|quota\s+(?:exceeded|exhausted|reached|limit)"
-    r"|(?:you['’]ve\s+)?(?:hit|reached)\s+your\s+[\w -]{1,30}\s+limit\b"
+    r"|(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+(?:[\w -]{1,30}\s+)?limit\b"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|usage limit\s+(?:reached|exceeded)\b"
     r"|\blimit will reset\b"
@@ -104,7 +104,7 @@ _LIMIT_WORDING_RE = re.compile(
 # which can talk about rate limits without ever hitting one (issue #24).
 _STDOUT_ERROR_PREFIX_RE = re.compile(r"^\s*(?:ERROR|Error|API Error|FATAL|Exception):\s*")
 _STDOUT_NOTICE_RE = re.compile(
-    r"^\s*(?:(?:you['’]ve\s+)?(?:hit|reached)\s+your\s+[\w -]{1,30}\s+limit\b"
+    r"^\s*(?:(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+(?:[\w -]{1,30}\s+)?limit\b"
     r"|(?:your\s+(?:[\w -]{1,30}\s+)?)?limit\s+will\s+reset\b"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|(?:429\s+too many requests|too many requests|rate[- ]?limit\s+(?:exceeded|reached))"
@@ -125,7 +125,7 @@ _STDERR_ERROR_PREFIX_RE = re.compile(
     r"|QuotaExceededError|TooManyRequestsError|ResourceExhausted)\s*:)",
     re.I)
 _STDERR_NOTICE_RE = re.compile(
-    r"^\s*(?:(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+[\w -]{1,30}\s+limit\b"
+    r"^\s*(?:(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+(?:[\w -]{1,30}\s+)?limit\b"
     r"|(?:your\s+(?:[\w -]{1,30}\s+)?)?limit\s+will\s+reset\b"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|429\s+too\s+many\s+requests\b"
@@ -388,15 +388,42 @@ _REVIEW_VERDICTS = ("pass", "reject")
 _VERDICT_MAX_CANDIDATES = 4096
 
 
+# Smart quotes and dashes a reviewer -- or a document it quotes -- prints
+# instead of ASCII: normalized before the marker scan so one pattern reads every
+# shape of the same marker.
+_SMART_PUNCT_TABLE = str.maketrans({
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u201f": '"',
+    "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'",
+    "\u2013": "-", "\u2014": "-",
+})
 # Any of these outside the parsed verdict object(s) means the reviewer said
 # something else about the verdict too, so the answer is not an unambiguous
 # pass. An agreeing marker -- "verdict": "pass", verdict: pass, **Verdict:**
-# pass -- is not one of them: only a rejected, failed, escalated, retried,
-# errored, negated or otherwise non-pass verdict counts.
+# pass, | Verdict | Pass | -- is not one of them: only a rejected, failed,
+# escalated, retried, errored, negated or otherwise non-pass verdict counts,
+# however it is spelled, quoted, emphasized or laid out.
 _VERDICT_MARKER_RE = re.compile(
-    r"""["']verdict["']\s*:(?!\s*["']pass["'](?![A-Za-z0-9_-]))"""
-    r"""|\bverdict[\*_]{0,2}\s*[:=][\*_]{0,2}\s*["'`\*_]?(?:reject(?:ed)?|fail(?:ed)?|escalate(?:d)?|retry|error|no|not\s+pass)\b""",
-    re.IGNORECASE,
+    # A quoted or backticked verdict key whose value is anything but pass.
+    r"""["'`]verdict["'`]\s*[:=](?!\s*["'`*_]{0,3}pass["'`*_]{0,3}(?![A-Za-z0-9_-]))"""
+    # A labelled verdict -- verdict, decision, assessment, recommendation or
+    # conclusion, with or without markdown emphasis around either side -- behind
+    # a separator or an "is", and in front of a negative verdict word or symbol.
+    # The label may not continue a word (a letter or digit in front of it), but
+    # it may sit right against markdown emphasis: '_' is a word character, so a
+    # '\b' here would refuse __Verdict__, _Verdict_ and Verdict__ alike.
+    r"""|(?<![A-Za-z0-9])(?:verdict|decision|assessment|recommendation|conclusion)[\*_`]{0,3}\s*"""
+    r"""(?::|->|=>|=|\||-|\bis\s+to\b|\bis\b)[\s\*_`"']*"""
+    r"""(?:reject(?:ed|ing)?|fail(?:ed|ure|ing)?|escalate(?:d)?|retry|error|no\b"""
+    r"""|not\s+(?:pass(?:ed|ing)?|approv(?:ed|ing)|ready|ok|good)"""
+    r"""|cannot\s+(?:pass|approve|merge)|can'?t\s+(?:pass|approve|merge)"""
+    r"""|do\s+not\s+(?:pass|approve|merge)|don'?t\s+(?:pass|approve|merge)"""
+    r"""|changes?\s+requested|request(?:ing|ed)?\s+changes?"""
+    r"""|needs?\s+(?:work|changes?|fixes?|revision)|must\s+fix"""
+    r"""|block(?:ed|ing)?|den(?:y|ied)|declin(?:e|ed)|disapprov(?:e|ed)"""
+    r"""|unsatisfactory|incomplete|invalid|❌|✗|✘|✖|👎)"""
+    # A whole line that is nothing but a negative verdict, however decorated.
+    r"""|^\s*[#>*_\-\[\]("'`\s]*(?:reject(?:ed)?|fail(?:ed)?|escalate(?:d)?|changes?\s+requested|needs?\s+(?:work|changes?|fixes?)|do\s+not\s+merge|not\s+approved)[*_\-\]\)"'`!.:;\s]*$""",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -439,6 +466,8 @@ def _all_passes_clean(found, text):
     ``(obj, start, end)``. Two agreeing passes say what one says, so repeats
     are fine; a pass that carries a duplicated or nested 'verdict' key, or any
     non-pass verdict marker outside every one of those objects, is not.
+    Smart quotes and dashes are normalized first, so a curly-quoted marker
+    counts exactly like an ASCII one.
     """
     if any(obj.duplicate_verdict or obj.nested_verdict for obj, _start, _end in found):
         return False
@@ -448,7 +477,8 @@ def _all_passes_clean(found, text):
         outside.append(text[cursor:start])
         cursor = end
     outside.append(text[cursor:])
-    return not _VERDICT_MARKER_RE.search("\n".join(outside))
+    return not _VERDICT_MARKER_RE.search(
+        "\n".join(outside).translate(_SMART_PUNCT_TABLE))
 
 
 def parse_verdict(text) -> dict | None:

@@ -84,6 +84,7 @@ class ParseResetTest(unittest.TestCase):
             "try again at Dec 9th 9:05 PM.": at(9, 21, 5),
             "try again at Dec 13th, 2026 10:00 AM": at(13, 10, 0),
             "You've hit your weekly usage limit. Try again at Dec 14th 6:00 PM.": at(14, 18, 0),
+            "You've hit your limit \u00b7 resets 3pm": at(8, 15, 0),
         }
         for text, want in cases.items():
             with self.subTest(text=text):
@@ -105,7 +106,8 @@ class ParseResetTest(unittest.TestCase):
                 self.assertEqual(self.p(text), want)
 
     def test_unparseable_is_none(self):
-        for text in ("usage limit reached", "", "resets at 25:99", "try again at 13:00 PM",
+        for text in ("usage limit reached", "You've hit your limit", "",
+                     "resets at 25:99", "try again at 13:00 PM",
                      "try again at Feb 30, 2026 9:00 PM",
                      "try again in 0 minutes", "try again in 30 days"):
             with self.subTest(text=text):
@@ -324,6 +326,36 @@ class LimitWordingTest(unittest.TestCase):
         for text in cases:
             with self.subTest(text=text):
                 self.assertEqual(self.f.limit_error_lines("", text), [])
+
+    def test_a_bare_youve_hit_your_limit_benches_on_either_stream(self):
+        # The CLI's notice has no word between "your" and "limit": it still
+        # names a real provider limit on stderr and as the CLI's own whole-line
+        # stdout notice, in fleet.py and in runner.py alike.
+        import runner
+        wordings = (
+            "You've hit your limit \u00b7 resets 3pm",
+            "You\u2019ve hit your limit \u00b7 resets 3pm",
+            "You have hit your limit \u00b7 resets 3pm",
+            "You've reached your limit \u00b7 resets 3pm",
+            "You've hit your limit",
+        )
+        for module in (self.f, runner):
+            for text in wordings:
+                with self.subTest(module=module.__name__, stream="stderr", text=text):
+                    self.assertEqual(module.limit_error_lines("", text), [text])
+                with self.subTest(module=module.__name__, stream="stdout", text=text):
+                    self.assertEqual(module.limit_error_lines(text, ""), [text])
+
+    def test_a_quoted_bare_limit_notice_is_prose_on_either_stream(self):
+        # The same words quoted inside a sentence a worker wrote stay prose, so
+        # no provider is benched for them, on either stream.
+        import runner
+        prose = 'The mock says "You\'ve hit your limit" in api.py'
+        for module in (self.f, runner):
+            with self.subTest(module=module.__name__, stream="stdout"):
+                self.assertEqual(module.limit_error_lines(prose, ""), [])
+            with self.subTest(module=module.__name__, stream="stderr"):
+                self.assertEqual(module.limit_error_lines("", prose), [])
 
 
 class BenchTest(unittest.TestCase):
