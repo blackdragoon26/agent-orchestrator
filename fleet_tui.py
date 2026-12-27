@@ -31,6 +31,9 @@ clickable, dense Textual dashboard:
 - the AI settings screen (``s``): which provider, model and effort each of the
   three roles (``boss``, ``worker``, ``critic``) runs on, globally or per
   project, saved through the cockpit so it applies on the next message or task.
+- the notes screen (``n``, once a cockpit is configured): one note per project
+  scope plus the fleet-wide ``global`` one, read and edited on the cockpit, with
+  unsaved text kept per scope the way the chat keeps an unsent message.
 
 Provider logos are real images when ``textual-image`` and a graphics protocol
 (kitty / iTerm2 inline images) are available; otherwise the boxes show the
@@ -90,9 +93,9 @@ from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, HorizontalScroll, Vertical, VerticalScroll
 from textual.message import Message
-from textual.screen import Screen
+from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, Input, Markdown, Static, TextArea
 
 # The block that paints one fenced code block: its own copy button hangs off
@@ -195,6 +198,7 @@ __all__ = [
     "LogScreen",
     "MapScreen",
     "NoteScreen",
+    "NotesScreen",
     "ChatTextArea",
     "ConfirmCard",
     "CockpitError",
@@ -9438,6 +9442,501 @@ class NoteScreen(Screen):
         self.app.pop_screen()
 
 
+def _notes_scope_name(entry):
+    """The scope name a ``list_notes()`` entry carries (``""`` when none)."""
+    if not isinstance(entry, dict):
+        return ""
+    return str(entry.get("scope") or "").strip()
+
+
+def _notes_pending(entry):
+    """The pending-suggestion count a ``list_notes()`` entry carries."""
+    if not isinstance(entry, dict):
+        return 0
+    value = entry.get("pending_suggestions")
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
+class NotesScreen(ModalScreen):
+    """The notes viewer/editor (``n``): one note per scope, edited in place.
+
+    The note itself lives on the cockpit (``GET``/``PUT /v1/notes/<scope>``),
+    one scope per project plus the fleet-wide ``global`` one; this screen only
+    reads it and writes it back.  Nothing here blocks the message pump: the
+    mount spawns *one* task that lists the scopes and loads the one the
+    dashboard opened on, so ``escape`` closes the screen even while a call is
+    still in flight.  Every repaint of the scope row and every load is
+    serialized and re-checked against the state it started from, so a call that
+    lands late never paints over a scope the person has already left -- a
+    superseded load never steals the cursor back either.
+
+    Text typed but not saved is a *draft*: switching scope keeps it (the way
+    the chat keeps an unsent message), coming back to that scope shows it
+    again, and reverting the text to what the server last sent drops it.
+
+    The scope row is ``HorizontalScroll`` of one-row borderless buttons: labels
+    are truncated *before* the ``(N)`` badge is appended, so a long project name
+    never pushes its pending-suggestion count out of view, and the button ids
+    are index-based so ``foo.bar`` and ``foo-bar`` cannot collide.
+    """
+
+    CSS = """
+    NotesScreen { layout: vertical; }
+    #notes-root { height: 1fr; padding: 0 1; }
+    #notes-title { height: 1; color: $text-muted; }
+    #notes-scopes { height: auto; min-height: 2; max-height: 3; border: none; padding: 0; }
+    #notes-scopes Button { height: 1; min-width: 6; border: none; padding: 0 1; margin: 0 1 0 0; }
+    #notes-scopes Button.active { background: $primary; color: $text; }
+    #notes-editor { height: 1fr; }
+    #notes-actions { height: auto; }
+    #notes-save { width: auto; min-width: 8; height: 1; border: none; padding: 0 1; }
+    #notes-status { width: 1fr; height: 1; padding: 0 1; color: $text-muted; }
+    """
+
+    BINDINGS = [
+        Binding("escape", "back", "Close", show=False, priority=True),
+        Binding("ctrl+s", "save", "Save", show=False, priority=True),
+        Binding("ctrl+left", "prev_scope", "Previous scope", show=False, priority=True),
+        Binding("ctrl+right", "next_scope", "Next scope", show=False, priority=True),
+    ]
+
+    def __init__(self, cockpit, initial_scope="global", ascii_only=False, **kwargs):
+        super().__init__(**kwargs)
+        self.cockpit = cockpit
+        scope = str(initial_scope or "").strip() or "global"
+        #: The scope the dashboard opened this screen on; it always has a button.
+        self._initial_scope = scope
+        #: The scope the buttons and the status line describe.
+        self._scope = scope
+        #: The scope whose note is in the editor; ``None`` while loading/failed.
+        self._loaded_scope = None
+        #: The text the server last gave (or accepted) for ``_loaded_scope``.
+        self._saved_text = ""
+        #: Text typed and not saved, per scope, kept across scope switches.
+        self._drafts = {}
+        self.ascii_only = bool(ascii_only)
+        #: ``[{"scope", "pending_suggestions"}, ...]``, ``global`` first.
+        self._scopes = []
+        #: Button id -> scope name (index-based ids: no two names can collide).
+        self._scope_by_btn_id = {}
+        #: Bumped by every load; a call carrying an older number is superseded.
+        self._load_seq = 0
+        #: Bumped by every successful save, per scope: a read that started
+        #: before the save answered stale text and has to read again.
+        self._scope_gen = {}
+        #: One repaint of the scope row at a time (see ``_render_scopes``).
+        self._render_lock = asyncio.Lock()
+        #: Why ``list_notes()`` failed, kept on the status line while it stays.
+        self._list_error = ""
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="notes-root"):
+            yield NoSelectStatic(Text("notes"), id="notes-title")
+            yield HorizontalScroll(id="notes-scopes")
+            yield TextArea("", id="notes-editor", read_only=True)
+            with Horizontal(id="notes-actions"):
+                yield Button("save (ctrl+s)", id="notes-save")
+                yield NoSelectStatic(Text(""), id="notes-status")
+
+    def on_mount(self) -> None:
+        """Paint on the first frame and fetch in the background, never inline.
+
+        Awaiting the client here would keep this screen's message pump from
+        going idle, and Textual only composites a frame on idle: the screen
+        (and ``escape``) would freeze until the call returned.
+        """
+        self._focus_editor()
+        self._spawn(self._bootstrap())
+
+    def _spawn(self, coro):
+        """Run ``coro`` as a task kept on this screen (see module ``_spawn``)."""
+        return _spawn(self, coro)
+
+    # ------------------------------------------------------------------
+    # State
+    # ------------------------------------------------------------------
+
+    def _alive(self, seq=None, target=None) -> bool:
+        """True while this screen still wants the answer that is coming back.
+
+        ``is_mounted`` -- never ``app.screen is self`` -- is the liveness test:
+        the command palette (``ctrl+p``) pushes another screen on top, and an
+        answer landing under it must still reach this screen's editor.
+        """
+        if not self.is_mounted:
+            return False
+        if seq is not None and seq != self._load_seq:
+            return False
+        if target is not None and target != self._scope:
+            return False
+        return True
+
+    def _editor(self):
+        try:
+            return self.query_one("#notes-editor", TextArea)
+        except Exception:
+            return None
+
+    def _focus_editor(self) -> None:
+        editor = self._editor()
+        if editor is None:
+            return
+        try:
+            editor.focus()
+        except Exception:
+            pass
+
+    def _set_editor(self, text, read_only) -> None:
+        editor = self._editor()
+        if editor is None:
+            return
+        try:
+            editor.read_only = bool(read_only)
+        except Exception:
+            pass
+        try:
+            editor.text = str(text or "")
+        except Exception:
+            pass
+
+    def _apply_editor_lock(self) -> None:
+        """Keep the editor writable only while it holds the scope's own note.
+
+        The rule is one line -- read-only whenever ``_loaded_scope`` is not the
+        scope on screen -- so a half-finished switch can never leave a stale
+        note editable.
+        """
+        editor = self._editor()
+        if editor is None:
+            return
+        locked = self._loaded_scope is None or self._loaded_scope != self._scope
+        try:
+            editor.read_only = bool(locked)
+        except Exception:
+            pass
+
+    def _set_status(self, text) -> None:
+        try:
+            widget = self.query_one("#notes-status", Static)
+        except Exception:
+            return
+        try:
+            widget.update(Text(_clean(text)))
+        except Exception:
+            pass
+
+    def _scope_label(self, entry) -> str:
+        """One scope button's label: ``name`` or ``name (N)``, badge never cut.
+
+        A long project name is truncated *before* the count is appended, so the
+        ``(N)`` badge always fits on the 80-column row.
+        """
+        scope = _notes_scope_name(entry)
+        name = "Global" if scope == "global" else scope
+        if len(name) > 20:
+            name = _truncate(name, 20, self.ascii_only)
+        pending = _notes_pending(entry)
+        if pending > 0:
+            return "%s (%d)" % (name, pending)
+        return name
+
+    def _stash_draft(self) -> None:
+        """Keep the text typed into the scope being left, or drop a non-draft."""
+        old = self._loaded_scope
+        if old is None:
+            return
+        editor = self._editor()
+        if editor is None:
+            return
+        text = str(editor.text or "")
+        if text != self._saved_text:
+            self._drafts[old] = text
+        else:
+            self._drafts.pop(old, None)
+
+    def _sync_pending(self, target, count) -> None:
+        """Put the server's pending-suggestion count on ``target``'s button."""
+        try:
+            number = int(count)
+        except (TypeError, ValueError):
+            number = 0
+        if number < 0:
+            number = 0
+        for entry in self._scopes:
+            if _notes_scope_name(entry) == target:
+                entry["pending_suggestions"] = number
+                return
+        self._scopes.append({"scope": target, "pending_suggestions": number})
+
+    # ------------------------------------------------------------------
+    # The scope row
+    # ------------------------------------------------------------------
+
+    async def _fetch_scopes(self):
+        """The scope list to paint, ``[global, ...]``, never raising.
+
+        A real ``global`` entry from ``list_notes()`` is kept as it came (its
+        ``pending_suggestions`` included) and only moved to index 0; a
+        zero-count ``global`` is synthesized only when the answer omitted it.
+        The scope this screen opened on is always present too, so the row can
+        highlight it even when the server does not know it yet.
+        """
+        entries = None
+        try:
+            entries = await asyncio.to_thread(self.cockpit.list_notes)
+            self._list_error = ""
+        except Exception as exc:
+            self._list_error = "could not list notes: %s" % (
+                _clean(str(exc)) or "list_notes failed")
+        scopes = []
+        seen = set()
+        if isinstance(entries, (list, tuple)):
+            for entry in entries:
+                scope = _notes_scope_name(entry)
+                if not scope or scope in seen:
+                    continue
+                seen.add(scope)
+                scopes.append({"scope": scope,
+                               "pending_suggestions": _notes_pending(entry)})
+        for index, entry in enumerate(scopes):
+            if entry["scope"] == "global":
+                scopes.insert(0, scopes.pop(index))
+                break
+        else:
+            scopes.insert(0, {"scope": "global", "pending_suggestions": 0})
+        seen.add("global")
+        if self._initial_scope not in seen:
+            scopes.append({"scope": self._initial_scope, "pending_suggestions": 0})
+        return scopes
+
+    async def _render_scopes(self) -> None:
+        """Repaint the scope row from ``self._scopes``, one repaint at a time.
+
+        Two repaints that start together would otherwise interleave their
+        ``remove_children``/``mount`` pairs and mount a button id that the other
+        one has not removed yet (``DuplicateIds``); the lock makes the last
+        repaint started the last one painted.
+        """
+        if not self.is_mounted:
+            return
+        try:
+            container = self.query_one("#notes-scopes", HorizontalScroll)
+        except Exception:
+            return
+        buttons = []
+        scope_by_btn_id = {}
+        for index, entry in enumerate(self._scopes):
+            scope = _notes_scope_name(entry)
+            if not scope:
+                continue
+            btn_id = "notes-scope-%d" % index
+            scope_by_btn_id[btn_id] = scope
+            classes = "notes-scope active" if scope == self._scope else "notes-scope"
+            buttons.append(
+                Button(self._scope_label(entry), id=btn_id, classes=classes,
+                       compact=True, flat=True)
+            )
+        async with self._render_lock:
+            if not self.is_mounted:
+                return
+            await container.remove_children()
+            if not self.is_mounted:
+                return
+            if buttons:
+                await container.mount(*buttons)
+            self._scope_by_btn_id = scope_by_btn_id
+            # Remounting empties the row, which clamps its scroll back to the
+            # left: the active scope goes back into view with it.
+            self._paint_scope_highlight(self._scope, scroll=True)
+
+    def _paint_scope_highlight(self, target, scroll=False) -> None:
+        """Mark ``target``'s button active, optionally scrolling it into view.
+
+        Called synchronously, before the load it announces is awaited: the
+        highlight and the scroll position must describe the scope the person
+        asked for, not whichever load happens to answer last.  The scroll goes
+        through ``immediate=True`` -- Textual otherwise defers it to the next
+        refresh, and the row would paint one frame (or one repaint) behind.
+        """
+        for btn_id, scope in list(self._scope_by_btn_id.items()):
+            try:
+                button = self.query_one("#" + btn_id, Button)
+            except Exception:
+                continue
+            try:
+                button.set_class(scope == target, "active")
+            except Exception:
+                pass
+            if scroll and scope == target:
+                try:
+                    button.scroll_visible(animate=False, immediate=True)
+                except Exception:
+                    pass
+
+    def _switch_scope(self, target) -> None:
+        """Go to ``target``: highlight it now, load it in the background."""
+        target = str(target or "global")
+        if target == self._scope and self._loaded_scope == target:
+            return
+        self._scope = target
+        self._apply_editor_lock()
+        self._paint_scope_highlight(target, scroll=True)
+        self._spawn(self._load_scope(target))
+
+    def _cycle_scope(self, step) -> None:
+        names = [scope for scope in (_notes_scope_name(entry) for entry in self._scopes)
+                 if scope]
+        if not names:
+            return
+        try:
+            index = names.index(self._scope)
+        except ValueError:
+            index = 0
+        self._switch_scope(names[(index + step) % len(names)])
+
+    # ------------------------------------------------------------------
+    # Loading and saving
+    # ------------------------------------------------------------------
+
+    async def _bootstrap(self) -> None:
+        """The one task the mount spawns: scopes, the row, then the note."""
+        self._scopes = await self._fetch_scopes()
+        if not self.is_mounted:
+            return
+        await self._render_scopes()
+        if not self.is_mounted:
+            return
+        await self._load_scope(self._scope)
+
+    async def _load_scope(self, target) -> None:
+        """Read ``target``'s note into the editor, safely.
+
+        The previous scope's text and highlight go away *before* the call is
+        awaited, so the row never shows one scope while the editor shows
+        another.  The answer is applied only while it is still the newest load
+        for the scope that is on screen; anything else is dropped without
+        touching the cursor, the scroll position or the editor.
+        """
+        target = str(target or "global")
+        self._stash_draft()
+        self._scope = target
+        self._loaded_scope = None
+        self._saved_text = ""
+        self._load_seq += 1
+        seq = self._load_seq
+        gen = self._scope_gen.get(target, 0)
+        self._set_editor("", read_only=True)
+        self._set_status("loading %s" % target)
+        await self._render_scopes()
+        if not self._alive(seq, target):
+            return
+        try:
+            doc = await asyncio.to_thread(self.cockpit.get_notes, target)
+        except Exception as exc:
+            if not self._alive(seq, target):
+                return
+            self._loaded_scope = None
+            self._saved_text = ""
+            self._set_editor("", read_only=True)
+            await self._render_scopes()
+            self._set_status("could not load %s: %s" % (
+                target, _clean(str(exc)) or "get_notes failed"))
+            return
+        if not self._alive(seq, target):
+            return
+        if self._scope_gen.get(target, 0) != gen:
+            # Saved while this read was in flight: what came back is stale.
+            if self._scope == target:
+                await self._load_scope(target)
+            return
+        content = doc.get("content") if isinstance(doc, dict) else ""
+        if not isinstance(content, str):
+            content = ""
+        self._loaded_scope = target
+        self._saved_text = content
+        draft = self._drafts.pop(target, None)
+        self._set_editor(content if draft is None else draft, read_only=False)
+        suggestions = doc.get("suggestions") if isinstance(doc, dict) else None
+        self._sync_pending(
+            target, len(suggestions) if isinstance(suggestions, list) else 0)
+        self._set_status(self._list_error)
+        await self._render_scopes()
+
+    async def _save(self) -> None:
+        """Write the editor's text back to the loaded scope."""
+        target = self._loaded_scope
+        editor = self._editor()
+        if target is None or target != self._scope or editor is None:
+            self._set_status("nothing loaded to save")
+            return
+        text = str(editor.text or "")
+        self._set_status("saving %s" % target)
+        try:
+            res = await asyncio.to_thread(self.cockpit.put_notes, target, text)
+        except Exception as exc:
+            # The typed text stays exactly where it is (in the editor, or as the
+            # scope's draft); a failed save never writes over it.
+            if not self.is_mounted:
+                return
+            self._set_status("could not save %s: %s" % (
+                target, _clean(str(exc)) or "put_notes failed"))
+            return
+        self._scope_gen[target] = self._scope_gen.get(target, 0) + 1
+        saved = text
+        if isinstance(res, dict) and isinstance(res.get("content"), str):
+            saved = res["content"]
+        if self._loaded_scope == target:
+            self._saved_text = saved
+            current = self._editor()
+            if current is not None and str(current.text or "") == text:
+                try:
+                    current.text = saved
+                except Exception:
+                    pass
+        elif self._drafts.get(target) == text:
+            # The scope was left while the save ran: the draft it came from is
+            # now on the server, so it is not a draft any more.
+            self._drafts.pop(target, None)
+        self._set_status("saved %s" % target)
+
+    # ------------------------------------------------------------------
+    # Messages and keys
+    # ------------------------------------------------------------------
+
+    def on_button_pressed(self, event) -> None:
+        btn_id = str(getattr(getattr(event, "button", None), "id", "") or "")
+        scope = self._scope_by_btn_id.get(btn_id)
+        if scope is not None:
+            event.stop()
+            self._switch_scope(scope)
+            return
+        if btn_id == "notes-save":
+            event.stop()
+            self.action_save()
+
+    def action_save(self) -> None:
+        """``ctrl+s`` (or the save button): write the note back, not awaited."""
+        self._spawn(self._save())
+
+    def action_next_scope(self) -> None:
+        """``ctrl+right``: the next scope in the row."""
+        self._cycle_scope(1)
+
+    def action_prev_scope(self) -> None:
+        """``ctrl+left``: the previous scope in the row."""
+        self._cycle_scope(-1)
+
+    def action_back(self) -> None:
+        """``escape``: close the screen, in-flight loads and all."""
+        self.app.pop_screen()
+
+
 def _map_text(frame):
     """A ``fleet_tui_map.MapFrame`` as a rich ``Text`` (colours from its spans)."""
     text = Text()
@@ -10590,6 +11089,7 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         Binding("m", "toggle_metrics", "Metrics", show=False),
         Binding("g", "open_map", "Map", show=False),
         Binding("s", "open_settings", "Settings", show=False),
+        Binding("n", "open_notes", "notes", show=False),
         # ``R`` (shift+r) edits the active project's repository list: ``r``
         # already requeues the selected task.
         Binding("R", "edit_project_repos", "Repositories", show=False),
@@ -11184,6 +11684,26 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
         if not self._is_main_screen():
             return
         self.push_screen(SettingsScreen())
+
+    def action_open_notes(self) -> None:
+        """``n``: view and edit the notes -- one per project, plus ``global``.
+
+        A note lives on the cockpit, so without one there is nothing to show and
+        the status line says so.  Pushed on the main screen only (a modal or the
+        chat already owns the keyboard), and it opens on the selected project's
+        scope -- ``global`` while every project is selected.
+        """
+        cockpit = self.cockpit()
+        if cockpit is None:
+            self._set_status(COCKPIT_NOT_CONFIGURED)
+            return
+        if not self._is_main_screen():
+            return
+        name = fleet_tui_model.project_name(self._active_project)
+        scope = name if name and name != fleet_tui_model.ALL_PROJECT else "global"
+        self.push_screen(
+            NotesScreen(cockpit, initial_scope=scope, ascii_only=self.ascii_only)
+        )
 
     def action_new_project(self) -> None:
         """``+`` (or the sidebar's ``+ new project`` line): open the modal.
@@ -12730,6 +13250,11 @@ HelpPanel { position: absolute; width: 1fr; height: 1fr; align: center middle; }
             # filter and the quit key keep their room.
             ("g: map", 1),
         ]
+        if self.cockpit() is not None:
+            # The notes live on the cockpit: without one the key opens nothing,
+            # so it is only offered when there is one.  Like ``a``/``g`` it is
+            # one of the first segments a narrow footer drops.
+            segments.insert(2, ("n: notes", 2))
         tail = "q: quit"
         kept = list(segments)
         while True:
