@@ -13,6 +13,8 @@ couple of times; a request that changes state (POST) never is, so a reset can
 never duplicate work.
 """
 
+import base64
+import hashlib
 import http.client
 import json
 import os
@@ -210,6 +212,38 @@ class QueueClient:
         if task_id is None:
             return self._request("GET", "/v1/tasks")
         return self._request("GET", "/v1/tasks/" + urllib.parse.quote(str(task_id), safe=""))
+
+    def checkpoint_attempt(self, attempt_id, *, patch=b"", digest="", tree_id="",
+                           report="", reason="", exit_code=None, dropped_files=None,
+                           bench_until=None):
+        """POST /v1/attempts/<id>/checkpoint: keep a run's unfinished work.
+
+        A run that has to stop -- a rate limit, a timeout, a lease about to
+        lapse -- hands over what it already produced. The task goes back to the
+        queue with that work attached instead of losing it. ``digest`` defaults
+        to the sha256 of ``patch``; ``bench_until`` also benches the provider.
+        """
+        body = {}
+        if patch:
+            digest = digest or hashlib.sha256(patch).hexdigest()
+            body["patch_b64"] = base64.b64encode(patch).decode("ascii")
+            body["digest"] = digest
+            body["tree_id"] = tree_id
+        if report:
+            body["report"] = report
+        if reason:
+            body["reason"] = reason
+        if exit_code is not None:
+            body["exit_code"] = exit_code
+        if dropped_files is not None:
+            body["dropped_files"] = list(dropped_files)
+        if bench_until is not None:
+            body["bench_until"] = bench_until
+        return self._request(
+            "POST",
+            "/v1/attempts/" + urllib.parse.quote(str(attempt_id), safe="") + "/checkpoint",
+            body,
+        )
 
     def requeue(self, task_id):
         """POST /v1/actions {"action": "requeue", "task_id": ...}."""

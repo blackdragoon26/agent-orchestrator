@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -45,6 +46,7 @@ LINGER_SECONDS = 0.05
 # --request-deadline, and the per-read client timeout still bounds any stall.
 UPLOAD_REQUEST_DEADLINE = 300.0
 UPLOAD_ROUTES = frozenset({"/v1/attempts/{id}/result", "/v1/attempts/{id}/review",
+                           "/v1/attempts/{id}/checkpoint", "/v1/attempts/{id}/limit",
                            "/v1/tasks"})
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _RUNNER_NAME = re.compile(r"[A-Za-z0-9._-]{1,64}")
@@ -664,10 +666,85 @@ def require_keys(body, allowed, required=()):
     unknown = set(body) - allowed
     if unknown:
         return "unknown keys"
-    missing = required - set(body)
+    missing = set(required) - set(body)
     if missing:
         return "missing keys"
     return None
+
+
+def deadline_number(value, field, positive=False):
+    """``value`` as a finite float, or ValueError (a 400, never a 500).
+
+    A JSON integer has no bound, so an absurd one must answer 400 rather than
+    raise OverflowError from ``float()``. ``positive`` also refuses zero and
+    negative values, for a deadline that only makes sense in the future.
+    """
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise ValueError("%s must be a number" % field)
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError("%s must be a finite number" % field) from None
+    if not math.isfinite(number):
+        raise ValueError("%s must be a finite number" % field)
+    if positive and number <= 0:
+        raise ValueError("%s must be a finite number greater than 0" % field)
+    return number
+
+
+def checkpoint_patch(body):
+    """The patch fields of a checkpoint body: (patch, digest, tree_id).
+
+    The base64 must be canonical (decoding then encoding gives it back byte for
+    byte) and a patch that is really there must carry its own sha256 digest and
+    a tree id: a checkpoint is work another run will continue from.
+    """
+    patch_b64 = body.get("patch_b64", "")
+    digest = body.get("digest", "")
+    tree_id = body.get("tree_id", "")
+    for name, value in (("patch_b64", patch_b64), ("digest", digest),
+                        ("tree_id", tree_id)):
+        if not isinstance(value, str):
+            raise ValueError("%s must be a string" % name)
+    try:
+        patch = base64.b64decode(patch_b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("invalid base64 patch") from None
+    if base64.b64encode(patch).decode("ascii") != patch_b64:
+        raise ValueError("invalid base64 patch")
+    if patch.strip():
+        if not _SHA256_HEX.fullmatch(digest):
+            raise ValueError("digest must be sha256 hex")
+        if not hmac.compare_digest(digest, hashlib.sha256(patch).hexdigest()):
+            raise ValueError("digest does not match the patch")
+    return patch, digest, tree_id
+
+
+def checkpoint_body(body):
+    """The optional checkpoint fields of a request body, validated.
+
+    Every field is optional: a caller may report a reason alone, a report
+    alone, a partial patch alone, or all of them.
+    """
+    patch, digest, tree_id = checkpoint_patch(body)
+    fields = {"patch": patch, "digest": digest, "tree_id": tree_id}
+    for name in ("report", "reason"):
+        value = body.get(name, "")
+        if not isinstance(value, str):
+            raise ValueError("%s must be a string" % name)
+        fields[name] = value
+    exit_code = body.get("exit_code")
+    if exit_code is not None and (not isinstance(exit_code, int)
+                                  or isinstance(exit_code, bool)):
+        raise ValueError("exit_code must be an int")
+    fields["exit_code"] = exit_code
+    dropped_files = body.get("dropped_files")
+    if dropped_files is not None and (not isinstance(dropped_files, list)
+                                      or not all(isinstance(item, str)
+                                                 for item in dropped_files)):
+        raise ValueError("dropped_files must be a list of strings")
+    fields["dropped_files"] = dropped_files
+    return fields
 
 
 @route("POST", "/v1/tasks", r"/v1/tasks", {"submit"})
@@ -982,7 +1059,8 @@ def release(handler, body, runner, groups):
 @route("POST", "/v1/attempts/{id}/result", r"/v1/attempts/([^/]+)/result", {"runner"})
 def result(handler, body, runner, groups):
     error = require_keys(body, {"exit_code", "patch_b64", "digest", "tree_id", "refused",
-                                 "cancel_confirmed", "dropped_files", "report"},
+                                 "cancel_confirmed", "dropped_files", "report",
+                                 "incomplete", "incomplete_reason"},
                          {"exit_code", "patch_b64", "digest", "tree_id"})
     if error:
         handler._reply(400, {"error": error})
@@ -995,8 +1073,16 @@ def result(handler, body, runner, groups):
     cancel_confirmed = body.get("cancel_confirmed", False)
     dropped_files = body.get("dropped_files", [])
     report = body.get("report")
+    incomplete = body.get("incomplete", False)
+    incomplete_reason = body.get("incomplete_reason", "")
     if report is not None and not isinstance(report, str):
         handler._reply(400, {"error": "report must be a string"})
+        return
+    if not isinstance(incomplete, bool):
+        handler._reply(400, {"error": "incomplete must be a JSON boolean"})
+        return
+    if not isinstance(incomplete_reason, str):
+        handler._reply(400, {"error": "incomplete_reason must be a string"})
         return
     if not isinstance(cancel_confirmed, bool):
         handler._reply(400, {"error": "cancel_confirmed must be a JSON boolean"})
@@ -1036,8 +1122,32 @@ def result(handler, body, runner, groups):
                                                 refused=refused,
                                                 cancel_confirmed=cancel_confirmed,
                                                 dropped_files=dropped_files,
-                                                report=report)
+                                                report=report,
+                                                incomplete=incomplete,
+                                                incomplete_reason=incomplete_reason)
     handler._reply(200, {"status": status})
+
+
+@route("POST", "/v1/attempts/{id}/checkpoint", r"/v1/attempts/([^/]+)/checkpoint",
+       {"runner"})
+def checkpoint(handler, body, runner, groups):
+    """Keep a run's unfinished work instead of losing it.
+
+    A runner that has to stop -- a rate limit, a timeout, a lease about to
+    lapse -- posts what it already produced here. The task goes back to the
+    queue with that work attached, never to review as if it were finished.
+    """
+    error = require_keys(body, {"patch_b64", "digest", "tree_id", "report", "reason",
+                                "exit_code", "dropped_files", "bench_until"})
+    if error:
+        handler._reply(400, {"error": error})
+        return
+    fields = checkpoint_body(body)
+    bench_until = (deadline_number(body["bench_until"], "bench_until", positive=True)
+                   if "bench_until" in body else None)
+    result = handler.server.store.checkpoint_work(groups[0], runner,
+                                                  bench_until=bench_until, **fields)
+    handler._reply(200, result)
 
 
 @route("POST", "/v1/attempts/{id}/review", r"/v1/attempts/([^/]+)/review", {"runner"})
@@ -1084,16 +1194,19 @@ def export_task(handler, body, runner, groups):
 
 @route("POST", "/v1/attempts/{id}/limit", r"/v1/attempts/([^/]+)/limit", {"runner"})
 def limit(handler, body, runner, groups):
-    error = require_keys(body, {"until"}, {"until"})
+    error = require_keys(body, {"until", "patch_b64", "digest", "tree_id", "report",
+                                "reason", "exit_code", "dropped_files"}, {"until"})
     if error:
         handler._reply(400, {"error": error})
         return
-    until = body["until"]
-    if not isinstance(until, (int, float)) or isinstance(until, bool):
-        handler._reply(400, {"error": "until must be a number"})
-        return
-    handler.server.store.report_limit(groups[0], runner, until)
-    handler._reply(200, {"ok": True})
+    # A deadline in the past (or at the epoch) would bench nothing while
+    # marking the attempt limited and handing the task back, so refuse it.
+    until = deadline_number(body["until"], "until", positive=True)
+    # ``bench_until`` is the checkpoint route's spelling of the deadline, so it
+    # is a mistake here: silently ignoring it would bench nothing.
+    fields = checkpoint_body(body)
+    result = handler.server.store.report_limit(groups[0], runner, until, **fields)
+    handler._reply(200, {"ok": True, **(result or {})})
 
 
 @route("POST", "/v1/attempts/{id}/placement", r"/v1/attempts/([^/]+)/placement", {"runner"})

@@ -402,7 +402,7 @@ class RefusalTest(WithQueue):
         self.assertLess(time.time() - start, 30)
         t = self.store().get_task("x")
         self.assertEqual(t["attempts"][0]["exit_code"], 124)
-        self.assertEqual(t["status"], "rejected")
+        self.assertEqual((t["status"], t["has_checkpoint"]), ("queued", True))
         time.sleep(0.5)
         self.assertFalse(pid_alive(int(pidfile.read_text())))
 
@@ -639,7 +639,8 @@ class HardeningTest(WithQueue):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertLess(time.time() - start, 30)
         t = self.store().get_task("x")
-        self.assertEqual((t["status"], t["attempts"][0]["exit_code"]), ("rejected", 124))
+        self.assertEqual((t["status"], t["has_checkpoint"], t["attempts"][0]["exit_code"]),
+                         ("queued", True, 124))
 
     def test_relative_project_path_resolves_against_projects_file(self):
         (self.tmp / "projects.json").write_text(json.dumps({"projects": [

@@ -1,6 +1,7 @@
 """Behavioral acceptance test: queue_store.QueueStore, the shared queue's state.
 Run from the repo root: python3 -m unittest -v test_queue_store
 """
+import base64
 import hashlib
 import json
 import multiprocessing
@@ -2396,3 +2397,369 @@ class LateResultTest(unittest.TestCase):
                     self.s.complete_review(r["attempt_id"], "vivo", "pass", "fine",
                                            TREE, DIGEST)
                 self.assertEqual(self.s.get_task(status)["status"], status)
+
+
+class CheckpointStoreTest(unittest.TestCase):
+    """Durable worker checkpoints: an unfinished run keeps its work, and that
+    work never reaches review as if it were finished."""
+
+    PATCH = b"diff --git a/x b/x\n+half the work\n"
+    DIGEST = hashlib.sha256(PATCH).hexdigest()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = str(Path(tmp.name) / "queue.db")
+        self.clock = Clock()
+        self.s = QueueStore(self.path, clock=self.clock)
+
+    def submit(self, task_id="x", **extra):
+        return self.s.submit(project="sandbox", base_sha=SHA, task="do it",
+                             task_id=task_id, acceptance="true", **extra)
+
+    def work(self, runner="vm", provider="codex", lease_seconds=120):
+        got = self.s.lease_work(runner, [provider], lease_seconds=lease_seconds)
+        self.assertIsNotNone(got, "no work was leased")
+        self.assertEqual(got["task_id"], "x")
+        return got
+
+    def interruptions(self, task_id="x"):
+        with closing(sqlite3.connect(self.path)) as conn:
+            return conn.execute("SELECT interruptions FROM tasks WHERE id = ?",
+                                (task_id,)).fetchone()[0]
+
+    def stored(self, task_id="x"):
+        """The raw checkpoint columns of a task, as SQLite holds them."""
+        with closing(sqlite3.connect(self.path)) as conn:
+            conn.row_factory = sqlite3.Row
+            return conn.execute(
+                "SELECT checkpoint_patch, checkpoint_tree_id, checkpoint_digest,"
+                " checkpoint_report, checkpoint_reason, checkpoint_attempt,"
+                " checkpoint_runner, checkpoint_provider, checkpoint_count,"
+                " checkpoint_updated FROM tasks WHERE id = ?", (task_id,)).fetchone()
+
+    # ---- the checkpoint itself ----
+    def test_checkpoint_keeps_work_and_returns_the_task_to_the_queue(self):
+        self.submit()
+        a = self.work()
+        result = self.s.checkpoint_work(a["attempt_id"], "vm", patch=self.PATCH,
+                                        digest=self.DIGEST, tree_id=TREE,
+                                        report="half the work", reason="timeout",
+                                        exit_code=124, dropped_files=["debug.log"])
+        self.assertEqual((result["status"], result["checkpoint_count"]), ("queued", 1))
+        t = self.s.get_task("x")
+        self.assertEqual(t["status"], "queued")            # never review, never done
+        self.assertEqual(t["revisions"], 0)                # a checkpoint is no reject
+        self.assertTrue(t["has_checkpoint"])
+        self.assertEqual((t["checkpoint_count"], t["checkpoint_reason"],
+                          t["checkpoint_runner"], t["checkpoint_provider"]),
+                         (1, "timeout", "vm", "codex"))
+        self.assertEqual(t["checkpoint_updated"], self.clock.t)
+        self.assertIn("checkpoint saved (timeout)", t["last_feedback"])
+        self.assertNotIn("checkpoint_patch", t)            # never the raw bytes
+        att = t["attempts"][0]
+        self.assertEqual((att["status"], att["exit_code"]), ("checkpointed", 124))
+        self.assertEqual(att["dropped_files"], ["debug.log"])
+        self.assertIsNone(self.s.get_patch("x"))           # nothing to review
+        row = self.stored()
+        self.assertEqual((row["checkpoint_patch"], row["checkpoint_tree_id"],
+                          row["checkpoint_digest"]), (self.PATCH, TREE, self.DIGEST))
+        self.assertEqual(row["checkpoint_attempt"], a["attempt_id"])
+
+    def test_a_second_empty_checkpoint_keeps_the_stored_patch(self):
+        self.submit()
+        first = self.work()
+        self.s.checkpoint_work(first["attempt_id"], "vm", patch=self.PATCH,
+                               digest=self.DIGEST, tree_id=TREE, report="first part",
+                               reason="limit")
+        second = self.work()
+        self.s.checkpoint_work(second["attempt_id"], "vm", report="second part",
+                               reason="timeout")
+        row = self.stored()
+        self.assertEqual((row["checkpoint_patch"], row["checkpoint_tree_id"],
+                          row["checkpoint_digest"]), (self.PATCH, TREE, self.DIGEST))
+        self.assertEqual(row["checkpoint_report"], "first part\n---\nsecond part")
+        self.assertEqual(row["checkpoint_count"], 2)
+        self.assertEqual(row["checkpoint_attempt"], second["attempt_id"])
+
+    def test_a_repeated_report_is_not_duplicated(self):
+        self.submit()
+        first = self.work()
+        self.s.checkpoint_work(first["attempt_id"], "vm", report="same words")
+        second = self.work()
+        self.s.checkpoint_work(second["attempt_id"], "vm", report="same words")
+        self.assertEqual(self.stored()["checkpoint_report"], "same words")
+
+    def test_checkpoint_validates_what_it_is_given(self):
+        self.submit()
+        a = self.work()
+        aid = a["attempt_id"]
+        for bad in (dict(patch=self.PATCH),                       # no digest
+                    dict(patch=self.PATCH, digest="0" * 64, tree_id=TREE),  # wrong digest
+                    dict(digest=42),                              # not a string
+                    dict(patch=self.PATCH, digest=self.DIGEST),   # no tree id
+                    dict(patch=self.PATCH, digest=self.DIGEST, tree_id="nope"),
+                    dict(patch="not bytes"),                      # not bytes
+                    dict(report=42),                              # not a string
+                    dict(reason=None),
+                    dict(exit_code="124"),
+                    dict(exit_code=True),
+                    dict(dropped_files="debug.log"),
+                    dict(dropped_files=[1]),
+                    dict(bench_until=0),
+                    dict(bench_until=-5),
+                    dict(bench_until=float("nan")),
+                    dict(bench_until=float("inf")),
+                    dict(bench_until=10 ** 400)):                 # huge int, no 500
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.s.checkpoint_work(aid, "vm", **bad)
+        t = self.s.get_task("x")
+        self.assertEqual(t["status"], "running")
+        self.assertFalse(t["has_checkpoint"])
+
+    def test_a_checkpoint_benches_the_provider_and_says_so(self):
+        self.submit()
+        a = self.work()
+        result = self.s.checkpoint_work(a["attempt_id"], "vm", report="up to here",
+                                        reason="usage limit",
+                                        bench_until=self.clock.t + 600)
+        self.assertEqual((result["status"], result["attempt_status"]),
+                         ("queued", "limited"))
+        self.assertTrue(self.s.benched("codex"))
+        self.assertEqual(self.s.active_benches(), {"codex": self.clock.t + 600})
+        self.assertEqual(self.s.get_task("x")["attempts"][0]["status"], "limited")
+        self.assertIsNone(self.s.lease_work("vivo", ["codex"]))   # benched: no work
+        self.assertEqual(self.s.get_task("x")["status"], "queued")
+
+    def test_a_bench_is_never_shortened(self):
+        self.submit()
+        a = self.work()
+        self.s.checkpoint_work(a["attempt_id"], "vm", reason="limit",
+                               bench_until=self.clock.t + 600)
+        b = self.work(runner="vivo", provider="vibe")
+        self.s.checkpoint_work(b["attempt_id"], "vivo", reason="limit",
+                               bench_until=self.clock.t + 60)
+        self.assertEqual(self.s.active_benches(), {"codex": self.clock.t + 600,
+                                                   "vibe": self.clock.t + 60})
+
+    def test_a_cancelled_task_stays_cancelled(self):
+        self.submit()
+        a = self.work()
+        self.s.cancel("x")
+        result = self.s.checkpoint_work(a["attempt_id"], "vm", report="half done")
+        self.assertEqual(result["status"], "cancelled")
+        t = self.s.get_task("x")
+        self.assertEqual((t["status"], t["cancel_confirmed"]), ("cancelled", False))
+        self.assertTrue(t["has_checkpoint"])               # the work is still kept
+        self.assertNotIn("checkpoint saved", t["last_feedback"])
+
+    # ---- the next run gets the checkpoint ----
+    def test_the_next_run_on_another_runner_and_provider_gets_the_checkpoint(self):
+        self.submit()
+        a = self.work(runner="vm", provider="codex")
+        self.s.checkpoint_work(a["attempt_id"], "vm", patch=self.PATCH,
+                               digest=self.DIGEST, tree_id=TREE,
+                               report="half the work", reason="timeout", exit_code=124)
+        got = self.work(runner="vivo", provider="claude")
+        self.assertEqual(got["provider"], "claude")
+        self.assertEqual(got["checkpoint_patch_b64"],
+                         base64.b64encode(self.PATCH).decode("ascii"))
+        self.assertEqual(got["checkpoint_tree_id"], TREE)
+        self.assertEqual(got["checkpoint_digest"], self.DIGEST)
+        self.assertEqual(got["checkpoint_report"], "half the work")
+        self.assertEqual(got["checkpoint_reason"], "timeout")
+        self.assertEqual(got["checkpoint_count"], 1)
+        self.assertEqual((got["checkpoint_runner"], got["checkpoint_provider"]),
+                         ("vm", "codex"))
+
+    def test_a_fresh_task_leases_an_empty_checkpoint(self):
+        self.submit()
+        got = self.work()
+        self.assertEqual(got["checkpoint_patch_b64"], "")
+        self.assertEqual((got["checkpoint_count"], got["checkpoint_reason"]), (0, ""))
+
+    # ---- /limit carries a checkpoint too ----
+    def test_report_limit_with_a_partial_result_keeps_it(self):
+        self.submit()
+        a = self.work()
+        result = self.s.report_limit(a["attempt_id"], "vm", self.clock.t + 600,
+                                     patch=self.PATCH, digest=self.DIGEST,
+                                     tree_id=TREE, report="half the work",
+                                     reason="usage limit")
+        self.assertEqual((result["status"], result["attempt_status"]),
+                         ("queued", "limited"))
+        self.assertTrue(self.s.benched("codex"))
+        t = self.s.get_task("x")
+        self.assertEqual(t["status"], "queued")
+        self.assertTrue(t["has_checkpoint"])
+        row = self.stored()
+        self.assertEqual(row["checkpoint_report"], "half the work")
+        self.assertEqual(row["checkpoint_patch"], self.PATCH)
+
+    def test_report_limit_without_a_result_is_unchanged(self):
+        self.submit()
+        a = self.work()
+        self.assertIsNone(self.s.report_limit(a["attempt_id"], "vm", self.clock.t + 600))
+        t = self.s.get_task("x")
+        self.assertEqual((t["status"], t["attempts"][0]["status"]), ("queued", "limited"))
+        self.assertFalse(t["has_checkpoint"])
+        self.assertTrue(self.s.benched("codex"))
+
+    def test_report_limit_refuses_a_deadline_that_is_not_in_the_future(self):
+        self.submit()
+        a = self.work()
+        before = self.s.get_task("x")["attempts"][0]["status"]
+        for bad in (0, -5, 0.0, -0.5, float("nan"), float("inf"), 10 ** 400):
+            with self.subTest(until=bad):
+                with self.assertRaises(ValueError):
+                    self.s.report_limit(a["attempt_id"], "vm", bad)
+                with self.assertRaises(ValueError):
+                    self.s.report_limit(a["attempt_id"], "vm", bad, report="half way")
+        # Nothing was benched, limited or checkpointed by the refusals.
+        self.assertEqual(self.s.active_benches(), {})
+        t = self.s.get_task("x")
+        self.assertEqual((t["status"], t["attempts"][0]["status"]), ("running", before))
+        self.assertFalse(t["has_checkpoint"])
+
+    # ---- unfinished work never goes to review ----
+    def test_a_timeout_in_code_mode_saves_a_checkpoint(self):
+        self.submit()
+        a = self.work()
+        status = self.s.complete_work(a["attempt_id"], "vm", 124, self.PATCH, TREE,
+                                      report="half the work")
+        self.assertEqual(status, "queued")
+        t = self.s.get_task("x")
+        self.assertEqual(t["status"], "queued")
+        self.assertEqual(t["revisions"], 0)
+        self.assertTrue(t["has_checkpoint"])
+        self.assertEqual(t["checkpoint_reason"], "timeout")
+        self.assertEqual(self.stored()["checkpoint_patch"], self.PATCH)
+        self.assertIsNone(self.s.get_patch("x"))       # not a reviewable artifact
+
+    def test_an_incomplete_result_in_report_mode_saves_a_checkpoint(self):
+        self.submit(mode="report")
+        a = self.work()
+        status = self.s.complete_work(a["attempt_id"], "vm", 0, b"", "",
+                                      report="what I found so far", incomplete=True,
+                                      incomplete_reason="adapter credits ran out")
+        self.assertEqual(status, "queued")
+        t = self.s.get_task("x")
+        self.assertEqual(t["status"], "queued")
+        self.assertEqual(t["report"], "")               # nothing is published as done
+        self.assertTrue(t["has_checkpoint"])
+        self.assertEqual(t["checkpoint_reason"], "adapter credits ran out")
+        self.assertEqual(self.stored()["checkpoint_report"], "what I found so far")
+
+    def test_a_report_mode_timeout_still_queues(self):
+        self.submit(mode="report")
+        a = self.work()
+        self.assertEqual(self.s.complete_work(a["attempt_id"], "vm", 124, b"", "",
+                                              report="partial"), "queued")
+        t = self.s.get_task("x")
+        self.assertEqual((t["status"], t["checkpoint_count"]), ("queued", 1))
+
+    def test_a_refused_incomplete_result_keeps_its_patch_and_the_refusal(self):
+        self.submit()
+        a = self.work()
+        status = self.s.complete_work(a["attempt_id"], "vm", 124, self.PATCH, TREE,
+                                      refused="patch touches a path the queue refuses",
+                                      incomplete=True)
+        self.assertEqual(status, "queued")
+        t = self.s.get_task("x")
+        self.assertEqual((t["status"], t["revisions"]), ("queued", 0))
+        self.assertTrue(t["has_checkpoint"])
+        row = self.stored()
+        # The refusal does not throw the work away: it travels with it.
+        self.assertEqual((row["checkpoint_patch"], row["checkpoint_tree_id"],
+                          row["checkpoint_digest"]), (self.PATCH, TREE, self.DIGEST))
+        self.assertIn("refused: patch touches a path the queue refuses",
+                      row["checkpoint_report"])
+        self.assertEqual(t["checkpoint_reason"], "timeout")
+        self.assertIsNone(self.s.get_patch("x"))      # never a reviewable artifact
+
+    def test_a_refused_incomplete_result_without_a_patch_still_queues(self):
+        self.submit()
+        a = self.work()
+        status = self.s.complete_work(a["attempt_id"], "vm", 124, b"", "",
+                                      refused="patch touches a path the queue refuses",
+                                      incomplete=True)
+        self.assertEqual(status, "queued")
+        t = self.s.get_task("x")
+        self.assertEqual((t["status"], t["revisions"]), ("queued", 0))
+        self.assertTrue(t["has_checkpoint"])
+        row = self.stored()
+        self.assertIsNone(row["checkpoint_patch"])
+        self.assertEqual(row["checkpoint_tree_id"], "")
+        self.assertIn("refused: patch touches a path the queue refuses",
+                      row["checkpoint_report"])
+
+    def test_a_refused_patch_needs_a_usable_tree_id(self):
+        self.submit()
+        a = self.work()
+        with self.assertRaises(ValueError):
+            self.s.complete_work(a["attempt_id"], "vm", 124, self.PATCH, "nope",
+                                 refused="excluded path", incomplete=True)
+        self.assertFalse(self.s.get_task("x")["has_checkpoint"])
+
+    def test_a_clean_result_clears_the_checkpoint(self):
+        self.submit()
+        a = self.work()
+        self.s.checkpoint_work(a["attempt_id"], "vm", patch=self.PATCH,
+                               digest=self.DIGEST, tree_id=TREE, report="first part",
+                               reason="timeout")
+        b = self.work()
+        status = self.s.complete_work(b["attempt_id"], "vm", 0, self.PATCH, TREE)
+        self.assertEqual(status, "review_pending")
+        t = self.s.get_task("x")
+        self.assertEqual(t["status"], "review_pending")
+        self.assertFalse(t["has_checkpoint"])
+        self.assertEqual(t["checkpoint_count"], 0)
+        row = self.stored()
+        self.assertEqual((row["checkpoint_patch"], row["checkpoint_report"],
+                          row["checkpoint_reason"], row["checkpoint_count"],
+                          row["checkpoint_updated"], row["checkpoint_runner"]),
+                         (None, "", "", 0, None, ""))
+
+    def test_a_clean_report_clears_the_checkpoint(self):
+        self.submit(mode="report")
+        a = self.work()
+        self.s.checkpoint_work(a["attempt_id"], "vm", report="draft", reason="timeout")
+        b = self.work()
+        self.assertEqual(self.s.complete_work(b["attempt_id"], "vm", 0, b"", "",
+                                              report="the whole report"), "done")
+        t = self.s.get_task("x")
+        self.assertEqual((t["status"], t["report"]), ("done", "the whole report"))
+        self.assertFalse(t["has_checkpoint"])
+
+    # ---- late, after the lease lapsed ----
+    def test_a_late_uncontested_checkpoint_is_accepted_and_refunds_the_interruption(self):
+        self.submit()
+        a = self.work(lease_seconds=10)
+        self.clock.t += 11
+        self.assertEqual(self.s.expire_leases(), ["x"])
+        self.assertEqual(self.interruptions(), 1)
+        result = self.s.checkpoint_work(a["attempt_id"], "vm", report="still here",
+                                        reason="outage")
+        self.assertEqual(result["status"], "queued")
+        t = self.s.get_task("x")
+        self.assertEqual((t["status"], t["has_checkpoint"]), ("queued", True))
+        self.assertEqual(self.interruptions(), 0)      # the false alarm is given back
+        self.assertIn("checkpoint saved", t["last_feedback"])
+
+    def test_a_late_checkpoint_of_a_task_somebody_else_took_is_stale(self):
+        self.submit()
+        a = self.work(lease_seconds=10)
+        self.clock.t += 11
+        self.s.expire_leases()
+        self.work(runner="vivo", provider="claude")    # a newer attempt holds it now
+        with self.assertRaises(StaleAttempt):
+            self.s.checkpoint_work(a["attempt_id"], "vm", report="too late")
+        self.assertFalse(self.s.get_task("x")["has_checkpoint"])
+
+    def test_a_checkpoint_from_another_runner_is_stale(self):
+        self.submit()
+        a = self.work()
+        with self.assertRaises(StaleAttempt):
+            self.s.checkpoint_work(a["attempt_id"], "vivo", report="not mine")
+        self.assertFalse(self.s.get_task("x")["has_checkpoint"])

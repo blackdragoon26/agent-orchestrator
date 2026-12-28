@@ -1,5 +1,6 @@
 """Durable SQLite state for the shared fleet queue."""
 
+import base64
 import hashlib
 import json
 import math
@@ -17,6 +18,7 @@ _PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _PROJECT_HOST = re.compile(r"[a-z0-9.-]{1,253}")
 _PROJECT_PATH = re.compile(r"[A-Za-z0-9._/-]+")
 _SHA = re.compile(r"[0-9a-f]{40}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _ATTEMPT_ID = re.compile(r"(?:worker|review)_[0-9a-f]{12}")
 _VERDICTS = ("pass", "reject", "escalate", "retry")
 _ROLES = ("work", "review")
@@ -71,7 +73,17 @@ CREATE TABLE IF NOT EXISTS tasks (
     ai TEXT,
     fallback_note TEXT,
     short_name TEXT,
-    redo INTEGER NOT NULL DEFAULT 0
+    redo INTEGER NOT NULL DEFAULT 0,
+    checkpoint_patch BLOB,
+    checkpoint_tree_id TEXT NOT NULL DEFAULT '',
+    checkpoint_digest TEXT NOT NULL DEFAULT '',
+    checkpoint_report TEXT NOT NULL DEFAULT '',
+    checkpoint_reason TEXT NOT NULL DEFAULT '',
+    checkpoint_attempt TEXT NOT NULL DEFAULT '',
+    checkpoint_runner TEXT NOT NULL DEFAULT '',
+    checkpoint_provider TEXT NOT NULL DEFAULT '',
+    checkpoint_count INTEGER NOT NULL DEFAULT 0,
+    checkpoint_updated REAL
 );
 CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY NOT NULL,
@@ -164,7 +176,9 @@ _TASK_FIELDS = """
     status, revisions, priority, created, last_feedback, cancel_requested,
     cancel_confirmed, review_retries, writer, require_arch, require_tags,
     require_machine, mode, report, source_conversation,
-    ai, fallback_note, short_name
+    ai, fallback_note, short_name,
+    checkpoint_count, checkpoint_reason, checkpoint_runner, checkpoint_provider,
+    checkpoint_updated
 """
 
 
@@ -689,6 +703,16 @@ def _task_dict(row):
     # One short human-readable name, or "" when the submitting session gave
     # none: every payload carries the field, so a client never has to guess.
     task["short_name"] = task.get("short_name") or ""
+    # The checkpoint a run left behind: its patch/tree stay in the database
+    # (a task payload never carries raw patch bytes), so the presence, the
+    # count and who saved it are what a reader gets.
+    task.pop("checkpoint_patch", None)
+    task["checkpoint_count"] = int(task.get("checkpoint_count") or 0)
+    task["checkpoint_reason"] = task.get("checkpoint_reason") or ""
+    task["checkpoint_runner"] = task.get("checkpoint_runner") or ""
+    task["checkpoint_provider"] = task.get("checkpoint_provider") or ""
+    task["checkpoint_updated"] = task.get("checkpoint_updated")
+    task["has_checkpoint"] = task["checkpoint_count"] > 0
     task["waiting_reason"] = ""
     task["attempts"] = []
     return task
@@ -877,6 +901,172 @@ def _release_attempt(db, attempt, attempt_id, now, status):
         else:
             task_status = "queued"
         db.execute("UPDATE tasks SET status = ? WHERE id = ?", (task_status, attempt["task_id"]))
+
+
+def _checkpoint_fields(*, patch=b"", digest="", tree_id="", report="", reason="",
+                       exit_code=None, dropped_files=None):
+    """Validate the parts of a checkpoint a runner may send.
+
+    Only a patch that is really there needs a digest and a tree: an empty patch
+    is not a claim about the tree, it means "keep what the task already has".
+    """
+    if not isinstance(patch, bytes):
+        raise ValueError("patch must be bytes")
+    for name, value in (("digest", digest), ("tree_id", tree_id)):
+        if not isinstance(value, str):
+            raise ValueError("%s must be a string" % name)
+    if not patch.strip():
+        patch = b""
+    if patch:
+        if not _matches(_SHA256, digest):
+            raise ValueError("digest must be sha256 hex")
+        if digest != hashlib.sha256(patch).hexdigest():
+            raise ValueError("digest does not match the patch")
+        if not _matches(_SHA, tree_id):
+            raise ValueError("invalid tree_id")
+    else:
+        digest = tree_id = ""
+    if not isinstance(reason, str):
+        raise ValueError("reason must be a string")
+    reason = _safe_text(reason)
+    report_text = _validate_report(report)
+    if exit_code is not None:
+        if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+            raise ValueError("exit_code must be an int")
+        if not -(1 << 63) <= exit_code < (1 << 63):
+            # SQLite INTEGER is signed 64-bit. Preserve larger Python ints as bytes.
+            exit_code = exit_code.to_bytes((exit_code.bit_length() + 8) // 8, "big",
+                                           signed=True)
+    if dropped_files is None:
+        stored_dropped = None
+    elif isinstance(dropped_files, (list, tuple)) and all(
+        isinstance(item, str) for item in dropped_files
+    ):
+        stored_dropped = [_safe_text(item) for item in dropped_files]
+    else:
+        raise ValueError("dropped_files must be a list of strings or None")
+    return {"patch": patch, "digest": digest, "tree_id": tree_id,
+            "report": report_text, "reason": reason, "exit_code": exit_code,
+            "dropped_files": stored_dropped}
+
+
+def _bench_until(value):
+    """A bench deadline: a finite number of seconds after the epoch, or None."""
+    if value is None:
+        return None
+    value = _finite_number(value, "bench_until")
+    if value <= 0:
+        raise ValueError("bench_until must be a finite number greater than 0")
+    return value
+
+
+def _merged_dropped_files(db, attempt_id, dropped_files):
+    """The files an attempt dropped, keeping what an earlier checkpoint named."""
+    row = db.execute("SELECT dropped_files FROM attempts WHERE id = ?",
+                     (attempt_id,)).fetchone()
+    existing = _parse_list(row["dropped_files"]) if row is not None else None
+    merged = list(existing or [])
+    for item in dropped_files or []:
+        if item not in merged:
+            merged.append(item)
+    return merged
+
+
+def _clear_checkpoint(db, task_id):
+    """Drop a task's checkpoint: it finished, so nothing is left over."""
+    db.execute(
+        """
+        UPDATE tasks
+        SET checkpoint_patch = NULL, checkpoint_tree_id = '', checkpoint_digest = '',
+            checkpoint_report = '', checkpoint_reason = '', checkpoint_attempt = '',
+            checkpoint_runner = '', checkpoint_provider = '', checkpoint_count = 0,
+            checkpoint_updated = NULL
+        WHERE id = ?
+        """,
+        (task_id,),
+    )
+
+
+def _save_checkpoint(db, attempt, attempt_id, runner, now, *, patch=b"", digest="",
+                     tree_id="", report="", reason="", exit_code=None,
+                     dropped_files=None, bench_until=None):
+    """Store a run's unfinished work on its task and send the task back.
+
+    Nothing is ever discarded: an empty patch keeps the patch the task already
+    stored, and a new report is appended to the stored one instead of replacing
+    it. The task returns to the queue -- never to review, never to done, never
+    to rejected -- and ``revisions`` is left alone, because an unfinished run
+    is not a reject. A cancel the owner asked for wins: the task is cancelled.
+    """
+    task_id = attempt["task_id"]
+    row = db.execute(
+        "SELECT checkpoint_patch, checkpoint_tree_id, checkpoint_digest,"
+        " checkpoint_report, checkpoint_count FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if patch:
+        stored_patch, stored_tree, stored_digest = patch, tree_id, digest
+    else:
+        stored_patch = row["checkpoint_patch"] or None
+        stored_tree = row["checkpoint_tree_id"] or ""
+        stored_digest = row["checkpoint_digest"] or ""
+    previous = row["checkpoint_report"] or ""
+    if report.strip():
+        if report in previous:
+            stored_report = previous
+        elif previous:
+            # Tail-capped, so the newest words are the ones that survive.
+            stored_report = _validate_report(previous + "\n---\n" + report)
+        else:
+            stored_report = report
+    else:
+        stored_report = previous
+    stored_dropped = _merged_dropped_files(db, attempt_id, dropped_files)
+    count = int(row["checkpoint_count"] or 0) + 1
+    cancelled = bool(attempt["cancel_requested"])
+    attempt_status = "limited" if bench_until is not None else "checkpointed"
+    db.execute(
+        """
+        UPDATE attempts SET status = ?, ended = ?, exit_code = ?, dropped_files = ?
+        WHERE id = ?
+        """,
+        (attempt_status, now, exit_code, json.dumps(stored_dropped), attempt_id),
+    )
+    if bench_until is not None:
+        db.execute(
+            """
+            INSERT INTO provider_benches (provider, bench_until) VALUES (?, ?)
+            ON CONFLICT(provider) DO UPDATE
+            SET bench_until = MAX(provider_benches.bench_until, excluded.bench_until)
+            """,
+            (attempt["provider"], bench_until),
+        )
+    feedback = ("checkpoint saved (%s); continuing on next run" % reason if reason
+                else "checkpoint saved; continuing on next run")
+    db.execute(
+        """
+        UPDATE tasks
+        SET checkpoint_patch = ?, checkpoint_tree_id = ?, checkpoint_digest = ?,
+            checkpoint_report = ?, checkpoint_reason = ?, checkpoint_attempt = ?,
+            checkpoint_runner = ?, checkpoint_provider = ?, checkpoint_count = ?,
+            checkpoint_updated = ?,
+            status = ?,
+            last_feedback = CASE WHEN ? THEN last_feedback ELSE ? END,
+            cancel_confirmed = CASE WHEN ? THEN 0 ELSE cancel_confirmed END
+        WHERE id = ?
+        """,
+        (stored_patch, stored_tree, stored_digest, stored_report, reason, attempt_id,
+         runner, attempt["provider"], count, now,
+         "cancelled" if cancelled else "queued",
+         1 if cancelled else 0, feedback,
+         1 if cancelled else 0, task_id),
+    )
+    return {"status": "cancelled" if cancelled else "queued",
+            "attempt_status": attempt_status,
+            "checkpoint_count": count,
+            "has_patch": bool(stored_patch),
+            "tree_id": stored_tree,
+            "digest": stored_digest}
 
 
 def _benched(db, provider, now):
@@ -1639,6 +1829,20 @@ class QueueStore:
                     # running agent is listed. A database from before this
                     # column keeps working (the ALTER adds it as NULL).
                     ("short_name", "TEXT"),
+                    # The durable checkpoint: what an unfinished run produced
+                    # before it stopped (a rate limit, a timeout, an outage).
+                    # The task goes back to the queue with it instead of losing
+                    # the work or pretending it is finished.
+                    ("checkpoint_patch", "BLOB"),
+                    ("checkpoint_tree_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("checkpoint_digest", "TEXT NOT NULL DEFAULT ''"),
+                    ("checkpoint_report", "TEXT NOT NULL DEFAULT ''"),
+                    ("checkpoint_reason", "TEXT NOT NULL DEFAULT ''"),
+                    ("checkpoint_attempt", "TEXT NOT NULL DEFAULT ''"),
+                    ("checkpoint_runner", "TEXT NOT NULL DEFAULT ''"),
+                    ("checkpoint_provider", "TEXT NOT NULL DEFAULT ''"),
+                    ("checkpoint_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ("checkpoint_updated", "REAL"),
                 ):
                     if col not in task_columns:
                         db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_type}")
@@ -2153,7 +2357,10 @@ class QueueStore:
                 SELECT id AS task_id, project, base_sha, task, paths, acceptance,
                        work_limit, revisions, last_feedback,
                        writer, require_arch, require_tags, require_machine,
-                       mode, ai, redo
+                       mode, ai, redo,
+                       checkpoint_patch, checkpoint_tree_id, checkpoint_digest,
+                       checkpoint_report, checkpoint_reason, checkpoint_count,
+                       checkpoint_runner, checkpoint_provider
                 FROM tasks AS t
                 WHERE status = 'queued' AND cancel_requested = 0
                   AND NOT EXISTS (
@@ -2255,6 +2462,18 @@ class QueueStore:
                 "last_feedback": task["last_feedback"],
                 "mode": task["mode"] or "code",
                 "lease_expires": lease_expires,
+                # The checkpoint an earlier run of this task left behind: what
+                # it already produced, so this run continues from it instead of
+                # starting over.
+                "checkpoint_patch_b64": base64.b64encode(
+                    task["checkpoint_patch"] or b"").decode("ascii"),
+                "checkpoint_tree_id": task["checkpoint_tree_id"] or "",
+                "checkpoint_digest": task["checkpoint_digest"] or "",
+                "checkpoint_report": task["checkpoint_report"] or "",
+                "checkpoint_reason": task["checkpoint_reason"] or "",
+                "checkpoint_count": int(task["checkpoint_count"] or 0),
+                "checkpoint_runner": task["checkpoint_runner"] or "",
+                "checkpoint_provider": task["checkpoint_provider"] or "",
             }
 
     def lease_review(self, runner, providers, lease_seconds=120, projects=None,
@@ -2469,7 +2688,8 @@ class QueueStore:
             return {"cancel": bool(attempt["cancel_requested"])}
 
     def complete_work(self, attempt_id, runner, exit_code, patch=b"", tree_id="", refused=None,
-                      *, cancel_confirmed=False, dropped_files=None, report=None):
+                      *, cancel_confirmed=False, dropped_files=None, report=None,
+                      incomplete=False, incomplete_reason=""):
         if not isinstance(cancel_confirmed, bool):
             raise ValueError("cancel_confirmed must be a bool")
         if not isinstance(exit_code, int):
@@ -2480,6 +2700,11 @@ class QueueStore:
             raise ValueError("refused must be a string or None")
         if refused is not None:
             refused = _safe_text(refused)
+        if not isinstance(incomplete, bool):
+            raise ValueError("incomplete must be a bool")
+        if not isinstance(incomplete_reason, str):
+            raise ValueError("incomplete_reason must be a string")
+        incomplete_reason = _safe_text(incomplete_reason)
         report_text = _validate_report(report)
         if dropped_files is None:
             dropped_list = []
@@ -2505,10 +2730,41 @@ class QueueStore:
             task_row = db.execute("SELECT mode FROM tasks WHERE id = ?", (task_id,)).fetchone()
             mode = (task_row["mode"] if task_row is not None else "code") or "code"
             cancelled = bool(attempt["cancel_requested"])
+            # Unfinished work is never finished: a run that timed out (124) or
+            # said so itself goes back to the queue with a checkpoint, in both
+            # modes and whatever the patch looks like.
+            unfinished = (not cancelled) and (incomplete or raw_exit_code == 124)
             saved_tree = digest = feedback = None
             saved_report = None
             if cancelled:
                 status = "cancelled"
+            elif unfinished:
+                # Nothing this run produced is discarded: a timeout keeps its
+                # patch whether or not the queue refused it, and a refusal
+                # travels with the checkpoint instead of vanishing with the
+                # unfinished exit. The reason stays what stopped the run.
+                kept_patch = patch if patch.strip() else b""
+                if kept_patch and not _matches(_SHA, tree_id):
+                    raise ValueError("invalid tree_id")
+                kept_report = report_text
+                if refused:
+                    note = "refused: " + refused
+                    kept_report = (note if not kept_report.strip()
+                                   else _validate_report(kept_report + "\n---\n" + note))
+                result = _save_checkpoint(
+                    db, attempt, attempt_id, runner, now,
+                    patch=kept_patch,
+                    digest=hashlib.sha256(kept_patch).hexdigest() if kept_patch else "",
+                    tree_id=tree_id if kept_patch else "",
+                    report=kept_report,
+                    reason=incomplete_reason or "timeout",
+                    exit_code=exit_code,
+                    dropped_files=dropped_list,
+                )
+                if attempt["late"]:
+                    _settle_late_attempt(db, task_id, result["status"],
+                                         attempt["swept"], ())
+                return result["status"]
             elif refused is not None:
                 status, feedback = "escalated", refused
             elif mode == "report":
@@ -2573,6 +2829,9 @@ class QueueStore:
                     """,
                     (status, feedback, task_id),
                 )
+            if status in ("review_pending", "done"):
+                # The task finished for real: no checkpoint is left over.
+                _clear_checkpoint(db, task_id)
             if attempt["late"]:
                 _settle_late_attempt(db, task_id, status, attempt["swept"],
                                      ("review_pending", "done"))
@@ -2680,20 +2939,75 @@ class QueueStore:
                 _settle_late_attempt(db, task_id, status, attempt["swept"], ("ready",))
             return status
 
-    def report_limit(self, attempt_id, runner, until):
+    def checkpoint_work(self, attempt_id, runner, *, patch=b"", digest="", tree_id="",
+                        report="", reason="", exit_code=None, dropped_files=None,
+                        bench_until=None):
+        """Keep what an unfinished run produced and put the task back in the queue.
+
+        A rate limit, a timeout or a lost lease all end a run in the middle of
+        its work. What it already produced -- a partial patch, the report so far
+        -- is stored on the task, and the task returns to the queue so the next
+        run continues from it. Deep work is never thrown away, and unfinished
+        work is never shown as finished: no ``review_pending``, ``done`` or
+        ``rejected``, and ``revisions`` does not move.
+        """
+        fields = _checkpoint_fields(patch=patch, digest=digest, tree_id=tree_id,
+                                    report=report, reason=reason, exit_code=exit_code,
+                                    dropped_files=dropped_files)
+        bench_until = _bench_until(bench_until)
         with self._transaction() as db:
             now = self._clock()
-            attempt = _current_attempt(db, attempt_id, runner, now)
-            until = _finite_number(until, "until")
-            db.execute(
-                """
-                INSERT INTO provider_benches (provider, bench_until) VALUES (?, ?)
-                ON CONFLICT(provider) DO UPDATE
-                SET bench_until = MAX(provider_benches.bench_until, excluded.bench_until)
-                """,
-                (attempt["provider"], until),
-            )
-            _release_attempt(db, attempt, attempt_id, now, "limited")
+            attempt = _claimable_attempt(db, attempt_id, runner, "worker", now)
+            result = _save_checkpoint(db, attempt, attempt_id, runner, now,
+                                      bench_until=bench_until, **fields)
+            if attempt["late"]:
+                _settle_late_attempt(db, attempt["task_id"], result["status"],
+                                     attempt["swept"], ())
+            return result
+
+    def report_limit(self, attempt_id, runner, until, *, patch=b"", digest="", tree_id="",
+                     report="", reason="", exit_code=None, dropped_files=None):
+        """Bench the attempt's provider and send its task back to the queue.
+
+        A caller that reports only an ``until`` keeps the old behaviour. A
+        runner that also sends what it already produced gets that stored as a
+        checkpoint first, so a rate limit costs the task nothing.
+
+        A deadline that is not in the future is refused: benching a provider
+        until the past would mark the attempt limited while sending the task
+        straight back to a provider nothing holds back.
+        """
+        until = _finite_number(until, "until")
+        if until <= 0:
+            raise ValueError("until must be a finite number greater than 0")
+        fields = _checkpoint_fields(patch=patch, digest=digest, tree_id=tree_id,
+                                    report=report, reason=reason, exit_code=exit_code,
+                                    dropped_files=dropped_files)
+        checkpointed = bool(fields["patch"] or fields["report"].strip()
+                            or fields["reason"].strip()
+                            or fields["exit_code"] is not None
+                            or fields["dropped_files"] is not None)
+        with self._transaction() as db:
+            now = self._clock()
+            if not checkpointed:
+                attempt = _current_attempt(db, attempt_id, runner, now)
+                db.execute(
+                    """
+                    INSERT INTO provider_benches (provider, bench_until) VALUES (?, ?)
+                    ON CONFLICT(provider) DO UPDATE
+                    SET bench_until = MAX(provider_benches.bench_until, excluded.bench_until)
+                    """,
+                    (attempt["provider"], until),
+                )
+                _release_attempt(db, attempt, attempt_id, now, "limited")
+                return None
+            attempt = _claimable_attempt(db, attempt_id, runner, "worker", now)
+            result = _save_checkpoint(db, attempt, attempt_id, runner, now,
+                                      bench_until=until, **fields)
+            if attempt["late"]:
+                _settle_late_attempt(db, attempt["task_id"], result["status"],
+                                     attempt["swept"], ())
+            return result
 
     def report_placement_failure(self, attempt_id, runner, reason):
         with self._transaction() as db:
