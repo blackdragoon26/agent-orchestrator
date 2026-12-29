@@ -1488,13 +1488,15 @@ class _LeaseState:
     one attempt runs, from the moment the lease is taken until it is handed
     back."""
 
-    def __init__(self):
+    def __init__(self, shutdown_event=None):
         self.stop = threading.Event()
         self.killed = threading.Event()  # the adapter's process group was killed
         self.kill_at = None              # monotonic time of that kill
         self.stale = False               # a heartbeat answered 409
         self.cancel = False              # a heartbeat answered {"cancel": true}
         self.timed_out = False           # the work_limit deadline killed the group
+        self.shutdown_event = shutdown_event
+        self.shutdown = False            # runner shutting down (SIGTERM/SIGINT)
         self.proc = None                 # the adapter, from attach() to detach()
         self.detached = False            # waited for and let go of, never signalled
         self._lock = threading.Lock()
@@ -1503,12 +1505,23 @@ class _LeaseState:
         """Hand the state the process the heartbeat thread may have to kill.
         A 409 or a cancel that arrived before the process existed kills it
         here, the moment it does."""
+        shutting_down = False
         with self._lock:
             self.proc = proc
             self.detached = False
             pending = self.killed.is_set() or self.stale or self.cancel
+            if (not pending
+                    and self.shutdown_event is not None
+                    and self.shutdown_event.is_set()):
+                self.shutdown = True
+                shutting_down = True
         if pending:
             self.kill()
+        elif shutting_down:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
 
     def detach(self):
         """Let the adapter go once it has been waited for. Its pid is then
@@ -1752,9 +1765,11 @@ class Runner:
         self.allowed_remotes = getattr(args, "allowed_remotes", None)
         clone_dir = getattr(args, "clone_dir", None) or "~/fleet-projects"
         self.clone_dir = os.path.abspath(os.path.expanduser(str(clone_dir)))
+        self._shutdown_event = threading.Event()
+        self._shutdown_grace = 3.0
         self.clock = clock or time.monotonic
         self._wall_clock = time.time
-        self.sleep = sleep or time.sleep
+        self.sleep = self._sleep if sleep is None else sleep
         self.clone_fn = clone_fn or _default_clone
         self.fetch_fn = fetch_fn or _default_fetch
         self._manual_projects = _normalize_projects(args.projects)
@@ -3904,6 +3919,77 @@ class Runner:
         thread.start()
         return thread
 
+    def _sleep(self, seconds):
+        self._shutdown_event.wait(seconds)
+
+    @contextmanager
+    def _shutdown_signal_handlers(self):
+        """Install lock-free SIGTERM/SIGINT handlers on the main thread that
+        only set ``self._shutdown_event``, restoring previous handlers on exit.
+        Existing non-default handlers (such as a subclass's own stop handler or
+        ``SIG_IGN``) are preserved so callers like ``GpuRunner`` keep their
+        signal and stop path."""
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        previous = {}
+
+        def _on_signal(_signum, _frame):
+            self._shutdown_event.set()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            old = signal.getsignal(sig)
+            if old in (signal.SIG_DFL, signal.default_int_handler):
+                previous[sig] = old
+                signal.signal(sig, _on_signal)
+        try:
+            yield
+        finally:
+            for sig, old in previous.items():
+                try:
+                    signal.signal(sig, old)
+                except (OSError, ValueError):
+                    pass
+
+    def _new_lease_state(self):
+        try:
+            return _LeaseState(shutdown_event=self._shutdown_event)
+        except TypeError:
+            state = _LeaseState()
+            state.shutdown_event = self._shutdown_event
+            return state
+
+    def _ensure_pgrp_gone_on_shutdown(self, proc):
+        """Wait up to ``self._shutdown_grace`` for the adapter's process group
+        to exit, then SIGKILL the pgrp directly and wait until it is gone."""
+        grace = max(0.0, float(getattr(self, "_shutdown_grace", 3.0)))
+        grace_end = time.monotonic() + grace
+        gone = False
+        while True:
+            if proc.poll() is not None:
+                rem = max(0.0, grace_end - time.monotonic())
+                gone = self._group_gone(proc, timeout=rem)
+                break
+            rem = grace_end - time.monotonic()
+            if rem <= 0:
+                proc.poll()
+                gone = self._group_gone(proc, timeout=0.0)
+                break
+            try:
+                proc.wait(timeout=min(0.05, rem))
+            except subprocess.TimeoutExpired:
+                pass
+        if not gone:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            self._group_gone(proc, timeout=5.0)
+
     def _run_adapter(self, proc, work_limit, state):
         """Wait for the adapter and collect its output. Returns
         (out, err, exit_code); the exit code is 124 on a timeout. After the
@@ -3921,10 +4007,24 @@ class Runner:
                    if stream is not None]
         deadline = time.monotonic() + work_limit
         code = None
+        shutdown_handled = False
         while code is None:
             try:
                 code = proc.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
+                if (state.shutdown_event is not None
+                        and state.shutdown_event.is_set()
+                        and not state.cancel
+                        and not state.stale):
+                    state.shutdown = True
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                    self._ensure_pgrp_gone_on_shutdown(proc)
+                    code = proc.poll() if proc.poll() is not None else 143
+                    shutdown_handled = True
+                    break
                 if time.monotonic() >= deadline:
                     state.timed_out = True
                     state.kill(proc)
@@ -3933,6 +4033,19 @@ class Runner:
                     except subprocess.TimeoutExpired:
                         pass
                     code = 124
+        if (not shutdown_handled
+                and (state.shutdown
+                     or (state.shutdown_event is not None
+                         and state.shutdown_event.is_set()))
+                and not state.cancel
+                and not state.stale
+                and code != 0):
+            state.shutdown = True
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            self._ensure_pgrp_gone_on_shutdown(proc)
         # The adapter has been waited for: it is reaped, so let the lease state
         # go of it before anything else (the result upload, the worktree
         # cleanup) runs. A late 409 or cancel can then never signal that pid.
@@ -4090,7 +4203,7 @@ class Runner:
         # expires during setup is handed to another runner, which then runs the
         # same task a second time (issue #27), and a cancel that arrives during
         # setup is seen before the adapter is launched.
-        state = _LeaseState()
+        state = self._new_lease_state()
         heartbeat = threading.Thread(
             target=self._heartbeat_loop,
             args=(None, attempt_id, state), daemon=True)
@@ -4176,11 +4289,24 @@ class Runner:
         try:
             # Only a worktree this runner created in this attempt (the path
             # did not exist before) may ever be removed again.
+            mode_str = str(lease.get("mode") or "code")
             with self._repo_lock(repo):
                 created = not os.path.lexists(worktree)
                 if created:
                     with self._created_lock:
                         self._created[attempt_id] = (repo, worktree)
+                    self._write_checkpoint_meta(attempt_dir, {
+                        "ready": False,
+                        "attempt_id": attempt_id,
+                        "task_id": lease["task_id"],
+                        "project": project,
+                        "repo": repo,
+                        "base_sha": base_sha,
+                        "mode": mode_str,
+                        "paths": lease["paths"],
+                        "task": lease["task"],
+                        "prior_tree_id": "",
+                    })
                 proc_git = self._git(repo, "worktree", "add", "--detach", worktree, base_sha)
             if proc_git.returncode != 0:
                 rc = self._report_placement(attempt_id, "worktree add failed")
@@ -4271,6 +4397,24 @@ class Runner:
                      "cancel_confirmed": False, "dropped_files": []})
                 can_remove_worktree = True
                 return 0 if status == 200 else 1
+            if self._shutdown_event.is_set():
+                status, persisted = self._deliver_empty_checkpoint(
+                    attempt_id, reason="runner_shutdown")
+                can_remove_worktree = persisted
+                return 0 if status == 200 else 1
+            if created:
+                self._write_checkpoint_meta(attempt_dir, {
+                    "ready": True,
+                    "attempt_id": attempt_id,
+                    "task_id": lease["task_id"],
+                    "project": project,
+                    "repo": repo,
+                    "base_sha": base_sha,
+                    "mode": mode_str,
+                    "paths": lease["paths"],
+                    "task": lease["task"],
+                    "prior_tree_id": prior_tree_id,
+                })
             with open(os.devnull, "rb") as devnull:
                 proc = subprocess.Popen(
                     ["bash", str(adapter), worktree, prompt_path],
@@ -4313,6 +4457,16 @@ class Runner:
                 )
                 if persisted:
                     can_remove_worktree = True
+                return rc
+
+            if (state.shutdown or self._shutdown_event.is_set()) and not state.cancel and code != 0:
+                self._ensure_pgrp_gone_on_shutdown(proc)
+                rc, persisted = self._deliver_checkpoint(
+                    lease, attempt_id, worktree, base_sha, out_s, err_s, is_report,
+                    reason="runner_shutdown", exit_code=code,
+                    prior_tree_id=prior_tree_id, proc=proc,
+                )
+                can_remove_worktree = persisted
                 return rc
 
             if code == 127:
@@ -4400,6 +4554,16 @@ class Runner:
                             if persisted:
                                 can_remove_worktree = True
                             return rc
+                        if ((acc_state.shutdown or self._shutdown_event.is_set())
+                                and not acc_state.cancel and acc_code != 0):
+                            self._ensure_pgrp_gone_on_shutdown(acc_proc)
+                            rc, persisted = self._deliver_checkpoint(
+                                lease, attempt_id, worktree, base_sha, out_s, err_s, is_report,
+                                reason="runner_shutdown", exit_code=acc_code,
+                                prior_tree_id=prior_tree_id, proc=acc_proc,
+                            )
+                            can_remove_worktree = persisted
+                            return rc
                         if acc_state.timed_out or acc_code == 124:
                             rc, persisted = self._deliver_checkpoint(
                                 lease, attempt_id, worktree, base_sha, out_s, err_s, is_report,
@@ -4451,6 +4615,8 @@ class Runner:
                     self._created.pop(attempt_id, None)
                 if can_remove_worktree:
                     self._remove_worktree(repo, worktree)
+            if can_remove_worktree and not os.path.lexists(worktree):
+                self._remove_checkpoint_meta(attempt_dir)
 
     def _apply_checkpoint(self, lease, worktree, base_sha, attempt_dir):
         """Apply a saved checkpoint patch to ``worktree``, verifying its sha256
@@ -4680,6 +4846,217 @@ class Runner:
             "dropped_files": dropped,
         }
 
+    def _deliver_empty_checkpoint(self, attempt_id, *, reason):
+        """Post an empty checkpoint (no patch/report) for ``attempt_id``.
+        Returns ``(status, persisted)``."""
+        body = {
+            "patch_b64": "",
+            "digest": "",
+            "tree_id": "",
+            "report": "",
+            "reason": reason,
+            "dropped_files": [],
+        }
+        self._arm_delivery_persisted(attempt_id)
+        try:
+            status = self._deliver_attempt_report(
+                "/v1/attempts/%s/checkpoint" % attempt_id, body)
+            persisted = self._consume_delivery_persisted(
+                attempt_id, default=(status == 200))
+        finally:
+            self._clear_delivery_persisted(attempt_id)
+        return status, persisted
+
+    @staticmethod
+    def _checkpoint_meta_path(attempt_dir):
+        return os.path.join(attempt_dir, "checkpoint_meta.json")
+
+    def _write_checkpoint_meta(self, attempt_dir, doc):
+        os.makedirs(attempt_dir, exist_ok=True)
+        target = self._checkpoint_meta_path(attempt_dir)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".checkpoint_meta.", suffix=".tmp", dir=attempt_dir)
+        fd_owned = True
+        try:
+            os.fchmod(fd, 0o600)
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+            fd_owned = False
+            with handle:
+                json.dump(doc, handle, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, target)
+        except Exception:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    def _remove_checkpoint_meta(self, attempt_dir):
+        try:
+            os.unlink(self._checkpoint_meta_path(attempt_dir))
+        except OSError:
+            pass
+
+    def _load_checkpoint_meta(self, attempt_dir, entry):
+        if not _WORKER_ID.fullmatch(entry):
+            return None
+        attempts_dir = os.path.join(self.home, "attempts")
+        if not self._is_direct_fleet_child(attempts_dir, attempt_dir):
+            return None
+        meta_path = self._checkpoint_meta_path(attempt_dir)
+        if not os.path.isfile(meta_path) or os.path.islink(meta_path):
+            return None
+        try:
+            with open(meta_path, "r", encoding="utf-8") as handle:
+                doc = json.load(handle)
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(doc, dict):
+            return None
+        ready = doc.get("ready")
+        if not isinstance(ready, bool):
+            return None
+        if doc.get("attempt_id") != entry:
+            return None
+        if ready:
+            base_sha = doc.get("base_sha")
+            if not (isinstance(base_sha, str) and _SHA.fullmatch(base_sha)):
+                return None
+            if not isinstance(doc.get("paths"), str) or not isinstance(doc.get("task"), str):
+                return None
+            mode = doc.get("mode", "code")
+            if not isinstance(mode, str):
+                return None
+            prior = doc.get("prior_tree_id", "")
+            if not isinstance(prior, str):
+                return None
+        return doc
+
+    def _find_orphan_repo(self, entry, cp_meta=None):
+        if isinstance(cp_meta, dict):
+            repo = cp_meta.get("repo")
+            if isinstance(repo, str) and repo and os.path.isdir(repo):
+                return repo
+            proj = cp_meta.get("project")
+            if isinstance(proj, str) and proj in self.projects:
+                candidate = self.projects[proj].get("path")
+                if candidate and os.path.isdir(candidate):
+                    return candidate
+        attempts_dir = os.path.join(self.home, "attempts")
+        attempt_dir = os.path.join(attempts_dir, entry)
+        if self._is_direct_fleet_child(attempts_dir, attempt_dir):
+            meta_json = os.path.join(attempt_dir, "meta.json")
+            if os.path.isfile(meta_json) and not os.path.islink(meta_json):
+                try:
+                    with open(meta_json, "r", encoding="utf-8") as handle:
+                        doc = json.load(handle)
+                    if isinstance(doc, dict):
+                        proj = doc.get("project")
+                        if isinstance(proj, str) and proj in self.projects:
+                            candidate = self.projects[proj].get("path")
+                            if candidate and os.path.isdir(candidate):
+                                return candidate
+                except (OSError, UnicodeDecodeError, ValueError):
+                    pass
+        return None
+
+    def _remove_orphan_worktree(self, worktree, repo=None):
+        if repo and os.path.isdir(repo):
+            self._remove_worktree(repo, worktree)
+        else:
+            shutil.rmtree(worktree, ignore_errors=True)
+
+    def recover_orphaned_worktrees(self):
+        """Recover or clean worktrees left in ``<home>/work`` after a crash."""
+        work_dir = os.path.join(self.home, "work")
+        if not os.path.isdir(work_dir) or os.path.islink(work_dir):
+            return
+        try:
+            entries = sorted(os.listdir(work_dir))
+        except OSError as error:
+            sys.stderr.write("runner: cannot scan %s for orphaned worktrees: %s\n"
+                             % (work_dir, error))
+            return
+        attempts_dir = os.path.join(self.home, "attempts")
+        for entry in entries:
+            try:
+                with self._created_lock:
+                    if entry in self._created:
+                        continue
+                worktree = os.path.join(work_dir, entry)
+                if not self._is_direct_fleet_child(work_dir, worktree):
+                    continue
+                if not os.path.isdir(worktree):
+                    continue
+                if entry.startswith("review_"):
+                    repo = self._find_orphan_repo(entry)
+                    self._remove_orphan_worktree(worktree, repo=repo)
+                    continue
+                if not entry.startswith("worker_"):
+                    continue
+                attempt_dir = os.path.join(attempts_dir, entry)
+                meta = self._load_checkpoint_meta(attempt_dir, entry)
+                repo = self._find_orphan_repo(entry, meta)
+                if meta is not None and meta["ready"] is True:
+                    mode = meta.get("mode") or "code"
+                    lease = {
+                        "paths": meta["paths"],
+                        "task": meta["task"],
+                        "mode": mode,
+                    }
+                    _rc, persisted = self._deliver_checkpoint(
+                        lease, entry, worktree, meta["base_sha"],
+                        out_s="", err_s="",
+                        is_report=(mode == "report"),
+                        reason="runner_crash",
+                        exit_code=None,
+                        prior_tree_id=meta.get("prior_tree_id", ""),
+                        proc=None,
+                    )
+                    if persisted:
+                        self._remove_orphan_worktree(worktree, repo=repo)
+                        if not os.path.lexists(worktree):
+                            self._remove_checkpoint_meta(attempt_dir)
+                    else:
+                        sys.stderr.write(
+                            "runner: crash checkpoint for %s could not be persisted; "
+                            "keeping worktree %s intact\n" % (entry, worktree))
+                elif meta is not None and meta["ready"] is False:
+                    # Mid-checkout/apply crash — worker never started. Never run
+                    # git add -A or post a patch from a half-built worktree.
+                    self._deliver_empty_checkpoint(entry, reason="runner_crash")
+                    self._remove_orphan_worktree(worktree, repo=repo)
+                    if not os.path.lexists(worktree):
+                        self._remove_checkpoint_meta(attempt_dir)
+                else:
+                    # Missing or corrupt checkpoint_meta.json: remove only when
+                    # proven to be a completely clean git worktree.
+                    clean = False
+                    if os.path.lexists(os.path.join(worktree, ".git")):
+                        status_proc = self._git(
+                            worktree, "status", "--porcelain", "--ignored")
+                        clean = (status_proc.returncode == 0
+                                 and not status_proc.stdout.strip())
+                    if clean:
+                        self._remove_orphan_worktree(worktree, repo=repo)
+                        if not os.path.lexists(worktree):
+                            self._remove_checkpoint_meta(attempt_dir)
+                    else:
+                        sys.stderr.write(
+                            "runner: orphaned worktree %s has missing/corrupt metadata "
+                            "and is not clean; keeping intact\n" % worktree)
+            except Exception as error:
+                sys.stderr.write("runner: crash recovery failed for %s: %s\n"
+                                 % (entry, error))
+
     def _deliver_checkpoint(self, lease, attempt_id, worktree, base_sha, out_s, err_s,
                             is_report, *, reason, exit_code=None, bench_until=None,
                             prior_tree_id="", proc=None):
@@ -4779,7 +5156,7 @@ class Runner:
                                         stdin=devnull, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT, env=env,
                                         start_new_session=True)
-            state = _LeaseState()
+            state = self._new_lease_state()
             state.attach(proc)
             heartbeat = threading.Thread(
                 target=self._heartbeat_loop,
@@ -4992,6 +5369,8 @@ class Runner:
             # as a failed acceptance.
             requires_textual = touches_fleet_tui(
                 lease["paths"], added + modified_or_deleted, acceptance)
+            if self._shutdown_event.is_set() and not state.cancel:
+                return 0
             if acceptance.strip():
                 extra_env = acceptance_env(worktree, acceptance, requires_textual)
                 runs = []
@@ -5000,7 +5379,8 @@ class Runner:
                     proc, state, code, output = self._run_acceptance(
                         attempt_id, worktree, acceptance, lease["work_limit"],
                         acceptance_prefix=acceptance_prefix, extra_env=extra_env)
-                    if state.stale or state.cancel:
+                    if (state.stale or state.cancel or state.shutdown
+                            or (self._shutdown_event.is_set() and code != 0)):
                         raise _CheckStopped(proc, state)
                     # The verdict quotes an excerpt; the whole output stays here.
                     runs.append(output)
@@ -5028,15 +5408,19 @@ class Runner:
                     if stopped.state.stale:
                         # A 409 heartbeat: the attempt is no longer ours, report nothing.
                         return 0
-                    # Cancelled while acceptance ran: the review adapter is
-                    # NOT run; the outcome is posted as a reject.
-                    confirmed = self._group_gone(stopped.proc)
-                    ok = self._deliver_attempt_report("/v1/attempts/%s/review" % attempt_id, {
-                        "verdict": "reject",
-                        "reason": redact.redact("cancelled while acceptance was running"),
-                        "tree_id": tree_id, "digest": digest,
-                        "cancel_confirmed": confirmed}) == 200
-                    return 0 if ok else 1
+                    if stopped.state.cancel:
+                        # Cancelled while acceptance ran: the review adapter is
+                        # NOT run; the outcome is posted as a reject.
+                        confirmed = self._group_gone(stopped.proc)
+                        ok = self._deliver_attempt_report("/v1/attempts/%s/review" % attempt_id, {
+                            "verdict": "reject",
+                            "reason": redact.redact("cancelled while acceptance was running"),
+                            "tree_id": tree_id, "digest": digest,
+                            "cancel_confirmed": confirmed}) == 200
+                        return 0 if ok else 1
+                    if stopped.state.shutdown or self._shutdown_event.is_set():
+                        self._ensure_pgrp_gone_on_shutdown(stopped.proc)
+                    return 0
                 if astate.timed_out:
                     reason = "acceptance timed out after %ds" % lease["work_limit"]
                 elif verdict == "escalate":
@@ -5137,6 +5521,8 @@ class Runner:
                     "tree_id": tree_id, "digest": digest,
                     "cancel_confirmed": False}) == 200
                 return 0 if ok else 1
+            if self._shutdown_event.is_set():
+                return 0
             with open(os.devnull, "rb") as devnull:
                 proc = subprocess.Popen(
                     ["bash", str(adapter), worktree, spec_path],
@@ -5151,6 +5537,10 @@ class Runner:
 
             if state.stale:
                 # A 409 heartbeat: the attempt is no longer ours, report nothing.
+                return 0
+
+            if (state.shutdown or self._shutdown_event.is_set()) and not state.cancel and code != 0:
+                self._ensure_pgrp_gone_on_shutdown(proc)
                 return 0
 
             if code == 127 and not state.cancel:
@@ -5218,9 +5608,13 @@ class Runner:
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.pool) as executor:
             in_flight = set()
             while True:
+                if self._shutdown_event.is_set():
+                    break
                 self._flush_pending_results()
+                if self._shutdown_event.is_set():
+                    break
                 fill_error = False
-                while len(in_flight) < self.pool:
+                while len(in_flight) < self.pool and not self._shutdown_event.is_set():
                     self._capacity_slots = len(in_flight) + 1
                     short = self._capacity_short()
                     if short is not None:
@@ -5253,25 +5647,41 @@ class Runner:
                         return 0  # nothing to do
                     return 0 if all(code == 0 for code in codes) else 1
 
+                if self._shutdown_event.is_set():
+                    break
+
                 if in_flight:
-                    done, in_flight = concurrent.futures.wait(
-                        in_flight,
-                        timeout=self.idle,
-                        return_when=concurrent.futures.FIRST_COMPLETED,
-                    )
-                    for fut in done:
-                        fut.result()
+                    deadline = time.monotonic() + max(0.0, float(self.idle))
+                    while in_flight and not self._shutdown_event.is_set():
+                        rem = max(0.0, deadline - time.monotonic())
+                        done, in_flight = concurrent.futures.wait(
+                            in_flight,
+                            timeout=min(0.5, rem),
+                            return_when=concurrent.futures.FIRST_COMPLETED,
+                        )
+                        if done:
+                            for fut in done:
+                                fut.result()
+                            break
+                        if time.monotonic() >= deadline:
+                            break
                 else:
                     self._post_health()
                     self.sleep(self.idle)
 
-    def run(self, once):
-        if self.pool > 1:
-            return self._run_pool(once)
+            for fut in in_flight:
+                fut.result()
+            return 0
+
+    def _run_single(self, once):
         self._capacity_slots = 1
         while True:
+            if self._shutdown_event.is_set():
+                return 0
             # Before leasing new work: deliver what an outage left behind.
             self._flush_pending_results()
+            if self._shutdown_event.is_set():
+                return 0
             short = self._capacity_short()
             if short is not None:
                 # Not enough disk or memory on this runner: request no lease.
@@ -5302,10 +5712,31 @@ class Runner:
                 code = self._lease_failed(lease, error)
                 if once:
                     return code
+                if self._shutdown_event.is_set():
+                    return 0
                 self.sleep(self.idle)
                 continue
             if once:
                 return code
+            if self._shutdown_event.is_set():
+                return 0
+
+    def run(self, once):
+        try:
+            self.recover_orphaned_worktrees()
+        except Exception as error:
+            sys.stderr.write("runner: orphaned worktree recovery failed: %s\n" % error)
+        with self._shutdown_signal_handlers():
+            if self.pool > 1:
+                code = self._run_pool(once)
+            else:
+                code = self._run_single(once)
+        if self._shutdown_event.is_set():
+            try:
+                self.report_offline()
+            except Exception:
+                pass
+        return code
 
 
 def _load_token(path):
@@ -5670,7 +6101,8 @@ def main(argv=None):
     try:
         return runner.run(args.once)
     except KeyboardInterrupt:
-        runner.report_offline()
+        if not runner._shutdown_event.is_set():
+            runner.report_offline()
         return 0
 
 
