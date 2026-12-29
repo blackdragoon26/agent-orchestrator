@@ -43,6 +43,33 @@ sys.exit(fleet_gpu.main())
 """
 
 
+def _pid_stopped(pid, proc="/proc"):
+    """True when pid is gone, or on Linux when every remaining thread of pid
+    is already a dead/zombie ('Z'/'X') waiting on a non-reaping PID 1."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    if not Path(proc).is_dir():
+        return False
+    tasks = list((Path(proc) / str(pid) / "task").glob("[0-9]*/stat"))
+    if not tasks:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+    states = []
+    for stat in tasks:
+        try:
+            fields = stat.read_text(errors="replace").rpartition(")")[2].split()
+        except OSError:
+            continue
+        if fields:
+            states.append(fields[0])
+    return bool(states) and set(states) <= {"Z", "X"}
+
+
 def fake_smi(folder, tool, output, code=0):
     folder.mkdir(exist_ok=True)
     (folder / (tool + ".out")).write_text(output)
@@ -288,14 +315,15 @@ class PlugTest(Machine):
         task = self.store().get_task("long")
         self.assertEqual(task["status"], "queued")
         self.assertEqual([a["status"] for a in task["attempts"]], ["released"])
-        with self.assertRaises(ProcessLookupError):
-            for _ in range(100):
-                os.kill(pid, 0)
-                time.sleep(0.05)
+        self.until(lambda: _pid_stopped(pid), timeout=5)
         self.assertIn("task long is back in the queue", out.read_text())
         self.assertFalse(self.seen()["health"]["ok"])
         self.assertEqual(self.unplug().stdout, "not plugged in\n")
         self.assertEqual(list((self.user / ".fleet-gpu" / "tmp").iterdir()), [])
+        self.assertEqual(list((self.user / ".fleet-gpu" / "work").iterdir()), [])
+        attempts = list((self.user / ".fleet-gpu" / "attempts").iterdir())
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse((attempts[0] / "checkpoint_meta.json").exists())
 
     def test_a_card_that_stops_working_takes_no_more_tasks(self):
         self.plug()
@@ -1121,6 +1149,98 @@ class RunnerTest(unittest.TestCase):
             for name in ("clones/ok", "clones/old", "by-hand"):
                 machine._maybe_fetch_origin(tmp + "/" + name)
         self.assertEqual(fetched, ["ok", "by-hand"])
+
+    def test_report_result_forwards_prior_tree_id(self):
+        machine = self.runner(release_attempt=mock.Mock(return_value=True))
+        machine.host = None
+        machine.sleep = mock.Mock()
+        lease = {"task_id": "t1"}
+        with mock.patch.object(runner.Runner, "_report_result", return_value=0) as super_report:
+            rc = machine._report_result(
+                lease, "worker_0123456789ab", "/tmp/wt", "a" * 40, 0,
+                cancel_confirmed=False, report="ok", prior_tree_id="b" * 40)
+        self.assertEqual(rc, 0)
+        super_report.assert_called_once_with(
+            lease, "worker_0123456789ab", "/tmp/wt", "a" * 40, 0,
+            False, report="ok", prior_tree_id="b" * 40)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = machine._report_result(
+                lease, "worker_0123456789ab", "/tmp/wt", "a" * 40, fleet_gpu.LOST,
+                cancel_confirmed=False, prior_tree_id="b" * 40)
+        self.assertEqual(rc, 0)
+        machine.release_attempt.assert_called_once_with("worker_0123456789ab")
+
+    def test_unplug_cleans_created_worktree_and_keeps_preexisting_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            attempt_id = "worker_0123456789ab"
+            lease = {
+                "kind": "worker",
+                "attempt_id": attempt_id,
+                "task_id": "t1",
+                "project": "sandbox",
+                "base_sha": "a" * 40,
+                "work_limit": 60,
+                "provider": "gpu",
+                "task": "gpu-run: true",
+                "paths": "",
+                "acceptance": "",
+            }
+            worktree = Path(tmp, "work", attempt_id)
+            attempt_dir = Path(tmp, "attempts", attempt_id)
+            meta = attempt_dir / "checkpoint_meta.json"
+
+            # Created during handle(): removed via _remove_worktree + checkpoint_meta removed.
+            machine = self.runner(
+                home=tmp,
+                work_providers={"gpu"},
+                review_providers=set(),
+                projects={"sandbox": {"path": "/repo/sandbox", "roles": ["work"], "acceptance_prefix": None}},
+                post=mock.Mock(return_value=(200, {})),
+            )
+            removed = []
+
+            def fake_handle(_lease):
+                worktree.mkdir(parents=True)
+                attempt_dir.mkdir(parents=True, exist_ok=True)
+                meta.write_text("{}")
+                raise KeyboardInterrupt
+
+            def fake_remove_worktree(repo, wt):
+                removed.append((repo, wt))
+                shutil.rmtree(wt)
+
+            with mock.patch.object(runner.Runner, "handle", side_effect=fake_handle), \
+                    mock.patch.object(machine, "_remove_worktree", side_effect=fake_remove_worktree), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaises(KeyboardInterrupt):
+                machine.handle(lease)
+            self.assertEqual(removed, [("/repo/sandbox", str(worktree))])
+            self.assertFalse(worktree.exists())
+            self.assertFalse(meta.exists())
+
+            # Created during handle() when project is unknown: falls back to rmtree.
+            machine.projects = {}
+            with mock.patch.object(runner.Runner, "handle", side_effect=fake_handle), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaises(KeyboardInterrupt):
+                machine.handle(lease)
+            self.assertFalse(worktree.exists())
+            self.assertFalse(meta.exists())
+
+            # Pre-existing worktree before handle(): must not be deleted.
+            worktree.mkdir(parents=True)
+            (worktree / "keep.txt").write_text("keep")
+            attempt_dir.mkdir(parents=True, exist_ok=True)
+            meta.write_text("{}")
+            machine.projects = {"sandbox": {"path": "/repo/sandbox", "roles": ["work"], "acceptance_prefix": None}}
+            with mock.patch.object(runner.Runner, "handle", side_effect=KeyboardInterrupt), \
+                    mock.patch.object(machine, "_remove_worktree") as rm_wt, \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaises(KeyboardInterrupt):
+                machine.handle(lease)
+            rm_wt.assert_not_called()
+            self.assertTrue((worktree / "keep.txt").exists())
+            self.assertTrue(meta.exists())
 
 
 class WorkerScriptTest(unittest.TestCase):

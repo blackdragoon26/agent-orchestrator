@@ -441,7 +441,7 @@ class GpuRunner(runner.Runner):
         return _only_zombies(proc.pid) or runner.Runner._group_gone(proc, timeout)
 
     def _report_result(self, lease, attempt_id, worktree, base_sha, code,
-                       cancel_confirmed=False, report=None):
+                       cancel_confirmed=False, report=None, prior_tree_id=""):
         if code == LOST and not cancel_confirmed:
             if self.host:
                 _stop_there(self.host)  # it may only have been a short break
@@ -450,21 +450,37 @@ class GpuRunner(runner.Runner):
             self.sleep(self.idle)
             return 0 if ok else 1
         return super()._report_result(lease, attempt_id, worktree, base_sha, code,
-                                      cancel_confirmed, report=report)
+                                      cancel_confirmed, report=report,
+                                      prior_tree_id=prior_tree_id)
 
     def handle(self, lease):
         # Only _run_adapter may be interrupted: it knows which command to stop.
         _hold.on = True
         self._attempt = lease.get("attempt_id") if isinstance(lease, dict) else None
+        valid = self._valid_lease(lease)
+        worktree = (os.path.join(self.home, "work", lease["attempt_id"])
+                    if valid else None)
+        existed = worktree is not None and os.path.lexists(worktree)
         try:
             return super().handle(lease)
         except KeyboardInterrupt:
             # A clean unplug: the task is queued again now, not when the lease
             # runs out, and it does not count as a lost attempt.
-            if self._valid_lease(lease):
-                status, _ = self.post("/v1/attempts/%s/release" % lease["attempt_id"], {})
+            if valid:
+                attempt_id = lease["attempt_id"]
+                status, _ = self.post("/v1/attempts/%s/release" % attempt_id, {})
                 _say("task %s %s" % (lease["task_id"], "is back in the queue" if status == 200
                       else "goes back to the queue when its lease runs out"))
+                if not existed:
+                    if os.path.lexists(worktree):
+                        proj = (self.projects or {}).get(lease["project"])
+                        if proj is not None and proj.get("path"):
+                            self._remove_worktree(proj["path"], worktree)
+                        else:
+                            shutil.rmtree(worktree, ignore_errors=True)
+                    if not os.path.lexists(worktree):
+                        self._remove_checkpoint_meta(
+                            os.path.join(self.home, "attempts", attempt_id))
             raise
         finally:
             # A command that was killed could not remove its own temporary files.
