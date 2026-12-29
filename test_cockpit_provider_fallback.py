@@ -25,15 +25,18 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stderr
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import cockpit_server
 import fleet_cockpit_store
 from fleet_ai_config import fallback_note
 from fleet_cockpit_chat import SWITCH_MARKER, ChatConfig, ChatEngine, TurnBoard
 from fleet_cockpit_store import CockpitStore
-from fleet_cockpit_vibe import ProviderUnavailableError, TurnResult
+from fleet_cockpit_vibe import ProviderUnavailableError, TurnResult, VibeFailure
 
 BOSS_ROLE = {"provider": "antigravity", "model": "Gemini Neon (High)",
              "effort": "high"}
@@ -741,6 +744,243 @@ class ProviderRetryTest(EngineCase):
                                  ["create"])
                 self.assertEqual(self.messages(conversation)[-1]["text"],
                                  "answered by the other provider")
+
+
+class _BenchesQueue:
+    """Minimal QueueActions stand-in with configurable provider benches."""
+
+    def __init__(self, benches=None):
+        self._benches = dict(benches or {})
+
+    def benches(self):
+        return dict(self._benches)
+
+
+class QuotaResumeCalculationTest(unittest.TestCase):
+    """Quota/outage reset parsing (.raw + primary/fallback + filtered benches)
+    and non-quota VibeFailure isolation."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="quota-resume-")
+        self.tmp = Path(self._tmp.name)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.home = self.tmp / "home"
+        self.now = [1714521600.0]  # fixed epoch
+        self.store = CockpitStore(self.home, clock=lambda: self.now[0])
+        self.store.add_project("proj", str(self.repo), None, "local")
+        self.conv = self.store.create_conversation("proj", "sid-quota-1")
+        self.cid = self.conv["id"]
+        self._states = []
+
+    def tearDown(self):
+        for state in reversed(self._states):
+            try:
+                state.queue_dispatcher.stop(timeout=5.0)
+            except Exception:
+                pass
+            try:
+                state.boss_auto.stop(timeout=5.0)
+            except Exception:
+                pass
+            try:
+                state.join_turns(timeout=5.0)
+            except Exception:
+                pass
+        self._tmp.cleanup()
+
+    def _make_state(self, runners, primary_role, fallback_role=None,
+                    queue_actions=None, quota_cooldown=None):
+        state = cockpit_server.CockpitState(
+            store=self.store,
+            vibe=runners.get("vibe") or next(iter(runners.values())),
+            projects_root=str(self.tmp),
+            turns_dir=str(self.tmp / "turns"),
+            queue_actions=queue_actions,
+            runners={name: (lambda _p, _m, _e, r=runner: r)
+                     for name, runner in runners.items()},
+            fallback_role=fallback_role,
+            clock=lambda: self.now[0],
+            quota_cooldown=quota_cooldown,
+        )
+        # Pin boss role directly so tests do not depend on on-disk ai_settings.
+        state.chat = ChatEngine(
+            store=self.store,
+            vibe=state.vibe,
+            turns_dir=str(self.tmp / "turns"),
+            preamble=lambda name, repo, is_boss=False: "PREAMBLE %s" % name,
+            config=ChatConfig(),
+            board=state.active_turns,
+            clock=lambda: self.now[0],
+            resolve=lambda _project: dict(primary_role),
+            runner_factory=lambda chosen: runners[chosen["provider"]],
+            fallback=fallback_role,
+        )
+        self._states.append(state)
+        return state
+
+    def test_raw_reset_across_primary_and_fallback_picks_earliest_plus_60s(self):
+        secret = "sk-" + "a1b2c3d4e5f6" * 3
+        agy = FakeVibe([ProviderUnavailableError(
+            "antigravity", "quota exhausted",
+            raw="stderr token=%s; try again in 2h" % secret)])
+        agy.provider = "antigravity"
+        vibe = FakeVibe([ProviderUnavailableError(
+            "vibe", "rate limited",
+            raw="HTTP 429; resets in 30m (key=%s)" % secret)])
+        vibe.provider = "vibe"
+        # Unrelated provider bench (claude at +5m) MUST be ignored!
+        queue = _BenchesQueue({"claude": self.now[0] + 300.0})
+        state = self._make_state(
+            {"antigravity": agy, "vibe": vibe},
+            primary_role=BOSS_ROLE,
+            fallback_role=FALLBACK_ROLE,
+            queue_actions=queue,
+        )
+        cockpit_server.start_async_turn(state, self.cid, "run job")
+        state.join_turns(timeout=5.0)
+
+        job = self.store.get_job_state(self.cid)
+        self.assertFalse(job["stuck_paused"])
+        self.assertEqual(job["continue_attempts"], 0)
+        self.assertTrue(job["needs_continue"])
+        self.assertEqual(job["continue_reason"], "quota")
+        # Earliest future reset across primary (2h) and fallback (30m) is +1800s,
+        # plus 60s margin -> +1860s; unrelated claude bench (+300s) ignored.
+        self.assertAlmostEqual(job["resume_at"], self.now[0] + 1800.0 + 60.0,
+                               delta=1.0)
+        # Pause note never leaks secrets from .raw.
+        for msg in self.store.read_messages(self.cid):
+            self.assertNotIn(secret, msg["text"])
+
+    def test_primary_earlier_raw_reset_wins_over_later_fallback_and_ignores_unrelated_bench(self):
+        agy = FakeVibe([ProviderUnavailableError(
+            "antigravity", "out of quota",
+            raw="quota resets in 15m")])
+        agy.provider = "antigravity"
+        vibe = FakeVibe([ProviderUnavailableError(
+            "vibe", "out of quota",
+            raw="quota resets in 3h")])
+        vibe.provider = "vibe"
+        # Unrelated claude bench is earlier (+60s) and MUST be ignored;
+        # matching agy bench (+1200s) is later than primary's 15m (+900s).
+        queue = _BenchesQueue({
+            "claude": self.now[0] + 60.0,
+            "agy": self.now[0] + 1200.0,
+        })
+        state = self._make_state(
+            {"antigravity": agy, "vibe": vibe},
+            primary_role=BOSS_ROLE,
+            fallback_role=FALLBACK_ROLE,
+            queue_actions=queue,
+        )
+        cockpit_server.start_async_turn(state, self.cid, "run job")
+        state.join_turns(timeout=5.0)
+
+        job = self.store.get_job_state(self.cid)
+        self.assertAlmostEqual(job["resume_at"], self.now[0] + 900.0 + 60.0,
+                               delta=1.0)
+
+    def test_matching_provider_bench_is_used_when_errors_have_no_reset_time(self):
+        agy = FakeVibe([ProviderUnavailableError("antigravity", "429")])
+        agy.provider = "antigravity"
+        vibe = FakeVibe([ProviderUnavailableError("vibe", "429")])
+        vibe.provider = "vibe"
+        queue = _BenchesQueue({
+            "claude": self.now[0] + 120.0,       # unrelated -> ignored
+            "agy": self.now[0] + 1000.0,         # canonical antigravity -> used!
+        })
+        state = self._make_state(
+            {"antigravity": agy, "vibe": vibe},
+            primary_role=BOSS_ROLE,
+            fallback_role=FALLBACK_ROLE,
+            queue_actions=queue,
+        )
+        cockpit_server.start_async_turn(state, self.cid, "run job")
+        state.join_turns(timeout=5.0)
+
+        job = self.store.get_job_state(self.cid)
+        self.assertAlmostEqual(job["resume_at"], self.now[0] + 1000.0 + 60.0,
+                               delta=1.0)
+
+    def test_default_cooldown_fallback_when_no_reset_or_matching_bench(self):
+        vibe = FakeVibe([ProviderUnavailableError("vibe", "provider outage")])
+        vibe.provider = "vibe"
+        queue = _BenchesQueue({"claude": self.now[0] + 100.0})
+        state = self._make_state(
+            {"vibe": vibe},
+            primary_role=FALLBACK_ROLE,
+            fallback_role=None,
+            queue_actions=queue,
+        )
+        old_env = os.environ.pop("FLEET_COOLDOWN", None)
+        try:
+            cockpit_server.start_async_turn(state, self.cid, "run job")
+            state.join_turns(timeout=5.0)
+        finally:
+            if old_env is not None:
+                os.environ["FLEET_COOLDOWN"] = old_env
+
+        job = self.store.get_job_state(self.cid)
+        self.assertAlmostEqual(job["resume_at"], self.now[0] + 3600.0, delta=1.0)
+
+    def test_non_quota_vibe_failure_uses_normal_failure_path_and_never_loops(self):
+        vibe = FakeVibe([VibeFailure("vibe output unreadable",
+                                     raw="bad json; resets in 5m")])
+        vibe.provider = "vibe"
+        state = self._make_state(
+            {"vibe": vibe},
+            primary_role=FALLBACK_ROLE,
+            fallback_role=None,
+        )
+        cockpit_server.start_async_turn(state, self.cid, "run job")
+        state.join_turns(timeout=5.0)
+
+        job = self.store.get_job_state(self.cid)
+        self.assertTrue(job["stuck_paused"])
+        self.assertEqual(job["resume_at"], 0.0)
+        self.assertFalse(job["needs_continue"])
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "paused")
+        self.assertEqual(len(vibe.calls), 1)
+
+    def test_queue_actions_benches_delegates_to_queue_client(self):
+        payload = {"benches": {"antigravity": 2500.0, "vibe": 3000.0}}
+        mode = ["ok"]
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/v1/benches" and mode[0] == "ok":
+                    body = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    body = json.dumps({"error": "not found"}).encode("utf-8")
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5.0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        qa = cockpit_server.QueueActions(
+            "http://127.0.0.1:%d" % srv.server_address[1],
+            actions_token="tok-actions",
+        )
+        self.assertEqual(qa.benches(), {"antigravity": 2500.0, "vibe": 3000.0})
+        mode[0] = "404"
+        self.assertEqual(qa.benches(), {})
 
 
 if __name__ == "__main__":

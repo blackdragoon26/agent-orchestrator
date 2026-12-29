@@ -25,7 +25,9 @@ from pathlib import Path
 import tempfile
 
 import cockpit_server
+import fleet_cockpit_chat
 import fleet_cockpit_store
+import fleet_cockpit_vibe
 from fleet_cockpit_admin import ACTIVATION_STALE_AFTER, ConfirmBoard
 from fleet_cockpit_chat import TurnBoard
 from fleet_cockpit_store import CockpitStore
@@ -738,6 +740,238 @@ class ThreadingGuardTest(unittest.TestCase):
         self.assertEqual([entry["task_id"] for entry in harness.started], ["t_a"])
         harness.finish_last()
         self.assertEqual(harness.watcher.tick(), "t_b")
+
+
+class _AutoScriptedVibe:
+    """Thread-safe scripted runner for real _async_turn + BossAutoWatcher tests."""
+
+    provider = "vibe"
+    model = "mistral-large-4-0"
+    effort = "high"
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls = []
+        self._lock = threading.Lock()
+
+    def _run(self, kind, session_id, workdir, prompt, output_dir,
+             on_step=None, budget=None):
+        with self._lock:
+            idx = len(self.calls)
+            self.calls.append((kind, session_id, str(prompt)))
+        return self.handler(idx, kind, session_id, workdir, prompt, output_dir,
+                            on_step=on_step, budget=budget)
+
+    def create(self, session_id, workdir, prompt, output_dir,
+               on_step=None, budget=None):
+        return self._run("create", session_id, workdir, prompt, output_dir,
+                         on_step=on_step, budget=budget)
+
+    def resume(self, session_id, workdir, prompt, output_dir,
+               on_step=None, budget=None):
+        return self._run("resume", session_id, workdir, prompt, output_dir,
+                         on_step=on_step, budget=budget)
+
+
+class _TaskDetailQueue(FakeQueue):
+    """FakeQueue that also supports ``task(task_id)`` for dispatcher probes."""
+
+    def task(self, task_id, timeout=None):
+        for entry in self.tasks:
+            if entry.get("id") == task_id:
+                return dict(entry)
+        raise cockpit_server.QueueRejected(404, "not found")
+
+
+class AutoWakeQuotaResumeTest(unittest.TestCase):
+    """Real _async_turn + BossAutoWatcher.tick() quota pause & resume."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="autoboss-quota-")
+        self.root = Path(self._tmp.name)
+        self.now = [1714521600.0]
+        self.store = CockpitStore(self.root / "home", clock=lambda: self.now[0])
+        projects_root = self.root / "projects"
+        projects_root.mkdir()
+        self.repo = projects_root / "alpha"
+        self.repo.mkdir()
+        (self.repo / "README.md").write_text("alpha\n", encoding="utf-8")
+        self.store.add_project("alpha", str(self.repo), None, "local")
+        self.boss = self.store.create_conversation(
+            "alpha", "sid-boss", pinned=True, title="boss")
+        self.cid = self.boss["id"]
+        self._states = []
+
+    def tearDown(self):
+        for state in reversed(self._states):
+            try:
+                state.queue_dispatcher.stop(timeout=5.0)
+            except Exception:
+                pass
+            try:
+                state.boss_auto.stop(timeout=5.0)
+            except Exception:
+                pass
+            try:
+                state.join_turns(timeout=5.0)
+            except Exception:
+                pass
+        self._tmp.cleanup()
+
+    def _make_state(self, vibe, queue):
+        state = cockpit_server.CockpitState(
+            store=self.store,
+            vibe=vibe,
+            projects_root=str(self.root / "projects"),
+            turns_dir=str(self.root / "turns"),
+            queue_actions=queue,
+            active_turns=TurnBoard(clock=lambda: self.now[0]),
+            confirms=ConfirmBoard(),
+            clock=lambda: self.now[0],
+            quota_cooldown=1800.0,
+        )
+        state.boss_auto.interval = 60.0
+        self._states.append(state)
+        return state
+
+    def test_auto_wake_quota_reverts_seen_and_count_dedupes_prompt_and_resumes_cleanly(self):
+        queue = _TaskDetailQueue([task("t_auto1", "queued", 1.0)])
+        notifications = []
+        attempts = [0]
+
+        def handler(idx, kind, sid, workdir, prompt, out, on_step=None, budget=None):
+            attempts[0] += 1
+            if attempts[0] <= 2:
+                raise fleet_cockpit_vibe.ProviderUnavailableError(
+                    "vibe", "quota exceeded", raw="resets in 10m")
+            return fleet_cockpit_vibe.TurnResult(
+                reply="handled t_auto1 cleanly", stopped=False, usage=None,
+                stop_reason="", steps=1)
+
+        state = self._make_state(_AutoScriptedVibe(handler), queue)
+        state.chat_notify = notifications.append
+        self.store.record_task(self.cid, "t_auto1")
+        self.store.record_job_task(self.cid, "t_auto1")
+
+        # Seed while queued, then transition to ready.
+        self.assertIsNone(state.boss_auto.tick())
+        queue.set_status("t_auto1", READY)
+
+        # Attempt 1: auto-wake starts via real _async_turn and hits quota!
+        self.assertEqual(state.boss_auto.tick(), "t_auto1")
+        state.join_turns(timeout=5.0)
+
+        # seen reverted, daily_count decremented back to 0, no failure phone alert,
+        # not marked handled, needs_continue NOT set!
+        auto_doc = self.store.boss_auto_state()
+        self.assertNotIn("t_auto1", auto_doc["seen"])
+        self.assertEqual(auto_doc["daily_count"], 0)
+        self.assertFalse(state.boss_auto.status()["in_flight"])
+        self.assertEqual(notifications, [])
+        job = self.store.get_job_state(self.cid)
+        self.assertFalse(job["stuck_paused"])
+        self.assertFalse(job["needs_continue"])
+        self.assertEqual(job["handled_task_states"], {})
+        expected_resume = self.now[0] + 600.0 + 60.0
+        self.assertAlmostEqual(job["resume_at"], expected_resume, delta=1.0)
+
+        # Before resume_at: watcher._busy blocks and tick() does nothing.
+        self.assertTrue(state.boss_auto._busy(self.boss))
+        self.assertIsNone(state.boss_auto.tick())
+        self.assertEqual(attempts[0], 1)
+
+        # Advance past resume_at -> Attempt 2 hits quota again (already_waiting=True).
+        self.now[0] = expected_resume + 1.0
+        self.assertFalse(state.boss_auto._busy(self.boss))
+        self.assertEqual(state.boss_auto.tick(), "t_auto1")
+        state.join_turns(timeout=5.0)
+        self.assertEqual(attempts[0], 2)
+        self.assertEqual(self.store.boss_auto_state()["daily_count"], 0)
+        self.assertNotIn("t_auto1", self.store.boss_auto_state()["seen"])
+        # No duplicate pause note, no repeat failure spam, no duplicate [auto] user row!
+        msgs_mid = self.store.read_messages(self.cid)
+        self.assertEqual(len([m for m in msgs_mid if m["role"] == "user"]), 1)
+        self.assertEqual(len([m for m in msgs_mid if m["role"] == "system"]), 1)
+        self.assertEqual(len([m for m in msgs_mid if m["role"] == "assistant"]), 1)
+
+        # Advance past new resume_at -> Attempt 3 succeeds cleanly!
+        second_resume = self.store.get_job_state(self.cid)["resume_at"]
+        self.now[0] = second_resume + 1.0
+        self.assertEqual(state.boss_auto.tick(), "t_auto1")
+        state.join_turns(timeout=5.0)
+        self.assertEqual(attempts[0], 3)
+
+        # Clean completion: resume_at cleared, settled tracked task pruned,
+        # daily_count=1, ONE [auto] user row total, and ZERO spurious extra
+        # continue turns!
+        job_after = self.store.get_job_state(self.cid)
+        self.assertEqual(job_after["resume_at"], 0.0)
+        self.assertFalse(job_after["needs_continue"])
+        self.assertEqual(job_after["tracked_tasks"], [])
+        self.assertEqual(job_after["handled_task_states"], {})
+        self.assertNotIn(self.cid, self.store.conversations_with_pending_work())
+        self.assertEqual(self.store.boss_auto_state()["daily_count"], 1)
+        self.assertEqual(self.store.boss_auto_state()["seen"].get("t_auto1"), READY)
+        msgs_final = self.store.read_messages(self.cid)
+        user_rows = [m["text"] for m in msgs_final if m["role"] == "user"]
+        self.assertEqual(len(user_rows), 1)
+        self.assertTrue(user_rows[0].startswith("[auto]"))
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "idle")
+        self.assertEqual(attempts[0], 3)
+
+    def test_parked_user_turn_with_in_flight_worker_runs_autowake_then_resumes_user_turn(self):
+        queue = _TaskDetailQueue([task("t_work1", "running", 1.0)])
+        seen_prompts = []
+
+        def handler(idx, kind, sid, workdir, prompt, out, on_step=None, budget=None):
+            seen_prompts.append(prompt)
+            if idx == 0:
+                raise fleet_cockpit_vibe.ProviderUnavailableError(
+                    "vibe", "quota hit", raw="resets in 5m")
+            return fleet_cockpit_vibe.TurnResult(
+                reply="ok %d" % idx, stopped=False, usage=None,
+                stop_reason="", steps=1)
+
+        state = self._make_state(_AutoScriptedVibe(handler), queue)
+        # Seed watcher while t_work1 is running, and track t_work1 on the boss job.
+        self.assertIsNone(state.boss_auto.tick())
+        self.store.record_task(self.cid, "t_work1")
+        self.store.record_job_task(self.cid, "t_work1")
+
+        # User turn runs while t_work1 is in flight and hits quota -> parked!
+        cockpit_server.start_async_turn(state, self.cid, "follow up while worker runs")
+        state.join_turns(timeout=5.0)
+        job = self.store.get_job_state(self.cid)
+        self.assertTrue(job["needs_continue"])
+        self.assertEqual(job["continue_reason"], "quota")
+        self.assertIn("t_work1", job["tracked_tasks"])
+        resume_at = job["resume_at"]
+        self.assertGreater(resume_at, self.now[0])
+
+        # Worker task finishes -> becomes ready while still before resume_at.
+        queue.set_status("t_work1", READY)
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "waiting_reset")
+        self.assertIsNone(state.boss_auto.tick())
+
+        # Advance past resume_at:
+        # 1) Dispatcher waits for auto-wake (does not steal needs_continue yet).
+        self.now[0] = resume_at + 1.0
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "waiting_tasks")
+        # 2) BossAutoWatcher._busy does NOT deadlock on expired needs_continue!
+        self.assertFalse(state.boss_auto._busy(self.boss))
+        # 3) Auto-wake runs, finishes cleanly (preserving needs_continue=True),
+        #    and post-turn dispatch IMMEDIATELY resumes the parked user turn!
+        self.assertEqual(state.boss_auto.tick(), "t_work1")
+        state.join_turns(timeout=5.0)
+
+        self.assertEqual(len(seen_prompts), 3)
+        self.assertIn("follow up while worker runs", seen_prompts[0])
+        self.assertIn("t_work1 is ready", seen_prompts[1])
+        self.assertEqual(seen_prompts[2], cockpit_server.QUOTA_CONTINUE_PROMPT)
+        job_done = self.store.get_job_state(self.cid)
+        self.assertEqual(job_done["resume_at"], 0.0)
+        self.assertFalse(job_done["needs_continue"])
+        self.assertFalse(job_done["stuck_paused"])
 
 
 if __name__ == "__main__":

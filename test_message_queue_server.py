@@ -185,10 +185,17 @@ class TestStoreMessageQueue(unittest.TestCase):
 
         # Delete conversation cleans up queue and job state.
         self.store.enqueue_message(self.cid, "leftover")
+        self.store.update_job_state(self.cid, needs_continue=True, resume_at=2500.0)
+        self.assertEqual(self.store.get_job_state(self.cid)["resume_at"], 2500.0)
+        self.assertIn(self.cid, self.store.conversations_with_pending_work())
+        # reset_job_state clears resume_at back to 0.0.
+        reset = self.store.reset_job_state(self.cid)
+        self.assertEqual(reset["resume_at"], 0.0)
         self.store.update_job_state(self.cid, needs_continue=True)
         self.store.delete_conversation(self.cid)
         self.assertEqual(self.store.list_queued_messages(self.cid), [])
         self.assertFalse(self.store.get_job_state(self.cid)["needs_continue"])
+        self.assertEqual(self.store.get_job_state(self.cid)["resume_at"], 0.0)
 
 
 class TestWorkerWaitingNotStuck(unittest.TestCase):
@@ -249,14 +256,30 @@ class TestServerSideQueueDispatch(unittest.TestCase):
     """End-to-end server-side queue behavior on worker1."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.tmp = Path(tmp.name)
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp_dir.name)
         self.repo = _init_git_repo(self.tmp / "repo")
         self.store = fleet_cockpit_store.CockpitStore(self.tmp / "home")
         self.store.add_project("alpha", str(self.repo), None, "local")
         self.conv = self.store.create_conversation("alpha", "sid-1")
         self.cid = self.conv["id"]
+        self._states = []
+
+    def tearDown(self):
+        for state in reversed(self._states):
+            try:
+                state.queue_dispatcher.stop(timeout=5.0)
+            except Exception:
+                pass
+            try:
+                state.boss_auto.stop(timeout=5.0)
+            except Exception:
+                pass
+            try:
+                state.join_turns(timeout=5.0)
+            except Exception:
+                pass
+        self._tmp_dir.cleanup()
 
     @staticmethod
     def _wait(predicate, timeout=5.0):
@@ -269,8 +292,8 @@ class TestServerSideQueueDispatch(unittest.TestCase):
         return False
 
     def _make_state(self, vibe, queue_actions=None, code_reviewer=None,
-                    chat_config=None):
-        return cockpit_server.CockpitState(
+                    chat_config=None, clock=None, quota_cooldown=None):
+        state = cockpit_server.CockpitState(
             store=self.store,
             vibe=vibe,
             projects_root=str(self.tmp),
@@ -278,7 +301,11 @@ class TestServerSideQueueDispatch(unittest.TestCase):
             queue_actions=queue_actions,
             chat_config=chat_config or fleet_cockpit_chat.ChatConfig(),
             code_reviewer=code_reviewer,
+            clock=clock,
+            quota_cooldown=quota_cooldown,
         )
+        self._states.append(state)
+        return state
 
     def test_queued_messages_run_on_worker1_with_no_client_connected(self):
         gate = threading.Event()
@@ -670,8 +697,7 @@ class TestServerSideQueueDispatch(unittest.TestCase):
         def handler(idx, kind, sid, repo, prompt, out, on_step=None, budget=None):
             if idx == 0:
                 gate.wait(timeout=5.0)
-            raise fleet_cockpit_vibe.ProviderUnavailableError(
-                "vibe", "provider outage")
+            raise fleet_cockpit_vibe.VibeFailure("vibe output unreadable")
 
         state = self._make_state(_ScriptedVibe(handler))
         cockpit_server.start_async_turn(state, self.cid, "job 1")
@@ -682,11 +708,101 @@ class TestServerSideQueueDispatch(unittest.TestCase):
         self.assertTrue(self._wait(lambda: state.active_turns.get(self.cid) is None))
         self.assertTrue(self._wait(
             lambda: self.store.get_job_state(self.cid)["stuck_paused"]))
-        # Periodic ticks must NOT burn through job 2 or job 3 during an outage.
+        # Periodic ticks must NOT burn through job 2 or job 3 after a failure.
         self.assertEqual(state.queue_dispatcher.tick(), [])
         self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "paused")
         self.assertEqual([it["text"] for it in self.store.list_queued_messages(self.cid)],
                          ["job 2", "job 3"])
+
+    def test_repeated_quota_hits_never_stuck_and_avoid_transcript_spam(self):
+        now = [1714521600.0]
+        calls = [0]
+
+        def handler(idx, kind, sid, repo, prompt, out, on_step=None, budget=None):
+            calls[0] += 1
+            # Hits 1..4 fail with quota; hit 5 succeeds; hit 6 fails with quota again.
+            if calls[0] <= 4 or calls[0] == 6:
+                raise fleet_cockpit_vibe.ProviderUnavailableError(
+                    "vibe", "quota exhausted", raw="resets in 5m")
+            return fleet_cockpit_vibe.TurnResult(
+                reply="clean reply %d" % calls[0], stopped=False, usage=None,
+                stop_reason="", steps=1)
+
+        state = self._make_state(_ScriptedVibe(handler), clock=lambda: now[0])
+        cockpit_server.start_async_turn(state, self.cid, "job 1")
+        self.store.enqueue_message(self.cid, "job 2")
+        state.join_turns(timeout=5.0)
+
+        # Hit 1..4: repeated quota hits past max_auto_continues (3)!
+        for expected_call in range(1, 5):
+            self.assertEqual(calls[0], expected_call)
+            job = self.store.get_job_state(self.cid)
+            self.assertFalse(job["stuck_paused"])
+            self.assertEqual(job["continue_attempts"], 0)
+            self.assertTrue(job["needs_continue"])
+            self.assertEqual(job["continue_reason"], "quota")
+            self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid),
+                             "waiting_reset")
+            # Queued job 2 stays untouched during quota waits.
+            self.assertEqual([it["text"] for it in self.store.list_queued_messages(self.cid)],
+                             ["job 2"])
+            # Advance past resume_at and let dispatcher resume.
+            now[0] = job["resume_at"] + 1.0
+            if expected_call < 4:
+                self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid),
+                                 "continued")
+                state.join_turns(timeout=5.0)
+
+        # Across all 4 quota hits: pause note posted ONCE, failure note ONCE,
+        # and no duplicate [auto] continue user rows!
+        msgs_before_clean = self.store.read_messages(self.cid)
+        pause_notes = [m for m in msgs_before_clean if m["role"] == "system"]
+        fail_notes = [m for m in msgs_before_clean
+                      if m["role"] == "assistant" and m.get("stopped")]
+        auto_users = [m for m in msgs_before_clean
+                      if m["role"] == "user" and m["text"].startswith("[auto]")]
+        self.assertEqual(len(pause_notes), 1)
+        self.assertEqual(len(fail_notes), 1)
+        self.assertEqual(len(auto_users), 1)
+
+        # Hit 5 succeeds cleanly (clearing resume_at=0.0), then dispatches job 2
+        # which hits quota (hit 6) -> posts a FRESH pause note!
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "continued")
+        state.join_turns(timeout=5.0)
+        self.assertEqual(calls[0], 6)
+        msgs_after = self.store.read_messages(self.cid)
+        self.assertEqual(len([m for m in msgs_after if m["role"] == "system"]), 2)
+        self.assertEqual(len([m for m in msgs_after
+                              if m["role"] == "assistant" and m.get("stopped")]), 2)
+        self.assertEqual(self.store.list_queued_messages(self.cid), [])
+
+    def test_ctrl_x_stop_racing_provider_unavailable_stays_stopped(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def handler(idx, kind, sid, repo, prompt, out, on_step=None, budget=None):
+            started.set()
+            release.wait(timeout=5.0)
+            raise fleet_cockpit_vibe.ProviderUnavailableError(
+                "vibe", "quota exceeded", raw="resets in 30m")
+
+        state = self._make_state(_ScriptedVibe(handler))
+        cockpit_server.start_async_turn(state, self.cid, "stop me")
+        self.assertTrue(started.wait(timeout=5.0))
+        # Human presses ctrl+x right before ProviderUnavailableError surfaces.
+        self.assertTrue(state.request_stop(self.cid))
+        release.set()
+        state.join_turns(timeout=5.0)
+
+        job = self.store.get_job_state(self.cid)
+        self.assertEqual(job["resume_at"], 0.0)
+        self.assertFalse(job["needs_continue"])
+        self.assertFalse(job["stuck_paused"])
+        msgs = self.store.read_messages(self.cid)
+        assistant_msgs = [m for m in msgs if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_msgs), 1)
+        self.assertIs(assistant_msgs[0]["stopped"], True)
+        self.assertEqual([m for m in msgs if m["role"] == "system"], [])
 
     def test_user_stop_during_review_failure_does_not_auto_continue(self):
         state = self._make_state(_ScriptedVibe(lambda *a, **kw: None))
@@ -721,38 +837,150 @@ class TestServerSideQueueDispatch(unittest.TestCase):
         self.assertEqual([it["text"] for it in self.store.list_queued_messages(self.cid)],
                          ["next job"])
 
-    def test_a_spent_daily_cap_pauses_with_the_daily_cap_reason(self):
+    def test_a_spent_daily_cap_pauses_until_midnight_preserves_continue_and_resumes_next_day(self):
+        now = [1714564800.0]  # 2024-05-01 midday
         queue_actions = _FakeQueueActions()
         queue_actions.put_task("t_cap2", status="ready", project="alpha",
                                source_conversation=self.cid, title="alpha: build")
-        state = self._make_state(_ScriptedVibe(lambda *a, **kw: None),
-                                 queue_actions=queue_actions)
+        received = []
+
+        def handler(idx, kind, sid, repo, prompt, out, on_step=None, budget=None):
+            received.append(prompt)
+            return fleet_cockpit_vibe.TurnResult(
+                reply="done %d" % idx, stopped=False, usage=None,
+                stop_reason="", steps=1)
+
+        state = self._make_state(_ScriptedVibe(handler),
+                                 queue_actions=queue_actions,
+                                 clock=lambda: now[0])
         self.store.record_task(self.cid, "t_cap2")
         self.store.record_job_task(self.cid, "t_cap2")
+        self.store.update_job_state(self.cid, needs_continue=True,
+                                    continue_reason="quota")
         self.store.enqueue_message(self.cid, "next job")
-        # The watcher runs, but today's auto turns are already spent (1/1): it
-        # will never wake for t_cap2, so the queue pauses instead of waiting.
         watcher = state.boss_auto
         watcher.interval = 60.0
         watcher.daily_cap = 1
         watcher.set_quiet(False)
         watcher.store.update_boss_auto(day=watcher._today(), daily_count=1)
         self.assertTrue(watcher.enabled())
-        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "paused")
+
+        expected_midnight = cockpit_server._next_local_midnight(now[0])
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid),
+                         "waiting_reset")
+        job = self.store.get_job_state(self.cid)
+        self.assertFalse(job["stuck_paused"])
+        self.assertAlmostEqual(job["resume_at"], expected_midnight, delta=1.0)
+        # Preserves pre-existing needs_continue / continue_reason!
+        self.assertTrue(job["needs_continue"])
+        self.assertEqual(job["continue_reason"], "quota")
         view = state.queue_dispatcher.job_status_view(self.cid)
-        self.assertTrue(view["stuck_paused"])
+        self.assertFalse(view["stuck_paused"])
         self.assertFalse(view["busy"])  # the user can step in immediately
-        self.assertEqual(view["stuck_reason"],
-                         "auto-boss daily cap reached; step in to handle finished task")
-        self.assertEqual(view["stuck_reason"],
-                         cockpit_server.BOSS_AUTO_CAP_PAUSE_REASON)
+        self.assertAlmostEqual(view["resume_at"], expected_midnight, delta=1.0)
         self.assertEqual([it["text"] for it in self.store.list_queued_messages(self.cid)],
                          ["next job"])
-        # and the transcript says why the queue stopped, in the same words
+        # Note posted ONCE even across repeated ticks before midnight.
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid),
+                         "waiting_reset")
         notes = [m["text"] for m in self.store.read_messages(self.cid)
                  if m["role"] == "system"]
-        self.assertTrue(any(cockpit_server.BOSS_AUTO_CAP_PAUSE_REASON in note
-                            for note in notes), notes)
+        self.assertEqual(len(notes), 1)
+        self.assertIn(cockpit_server.BOSS_AUTO_CAP_PAUSE_REASON, notes[0])
+
+        # Advance past midnight -> auto-wake runs next day, then parked continue
+        # resumes, then queued "next job" runs automatically!
+        now[0] = expected_midnight + 1.0
+        state.queue_dispatcher.auto_nudge_boss = True
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid),
+                         "waiting_tasks")
+        state.join_turns(timeout=5.0)
+        self.assertEqual(len(received), 3)
+        self.assertIn("alpha: build is ready", received[0])
+        self.assertEqual(received[1], cockpit_server.QUOTA_CONTINUE_PROMPT)
+        self.assertEqual(received[2], "next job")
+        self.assertEqual(self.store.list_queued_messages(self.cid), [])
+        self.assertEqual(self.store.get_job_state(self.cid)["resume_at"], 0.0)
+
+    def test_human_queue_message_during_quota_and_daily_cap_pause_starts_immediately(self):
+        now = [1714564800.0]
+        queue_actions = _FakeQueueActions()
+        received = []
+
+        def handler(idx, kind, sid, repo, prompt, out, on_step=None, budget=None):
+            received.append(prompt)
+            return fleet_cockpit_vibe.TurnResult(
+                reply="handled %s" % prompt, stopped=False, usage=None,
+                stop_reason="", steps=1)
+
+        state = self._make_state(_ScriptedVibe(handler),
+                                 queue_actions=queue_actions,
+                                 clock=lambda: now[0])
+        token_file = self.tmp / "token-stepin"
+        token_file.write_text("secret-stepin\n", encoding="utf-8")
+        os.chmod(token_file, 0o600)
+        import hashlib
+        digest = hashlib.sha256(b"secret-stepin").hexdigest()
+        tokens_json = self.tmp / "tokens-stepin.json"
+        tokens_json.write_text(json.dumps({"chat": [digest], "actions": []}),
+                               encoding="utf-8")
+        os.chmod(tokens_json, 0o600)
+        srv = cockpit_server.CockpitHTTPServer(
+            ("127.0.0.1", 0), cockpit_server.Handler, state,
+            cockpit_server.load_tokens(str(tokens_json)),
+            client_timeout=10.0, request_deadline=30.0)
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        self.addCleanup(srv_thread.join, 5.0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        client = fleet_cockpit_client.CockpitClient(
+            "http://127.0.0.1:%d" % srv.server_address[1], str(token_file))
+
+        # Case 1: Human posts via /queue during a quota pause.
+        self.store.update_job_state(
+            self.cid,
+            resume_at=now[0] + 1800.0,
+            needs_continue=True,
+            continue_reason="quota",
+        )
+        res1 = client.enqueue_message(self.cid, "human override quota")
+        self.assertTrue(res1["started"])
+        self.assertIsNotNone(res1["turn"])
+        state.join_turns(timeout=5.0)
+        self.assertEqual(self.store.get_job_state(self.cid)["resume_at"], 0.0)
+        self.assertIn("human override quota", received[-1])
+        self.assertEqual(self.store.list_queued_messages(self.cid), [])
+
+        # Case 2: Human posts via /queue during a daily-cap pause WITH an
+        # unhandled ready worker task and spent daily cap!
+        queue_actions.put_task("t_cap_step", status="ready", project="alpha",
+                               source_conversation=self.cid, title="alpha: ready")
+        self.store.record_task(self.cid, "t_cap_step")
+        self.store.record_job_task(self.cid, "t_cap_step")
+        watcher = state.boss_auto
+        watcher.interval = 60.0
+        watcher.daily_cap = 1
+        watcher.set_quiet(False)
+        watcher.store.update_boss_auto(day=watcher._today(), daily_count=1)
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid),
+                         "waiting_reset")
+        notes_before = len([m for m in self.store.read_messages(self.cid)
+                            if m["role"] == "system"])
+        self.assertGreater(self.store.get_job_state(self.cid)["resume_at"], now[0])
+
+        res2 = client.enqueue_message(self.cid, "human override daily cap")
+        self.assertTrue(res2["started"])
+        self.assertIsNotNone(res2["turn"])
+        state.join_turns(timeout=5.0)
+        # Cleared resume_at, ran immediately, did NOT re-pause or duplicate note!
+        job2 = self.store.get_job_state(self.cid)
+        self.assertEqual(job2["resume_at"], 0.0)
+        self.assertFalse(job2["stuck_paused"])
+        self.assertIn("human override daily cap", received[-1])
+        notes_after = len([m for m in self.store.read_messages(self.cid)
+                           if m["role"] == "system"])
+        self.assertEqual(notes_after, notes_before)
 
     def test_disabled_auto_boss_pauses_instead_of_deadlocking_queue(self):
         queue_actions = _FakeQueueActions()
@@ -791,6 +1019,7 @@ class TestServerSideQueueDispatch(unittest.TestCase):
             turns_dir=str(self.tmp / "turns"),
             chat_config=fleet_cockpit_chat.ChatConfig(),
         )
+        self._states.append(state)
         # First dispatch continues the interrupted job instead of popping job 2!
         self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "continued")
         self.assertTrue(self._wait(lambda: len(received) == 2))

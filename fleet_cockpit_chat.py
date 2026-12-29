@@ -2891,6 +2891,42 @@ class ChatEngine:
                          str(role.get("effort") or ""))
         return bool(session_triple[0]) and session_triple == wanted_triple
 
+    @staticmethod
+    def _is_duplicate_auto_retry(store, conversation_id, text):
+        """True when ``text`` is an ``[auto]`` retry identical to an unresolved
+        trailing ``[auto]`` user row (e.g. retrying after a quota pause)."""
+        if not isinstance(text, str) or not text.startswith("[auto]"):
+            return False
+        try:
+            messages = store.read_messages(conversation_id)
+        except Exception:
+            return False
+        if not messages:
+            return False
+        last = messages[-1]
+        if (isinstance(last, dict) and last.get("role") == "user"
+                and last.get("text") == text):
+            return True
+        resume_at = 0.0
+        if hasattr(store, "get_job_state"):
+            try:
+                resume_at = float(
+                    (store.get_job_state(conversation_id) or {}).get("resume_at")
+                    or 0.0)
+            except Exception:
+                resume_at = 0.0
+        if resume_at <= 0.0:
+            return False
+        for msg in reversed(messages):
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "user":
+                return msg.get("text") == text
+            if role == "assistant" and not msg.get("stopped"):
+                return False
+        return False
+
     # -- the public entry point -------------------------------------------
 
     def run(self, conversation_id, text, stop=None, finish_board=True):
@@ -2948,12 +2984,26 @@ class ChatEngine:
         # none at all -- is carried over to a fresh one before this message is
         # answered: that rollover happens when the turn starts, so its notice
         # is stored ahead of the user row it explains, not after it.
+        # Skip the notice while retrying a quota-paused turn (or before any
+        # session has ever answered) so repeated retries never spam the chat.
         if role and not first and not self._session_matches(conversation, role):
-            self.store.append_message(conversation_id, "system", SWITCH_MARKER)
+            resume_at = 0.0
+            if hasattr(self.store, "get_job_state"):
+                try:
+                    resume_at = float(
+                        (self.store.get_job_state(conversation_id) or {}).get("resume_at")
+                        or 0.0)
+                except Exception:
+                    resume_at = 0.0
+            if resume_at <= 0.0:
+                self.store.append_message(conversation_id, "system", SWITCH_MARKER)
         # Persist the message BEFORE the first subprocess run: the transcript
         # must show what the human sent even while the boss is still working,
         # and even if the turn fails, is stopped, or rolls the session over.
-        self.store.append_message(conversation_id, "user", text)
+        # On an [auto] retry (e.g. after a quota pause), avoid appending a
+        # duplicate identical trailing [auto] user row.
+        if not self._is_duplicate_auto_retry(self.store, conversation_id, text):
+            self.store.append_message(conversation_id, "user", text)
         # The live agents panel reads this identity: who is working on this
         # conversation, on what, and where. The runner answers for a server
         # whose settings name no role. The machine is the board's own (the
@@ -3446,6 +3496,7 @@ class ChatEngine:
         active_role = dict(role) if role else None
         transcript_note = None
         fallback_used = False
+        prior_provider_errors = []
         # How many times this message's provider has already been retried on its
         # own session: a transient network or unknown-model failure is worth a
         # second and third attempt before the turn is handed to the fallback.
@@ -3562,6 +3613,14 @@ class ChatEngine:
                 # not: a blip that healed on its own is exactly what an operator
                 # wants to be able to read afterwards.
                 self._log_provider_error(conversation_id, error)
+                if stop is not None and stop.is_set():
+                    # User stop ALWAYS wins over retries and fallbacks.
+                    return finish(
+                        pieces, usage, tokens, session_ids, stopped=True,
+                        iterations=iterations, rollovers=rollovers,
+                        session_spend=session_spend,
+                        stop_kind="user_stop",
+                        note=STOPPED_NOTE % {"reason": "stopped by you"})
                 if (not fallback_used
                         and attempts < cfg.agy_retries
                         and str(error.provider or "") in RETRYABLE_PROVIDERS
@@ -3588,7 +3647,10 @@ class ChatEngine:
                 # summary, and say so in plain words once -- with what really
                 # went wrong, not a generic quota line.
                 if fallback_used or self.fallback is None:
+                    if prior_provider_errors:
+                        error.prior_errors = list(prior_provider_errors)
                     raise
+                prior_provider_errors.append(error)
                 fallback_used = True
                 attempts = 0
                 active_role = dict(self.fallback)

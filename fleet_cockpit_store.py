@@ -13,6 +13,7 @@ Stdlib only.
 
 import errno
 import json
+import math
 import os
 import re
 import secrets
@@ -1217,6 +1218,7 @@ class CockpitStore:
             "review_detail": "",
             "stuck_paused": False,
             "stuck_reason": "",
+            "resume_at": 0.0,
             "tracked_tasks": [],
             "handled_task_states": {},
             "recent_client_ids": [],
@@ -1238,6 +1240,14 @@ class CockpitStore:
         doc["review_detail"] = str(raw.get("review_detail") or "")[:400]
         doc["stuck_paused"] = bool(raw.get("stuck_paused", False))
         doc["stuck_reason"] = str(raw.get("stuck_reason") or "")[:400]
+        resume_at = raw.get("resume_at", 0.0)
+        if (isinstance(resume_at, (int, float))
+                and not isinstance(resume_at, bool)
+                and math.isfinite(resume_at)
+                and resume_at > 0):
+            doc["resume_at"] = float(resume_at)
+        else:
+            doc["resume_at"] = 0.0
         tasks = raw.get("tracked_tasks")
         if isinstance(tasks, list):
             seen = []
@@ -1618,6 +1628,7 @@ class CockpitStore:
             for cid, raw in doc["job_state"].items():
                 st = self._normalize_job_state(raw)
                 if (st["turn_in_progress"] or st["needs_continue"]
-                        or st["review_failed"] or st["tracked_tasks"]):
+                        or st["review_failed"] or st["tracked_tasks"]
+                        or st["resume_at"] > 0.0):
                     cids.add(str(cid))
             return sorted(cids)
