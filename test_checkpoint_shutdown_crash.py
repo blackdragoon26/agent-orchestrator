@@ -138,8 +138,8 @@ class ShutdownCrashBase(unittest.TestCase):
 
     def make_runner(self, name, token, providers, adapters, reviews=None,
                     heartbeat=0.5, idle=0.2, pool=1, keep_default_sleep=False,
-                    url=None):
-        home = self.tmp / f"home-{name}"
+                    url=None, home=None):
+        home = Path(home) if home is not None else (self.tmp / f"home-{name}")
         home.mkdir(parents=True, exist_ok=True)
         args = SimpleNamespace(
             queue=url or self.url,
@@ -1245,6 +1245,250 @@ echo "done" > done.txt
         self.assertTrue(wt.exists(), "worktree deleted despite unpersisted checkpoint")
         self.assertEqual((wt / "valuable.txt").read_text(encoding="utf-8").strip(), "cannot-lose")
         self.assertTrue(meta.exists(), "checkpoint_meta.json deleted despite unpersisted checkpoint")
+
+    def test_6e_cross_process_flock_protects_live_worker_and_review_attempts(self):
+        # 1. Produce a review_pending task first so Runner 1 can lease a live review_*
+        prep_adapter = self.write_adapter("flock_prep", 'echo "candidate" > rev_target.txt')
+        r_prep = self.make_runner("flock_prep", self.tok_b, ["vibe"], {"vibe": prep_adapter})
+        self.store.submit(
+            project="sandbox",
+            base_sha=self.base,
+            task="live review task for flock test",
+            paths="rev_target.txt",
+            task_id="t_flock_rev",
+        )
+        self.assertEqual(r_prep.run(once=True), 0)
+        self.assertEqual(self.store.get_task("t_flock_rev")["status"], "review_pending")
+
+        # 2. Submit a second task for Runner 1's live worker_* attempt
+        self.store.submit(
+            project="sandbox",
+            base_sha=self.base,
+            task="live worker task for flock test",
+            paths="live_part1.txt live_part2.txt",
+            task_id="t_flock_work",
+        )
+
+        shared_home = self.tmp / "shared-flock-home"
+        shared_home.mkdir(parents=True, exist_ok=True)
+        # Plant an unknown directory name in work/ to verify it is skipped cleanly
+        unknown_dir = shared_home / "work" / "unknown_dir_keep"
+        unknown_dir.mkdir(parents=True, exist_ok=True)
+        (unknown_dir / "keep.txt").write_text("keep\n", encoding="utf-8")
+
+        worker_ready = self.tmp / "flock_worker.ready"
+        review_ready = self.tmp / "flock_review.ready"
+        worker_adapter = self.write_adapter(
+            "flock_live_worker",
+            f"""
+echo "live-part1" > live_part1.txt
+LOCK_RAW=$(git rev-parse --git-path index.lock)
+case "$LOCK_RAW" in
+    /*) LOCK_PATH="$LOCK_RAW" ;;
+    *) LOCK_PATH="$PWD/$LOCK_RAW" ;;
+esac
+printf 'active-git-lock' > "$LOCK_PATH"
+printf '%s\\n%s\\n%s\\n' "$$" "$PWD" "$LOCK_PATH" > "{worker_ready}.tmp"
+mv "{worker_ready}.tmp" "{worker_ready}"
+sleep 60
+""",
+        )
+        review_adapter = self.write_adapter(
+            "flock_live_review",
+            f"""
+printf '%s\\n%s\\n' "$$" "$PWD" > "{review_ready}.tmp"
+mv "{review_ready}.tmp" "{review_ready}"
+sleep 60
+""",
+        )
+
+        # Spawn Runner 1 in a real separate OS process sharing shared_home (pool=2)
+        cfg_path = self.tmp / "runner1_flock_cfg.json"
+        cfg_path.write_text(
+            json.dumps({
+                "runner_dir": str(Path(runner.__file__).resolve().parent),
+                "queue": self.url,
+                "token": self.tok_a,
+                "home": str(shared_home),
+                "repo": str(self.repo),
+                "worker_adapter": str(worker_adapter),
+                "review_adapter": str(review_adapter),
+            }),
+            encoding="utf-8",
+        )
+        runner1_script = self.tmp / "run_runner1_flock.py"
+        runner1_script.write_text(
+            "import json, sys\n"
+            "from types import SimpleNamespace\n"
+            "cfg = json.loads(open(sys.argv[1], encoding='utf-8').read())\n"
+            "sys.path.insert(0, cfg['runner_dir'])\n"
+            "import runner\n"
+            "args = SimpleNamespace(\n"
+            "    queue=cfg['queue'],\n"
+            "    token=cfg['token'],\n"
+            "    providers=['vibe', 'claude'],\n"
+            "    adapters={'vibe': cfg['worker_adapter']},\n"
+            "    reviews={'claude': cfg['review_adapter']},\n"
+            "    home=cfg['home'],\n"
+            "    heartbeat=0.5,\n"
+            "    idle=0.1,\n"
+            "    pool=2,\n"
+            "    arch=None,\n"
+            "    tags=[],\n"
+            "    opt_in_tags=[],\n"
+            "    roles=None,\n"
+            "    auth_checks={},\n"
+            "    projects={\n"
+            "        'sandbox': {\n"
+            "            'path': cfg['repo'],\n"
+            "            'roles': ['work', 'review'],\n"
+            "            'acceptance_prefix': None,\n"
+            "        }\n"
+            "    },\n"
+            "    projects_path=None,\n"
+            "    allowed_remotes=None,\n"
+            "    clone_dir=cfg['home'] + '/clones',\n"
+            "    _defer_auto_load=True,\n"
+            ")\n"
+            "r = runner.Runner(args)\n"
+            "r._capacity_short = lambda: None\n"
+            "raise SystemExit(r.run(once=True))\n",
+            encoding="utf-8",
+        )
+
+        p1 = subprocess.Popen(
+            [sys.executable, str(runner1_script), str(cfg_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        adapter_pgids = []
+
+        def _cleanup_procs():
+            if p1.poll() is None:
+                try:
+                    os.kill(p1.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    p1.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            for pgid in list(adapter_pgids):
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+            for stream in (p1.stdout, p1.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+        self.addCleanup(_cleanup_procs)
+
+        ready_ok = _wait_for(
+            lambda: worker_ready.exists() and review_ready.exists(),
+            timeout=15.0,
+        )
+        if not ready_ok:
+            _cleanup_procs()
+            self.fail(
+                "Runner 1 did not start both live attempts in time "
+                f"(rc={p1.poll()}, worker_ready={worker_ready.exists()}, "
+                f"review_ready={review_ready.exists()})"
+            )
+
+        w_lines = worker_ready.read_text(encoding="utf-8").splitlines()
+        r_lines = review_ready.read_text(encoding="utf-8").splitlines()
+        worker_pgid = int(w_lines[0].strip())
+        worker_wt = Path(w_lines[1].strip())
+        worker_index_lock = Path(w_lines[2].strip())
+        worker_aid = worker_wt.name
+
+        review_pgid = int(r_lines[0].strip())
+        review_wt = Path(r_lines[1].strip())
+        review_aid = review_wt.name
+        adapter_pgids.extend([worker_pgid, review_pgid])
+
+        worker_meta = shared_home / "attempts" / worker_aid / "checkpoint_meta.json"
+        self.assertTrue(worker_wt.is_dir())
+        self.assertTrue(review_wt.is_dir())
+        self.assertTrue(worker_index_lock.exists())
+        self.assertTrue(worker_meta.exists())
+
+        # 3. Runner 2 shares the SAME --home while Runner 1 is alive
+        finish_adapter = self.write_adapter(
+            "flock_finish_worker",
+            """
+test -f live_part1.txt
+echo "live-part2" > live_part2.txt
+""",
+        )
+        r2 = self.make_runner(
+            "flock_r2", self.tok_a, ["vibe"], {"vibe": finish_adapter},
+            home=shared_home,
+        )
+
+        # Invalid attempt ids must be rejected by _attempt_lock
+        for bad_id in ("../escape", "unknown_dir_keep", "worker_short", ""):
+            with self.assertRaises(ValueError):
+                with r2._attempt_lock(bad_id):
+                    pass
+
+        # Calling recover_orphaned_worktrees() AND run(once=True) while Runner 1 is alive
+        # must leave BOTH live attempts completely untouched.
+        r2.recover_orphaned_worktrees()
+        self.assertEqual(r2.run(once=True), 0)
+
+        self.assertTrue(review_wt.exists(), "live review_* worktree was deleted!")
+        self.assertTrue(worker_wt.exists(), "live worker_* worktree was deleted!")
+        self.assertTrue(worker_index_lock.exists(), "live worker index.lock was deleted!")
+        self.assertTrue(worker_meta.exists(), "live worker checkpoint_meta.json was deleted!")
+        self.assertEqual(
+            (worker_wt / "live_part1.txt").read_text(encoding="utf-8").strip(),
+            "live-part1",
+        )
+        self.assertTrue((unknown_dir / "keep.txt").exists())
+        self.assertFalse((shared_home / "locks" / "attempt_unknown_dir_keep.lock").exists())
+
+        t_work_live = self.store.get_task("t_flock_work")
+        self.assertEqual(t_work_live["status"], "running")
+        self.assertFalse(t_work_live["has_checkpoint"])
+        self.assertEqual(self.store.get_task("t_flock_rev")["status"], "reviewing")
+
+        # 4. Simulate Runner 1 crash via SIGKILL: kernel releases OS flock immediately
+        # even while child adapters (which never inherited the O_CLOEXEC fd) still exist.
+        os.kill(p1.pid, signal.SIGKILL)
+        p1.wait(timeout=5.0)
+
+        with r2._attempt_lock(worker_aid) as w_locked:
+            self.assertTrue(w_locked, "worker flock was not released after Runner 1 SIGKILL")
+        with r2._attempt_lock(review_aid) as r_locked:
+            self.assertTrue(r_locked, "review flock was not released after Runner 1 SIGKILL")
+
+        # Terminate sleeping adapter process groups cleanly before crash recovery runs git
+        for pgid in adapter_pgids:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        adapter_pgids.clear()
+
+        # 5. Now Runner 2 recovers the crashed worktrees and finishes t_flock_work
+        self.assertEqual(r2.run(once=True), 0)
+        self.assertFalse(review_wt.exists(), "crashed review_* worktree was not cleaned")
+        self.assertFalse(worker_wt.exists(), "crashed worker_* worktree was not cleaned")
+        self.assertFalse(worker_meta.exists(), "crashed checkpoint_meta.json was not cleaned")
+        self.assertFalse(worker_index_lock.exists(), "stale index.lock was not cleaned")
+        self.assertTrue((unknown_dir / "keep.txt").exists())
+
+        t_work_done = self.store.get_task("t_flock_work")
+        self.assertEqual(t_work_done["status"], "review_pending")
+        check = self.apply_task_patch("t_flock_work")
+        self.assertEqual((check / "live_part1.txt").read_text(encoding="utf-8").strip(), "live-part1")
+        self.assertEqual((check / "live_part2.txt").read_text(encoding="utf-8").strip(), "live-part2")
 
 
 if __name__ == "__main__":

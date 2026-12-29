@@ -4104,6 +4104,41 @@ class Runner:
                     pass
             lock.release()
 
+    @contextmanager
+    def _attempt_lock(self, attempt_id):
+        """Acquire a non-blocking exclusive OS flock for ``attempt_id``.
+
+        Yields ``True`` when the lock is acquired and ``False`` when another
+        live process (or open fd) holds it. The lock file is not unlinked on
+        release to avoid inode races between concurrent openers.
+        """
+        if not isinstance(attempt_id, str) or not _ATTEMPT_ID.fullmatch(attempt_id):
+            raise ValueError("invalid attempt_id: %r" % (attempt_id,))
+        locks_dir = os.path.join(self.home, "locks")
+        os.makedirs(locks_dir, exist_ok=True)
+        lock_path = os.path.join(locks_dir, "attempt_%s.lock" % attempt_id)
+        fd = None
+        locked = False
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except BlockingIOError:
+                locked = False
+            yield locked
+        finally:
+            if locked and fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
     def _remove_worktree(self, repo, worktree):
         with self._repo_lock(repo):
             try:
@@ -4277,11 +4312,22 @@ class Runner:
         except OSError:
             pass
 
-        if kind == "review":
-            return self._handle_review(lease, attempt_id, repo, base_sha,
-                                       worktree, attempt_dir, state,
-                                       acceptance_prefix=proj["acceptance_prefix"])
+        with self._attempt_lock(attempt_id) as locked:
+            if not locked:
+                sys.stderr.write(
+                    "runner: attempt %s is already locked by another process\n"
+                    % attempt_id
+                )
+                return 1
+            if kind == "review":
+                return self._handle_review(lease, attempt_id, repo, base_sha,
+                                           worktree, attempt_dir, state,
+                                           acceptance_prefix=proj["acceptance_prefix"])
+            return self._handle_worker(lease, attempt_id, project, repo, base_sha,
+                                       worktree, attempt_dir, state)
 
+    def _handle_worker(self, lease, attempt_id, project, repo, base_sha,
+                       worktree, attempt_dir, state):
         prompt_path = os.path.join(attempt_dir, "prompt.txt")
 
         created = False
@@ -4989,6 +5035,8 @@ class Runner:
         attempts_dir = os.path.join(self.home, "attempts")
         for entry in entries:
             try:
+                if not _ATTEMPT_ID.fullmatch(entry):
+                    continue
                 with self._created_lock:
                     if entry in self._created:
                         continue
@@ -4997,63 +5045,72 @@ class Runner:
                     continue
                 if not os.path.isdir(worktree):
                     continue
-                if entry.startswith("review_"):
-                    repo = self._find_orphan_repo(entry)
-                    self._remove_orphan_worktree(worktree, repo=repo)
-                    continue
-                if not entry.startswith("worker_"):
-                    continue
-                attempt_dir = os.path.join(attempts_dir, entry)
-                meta = self._load_checkpoint_meta(attempt_dir, entry)
-                repo = self._find_orphan_repo(entry, meta)
-                if meta is not None and meta["ready"] is True:
-                    mode = meta.get("mode") or "code"
-                    lease = {
-                        "paths": meta["paths"],
-                        "task": meta["task"],
-                        "mode": mode,
-                    }
-                    _rc, persisted = self._deliver_checkpoint(
-                        lease, entry, worktree, meta["base_sha"],
-                        out_s="", err_s="",
-                        is_report=(mode == "report"),
-                        reason="runner_crash",
-                        exit_code=None,
-                        prior_tree_id=meta.get("prior_tree_id", ""),
-                        proc=None,
-                    )
-                    if persisted:
+                with self._attempt_lock(entry) as locked:
+                    if not locked:
+                        continue
+                    with self._created_lock:
+                        if entry in self._created:
+                            continue
+                    if (not self._is_direct_fleet_child(work_dir, worktree)
+                            or not os.path.isdir(worktree)):
+                        continue
+                    if entry.startswith("review_"):
+                        repo = self._find_orphan_repo(entry)
+                        self._remove_orphan_worktree(worktree, repo=repo)
+                        continue
+                    if not entry.startswith("worker_"):
+                        continue
+                    attempt_dir = os.path.join(attempts_dir, entry)
+                    meta = self._load_checkpoint_meta(attempt_dir, entry)
+                    repo = self._find_orphan_repo(entry, meta)
+                    if meta is not None and meta["ready"] is True:
+                        mode = meta.get("mode") or "code"
+                        lease = {
+                            "paths": meta["paths"],
+                            "task": meta["task"],
+                            "mode": mode,
+                        }
+                        _rc, persisted = self._deliver_checkpoint(
+                            lease, entry, worktree, meta["base_sha"],
+                            out_s="", err_s="",
+                            is_report=(mode == "report"),
+                            reason="runner_crash",
+                            exit_code=None,
+                            prior_tree_id=meta.get("prior_tree_id", ""),
+                            proc=None,
+                        )
+                        if persisted:
+                            self._remove_orphan_worktree(worktree, repo=repo)
+                            if not os.path.lexists(worktree):
+                                self._remove_checkpoint_meta(attempt_dir)
+                        else:
+                            sys.stderr.write(
+                                "runner: crash checkpoint for %s could not be persisted; "
+                                "keeping worktree %s intact\n" % (entry, worktree))
+                    elif meta is not None and meta["ready"] is False:
+                        # Mid-checkout/apply crash — worker never started. Never run
+                        # git add -A or post a patch from a half-built worktree.
+                        self._deliver_empty_checkpoint(entry, reason="runner_crash")
                         self._remove_orphan_worktree(worktree, repo=repo)
                         if not os.path.lexists(worktree):
                             self._remove_checkpoint_meta(attempt_dir)
                     else:
-                        sys.stderr.write(
-                            "runner: crash checkpoint for %s could not be persisted; "
-                            "keeping worktree %s intact\n" % (entry, worktree))
-                elif meta is not None and meta["ready"] is False:
-                    # Mid-checkout/apply crash — worker never started. Never run
-                    # git add -A or post a patch from a half-built worktree.
-                    self._deliver_empty_checkpoint(entry, reason="runner_crash")
-                    self._remove_orphan_worktree(worktree, repo=repo)
-                    if not os.path.lexists(worktree):
-                        self._remove_checkpoint_meta(attempt_dir)
-                else:
-                    # Missing or corrupt checkpoint_meta.json: remove only when
-                    # proven to be a completely clean git worktree.
-                    clean = False
-                    if os.path.lexists(os.path.join(worktree, ".git")):
-                        status_proc = self._git(
-                            worktree, "status", "--porcelain", "--ignored")
-                        clean = (status_proc.returncode == 0
-                                 and not status_proc.stdout.strip())
-                    if clean:
-                        self._remove_orphan_worktree(worktree, repo=repo)
-                        if not os.path.lexists(worktree):
-                            self._remove_checkpoint_meta(attempt_dir)
-                    else:
-                        sys.stderr.write(
-                            "runner: orphaned worktree %s has missing/corrupt metadata "
-                            "and is not clean; keeping intact\n" % worktree)
+                        # Missing or corrupt checkpoint_meta.json: remove only when
+                        # proven to be a completely clean git worktree.
+                        clean = False
+                        if os.path.lexists(os.path.join(worktree, ".git")):
+                            status_proc = self._git(
+                                worktree, "status", "--porcelain", "--ignored")
+                            clean = (status_proc.returncode == 0
+                                     and not status_proc.stdout.strip())
+                        if clean:
+                            self._remove_orphan_worktree(worktree, repo=repo)
+                            if not os.path.lexists(worktree):
+                                self._remove_checkpoint_meta(attempt_dir)
+                        else:
+                            sys.stderr.write(
+                                "runner: orphaned worktree %s has missing/corrupt metadata "
+                                "and is not clean; keeping intact\n" % worktree)
             except Exception as error:
                 sys.stderr.write("runner: crash recovery failed for %s: %s\n"
                                  % (entry, error))
