@@ -743,6 +743,202 @@ sleep 30
         self.assertLess(elapsed_after_sd, 1.5)
         self.assertEqual(len(lease_calls), 2, "must not call lease() after shutdown")
 
+    def test_5b_worker_trapping_sigterm_exit_0_checkpoints_and_resumes(self):
+        ready = self.tmp / "worker_trap0.ready"
+        adapter = self.write_adapter(
+            "worker_trap0",
+            f"""
+if [ ! -f part1.txt ]; then
+    trap 'exit 0' TERM
+    echo "from-step1" > part1.txt
+    echo "step1" >> "{self.ledger_file}"
+    touch "{ready}"
+    sleep 30 &
+    wait $!
+    exit 99
+fi
+echo "from-step2" > part2.txt
+echo "step2" >> "{self.ledger_file}"
+""",
+        )
+        self.store.submit(
+            project="sandbox",
+            base_sha=self.base,
+            task="worker traps SIGTERM and exits 0",
+            paths="part1.txt part2.txt",
+            task_id="t_worker_trap0",
+        )
+        ra = self.make_runner("wtrap0_a", self.tok_a, ["vibe"], {"vibe": adapter})
+        ra._shutdown_grace = 0.5
+        posted = []
+        orig_post = ra.post
+
+        def spy_post(path, payload):
+            posted.append((path, payload))
+            return orig_post(path, payload)
+
+        ra.post = spy_post
+
+        def trigger_shutdown():
+            if _wait_for(ready.exists, timeout=15.0):
+                ra._shutdown_event.set()
+
+        t = threading.Thread(target=trigger_shutdown, daemon=True)
+        t.start()
+        rc = ra.run(once=True)
+        t.join(timeout=5.0)
+        self.assertEqual(rc, 0)
+
+        self.assertFalse(
+            any(p.endswith("/result") for p, _ in posted),
+            f"must NEVER post /result when interrupted by shutdown: {posted}",
+        )
+        cp_posts = [(p, body) for p, body in posted if p.endswith("/checkpoint")]
+        self.assertEqual(len(cp_posts), 1)
+        self.assertEqual(cp_posts[0][1]["reason"], "runner_shutdown")
+        self.assertEqual(cp_posts[0][1]["exit_code"], 0)
+
+        t_mid = self.store.get_task("t_worker_trap0")
+        self.assertEqual(t_mid["status"], "queued")
+        self.assertTrue(t_mid["has_checkpoint"])
+        self.assertEqual(t_mid["checkpoint_reason"], "runner_shutdown")
+
+        # Run 2 finishes without redoing step 1
+        rb = self.make_runner("wtrap0_b", self.tok_b, ["vibe"], {"vibe": adapter})
+        self.assertEqual(rb.run(once=True), 0)
+        self.assertEqual(self.store.get_task("t_worker_trap0")["status"], "review_pending")
+        self.assertEqual(self.read_ledger(), ["step1", "step2"])
+        check = self.apply_task_patch("t_worker_trap0")
+        self.assertEqual((check / "part1.txt").read_text(encoding="utf-8").strip(), "from-step1")
+        self.assertEqual((check / "part2.txt").read_text(encoding="utf-8").strip(), "from-step2")
+
+    def test_5c_report_acceptance_trapping_sigterm_exit_0_checkpoints(self):
+        acc_ready = self.tmp / "rep_acc_trap0.ready"
+        adapter_rep = self.write_adapter("rep_trap0_worker", 'echo "PARTIAL REPORT BODY"')
+        acceptance_cmd = (
+            f"trap 'exit 0' TERM; touch \"{acc_ready}\"; sleep 30 & wait $!; exit 99"
+        )
+        self.store.submit(
+            project="sandbox",
+            base_sha=self.base,
+            task="report acceptance traps SIGTERM and exits 0",
+            mode="report",
+            acceptance=acceptance_cmd,
+            task_id="t_rep_acc_trap0",
+        )
+        r_rep = self.make_runner("rep_trap0", self.tok_a, ["vibe"], {"vibe": adapter_rep})
+        r_rep._shutdown_grace = 0.5
+        posted = []
+        orig_post = r_rep.post
+
+        def spy_post(path, payload):
+            posted.append((path, payload))
+            return orig_post(path, payload)
+
+        r_rep.post = spy_post
+
+        def trigger_shutdown():
+            if _wait_for(acc_ready.exists, timeout=15.0):
+                r_rep._shutdown_event.set()
+
+        t = threading.Thread(target=trigger_shutdown, daemon=True)
+        t.start()
+        with mock.patch.object(runner, "_acceptance_isolation_prefix", return_value=[]):
+            rc = r_rep.run(once=True)
+        t.join(timeout=5.0)
+        self.assertEqual(rc, 0)
+
+        self.assertFalse(
+            any(p.endswith("/result") for p, _ in posted),
+            f"must NEVER post /result when acceptance is interrupted by shutdown: {posted}",
+        )
+        cp_posts = [(p, body) for p, body in posted if p.endswith("/checkpoint")]
+        self.assertEqual(len(cp_posts), 1)
+        self.assertEqual(cp_posts[0][1]["reason"], "runner_shutdown")
+        self.assertEqual(cp_posts[0][1]["exit_code"], 0)
+
+        task = self.store.get_task("t_rep_acc_trap0")
+        self.assertEqual(task["status"], "queued")
+        self.assertNotEqual(task["status"], "done")
+        self.assertTrue(task["has_checkpoint"])
+        self.assertEqual(task["checkpoint_reason"], "runner_shutdown")
+
+    def test_5d_review_adapter_trapping_sigterm_exit_0_skips_verdict(self):
+        worker_adapter = self.write_adapter("w_for_rev_trap0", 'echo "ok" > ok.txt')
+        rw = self.make_runner("w_rev_trap0", self.tok_a, ["vibe"], {"vibe": worker_adapter})
+        self.store.submit(
+            project="sandbox",
+            base_sha=self.base,
+            task="review adapter traps SIGTERM and exits 0",
+            paths="ok.txt",
+            task_id="t_rev_trap0",
+        )
+        self.assertEqual(rw.run(once=True), 0)
+        self.assertEqual(self.store.get_task("t_rev_trap0")["status"], "review_pending")
+
+        rev_ready = self.tmp / "rev_trap0.ready"
+        rev_trap = self.write_adapter(
+            "rev_trap0",
+            f"""
+on_term() {{
+    echo '{{"verdict": "pass", "reason": "ok"}}'
+    exit 0
+}}
+trap on_term TERM
+touch "{rev_ready}"
+sleep 30 &
+wait $!
+exit 99
+""",
+        )
+        r_rev = self.make_runner("rev_trap0", self.tok_rev, ["claude"], {}, reviews={"claude": rev_trap})
+        r_rev._shutdown_grace = 0.5
+        lease, err = r_rev.lease()
+        self.assertIsNone(err)
+        self.assertIsNotNone(lease)
+        self.assertEqual(lease["kind"], "review")
+        self.assertEqual(lease["task_id"], "t_rev_trap0")
+
+        posted = []
+        orig_post = r_rev.post
+
+        def spy_post(path, payload):
+            posted.append((path, payload))
+            return orig_post(path, payload)
+
+        r_rev.post = spy_post
+
+        run_codes = []
+        orig_run_adapter = r_rev._run_adapter
+
+        def spy_run_adapter(*args, **kwargs):
+            out, err_b, code = orig_run_adapter(*args, **kwargs)
+            run_codes.append((out.decode("utf-8", "replace"), code))
+            return out, err_b, code
+
+        r_rev._run_adapter = spy_run_adapter
+
+        def trigger_shutdown():
+            if _wait_for(rev_ready.exists, timeout=15.0):
+                r_rev._shutdown_event.set()
+
+        t = threading.Thread(target=trigger_shutdown, daemon=True)
+        t.start()
+        rc = r_rev.handle(lease)
+        t.join(timeout=5.0)
+        self.assertEqual(rc, 0)
+
+        self.assertEqual(len(run_codes), 1)
+        self.assertEqual(run_codes[0][1], 0)
+        self.assertIn('"verdict": "pass"', run_codes[0][0])
+        self.assertFalse(
+            any(p.endswith("/review") for p, _ in posted),
+            f"must NEVER post /review verdict on shutdown: {posted}",
+        )
+        task = self.store.get_task("t_rev_trap0")
+        self.assertEqual(task["status"], "reviewing")
+        self.assertFalse((Path(r_rev.home) / "work" / lease["attempt_id"]).exists())
+
 
 class CrashRecoveryTest(ShutdownCrashBase):
     """Test 6: Startup crash recovery for orphaned worktrees."""

@@ -4034,12 +4034,12 @@ class Runner:
                         pass
                     code = 124
         if (not shutdown_handled
-                and (state.shutdown
-                     or (state.shutdown_event is not None
-                         and state.shutdown_event.is_set()))
                 and not state.cancel
                 and not state.stale
-                and code != 0):
+                and (state.shutdown
+                     or (state.shutdown_event is not None
+                         and state.shutdown_event.is_set()
+                         and code != 0))):
             state.shutdown = True
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -4459,7 +4459,7 @@ class Runner:
                     can_remove_worktree = True
                 return rc
 
-            if (state.shutdown or self._shutdown_event.is_set()) and not state.cancel and code != 0:
+            if not state.cancel and (state.shutdown or (self._shutdown_event.is_set() and code != 0)):
                 self._ensure_pgrp_gone_on_shutdown(proc)
                 rc, persisted = self._deliver_checkpoint(
                     lease, attempt_id, worktree, base_sha, out_s, err_s, is_report,
@@ -4554,8 +4554,9 @@ class Runner:
                             if persisted:
                                 can_remove_worktree = True
                             return rc
-                        if ((acc_state.shutdown or self._shutdown_event.is_set())
-                                and not acc_state.cancel and acc_code != 0):
+                        if (not acc_state.cancel
+                                and (acc_state.shutdown
+                                     or (self._shutdown_event.is_set() and acc_code != 0))):
                             self._ensure_pgrp_gone_on_shutdown(acc_proc)
                             rc, persisted = self._deliver_checkpoint(
                                 lease, attempt_id, worktree, base_sha, out_s, err_s, is_report,
@@ -5539,7 +5540,7 @@ class Runner:
                 # A 409 heartbeat: the attempt is no longer ours, report nothing.
                 return 0
 
-            if (state.shutdown or self._shutdown_event.is_set()) and not state.cancel and code != 0:
+            if not state.cancel and (state.shutdown or (self._shutdown_event.is_set() and code != 0)):
                 self._ensure_pgrp_gone_on_shutdown(proc)
                 return 0
 
