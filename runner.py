@@ -140,6 +140,7 @@ _STDERR_NOTICE_RE = re.compile(
 # chunk's verdict.
 _RUNAWAY_GUARD_RE = re.compile(
     r"stopped at runaway safety guard|chunks? with no progress", re.I)
+_WORKER_DEADLINE_RE = re.compile(r"stopped:\s*deadline", re.I)
 
 # The hidden runaway guard's wall clock (workers/_vibe_loop.py owns the token
 # half): one high ceiling for a whole run, never a small per-review cap.
@@ -180,7 +181,7 @@ PENDING_RESULT_MAX_TRIES = 10
 # so a slow retry still ends in delivery when the queue recovers.
 PENDING_RESULT_SLOW_INTERVAL = 300.0
 _ATTEMPT_REPORT_RE = re.compile(
-    r"/v1/attempts/((?:worker|review)_[0-9a-f]{12})/(result|review)")
+    r"/v1/attempts/((?:worker|review)_[0-9a-f]{12})/(result|review|checkpoint|limit)")
 # 4xx answers the queue will never change its mind about: the attempt is
 # unknown, stale or too large. Everything else (a lost connection, a 5xx) is
 # an outage, and the result is kept for the next tick.
@@ -228,6 +229,137 @@ REPORT_WORKER_PROMPT = (
 )
 
 REPORT_MAX_CHARS = 32000
+
+_ACCEPTANCE_PID1_SHIM = (
+    "import os, signal, subprocess, sys\n"
+    "def _reset():\n"
+    "    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):\n"
+    "        signal.signal(s, signal.SIG_DFL)\n"
+    "p = subprocess.Popen(['bash', '-c', sys.argv[1]], preexec_fn=_reset)\n"
+    "st = None\n"
+    "while True:\n"
+    "    try:\n"
+    "        pid, status = os.waitpid(-1, 0)\n"
+    "    except ChildProcessError:\n"
+    "        break\n"
+    "    if pid == p.pid:\n"
+    "        st = status\n"
+    "        break\n"
+    "if st is None:\n"
+    "    raise SystemExit(1)\n"
+    "rc = os.waitstatus_to_exitcode(st)\n"
+    "raise SystemExit(128 - rc if rc < 0 else rc)\n"
+)
+
+
+def _cap_report_tail(text, limit=REPORT_MAX_CHARS):
+    """Tail-cap ``text`` to at most ``limit`` characters."""
+    if not text:
+        return ""
+    if len(text) <= limit:
+        return text
+    prefix = "[...truncated...]\n"
+    if limit <= len(prefix):
+        return text[-limit:]
+    return prefix + text[-(limit - len(prefix)):]
+
+
+def _worker_guard_stopped(out_s, err_s):
+    """True when a failed worker adapter printed a runaway-guard or deadline stop."""
+    combined = (err_s or "") + "\n" + (out_s or "")
+    return bool(
+        _RUNAWAY_GUARD_RE.search(combined)
+        or _WORKER_DEADLINE_RE.search(combined)
+    )
+
+
+def _has_checkpoint(lease):
+    """True when a work lease carries checkpoint metadata or content."""
+    if not isinstance(lease, dict):
+        return False
+    count = lease.get("checkpoint_count")
+    has_count = isinstance(count, int) and not isinstance(count, bool) and count > 0
+    return bool(
+        has_count
+        or lease.get("checkpoint_patch_b64")
+        or (lease.get("checkpoint_report") or "").strip()
+        or (lease.get("checkpoint_reason") or "").strip()
+    )
+
+
+def checkpoint_prompt_block(lease, applied=False, base_continued=False):
+    """Prompt addendum describing a saved checkpoint for the resumed worker.
+
+    Returns ``""`` when ``lease`` carries no checkpoint.
+    """
+    if not _has_checkpoint(lease):
+        return ""
+    reason = str(lease.get("checkpoint_reason") or "").strip()
+    count = lease.get("checkpoint_count")
+    count_n = count if (isinstance(count, int) and not isinstance(count, bool) and count > 0) else 1
+    prev_runner = str(lease.get("checkpoint_runner") or "").strip()
+    prev_provider = str(lease.get("checkpoint_provider") or "").strip()
+    details = []
+    if reason:
+        details.append("reason: %s" % reason)
+    if prev_runner or prev_provider:
+        details.append("prior run: %s" % "/".join(x for x in (prev_runner, prev_provider) if x))
+    details.append("checkpoint #%d" % count_n)
+    meta = " (" + ", ".join(details) + ")"
+
+    is_report = str(lease.get("mode") or "code") == "report"
+    cp_report = str(lease.get("checkpoint_report") or "").strip()
+
+    if is_report:
+        if cp_report:
+            tail = _cap_report_tail(cp_report, 12000)
+            return (
+                "CONTINUING FROM SAVED CHECKPOINT%s:\n"
+                "An earlier run was interrupted before finishing this report. "
+                "The runner will automatically prepend the saved output below to your final stdout.\n"
+                "Print ONLY the remaining sections — do NOT repeat what was already printed below.\n\n"
+                "--- Saved report output so far ---\n"
+                "%s\n"
+                "--- End of saved report output ---"
+                % (meta, tail)
+            )
+        return (
+            "CONTINUING FROM SAVED CHECKPOINT%s:\n"
+            "An earlier run was interrupted before printing any report output.\n"
+            "Produce and print the complete report on stdout."
+            % meta
+        )
+
+    if applied:
+        block = (
+            "CONTINUING FROM SAVED CHECKPOINT%s:\n"
+            "Partial work from the interrupted attempt is already applied in this working directory.\n"
+            "Inspect the existing changes (run `git status` and `git diff HEAD`), "
+            "do NOT redo work that is already completed, and finish the remaining parts of the task."
+            % meta
+        )
+        if cp_report:
+            tail = _cap_report_tail(cp_report, 2000)
+            block += "\n\nNotes from prior run:\n%s" % tail
+        return block
+
+    if base_continued:
+        return (
+            "CONTINUING FROM SAVED CHECKPOINT%s:\n"
+            "The earlier redo attempt was interrupted before saving any new checkpoint patch.\n"
+            "The previously rejected patch is still applied in this working directory "
+            "(see `git status` and `git diff HEAD`).\n"
+            "Inspect the existing rejected-patch changes in the working tree and apply the requested fixes."
+            % meta
+        )
+
+    return (
+        "WARNING — PREVIOUS ATTEMPT STOPPED WITHOUT SAVED EDITS%s:\n"
+        "An earlier attempt was interrupted and no saved file edits could be applied.\n"
+        "This working directory is at the base commit with no prior changes.\n"
+        "Complete the full task from the beginning."
+        % meta
+    )
 
 
 def lease_notes(lease):
@@ -1662,6 +1794,7 @@ class Runner:
         # attempt_id -> (repo, worktree) for worktrees this runner created.
         self._created = {}
         self._active_projects = {}
+        self._delivery_persisted = {}
         self._created_lock = threading.Lock()
         self._repo_locks_guard = threading.Lock()
         self._repo_locks = {}
@@ -3318,6 +3451,114 @@ class Runner:
                             else "could not be kept and is lost"))
         return kept
 
+    def _keep_oversized_payload(self, path, payload, size):
+        """Save an oversized checkpoint/limit payload to a distinct file
+        ``<home>/kept_results/<attempt_id>.oversized.json`` so a later 409
+        flush of the compact spooled body (which moves to ``<attempt_id>.json``)
+        can never overwrite the full work."""
+        match = _ATTEMPT_REPORT_RE.fullmatch(path)
+        if match is None:
+            return None
+        attempt_id = match.group(1)
+        folder = self._kept_results_dir()
+        target = os.path.join(folder, attempt_id + ".oversized.json")
+        tmp = os.path.join(folder, ".%s.oversized.%d.tmp" % (attempt_id, os.getpid()))
+        try:
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            os.chmod(folder, 0o700)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    fd = None
+                    json.dump({"path": path, "payload": payload, "size": int(size)}, handle)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+            os.replace(tmp, target)
+        except (OSError, TypeError, ValueError) as error:
+            sys.stderr.write("runner: cannot save oversized payload for %s: %s\n"
+                             % (attempt_id, error))
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return None
+        return target
+
+    @staticmethod
+    def _oversized_checkpoint_body(payload, size, kept_path):
+        """Stripped checkpoint/limit payload after saving the full oversized
+        payload to ``kept_path``: omits patch_b64/digest/tree_id and notes the
+        size and saved path in ``report``."""
+        stripped = {
+            k: v for k, v in payload.items()
+            if k not in ("patch_b64", "digest", "tree_id")
+        }
+        note = ("checkpoint patch too large to upload (%d bytes exceeded queue limit); "
+                "full payload saved at %s" % (size, kept_path))
+        existing = str(stripped.get("report") or "").strip()
+        if existing:
+            combined = existing + "\n" + note
+            if len(combined) > REPORT_MAX_CHARS:
+                keep = max(0, REPORT_MAX_CHARS - len(note) - 1)
+                combined = (existing[-keep:] + "\n" + note) if keep > 0 else note[:REPORT_MAX_CHARS]
+            stripped["report"] = combined
+        else:
+            stripped["report"] = note[:REPORT_MAX_CHARS]
+        return stripped
+
+    def _arm_delivery_persisted(self, attempt_id):
+        store = getattr(self, "_delivery_persisted", None)
+        if store is None:
+            return
+        lock = getattr(self, "_created_lock", None)
+        if lock is not None:
+            with lock:
+                store[attempt_id] = _MISSING
+        else:
+            store[attempt_id] = _MISSING
+
+    def _record_delivery_persisted(self, path, persisted):
+        store = getattr(self, "_delivery_persisted", None)
+        if store is None:
+            return
+        match = _ATTEMPT_REPORT_RE.fullmatch(path)
+        if match is None:
+            return
+        attempt_id = match.group(1)
+        lock = getattr(self, "_created_lock", None)
+        if lock is not None:
+            with lock:
+                if attempt_id in store:
+                    store[attempt_id] = bool(persisted)
+        else:
+            if attempt_id in store:
+                store[attempt_id] = bool(persisted)
+
+    def _clear_delivery_persisted(self, attempt_id):
+        store = getattr(self, "_delivery_persisted", None)
+        if store is None:
+            return
+        lock = getattr(self, "_created_lock", None)
+        if lock is not None:
+            with lock:
+                store.pop(attempt_id, None)
+        else:
+            store.pop(attempt_id, None)
+
+    def _consume_delivery_persisted(self, attempt_id, default=False):
+        store = getattr(self, "_delivery_persisted", None)
+        if store is None:
+            return bool(default)
+        lock = getattr(self, "_created_lock", None)
+        if lock is not None:
+            with lock:
+                val = store.pop(attempt_id, _MISSING)
+        else:
+            val = store.pop(attempt_id, _MISSING)
+        return bool(default) if val is _MISSING else bool(val)
+
     def _drop_spooled_result(self, name):
         try:
             os.unlink(os.path.join(self._pending_results_dir(), name))
@@ -3345,7 +3586,7 @@ class Runner:
         }
 
     def _deliver_attempt_report(self, path, payload, spool_on_failure=True):
-        """Deliver a finished attempt's result or review verdict.
+        """Deliver a finished attempt's result, review verdict, checkpoint, or limit.
 
         The queue answering 2xx is the only success. A queue that cannot be
         reached, or answers 5xx, is an outage: the exact endpoint and payload
@@ -3356,38 +3597,65 @@ class Runner:
         finished work is kept under <home>/kept_results -- never dropped, it
         is the only copy left. A 413 on a worker result is answered with the
         compact oversized-patch report, never with silence: the size limit is
-        the failure the task has to record.
-
-        The size is checked before the body is posted at all: over the queue's
-        limit the post either earns a 413 or, past its drain cap, a closed
-        connection that looks like an outage -- so a body that large is
-        compacted here (worker result) or dropped with its reason on stderr
-        (anything else) rather than posted and spooled forever.
+        the failure the task has to record. An oversized /checkpoint or /limit
+        saves the full payload FIRST to kept_results/<id>.oversized.json and
+        only then posts the stripped checkpoint body; if saving fails, nothing
+        is posted and the delivery is marked unpersisted so the worktree stays.
 
         Returns the last HTTP status (None when the queue was unreachable)."""
+        is_checkpoint_like = path.endswith(("/checkpoint", "/limit"))
+        oversized_saved = False
         size = _body_size(payload)
         if size > RESULT_BODY_LIMIT:
-            if not path.endswith("/result"):
+            if path.endswith("/result"):
+                sys.stderr.write(
+                    "runner: %s is %d bytes, over the queue's %d-byte body limit; "
+                    "reporting the size limit instead of the patch\n"
+                    % (path, size, RESULT_BODY_LIMIT))
+                payload = self._oversized_result_body(payload, size)
+            elif is_checkpoint_like:
+                kept = self._keep_oversized_payload(path, payload, size)
+                if kept is None:
+                    self._record_delivery_persisted(path, False)
+                    return 413
+                oversized_saved = True
+                sys.stderr.write(
+                    "runner: %s is %d bytes, over the queue's %d-byte body limit; "
+                    "full payload saved at %s, posting stripped checkpoint\n"
+                    % (path, size, RESULT_BODY_LIMIT, kept))
+                payload = self._oversized_checkpoint_body(payload, size, kept)
+            else:
                 sys.stderr.write(
                     "runner: %s is %d bytes, over the queue's %d-byte body "
                     "limit; dropped, it can never be delivered\n"
                     % (path, size, RESULT_BODY_LIMIT))
+                self._record_delivery_persisted(path, False)
                 return 413
-            sys.stderr.write(
-                "runner: %s is %d bytes, over the queue's %d-byte body limit; "
-                "reporting the size limit instead of the patch\n"
-                % (path, size, RESULT_BODY_LIMIT))
-            payload = self._oversized_result_body(payload, size)
         status, body = self._post_report(path, payload)
-        if status == 413 and path.endswith("/result"):
-            size = _body_size(payload)
-            sys.stderr.write(
-                "runner: %s rejected this result as too large (HTTP 413: %s); "
-                "reporting the size limit instead of the patch\n"
-                % (path, _error_detail(body)))
-            payload = self._oversized_result_body(payload, size)
-            status, body = self._post_report(path, payload)
+        if status == 413:
+            if path.endswith("/result"):
+                size = _body_size(payload)
+                sys.stderr.write(
+                    "runner: %s rejected this result as too large (HTTP 413: %s); "
+                    "reporting the size limit instead of the patch\n"
+                    % (path, _error_detail(body)))
+                payload = self._oversized_result_body(payload, size)
+                status, body = self._post_report(path, payload)
+            elif is_checkpoint_like and not oversized_saved:
+                size = _body_size(payload)
+                kept = self._keep_oversized_payload(path, payload, size)
+                if kept is None:
+                    self._record_delivery_persisted(path, False)
+                    return 413
+                oversized_saved = True
+                sys.stderr.write(
+                    "runner: %s rejected this checkpoint as too large (HTTP 413: %s); "
+                    "full payload saved at %s, posting stripped checkpoint\n"
+                    % (path, _error_detail(body), kept))
+                payload = self._oversized_checkpoint_body(payload, size, kept)
+                status, body = self._post_report(path, payload)
         if status == 200:
+            self._record_delivery_persisted(path, True)
             return status
         if status is None or (isinstance(status, int) and 500 <= status < 600):
             why = "unreachable" if status is None else "status %d" % status
@@ -3398,9 +3666,11 @@ class Runner:
                     % (path, why,
                        "spooled to %s" % kept if kept
                        else "could not be spooled and is lost"))
+                self._record_delivery_persisted(path, bool(kept) or oversized_saved)
             else:
                 sys.stderr.write("runner: %s still cannot be delivered (%s); "
                                  "kept for the next tick\n" % (path, why))
+                self._record_delivery_persisted(path, oversized_saved)
             return status
         why = "%s was rejected%s (HTTP %s: %s)" % (
             path, " for good" if status in _PERMANENT_REJECTS else "",
@@ -3408,9 +3678,11 @@ class Runner:
         if spool_on_failure:
             # The worktree is already gone, so this result is the only copy
             # of the work: keep it for a human instead of dropping it.
-            self._keep_result(path, payload, why)
+            kept = self._keep_result(path, payload, why)
+            self._record_delivery_persisted(path, bool(kept) or oversized_saved)
         else:
             sys.stderr.write("runner: %s; it leaves the spool\n" % why)
+            self._record_delivery_persisted(path, oversized_saved)
         return status
 
     def _flush_pending_results(self):
@@ -3462,10 +3734,38 @@ class Runner:
                     or not isinstance(next_retry_at, (int, float))
                     or next_retry_at < 0):
                 next_retry_at = 0.0
-            if next_retry_at > time.time():
+            now = time.time()
+            if next_retry_at > now:
                 # A slow retry that is not due yet: leave the file exactly as
                 # it is and go on with the newer results behind it.
                 continue
+            if path.endswith("/checkpoint") and "bench_until" in payload:
+                bu = payload.get("bench_until")
+                if (bu is None or isinstance(bu, bool)
+                        or not isinstance(bu, (int, float))
+                        or bu <= now):
+                    payload = {k: v for k, v in payload.items()
+                               if k != "bench_until"}
+            elif path.endswith("/limit"):
+                until_val = payload.get("until")
+                expired = (
+                    until_val is None or isinstance(until_val, bool)
+                    or not isinstance(until_val, (int, float))
+                    or until_val <= now
+                )
+                has_checkpoint = bool(
+                    payload.get("patch_b64")
+                    or str(payload.get("report") or "").strip()
+                    or str(payload.get("reason") or "").strip()
+                    or payload.get("exit_code") is not None
+                    or payload.get("dropped_files") is not None
+                )
+                if expired and has_checkpoint:
+                    path = path[:-len("/limit")] + "/checkpoint"
+                    payload = {
+                        k: v for k, v in payload.items()
+                        if k not in ("until", "bench_until")
+                    }
             status = self._deliver_attempt_report(path, payload, spool_on_failure=False)
             if status == 200:
                 sys.stderr.write("runner: delivered the pending result %s to %s\n"
@@ -3872,6 +4172,7 @@ class Runner:
         prompt_path = os.path.join(attempt_dir, "prompt.txt")
 
         created = False
+        can_remove_worktree = False
         try:
             # Only a worktree this runner created in this attempt (the path
             # did not exist before) may ever be removed again.
@@ -3882,26 +4183,55 @@ class Runner:
                         self._created[attempt_id] = (repo, worktree)
                 proc_git = self._git(repo, "worktree", "add", "--detach", worktree, base_sha)
             if proc_git.returncode != 0:
-                return self._report_placement(attempt_id, "worktree add failed")
+                rc = self._report_placement(attempt_id, "worktree add failed")
+                can_remove_worktree = True
+                return rc
 
-            revisions = lease.get("revisions")
-            revisions = revisions if (isinstance(revisions, int)
-                                      and not isinstance(revisions, bool)) else 0
-            feedback = lease.get("last_feedback")
             is_report = str(lease.get("mode") or "code") == "report"
+            has_rejected_patch = bool(lease.get("patch_b64") or lease.get("patch"))
+            is_redo = bool(has_rejected_patch or lease.get("review_feedback"))
             prompt_tmpl = REPORT_WORKER_PROMPT if is_report else WORKER_PROMPT
             prompt = prompt_tmpl % {
                 "task": lease["task"], "paths": lease["paths"] or "(repo)",
                 "acceptance": lease["acceptance"] or "(none given)"}
-            continued = (not is_report) and revisions > 0 and self._apply_rejected(
-                lease, worktree, base_sha, attempt_dir)
-            if revisions > 0 and feedback:
-                prompt += ("\n\nThis is a REVISION. A previous attempt was rejected.\n"
-                           + ("Its changes are already applied in this working "
-                              "directory (see git diff HEAD).\n" if continued else "") +
-                           "Reviewer feedback: %s\n"
-                           "Fix specifically that problem%s."
-                           % (feedback, "; keep the rest" if continued else ""))
+
+            patch_applied = False
+            continued = False
+            prior_tree_id = ""
+            if not is_report:
+                if lease.get("checkpoint_patch_b64"):
+                    if self._apply_checkpoint(lease, worktree, base_sha, attempt_dir):
+                        patch_applied = True
+                        prior_tree_id = str(lease.get("checkpoint_tree_id") or "")
+                if not patch_applied and is_redo and has_rejected_patch:
+                    if self._apply_rejected(lease, worktree, base_sha, attempt_dir):
+                        continued = True
+                        wt_tree = self._git(worktree, "write-tree")
+                        if wt_tree.returncode == 0:
+                            prior_tree_id = wt_tree.stdout.strip()
+
+            if is_redo:
+                reviewer_feedback = lease.get("review_feedback") or ""
+                if not reviewer_feedback:
+                    candidate_fb = lease.get("last_feedback") or ""
+                    if not candidate_fb.strip().lower().startswith("checkpoint saved"):
+                        reviewer_feedback = candidate_fb
+                if reviewer_feedback:
+                    has_prior = continued or patch_applied
+                    prompt += (
+                        "\n\nThis is a REVISION. A previous attempt was rejected.\n"
+                        + ("Its changes are already applied in this working "
+                           "directory (see git diff HEAD).\n" if has_prior else "")
+                        + "Reviewer feedback: %s\n"
+                          "Fix specifically that problem%s."
+                        % (reviewer_feedback, "; keep the rest" if has_prior else "")
+                    )
+
+            cp_block = checkpoint_prompt_block(
+                lease, applied=patch_applied, base_continued=continued)
+            if cp_block:
+                prompt += "\n\n" + cp_block
+
             # The fleet notes of this task's project, read by the queue on
             # worker1 at lease time: every attempt carries them, the first one
             # and every fix round, on whichever AI provider. A provider whose
@@ -3923,6 +4253,7 @@ class Runner:
                 # A 409 heartbeat while the fetch and the setup ran: the attempt
                 # is no longer ours, so the adapter is not launched at all and
                 # nothing is reported.
+                can_remove_worktree = True
                 return 0
             if state.cancel:
                 # Cancelled while the fetch and the setup ran: the adapter is
@@ -3938,6 +4269,7 @@ class Runner:
                     {"exit_code": 0, "patch_b64": "",
                      "digest": hashlib.sha256(b"").hexdigest(), "tree_id": "",
                      "cancel_confirmed": False, "dropped_files": []})
+                can_remove_worktree = True
                 return 0 if status == 200 else 1
             with open(os.devnull, "rb") as devnull:
                 proc = subprocess.Popen(
@@ -3956,35 +4288,87 @@ class Runner:
                            "stderr_tail": redact.redact(err_s[-6000:]),
                            "ended": time.time()}, handle)
 
-            if state.stale:
-                # A 409 heartbeat: the attempt is no longer ours, report nothing.
-                return 0
+            # Cancel FIRST: /checkpoint forces cancel_confirmed=0, so go
+            # straight to /result with cancel_confirmed whenever cancelled.
+            if state.cancel:
+                cancel_confirmed = self._group_gone(proc)
+                self._arm_delivery_persisted(attempt_id)
+                rc = self._report_result(
+                    lease, attempt_id, worktree, base_sha, code,
+                    cancel_confirmed=cancel_confirmed,
+                    report="" if is_report else None,
+                    prior_tree_id=prior_tree_id,
+                )
+                if self._consume_delivery_persisted(attempt_id, default=(rc == 0)):
+                    can_remove_worktree = True
+                return rc
 
-            if code == 127 and not state.cancel:
+            if state.stale:
+                # A 409 heartbeat: capture partial work before worktree removal
+                # and post to /checkpoint (uncontested resumes, contested -> kept_results).
+                rc, persisted = self._deliver_checkpoint(
+                    lease, attempt_id, worktree, base_sha, out_s, err_s, is_report,
+                    reason="lease_expired", exit_code=code,
+                    prior_tree_id=prior_tree_id, proc=proc,
+                )
+                if persisted:
+                    can_remove_worktree = True
+                return rc
+
+            if code == 127:
                 # The adapter command itself was not found on this runner: a
                 # placement failure, never a result or a verdict.
-                return self._report_placement(
+                rc = self._report_placement(
                     attempt_id, "adapter exited 127 (command not found)")
+                if rc == 0:
+                    can_remove_worktree = True
+                return rc
 
-            if code == 86 and not state.cancel:
+            if code == 86:
                 # The run used the wrong model: its output is discarded (no
                 # patch is captured or posted) and the provider is benched.
-                return self._bench_mismatch(attempt_id, lease["provider"], out_s, err_s)
+                rc = self._bench_mismatch(attempt_id, lease["provider"], out_s, err_s)
+                if rc == 0:
+                    can_remove_worktree = True
+                return rc
 
-            if (not state.cancel and code != 0
-                    and limit_error_lines(out_s, err_s)):
-                return self._bench_limit(attempt_id, out_s, err_s)
+            if code != 0 and limit_error_lines(out_s, err_s):
+                now = time.time()
+                reset = _parse_reset(_reset_text(out_s, err_s), now)
+                until = reset + 60 if reset is not None else now + _env_int("FLEET_COOLDOWN", 3600)
+                rc, persisted = self._deliver_checkpoint(
+                    lease, attempt_id, worktree, base_sha, out_s, err_s, is_report,
+                    reason="quota_limit", exit_code=code, bench_until=until,
+                    prior_tree_id=prior_tree_id, proc=proc,
+                )
+                if persisted:
+                    can_remove_worktree = True
+                return rc
 
-            # On cancel the group was killed, but the outcome is still
-            # reported: the queue records the task as cancelled and the
-            # attempt as cancelled. cancel_confirmed is true only when the
-            # adapter's process group was verified gone.
-            cancel_confirmed = self._group_gone(proc) if state.cancel else False
+            if state.timed_out or code == 124:
+                rc, persisted = self._deliver_checkpoint(
+                    lease, attempt_id, worktree, base_sha, out_s, err_s, is_report,
+                    reason="timeout", exit_code=124,
+                    prior_tree_id=prior_tree_id, proc=proc,
+                )
+                if persisted:
+                    can_remove_worktree = True
+                return rc
+
+            if code != 0 and _worker_guard_stopped(out_s, err_s):
+                rc, persisted = self._deliver_checkpoint(
+                    lease, attempt_id, worktree, base_sha, out_s, err_s, is_report,
+                    reason="runaway_guard", exit_code=code,
+                    prior_tree_id=prior_tree_id, proc=proc,
+                )
+                if persisted:
+                    can_remove_worktree = True
+                return rc
+
+            cancel_confirmed = False
             report_text = None
             if is_report:
-                if state.cancel:
-                    report_text = ""
-                elif code != 0:
+                if code != 0:
                     tail_err = redact.redact((err_s or out_s).strip())
                     report_text = (
                         "report worker exited %d: %s" % (code, tail_err[-400:])
@@ -3996,12 +4380,36 @@ class Runner:
                         acc_proc, acc_state, acc_code, acc_out = self._run_acceptance(
                             attempt_id, worktree, acceptance, lease["work_limit"],
                             extra_env=acceptance_env(worktree, acceptance, False))
-                        if acc_state.stale:
-                            return 0
                         if acc_state.cancel:
                             cancel_confirmed = self._group_gone(acc_proc)
-                            report_text = ""
-                        elif acc_code != 0:
+                            self._arm_delivery_persisted(attempt_id)
+                            rc = self._report_result(
+                                lease, attempt_id, worktree, base_sha, code,
+                                cancel_confirmed=cancel_confirmed, report="",
+                                prior_tree_id=prior_tree_id,
+                            )
+                            if self._consume_delivery_persisted(attempt_id, default=(rc == 0)):
+                                can_remove_worktree = True
+                            return rc
+                        if acc_state.stale:
+                            rc, persisted = self._deliver_checkpoint(
+                                lease, attempt_id, worktree, base_sha, out_s, err_s, is_report,
+                                reason="lease_expired", exit_code=acc_code,
+                                prior_tree_id=prior_tree_id, proc=acc_proc,
+                            )
+                            if persisted:
+                                can_remove_worktree = True
+                            return rc
+                        if acc_state.timed_out or acc_code == 124:
+                            rc, persisted = self._deliver_checkpoint(
+                                lease, attempt_id, worktree, base_sha, out_s, err_s, is_report,
+                                reason="acceptance_timeout", exit_code=124,
+                                prior_tree_id=prior_tree_id, proc=acc_proc,
+                            )
+                            if persisted:
+                                can_remove_worktree = True
+                            return rc
+                        if acc_code != 0:
                             code = acc_code
                             excerpt = redact.redact(acceptance_excerpt(acc_out, 400))
                             report_text = (
@@ -4009,30 +4417,92 @@ class Runner:
                                 if excerpt else "acceptance failed (exit %d)" % acc_code
                             )
                     if report_text is None:
-                        cleaned = redact.redact(out_s.strip())
-                        if len(cleaned) > REPORT_MAX_CHARS:
-                            prefix = "[...truncated...]\n"
-                            cleaned = prefix + cleaned[-(REPORT_MAX_CHARS - len(prefix)):]
-                        report_text = cleaned
+                        new_out = out_s.strip()
+                        if not new_out:
+                            # Never substitute prior checkpoint_report alone:
+                            # let empty-report rejection fire in complete_work.
+                            report_text = ""
+                        else:
+                            cleaned = redact.redact(new_out)
+                            prior_report = str(lease.get("checkpoint_report") or "").strip()
+                            if prior_report and not cleaned.startswith(prior_report):
+                                cleaned = prior_report + "\n---\n" + cleaned
+                            report_text = _cap_report_tail(cleaned, REPORT_MAX_CHARS)
+
+            self._arm_delivery_persisted(attempt_id)
             if report_text is not None:
-                return self._report_result(lease, attempt_id, worktree, base_sha, code,
-                                           cancel_confirmed, report=report_text)
-            return self._report_result(lease, attempt_id, worktree, base_sha, code,
-                                       cancel_confirmed)
+                rc = self._report_result(
+                    lease, attempt_id, worktree, base_sha, code,
+                    cancel_confirmed, report=report_text,
+                    prior_tree_id=prior_tree_id,
+                )
+            else:
+                rc = self._report_result(
+                    lease, attempt_id, worktree, base_sha, code,
+                    cancel_confirmed, prior_tree_id=prior_tree_id,
+                )
+            if self._consume_delivery_persisted(attempt_id, default=(rc == 0)):
+                can_remove_worktree = True
+            return rc
         finally:
+            self._clear_delivery_persisted(attempt_id)
             if created:
                 with self._created_lock:
                     self._created.pop(attempt_id, None)
-                self._remove_worktree(repo, worktree)
+                if can_remove_worktree:
+                    self._remove_worktree(repo, worktree)
+
+    def _apply_checkpoint(self, lease, worktree, base_sha, attempt_dir):
+        """Apply a saved checkpoint patch to ``worktree``, verifying its sha256
+        digest, guardrail exclusions, and resulting git tree id. Returns True
+        on success; on any failure restores the worktree to ``base_sha``."""
+        cp_b64 = lease.get("checkpoint_patch_b64") or ""
+        cp_digest = lease.get("checkpoint_digest") or ""
+        cp_tree = lease.get("checkpoint_tree_id") or ""
+        if not (isinstance(cp_b64, str) and cp_b64
+                and isinstance(cp_digest, str) and isinstance(cp_tree, str)
+                and _SHA.fullmatch(cp_tree)):
+            return False
+        try:
+            patch = base64.b64decode(cp_b64, validate=True)
+        except (binascii.Error, TypeError, ValueError):
+            return False
+        if not patch or hashlib.sha256(patch).hexdigest() != cp_digest:
+            return False
+        patch_path = os.path.join(attempt_dir, "checkpoint.patch")
+        try:
+            with open(patch_path, "wb") as handle:
+                handle.write(patch)
+        except OSError:
+            return False
+        applied = self._git(worktree, "apply", "--index", "--binary", patch_path)
+        tree_ok = False
+        if applied.returncode == 0 and self._changed_path_refusal(worktree, base_sha) is None:
+            written = self._git(worktree, "write-tree")
+            tree_ok = (written.returncode == 0 and written.stdout.strip() == cp_tree)
+        if tree_ok:
+            return True
+        self._git(worktree, "reset", "--hard", base_sha)
+        self._git(worktree, "clean", "-ffdx")
+        left = self._git(worktree, "status", "--porcelain", "--ignored")
+        if left.returncode != 0 or left.stdout.strip():
+            raise RuntimeError("worktree not clean after a failed checkpoint patch")
+        return False
 
     def _apply_rejected(self, lease, worktree, base_sha, attempt_dir):
         """Put the rejected patch a redo lease carries into its fresh worktree.
         True when it is in place. A queue that sends no patch, a damaged or
         refused one, or one that does not apply all mean a clean start, as
         before: a redo is never lost over it."""
-        try:
-            patch = base64.b64decode(lease.get("patch_b64") or "", validate=True)
-        except (binascii.Error, TypeError, ValueError):
+        raw_b64 = lease.get("patch_b64")
+        if isinstance(raw_b64, str) and raw_b64:
+            try:
+                patch = base64.b64decode(raw_b64, validate=True)
+            except (binascii.Error, TypeError, ValueError):
+                return False
+        elif isinstance(lease.get("patch"), (bytes, bytearray)):
+            patch = bytes(lease["patch"])
+        else:
             return False
         if not patch or hashlib.sha256(patch).hexdigest() != lease.get("digest"):
             return False
@@ -4070,14 +4540,17 @@ class Runner:
                 return False
             time.sleep(0.05)
 
-    def _changed_path_refusal(self, worktree, base_sha):
+    def _changed_path_refusal(self, worktree, base_sha, check=False):
         """The guardrail refusal for the first changed path this machine
         rejects: a path excluded by guardrails, or a symlink resolving
         outside the worktree. Returns the refusal text (it names the path)
         or None. Applied to a worker's own output and, identically, to the
         changed paths of a patch a reviewing runner was handed."""
-        changed = self._git(worktree, "diff", "--cached", "--name-only", "-z",
-                            "--no-renames", base_sha, text=False).stdout
+        diff_proc = self._git(worktree, "diff", "--cached", "--name-only", "-z",
+                              "--no-renames", base_sha, text=False)
+        if check and diff_proc.returncode != 0:
+            raise RuntimeError("git diff --cached --name-only failed (exit %d)" % diff_proc.returncode)
+        changed = diff_proc.stdout
         worktree_real = os.path.realpath(worktree)
         for raw in changed.split(b"\0"):
             if not raw:
@@ -4113,22 +4586,125 @@ class Runner:
                 changed.append(name)
         return added, changed
 
-    def _drop_scratch_adds(self, worktree, base_sha, paths, task):
+    def _drop_scratch_adds(self, worktree, base_sha, paths, task, check=False):
         """Unstage the leftover scratch/build/log files the worker ADDED, so a
         good patch is not rejected for them. Only status A entries are
         candidates: a modification or deletion of a tracked file stays in the
         patch. Returns the dropped paths."""
-        raw = self._git(worktree, "diff", "--cached", "--name-only", "-z",
-                        "--no-renames", "--diff-filter=A", base_sha,
-                        text=False).stdout
+        diff_proc = self._git(worktree, "diff", "--cached", "--name-only", "-z",
+                              "--no-renames", "--diff-filter=A", base_sha,
+                              text=False)
+        if check and diff_proc.returncode != 0:
+            raise RuntimeError("git diff --diff-filter=A failed (exit %d)" % diff_proc.returncode)
+        raw = diff_proc.stdout
         added = [os.fsdecode(name) for name in raw.split(b"\0") if name]
         dropped = droppable_scratch_files(added, paths, task)
         if dropped:
-            self._git(worktree, "rm", "--cached", "-q", "--", *dropped)
+            rm_proc = self._git(worktree, "rm", "--cached", "-q", "--", *dropped)
+            if check and rm_proc.returncode != 0:
+                raise RuntimeError("git rm --cached failed (exit %d)" % rm_proc.returncode)
         return dropped
 
+    def _capture_checkpoint(self, lease, worktree, base_sha, out_s, err_s, is_report,
+                            *, prior_tree_id="", proc=None):
+        """Capture an interrupted attempt's partial work for /checkpoint.
+
+        - ``report`` mode: no patch; returns ONLY the current run's redacted
+          ``out_s.strip()`` capped to ``REPORT_MAX_CHARS`` (never prepends
+          prior ``checkpoint_report`` and never copies ``err_s`` into report).
+        - ``code`` mode: clears stale ``index.lock`` only after the adapter
+          process group is dead, verifies rc==0 on every git step, omits the
+          patch on guardrail refusal or unchanged ``prior_tree_id``, and caps
+          any output tail to ``REPORT_MAX_CHARS``.
+        """
+        if is_report:
+            out_clean = (out_s or "").strip()
+            report = _cap_report_tail(redact.redact(out_clean), REPORT_MAX_CHARS) if out_clean else ""
+            return {
+                "patch_b64": "",
+                "digest": "",
+                "tree_id": "",
+                "report": report,
+                "dropped_files": [],
+            }
+
+        pgrp_dead = True if proc is None else self._group_gone(proc)
+        lock_proc = self._git(worktree, "rev-parse", "--git-path", "index.lock")
+        if lock_proc.returncode != 0:
+            raise RuntimeError("git rev-parse --git-path index.lock failed (exit %d)" % lock_proc.returncode)
+        raw_lock = lock_proc.stdout.strip()
+        if raw_lock and pgrp_dead:
+            lock_path = raw_lock if os.path.isabs(raw_lock) else os.path.join(worktree, raw_lock)
+            if os.path.exists(lock_path):
+                try:
+                    os.unlink(lock_path)
+                except FileNotFoundError:
+                    pass
+
+        add_proc = self._git(worktree, "add", "-A")
+        if add_proc.returncode != 0:
+            raise RuntimeError("git add -A failed (exit %d)" % add_proc.returncode)
+        dropped = self._drop_scratch_adds(
+            worktree, base_sha, lease["paths"], lease["task"], check=True)
+        diff_proc = self._git(
+            worktree, "diff", "--cached", "--binary", "--no-renames",
+            base_sha, text=False)
+        if diff_proc.returncode != 0:
+            raise RuntimeError("git diff --cached failed (exit %d)" % diff_proc.returncode)
+        patch = diff_proc.stdout
+        tree_proc = self._git(worktree, "write-tree")
+        if tree_proc.returncode != 0:
+            raise RuntimeError("git write-tree failed (exit %d)" % tree_proc.returncode)
+        tree_id = tree_proc.stdout.strip()
+        refused = self._changed_path_refusal(worktree, base_sha, check=True)
+
+        if (refused is not None
+                or not patch.strip()
+                or (prior_tree_id and tree_id == prior_tree_id)):
+            patch = b""
+            patch_b64 = ""
+            digest = ""
+            tree_id = ""
+        else:
+            patch_b64 = base64.b64encode(patch).decode("ascii")
+            digest = hashlib.sha256(patch).hexdigest()
+
+        out_clean = (out_s or "").strip()
+        report = (_cap_report_tail(redact.redact(out_clean), REPORT_MAX_CHARS)
+                  if (patch and out_clean) else "")
+        return {
+            "patch_b64": patch_b64,
+            "digest": digest,
+            "tree_id": tree_id,
+            "report": report,
+            "dropped_files": dropped,
+        }
+
+    def _deliver_checkpoint(self, lease, attempt_id, worktree, base_sha, out_s, err_s,
+                            is_report, *, reason, exit_code=None, bench_until=None,
+                            prior_tree_id="", proc=None):
+        """Capture and post a checkpoint for ``attempt_id``.
+        Returns ``(rc, persisted)``."""
+        body = self._capture_checkpoint(
+            lease, worktree, base_sha, out_s, err_s, is_report,
+            prior_tree_id=prior_tree_id, proc=proc,
+        )
+        body["reason"] = reason
+        if exit_code is not None:
+            body["exit_code"] = exit_code
+        if bench_until is not None:
+            body["bench_until"] = bench_until
+        self._arm_delivery_persisted(attempt_id)
+        try:
+            status = self._deliver_attempt_report(
+                "/v1/attempts/%s/checkpoint" % attempt_id, body)
+            persisted = self._consume_delivery_persisted(attempt_id, default=(status == 200))
+        finally:
+            self._clear_delivery_persisted(attempt_id)
+        return (0 if status == 200 else 1), persisted
+
     def _report_result(self, lease, attempt_id, worktree, base_sha, code,
-                       cancel_confirmed=False, report=None):
+                       cancel_confirmed=False, report=None, prior_tree_id=""):
         self._git(worktree, "add", "-A")
         # Clear junk and out-of-paths scratch/log files are dropped from the
         # index before the patch is captured: the tree, the patch and its
@@ -4144,6 +4720,13 @@ class Runner:
             body = {"exit_code": code, "patch_b64": "",
                     "digest": hashlib.sha256(b"").hexdigest(), "tree_id": "",
                     "refused": refused, "cancel_confirmed": cancel_confirmed,
+                    "dropped_files": dropped}
+        elif prior_tree_id and code != 0 and tree_id == prior_tree_id:
+            # A failed redo/checkpoint run that never changed the applied prior
+            # tree must not resubmit that unchanged prior patch for review.
+            body = {"exit_code": code, "patch_b64": "",
+                    "digest": hashlib.sha256(b"").hexdigest(), "tree_id": "",
+                    "cancel_confirmed": cancel_confirmed,
                     "dropped_files": dropped}
         else:
             body = {"exit_code": code,
@@ -4183,7 +4766,11 @@ class Runner:
         env = clean_acceptance_env()
         if extra_env:
             env.update({k: str(v) for k, v in extra_env.items()})
-        argv = list(_acceptance_isolation_prefix()) + ["bash", "-c", acceptance]
+        isolation = list(_acceptance_isolation_prefix())
+        if isolation:
+            argv = isolation + [sys.executable, "-I", "-c", _ACCEPTANCE_PID1_SHIM, acceptance]
+        else:
+            argv = ["bash", "-c", acceptance]
         if acceptance_prefix:
             argv = shlex.split(acceptance_prefix) + argv
         with _non_dumpable():
