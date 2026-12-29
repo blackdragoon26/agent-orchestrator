@@ -43,6 +43,11 @@ _TIMEOUT = 30.0
 SHORT_NAME_CHARS = 80
 REPORT_MAX_CHARS = 32000
 _MODES = frozenset({"code", "report"})
+_INFRA_CHECKPOINT_REASONS = frozenset({
+    "quota_limit", "usage_limit", "usage limit", "limit",
+    "rate_limit", "rate limit", "outage",
+    "runner_shutdown", "lease_expired", "runner_crash",
+})
 
 
 _SCHEMA = """
@@ -83,7 +88,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     checkpoint_runner TEXT NOT NULL DEFAULT '',
     checkpoint_provider TEXT NOT NULL DEFAULT '',
     checkpoint_count INTEGER NOT NULL DEFAULT 0,
-    checkpoint_updated REAL
+    checkpoint_updated REAL,
+    checkpoint_returned INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS attempts (
     id TEXT PRIMARY KEY NOT NULL,
@@ -950,13 +956,13 @@ def _checkpoint_fields(*, patch=b"", digest="", tree_id="", report="", reason=""
             "dropped_files": stored_dropped}
 
 
-def _bench_until(value):
+def _bench_until(value, now=None):
     """A bench deadline: a finite number of seconds after the epoch, or None."""
     if value is None:
         return None
     value = _finite_number(value, "bench_until")
-    if value <= 0:
-        raise ValueError("bench_until must be a finite number greater than 0")
+    if value <= 0 or (now is not None and value <= now):
+        raise ValueError("bench_until must be in the future")
     return value
 
 
@@ -980,7 +986,7 @@ def _clear_checkpoint(db, task_id):
         SET checkpoint_patch = NULL, checkpoint_tree_id = '', checkpoint_digest = '',
             checkpoint_report = '', checkpoint_reason = '', checkpoint_attempt = '',
             checkpoint_runner = '', checkpoint_provider = '', checkpoint_count = 0,
-            checkpoint_updated = NULL
+            checkpoint_updated = NULL, checkpoint_returned = 0
         WHERE id = ?
         """,
         (task_id,),
@@ -989,28 +995,40 @@ def _clear_checkpoint(db, task_id):
 
 def _save_checkpoint(db, attempt, attempt_id, runner, now, *, patch=b"", digest="",
                      tree_id="", report="", reason="", exit_code=None,
-                     dropped_files=None, bench_until=None):
+                     dropped_files=None, bench_until=None, allow_infra=True):
     """Store a run's unfinished work on its task and send the task back.
 
     Nothing is ever discarded: an empty patch keeps the patch the task already
     stored, and a new report is appended to the stored one instead of replacing
-    it. The task returns to the queue -- never to review, never to done, never
-    to rejected -- and ``revisions`` is left alone, because an unfinished run
-    is not a reject. A cancel the owner asked for wins: the task is cancelled.
+    it. Non-infrastructure stops escalate to the boss without a retry counter
+    whenever a run adds nothing new or comes back a second time without
+    finishing; infrastructure stops always return to the queue without touching
+    ``checkpoint_returned``. ``revisions`` is left alone, because an unfinished
+    run is not a reject. A cancel the owner asked for wins: the task is
+    cancelled.
     """
     task_id = attempt["task_id"]
     row = db.execute(
         "SELECT checkpoint_patch, checkpoint_tree_id, checkpoint_digest,"
-        " checkpoint_report, checkpoint_count FROM tasks WHERE id = ?",
+        " checkpoint_report, checkpoint_count, checkpoint_returned"
+        " FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
+    old_patch = row["checkpoint_patch"] or None
+    old_tree = row["checkpoint_tree_id"] or ""
+    old_digest = row["checkpoint_digest"] or ""
+    previous = row["checkpoint_report"] or ""
+    patch_progress = bool(patch) and (
+        not old_patch or digest != old_digest or tree_id != old_tree
+    )
+    report_progress = bool(report.strip()) and (report not in previous)
+    made_progress = patch_progress or report_progress
     if patch:
         stored_patch, stored_tree, stored_digest = patch, tree_id, digest
     else:
-        stored_patch = row["checkpoint_patch"] or None
-        stored_tree = row["checkpoint_tree_id"] or ""
-        stored_digest = row["checkpoint_digest"] or ""
-    previous = row["checkpoint_report"] or ""
+        stored_patch = old_patch
+        stored_tree = old_tree
+        stored_digest = old_digest
     if report.strip():
         if report in previous:
             stored_report = previous
@@ -1024,6 +1042,28 @@ def _save_checkpoint(db, attempt, attempt_id, runner, now, *, patch=b"", digest=
     stored_dropped = _merged_dropped_files(db, attempt_id, dropped_files)
     count = int(row["checkpoint_count"] or 0) + 1
     cancelled = bool(attempt["cancel_requested"])
+    is_infra = allow_infra and (
+        (bench_until is not None)
+        or (reason.strip().lower() in _INFRA_CHECKPOINT_REASONS)
+    )
+    already_returned = bool(row["checkpoint_returned"])
+    next_returned = 1 if already_returned else 0
+    escalated_reason = ""
+    if not cancelled and not is_infra:
+        next_returned = 1
+        if not made_progress:
+            escalated_reason = (
+                "added nothing new to saved work — boss decides: continue, change, or stop"
+            )
+        elif already_returned:
+            escalated_reason = (
+                "came back again without finishing — boss decides: continue, change, or stop"
+            )
+    next_status = (
+        "cancelled" if cancelled
+        else "escalated" if escalated_reason
+        else "queued"
+    )
     attempt_status = "limited" if bench_until is not None else "checkpointed"
     db.execute(
         """
@@ -1041,27 +1081,31 @@ def _save_checkpoint(db, attempt, attempt_id, runner, now, *, patch=b"", digest=
             """,
             (attempt["provider"], bench_until),
         )
-    feedback = ("checkpoint saved (%s); continuing on next run" % reason if reason
-                else "checkpoint saved; continuing on next run")
+    if escalated_reason:
+        feedback = escalated_reason
+    elif reason:
+        feedback = "checkpoint saved (%s); continuing on next run" % reason
+    else:
+        feedback = "checkpoint saved; continuing on next run"
     db.execute(
         """
         UPDATE tasks
         SET checkpoint_patch = ?, checkpoint_tree_id = ?, checkpoint_digest = ?,
             checkpoint_report = ?, checkpoint_reason = ?, checkpoint_attempt = ?,
             checkpoint_runner = ?, checkpoint_provider = ?, checkpoint_count = ?,
-            checkpoint_updated = ?,
+            checkpoint_updated = ?, checkpoint_returned = ?,
             status = ?,
             last_feedback = CASE WHEN ? THEN last_feedback ELSE ? END,
             cancel_confirmed = CASE WHEN ? THEN 0 ELSE cancel_confirmed END
         WHERE id = ?
         """,
         (stored_patch, stored_tree, stored_digest, stored_report, reason, attempt_id,
-         runner, attempt["provider"], count, now,
-         "cancelled" if cancelled else "queued",
+         runner, attempt["provider"], count, now, next_returned,
+         next_status,
          1 if cancelled else 0, feedback,
          1 if cancelled else 0, task_id),
     )
-    return {"status": "cancelled" if cancelled else "queued",
+    return {"status": next_status,
             "attempt_status": attempt_status,
             "checkpoint_count": count,
             "has_patch": bool(stored_patch),
@@ -1843,6 +1887,7 @@ class QueueStore:
                     ("checkpoint_provider", "TEXT NOT NULL DEFAULT ''"),
                     ("checkpoint_count", "INTEGER NOT NULL DEFAULT 0"),
                     ("checkpoint_updated", "REAL"),
+                    ("checkpoint_returned", "INTEGER NOT NULL DEFAULT 0"),
                 ):
                     if col not in task_columns:
                         db.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_type}")
@@ -2436,11 +2481,27 @@ class QueueStore:
             # A redo after a reject continues from the patch that was rejected:
             # "fix that problem, keep the rest" means nothing in an empty tree.
             rejected = None
+            review_feedback = ""
             if task["redo"]:
                 rejected = db.execute(
                     "SELECT patch, digest FROM patches WHERE task_id = ? "
                     "ORDER BY rowid DESC LIMIT 1", (task["task_id"],)
                 ).fetchone()
+                review_row = db.execute(
+                    "SELECT verdict FROM attempts "
+                    "WHERE task_id = ? AND kind = 'review' AND status = 'done' "
+                    "ORDER BY rowid DESC LIMIT 1",
+                    (task["task_id"],),
+                ).fetchone()
+                parsed_verdict = (
+                    _parse_verdict(review_row["verdict"])
+                    if review_row is not None else None
+                )
+                if parsed_verdict is not None and parsed_verdict.get("verdict") == "reject":
+                    reason = parsed_verdict.get("reason")
+                    review_feedback = reason if isinstance(reason, str) else ""
+                else:
+                    review_feedback = task["last_feedback"] or ""
             redo = ({"patch": rejected["patch"], "digest": rejected["digest"]}
                     if rejected is not None and rejected["patch"] else {})
             return {
@@ -2460,6 +2521,7 @@ class QueueStore:
                 "work_limit": task["work_limit"],
                 "revisions": task["revisions"],
                 "last_feedback": task["last_feedback"],
+                "review_feedback": review_feedback,
                 "mode": task["mode"] or "code",
                 "lease_expires": lease_expires,
                 # The checkpoint an earlier run of this task left behind: what
@@ -2730,43 +2792,39 @@ class QueueStore:
             task_row = db.execute("SELECT mode FROM tasks WHERE id = ?", (task_id,)).fetchone()
             mode = (task_row["mode"] if task_row is not None else "code") or "code"
             cancelled = bool(attempt["cancel_requested"])
-            # Unfinished work is never finished: a run that timed out (124) or
-            # said so itself goes back to the queue with a checkpoint, in both
-            # modes and whatever the patch looks like.
-            unfinished = (not cancelled) and (incomplete or raw_exit_code == 124)
+            # Guardrail refusal always wins over an incomplete or timed-out run.
+            # Unfinished work without a refusal is checkpointed as non-infra,
+            # so stalled or repeating runs escalate to the boss.
+            unfinished = (
+                (not cancelled)
+                and (refused is None)
+                and (incomplete or raw_exit_code == 124)
+            )
             saved_tree = digest = feedback = None
             saved_report = None
             if cancelled:
                 status = "cancelled"
+            elif refused is not None:
+                status, feedback = "escalated", refused
             elif unfinished:
-                # Nothing this run produced is discarded: a timeout keeps its
-                # patch whether or not the queue refused it, and a refusal
-                # travels with the checkpoint instead of vanishing with the
-                # unfinished exit. The reason stays what stopped the run.
                 kept_patch = patch if patch.strip() else b""
                 if kept_patch and not _matches(_SHA, tree_id):
                     raise ValueError("invalid tree_id")
-                kept_report = report_text
-                if refused:
-                    note = "refused: " + refused
-                    kept_report = (note if not kept_report.strip()
-                                   else _validate_report(kept_report + "\n---\n" + note))
                 result = _save_checkpoint(
                     db, attempt, attempt_id, runner, now,
                     patch=kept_patch,
                     digest=hashlib.sha256(kept_patch).hexdigest() if kept_patch else "",
                     tree_id=tree_id if kept_patch else "",
-                    report=kept_report,
+                    report=report_text,
                     reason=incomplete_reason or "timeout",
                     exit_code=exit_code,
                     dropped_files=dropped_list,
+                    allow_infra=False,
                 )
                 if attempt["late"]:
                     _settle_late_attempt(db, task_id, result["status"],
                                          attempt["swept"], ())
                 return result["status"]
-            elif refused is not None:
-                status, feedback = "escalated", refused
             elif mode == "report":
                 if raw_exit_code != 0:
                     detail = report_text.strip()
@@ -2954,9 +3012,9 @@ class QueueStore:
         fields = _checkpoint_fields(patch=patch, digest=digest, tree_id=tree_id,
                                     report=report, reason=reason, exit_code=exit_code,
                                     dropped_files=dropped_files)
-        bench_until = _bench_until(bench_until)
         with self._transaction() as db:
             now = self._clock()
+            bench_until = _bench_until(bench_until, now)
             attempt = _claimable_attempt(db, attempt_id, runner, "worker", now)
             result = _save_checkpoint(db, attempt, attempt_id, runner, now,
                                       bench_until=bench_until, **fields)
@@ -2979,7 +3037,7 @@ class QueueStore:
         """
         until = _finite_number(until, "until")
         if until <= 0:
-            raise ValueError("until must be a finite number greater than 0")
+            raise ValueError("until must be in the future")
         fields = _checkpoint_fields(patch=patch, digest=digest, tree_id=tree_id,
                                     report=report, reason=reason, exit_code=exit_code,
                                     dropped_files=dropped_files)
@@ -2989,6 +3047,8 @@ class QueueStore:
                             or fields["dropped_files"] is not None)
         with self._transaction() as db:
             now = self._clock()
+            if until <= now:
+                raise ValueError("until must be in the future")
             if not checkpointed:
                 attempt = _current_attempt(db, attempt_id, runner, now)
                 db.execute(

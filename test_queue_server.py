@@ -940,7 +940,19 @@ class BenchesServerTest(ServerTest):
         _, past = self.srv.call("POST", "/v1/lease", self.VM, {"providers": ["vibe"]})
         code, _ = self.srv.call("POST", f"/v1/attempts/{past['attempt_id']}/limit",
                                 self.VM, {"until": time.time() - 60})
+        self.assertEqual(code, 400)
+        vibe_until = time.time() + 600
+        code, _ = self.srv.call("POST", f"/v1/attempts/{past['attempt_id']}/limit",
+                                self.VM, {"until": vibe_until})
         self.assertEqual(code, 200)
+        self.assertEqual(self.benches(), {"codex": until, "vibe": vibe_until})
+        with contextlib.closing(
+                sqlite3.connect(str(self.srv.tmp / "home" / "queue.db"))) as db:
+            with db:
+                db.execute(
+                    "UPDATE provider_benches SET bench_until = ? WHERE provider = ?",
+                    (time.time() - 60, "vibe"),
+                )
         self.assertEqual(self.benches(), {"codex": until})
 
 
@@ -1619,6 +1631,7 @@ class CheckpointServerTest(ServerTest):
                     {"dropped_files": "debug.log"},
                     {"bench_until": 0},
                     {"bench_until": -5},
+                    {"bench_until": time.time() - 10},
                     {"bench_until": 10 ** 400},             # huge int: 400, never 500
                     {"until": time.time() + 60}):           # /limit's spelling
             with self.subTest(bad=list(bad)[:2]):
@@ -1678,10 +1691,13 @@ class CheckpointServerTest(ServerTest):
         for bad in ({"until": 0},
                     {"until": -5},
                     {"until": 0.0},
+                    {"until": time.time() - 10},
                     {"until": float("inf")},
                     {"until": None},
                     dict(self.checkpoint_body(report="half the work"), until=0),
-                    dict(self.checkpoint_body(report="half the work"), until=-5)):
+                    dict(self.checkpoint_body(report="half the work"), until=-5),
+                    dict(self.checkpoint_body(report="half the work"),
+                         until=time.time() - 10)):
             with self.subTest(bad=list(bad)):
                 # 400, never a 200 that benches nothing while requeueing.
                 self.assertEqual(self.srv.call("POST", path, self.VM, bad)[0], 400)
@@ -1696,9 +1712,9 @@ class CheckpointServerTest(ServerTest):
         w = self.lease()
         code, answer = self.srv.call("POST", f"/v1/attempts/{w['attempt_id']}/result",
                                      self.VM, self.result_body(patch=b"", exit_code=124))
-        self.assertEqual((code, answer), (200, {"status": "queued"}))
+        self.assertEqual((code, answer), (200, {"status": "escalated"}))
         t = self.task("x")
-        self.assertEqual((t["status"], t["has_checkpoint"]), ("queued", True))
+        self.assertEqual((t["status"], t["has_checkpoint"]), ("escalated", True))
         self.assertEqual(t["checkpoint_reason"], "timeout")
 
     def test_an_incomplete_report_task_never_lands_as_done(self):
@@ -1743,3 +1759,123 @@ class CheckpointServerTest(ServerTest):
         self.assertEqual(lease["checkpoint_patch_b64"],
                          base64.b64encode(self.PATCH).decode())
         self.assertEqual(lease["checkpoint_digest"], self.DIGEST)
+
+    def test_first_timeout_with_progress_queues_second_escalates_over_http(self):
+        patch2 = b"diff --git a/x b/x\n+more work\n"
+        self.submit()
+        w1 = self.lease()
+        code, ans1 = self.srv.call(
+            "POST", f"/v1/attempts/{w1['attempt_id']}/result",
+            self.VM, self.result_body(patch=self.PATCH, exit_code=124,
+                                      report="step 1"),
+        )
+        self.assertEqual((code, ans1), (200, {"status": "queued"}))
+        w2 = self.next_run()
+        code, ans2 = self.srv.call(
+            "POST", f"/v1/attempts/{w2['attempt_id']}/result",
+            self.VIVO, self.result_body(patch=patch2, tree_id="c" * 40,
+                                        exit_code=124, report="step 2"),
+        )
+        self.assertEqual((code, ans2), (200, {"status": "escalated"}))
+        t = self.task("x")
+        self.assertEqual(t["status"], "escalated")
+        self.assertIn("came back again without finishing", t["last_feedback"])
+        # Requeue delivers the saved work intact.
+        self.assertEqual(
+            self.srv.call("POST", "/v1/actions", self.ACT,
+                          {"action": "requeue", "task_id": "x"})[0], 200,
+        )
+        w3 = self.lease()
+        self.assertEqual(w3["checkpoint_patch_b64"],
+                         base64.b64encode(patch2).decode())
+        self.assertEqual(w3["checkpoint_report"], "step 1\n---\nstep 2")
+
+    def test_no_progress_timeout_escalates_and_requeue_escalates_on_next_timeout(self):
+        self.submit()
+        w1 = self.lease()
+        code, ans1 = self.srv.call(
+            "POST", f"/v1/attempts/{w1['attempt_id']}/result",
+            self.VM, self.result_body(patch=b"", exit_code=124),
+        )
+        self.assertEqual((code, ans1), (200, {"status": "escalated"}))
+        self.assertIn("added nothing new to saved work", self.task("x")["last_feedback"])
+        self.assertEqual(
+            self.srv.call("POST", "/v1/actions", self.ACT,
+                          {"action": "requeue", "task_id": "x"})[0], 200,
+        )
+        w2 = self.lease()
+        code, ans2 = self.srv.call(
+            "POST", f"/v1/attempts/{w2['attempt_id']}/result",
+            self.VM, self.result_body(patch=self.PATCH, exit_code=124, report="new work"),
+        )
+        self.assertEqual((code, ans2), (200, {"status": "escalated"}))
+        self.assertIn("came back again without finishing", self.task("x")["last_feedback"])
+
+    def test_infra_checkpoints_stay_queued_without_progress_over_http(self):
+        self.submit()
+        for reason in ("quota_limit", "runner_shutdown", "lease_expired", "runner_crash"):
+            w = self.lease()
+            code, ans = self.srv.call(
+                "POST", f"/v1/attempts/{w['attempt_id']}/checkpoint",
+                self.VM, {"reason": reason},
+            )
+            self.assertEqual((code, ans["status"]), (200, "queued"))
+
+    def test_refused_wins_over_timeout_over_http(self):
+        self.submit()
+        w = self.lease()
+        code, ans = self.srv.call(
+            "POST", f"/v1/attempts/{w['attempt_id']}/result",
+            self.VM, self.result_body(patch=self.PATCH, exit_code=124,
+                                      refused="excluded path /etc/passwd"),
+        )
+        self.assertEqual((code, ans), (200, {"status": "escalated"}))
+        t = self.task("x")
+        self.assertEqual(t["status"], "escalated")
+        self.assertEqual(t["last_feedback"], "excluded path /etc/passwd")
+        self.assertFalse(t["has_checkpoint"])
+
+    def test_redo_checkpoint_delivers_review_feedback_and_requeue_clears_it(self):
+        self.submit()
+        w = self.lease()
+        self.assertEqual(
+            self.srv.call("POST", f"/v1/attempts/{w['attempt_id']}/result",
+                          self.VM, self.result_body())[0], 200,
+        )
+        code, rev = self.srv.call("POST", "/v1/lease", self.VIVO, {"providers": ["vibe"]})
+        self.assertEqual((code, rev["kind"]), (200, "review"))
+        code, ans = self.srv.call(
+            "POST", f"/v1/attempts/{rev['attempt_id']}/review", self.VIVO,
+            {"verdict": "reject", "reason": "missing boundary check",
+             "tree_id": TREE, "digest": hashlib.sha256(b"diff --git a b\n").hexdigest()},
+        )
+        self.assertEqual((code, ans), (200, {"status": "queued"}))
+        # Redo lease checkpoints on quota limit with newer partial patch.
+        w1 = self.lease()
+        self.assertEqual(w1["review_feedback"], "missing boundary check")
+        code, chk = self.checkpoint(w1["attempt_id"], reason="quota_limit",
+                                    report="partial fix",
+                                    bench_until=time.time() + 600)
+        self.assertEqual((code, chk["status"]), (200, "queued"))
+        self.assertIn("checkpoint saved", self.task("x")["last_feedback"])
+        # Next lease gets both real reviewer feedback and newer checkpoint patch.
+        w2 = self.next_run()
+        self.assertEqual(w2["review_feedback"], "missing boundary check")
+        self.assertEqual(w2["checkpoint_patch_b64"],
+                         base64.b64encode(self.PATCH).decode())
+        # Timeout without new progress -> escalated; requeue clears review_feedback & patch.
+        code, ans = self.srv.call(
+            "POST", f"/v1/attempts/{w2['attempt_id']}/result",
+            self.VIVO, self.result_body(patch=b"", exit_code=124),
+        )
+        self.assertEqual((code, ans), (200, {"status": "escalated"}))
+        self.assertEqual(
+            self.srv.call("POST", "/v1/actions", self.ACT,
+                          {"action": "requeue", "task_id": "x"})[0], 200,
+        )
+        w3 = self.next_run()
+        self.assertEqual(w3["revisions"], 1)
+        self.assertEqual(w3["review_feedback"], "")
+        self.assertNotIn("patch_b64", w3)
+        self.assertEqual(w3["checkpoint_patch_b64"],
+                         base64.b64encode(self.PATCH).decode())

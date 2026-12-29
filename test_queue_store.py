@@ -2436,7 +2436,8 @@ class CheckpointStoreTest(unittest.TestCase):
                 "SELECT checkpoint_patch, checkpoint_tree_id, checkpoint_digest,"
                 " checkpoint_report, checkpoint_reason, checkpoint_attempt,"
                 " checkpoint_runner, checkpoint_provider, checkpoint_count,"
-                " checkpoint_updated FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                " checkpoint_updated, checkpoint_returned FROM tasks WHERE id = ?",
+                (task_id,)).fetchone()
 
     # ---- the checkpoint itself ----
     def test_checkpoint_keeps_work_and_returns_the_task_to_the_queue(self):
@@ -2508,6 +2509,8 @@ class CheckpointStoreTest(unittest.TestCase):
                     dict(dropped_files=[1]),
                     dict(bench_until=0),
                     dict(bench_until=-5),
+                    dict(bench_until=self.clock.t),
+                    dict(bench_until=self.clock.t - 1),
                     dict(bench_until=float("nan")),
                     dict(bench_until=float("inf")),
                     dict(bench_until=10 ** 400)):                 # huge int, no 500
@@ -2610,7 +2613,8 @@ class CheckpointStoreTest(unittest.TestCase):
         self.submit()
         a = self.work()
         before = self.s.get_task("x")["attempts"][0]["status"]
-        for bad in (0, -5, 0.0, -0.5, float("nan"), float("inf"), 10 ** 400):
+        for bad in (0, -5, 0.0, -0.5, self.clock.t, self.clock.t - 1,
+                    float("nan"), float("inf"), 10 ** 400):
             with self.subTest(until=bad):
                 with self.assertRaises(ValueError):
                     self.s.report_limit(a["attempt_id"], "vm", bad)
@@ -2659,47 +2663,38 @@ class CheckpointStoreTest(unittest.TestCase):
         t = self.s.get_task("x")
         self.assertEqual((t["status"], t["checkpoint_count"]), ("queued", 1))
 
-    def test_a_refused_incomplete_result_keeps_its_patch_and_the_refusal(self):
+    def test_refused_always_wins_over_timeout_and_incomplete(self):
         self.submit()
         a = self.work()
         status = self.s.complete_work(a["attempt_id"], "vm", 124, self.PATCH, TREE,
                                       refused="patch touches a path the queue refuses",
                                       incomplete=True)
-        self.assertEqual(status, "queued")
+        self.assertEqual(status, "escalated")
         t = self.s.get_task("x")
-        self.assertEqual((t["status"], t["revisions"]), ("queued", 0))
-        self.assertTrue(t["has_checkpoint"])
-        row = self.stored()
-        # The refusal does not throw the work away: it travels with it.
-        self.assertEqual((row["checkpoint_patch"], row["checkpoint_tree_id"],
-                          row["checkpoint_digest"]), (self.PATCH, TREE, self.DIGEST))
-        self.assertIn("refused: patch touches a path the queue refuses",
-                      row["checkpoint_report"])
-        self.assertEqual(t["checkpoint_reason"], "timeout")
-        self.assertIsNone(self.s.get_patch("x"))      # never a reviewable artifact
+        self.assertEqual((t["status"], t["revisions"]), ("escalated", 0))
+        self.assertEqual(t["last_feedback"], "patch touches a path the queue refuses")
+        self.assertFalse(t["has_checkpoint"])
+        self.assertIsNone(self.s.get_patch("x"))
+        self.assertIsNone(self.stored()["checkpoint_patch"])
 
-    def test_a_refused_incomplete_result_without_a_patch_still_queues(self):
+    def test_refused_with_exit_code_124_and_no_incomplete_flag_escalates_without_checkpoint(self):
         self.submit()
         a = self.work()
         status = self.s.complete_work(a["attempt_id"], "vm", 124, b"", "",
-                                      refused="patch touches a path the queue refuses",
-                                      incomplete=True)
-        self.assertEqual(status, "queued")
+                                      refused="patch touches excluded path /etc/passwd")
+        self.assertEqual(status, "escalated")
         t = self.s.get_task("x")
-        self.assertEqual((t["status"], t["revisions"]), ("queued", 0))
-        self.assertTrue(t["has_checkpoint"])
-        row = self.stored()
-        self.assertIsNone(row["checkpoint_patch"])
-        self.assertEqual(row["checkpoint_tree_id"], "")
-        self.assertIn("refused: patch touches a path the queue refuses",
-                      row["checkpoint_report"])
+        self.assertEqual(t["status"], "escalated")
+        self.assertEqual(t["last_feedback"], "patch touches excluded path /etc/passwd")
+        self.assertFalse(t["has_checkpoint"])
+        self.assertIsNone(self.stored()["checkpoint_patch"])
 
-    def test_a_refused_patch_needs_a_usable_tree_id(self):
+    def test_incomplete_patch_without_refusal_needs_a_usable_tree_id(self):
         self.submit()
         a = self.work()
         with self.assertRaises(ValueError):
             self.s.complete_work(a["attempt_id"], "vm", 124, self.PATCH, "nope",
-                                 refused="excluded path", incomplete=True)
+                                 incomplete=True)
         self.assertFalse(self.s.get_task("x")["has_checkpoint"])
 
     def test_a_clean_result_clears_the_checkpoint(self):
@@ -2708,6 +2703,7 @@ class CheckpointStoreTest(unittest.TestCase):
         self.s.checkpoint_work(a["attempt_id"], "vm", patch=self.PATCH,
                                digest=self.DIGEST, tree_id=TREE, report="first part",
                                reason="timeout")
+        self.assertEqual(self.stored()["checkpoint_returned"], 1)
         b = self.work()
         status = self.s.complete_work(b["attempt_id"], "vm", 0, self.PATCH, TREE)
         self.assertEqual(status, "review_pending")
@@ -2718,8 +2714,9 @@ class CheckpointStoreTest(unittest.TestCase):
         row = self.stored()
         self.assertEqual((row["checkpoint_patch"], row["checkpoint_report"],
                           row["checkpoint_reason"], row["checkpoint_count"],
-                          row["checkpoint_updated"], row["checkpoint_runner"]),
-                         (None, "", "", 0, None, ""))
+                          row["checkpoint_updated"], row["checkpoint_runner"],
+                          row["checkpoint_returned"]),
+                         (None, "", "", 0, None, "", 0))
 
     def test_a_clean_report_clears_the_checkpoint(self):
         self.submit(mode="report")
@@ -2763,3 +2760,159 @@ class CheckpointStoreTest(unittest.TestCase):
         with self.assertRaises(StaleAttempt):
             self.s.checkpoint_work(a["attempt_id"], "vivo", report="not mine")
         self.assertFalse(self.s.get_task("x")["has_checkpoint"])
+
+    # ---- no-counter escalation for stalled / repeating non-infra stops ----
+    def test_first_timeout_with_progress_queues_second_escalates_keeping_work(self):
+        patch2 = b"diff --git a/x b/x\n+three quarters of the work\n"
+        digest2 = hashlib.sha256(patch2).hexdigest()
+        tree2 = "c" * 40
+        self.submit()
+        a = self.work()
+        st1 = self.s.complete_work(a["attempt_id"], "vm", 124, self.PATCH, TREE,
+                                   report="first chunk")
+        self.assertEqual(st1, "queued")
+        self.assertEqual(self.stored()["checkpoint_returned"], 1)
+        b = self.work()
+        st2 = self.s.complete_work(b["attempt_id"], "vm", 124, patch2, tree2,
+                                   report="second chunk")
+        self.assertEqual(st2, "escalated")
+        t = self.s.get_task("x")
+        self.assertEqual(t["status"], "escalated")
+        self.assertEqual(
+            t["last_feedback"],
+            "came back again without finishing — boss decides: continue, change, or stop",
+        )
+        row = self.stored()
+        self.assertEqual((row["checkpoint_patch"], row["checkpoint_tree_id"],
+                          row["checkpoint_digest"]), (patch2, tree2, digest2))
+        self.assertEqual(row["checkpoint_report"], "first chunk\n---\nsecond chunk")
+        self.assertEqual((row["checkpoint_count"], row["checkpoint_returned"]), (2, 1))
+
+    def test_immediate_timeout_with_no_progress_escalates_and_stays_returned_after_requeue(self):
+        self.submit()
+        a = self.work()
+        st1 = self.s.complete_work(a["attempt_id"], "vm", 124, b"", "")
+        self.assertEqual(st1, "escalated")
+        t = self.s.get_task("x")
+        self.assertEqual(t["status"], "escalated")
+        self.assertEqual(
+            t["last_feedback"],
+            "added nothing new to saved work — boss decides: continue, change, or stop",
+        )
+        self.assertEqual(self.stored()["checkpoint_returned"], 1)
+        # Boss requeues: checkpoint_returned stays 1 so another non-infra stop
+        # escalates straight back to the boss even if it made progress.
+        self.s.requeue("x")
+        self.assertEqual(self.stored()["checkpoint_returned"], 1)
+        b = self.work()
+        st2 = self.s.complete_work(b["attempt_id"], "vm", 124, self.PATCH, TREE,
+                                   report="some progress now")
+        self.assertEqual(st2, "escalated")
+        t = self.s.get_task("x")
+        self.assertEqual(
+            t["last_feedback"],
+            "came back again without finishing — boss decides: continue, change, or stop",
+        )
+        row = self.stored()
+        self.assertEqual(row["checkpoint_patch"], self.PATCH)
+        self.assertEqual(row["checkpoint_report"], "some progress now")
+        self.assertEqual(row["checkpoint_returned"], 1)
+
+    def test_complete_work_incomplete_cannot_claim_infra_reason(self):
+        self.submit()
+        a = self.work()
+        st = self.s.complete_work(a["attempt_id"], "vm", 0, b"", "",
+                                  incomplete=True, incomplete_reason="quota_limit")
+        self.assertEqual(st, "escalated")
+        self.assertEqual(self.stored()["checkpoint_returned"], 1)
+
+    def test_infra_stops_stay_queued_without_progress_and_never_set_returned(self):
+        self.submit()
+        for reason in ("quota_limit", "runner_shutdown", "lease_expired", "runner_crash"):
+            with self.subTest(reason=reason):
+                a = self.work()
+                res = self.s.checkpoint_work(a["attempt_id"], "vm", reason=reason)
+                self.assertEqual(res["status"], "queued")
+                self.assertEqual(self.s.get_task("x")["status"], "queued")
+                self.assertEqual(self.stored()["checkpoint_returned"], 0)
+        # bench_until alone (even with a non-infra reason string) is infra too.
+        a = self.work()
+        res = self.s.checkpoint_work(a["attempt_id"], "vm", reason="timeout",
+                                     bench_until=self.clock.t + 60)
+        self.assertEqual(res["status"], "queued")
+        self.assertEqual(self.stored()["checkpoint_returned"], 0)
+
+    def test_redo_checkpoint_preserves_review_feedback_and_requeue_clears_it(self):
+        self.submit()
+        a = self.work(runner="vm", provider="codex")
+        self.assertEqual(
+            self.s.complete_work(a["attempt_id"], "vm", 0, PATCH, TREE),
+            "review_pending",
+        )
+        r = self.s.lease_review("vivo", ["vibe"])
+        self.assertEqual(
+            self.s.complete_review(r["attempt_id"], "vivo", "reject",
+                                   "off by one in loop", TREE, DIGEST),
+            "queued",
+        )
+        # First revision lease carries the reviewer feedback and rejected patch.
+        w1 = self.work(runner="vm", provider="codex")
+        self.assertEqual(w1["review_feedback"], "off by one in loop")
+        self.assertEqual(w1["patch"], PATCH)
+        # Revision run checkpoints on quota/timeout with newer partial work;
+        # tasks.last_feedback becomes "checkpoint saved (...)".
+        newer_patch = b"diff --git a/x b/x\n+fixing off by one\n"
+        newer_digest = hashlib.sha256(newer_patch).hexdigest()
+        newer_tree = "c" * 40
+        res = self.s.checkpoint_work(
+            w1["attempt_id"], "vm",
+            patch=newer_patch, digest=newer_digest, tree_id=newer_tree,
+            report="started fixing loop", reason="quota_limit",
+            bench_until=self.clock.t + 60,
+        )
+        self.assertEqual(res["status"], "queued")
+        self.assertIn("checkpoint saved", self.s.get_task("x")["last_feedback"])
+        # Next lease still gets real reviewer feedback AND newer checkpoint patch.
+        w2 = self.work(runner="vivo", provider="claude")
+        self.assertEqual(w2["review_feedback"], "off by one in loop")
+        self.assertEqual(w2["checkpoint_patch_b64"],
+                         base64.b64encode(newer_patch).decode("ascii"))
+        self.assertEqual(w2["patch"], PATCH)
+        # Timeout with no new progress escalates; boss requeues (redo=0, revisions=1).
+        self.assertEqual(
+            self.s.complete_work(w2["attempt_id"], "vivo", 124, b"", ""),
+            "escalated",
+        )
+        self.s.requeue("x")
+        w3 = self.work(runner="vivo", provider="claude")
+        self.assertEqual(w3["revisions"], 1)
+        self.assertEqual(w3["review_feedback"], "")
+        self.assertNotIn("patch", w3)
+        self.assertNotIn("digest", w3)
+        self.assertEqual(w3["checkpoint_patch_b64"],
+                         base64.b64encode(newer_patch).decode("ascii"))
+
+    def test_migration_adds_checkpoint_returned_column(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        legacy_path = str(Path(tmp.name) / "legacy.db")
+        with closing(sqlite3.connect(legacy_path)) as conn:
+            conn.execute(
+                "CREATE TABLE tasks ("
+                "id TEXT PRIMARY KEY NOT NULL, project TEXT NOT NULL,"
+                " base_sha TEXT NOT NULL, task TEXT NOT NULL,"
+                " paths TEXT NOT NULL, acceptance TEXT NOT NULL,"
+                " work_limit INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'queued',"
+                " revisions INTEGER NOT NULL DEFAULT 0, priority BLOB NOT NULL,"
+                " created REAL NOT NULL, last_feedback TEXT NOT NULL DEFAULT '',"
+                " cancel_requested INTEGER NOT NULL DEFAULT 0,"
+                " interruptions INTEGER NOT NULL DEFAULT 0)"
+            )
+            conn.commit()
+        migrated = QueueStore(legacy_path, clock=self.clock)
+        with closing(sqlite3.connect(legacy_path)) as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+        self.assertIn("checkpoint_returned", cols)
+        migrated.submit(project="sandbox", base_sha=SHA, task="ok", task_id="m1")
+        w = migrated.lease_work("vm", ["codex"])
+        self.assertEqual(w["review_feedback"], "")
