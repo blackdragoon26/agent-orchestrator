@@ -52,7 +52,9 @@ class ParseResetTest(unittest.TestCase):
         time.tzset()
         sys.path.insert(0, str(ROOT))
         import fleet
+        import runner
         cls.f = importlib.reload(fleet)
+        cls.r = runner
 
     @classmethod
     def tearDownClass(cls):
@@ -205,6 +207,72 @@ class ParseResetTest(unittest.TestCase):
             else:
                 os.environ["TZ"] = saved_tz
             time.tzset()
+
+    def test_real_provider_messages_parse_in_both_modules(self):
+        # 2026-12-29 00:00:00 UTC so 2026-12-29T12:00:00Z, 2027-01-01 00:00 UTC,
+        # and Jan 2 at 10:00 AM UTC all sit inside the 8-day reset window.
+        now = datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc).timestamp()
+        cases = (
+            # Mistral Vibe
+            ("Error: Your plan's monthly included Vibe usage is used up \u00b7 "
+             "resets 2027-01-01 00:00 UTC. Enable pay-as-you-go to keep going.",
+             datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc).timestamp()),
+            # Google Antigravity / Gemini (agy)
+            ("agy: 429 RESOURCE_EXHAUSTED: quota exhausted", None),
+            ("Error: RESOURCE_EXHAUSTED: You have exhausted your capacity on this model. "
+             "Your quota will reset after 2h15m.",
+             now + 2 * H + 15 * M),
+            ("Error: Model quota limit reached. Quota will reset after 3h 20m.",
+             now + 3 * H + 20 * M),
+            ("RESOURCE_EXHAUSTED: Quota exceeded for model Gemini Neon (High). "
+             "Resets at 2026-12-29T12:00:00Z",
+             datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc).timestamp()),
+            ("agy: error: model quota exhausted, resets in 45m",
+             now + 45 * M),
+            ('{"event": "result", "result": {"status": "RESOURCE_EXHAUSTED", '
+             '"error": "quota exhausted"}}', None),
+            # Claude (2026-12-29 00:00 UTC == 05:30 IST -> 7pm IST == 13:30 UTC)
+            ("You've hit your limit \u00b7 resets 7pm (Asia/Calcutta)",
+             datetime(2026, 12, 29, 13, 30, tzinfo=timezone.utc).timestamp()),
+            ("You've hit your 5-hour limit \u00b7 resets 9:30pm (UTC)",
+             datetime(2026, 12, 29, 21, 30, tzinfo=timezone.utc).timestamp()),
+            ("claude: 429 RESOURCE_EXHAUSTED: usage limit reached", None),
+            ("Error: You have reached your weekly limit. Resets Jan 2 at 10:00 AM UTC",
+             datetime(2027, 1, 2, 10, 0, tzinfo=timezone.utc).timestamp()),
+        )
+        for module in (self.f, self.r):
+            for text, want in cases:
+                with self.subTest(module=module.__name__, text=text):
+                    self.assertEqual(module.parse_reset(text, now=now), want)
+
+    def test_iso_after_and_bare_zone_variants_in_both_modules(self):
+        now = datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc).timestamp()
+        cases = (
+            ("resets 2026-12-29 12:30:15 UTC",
+             datetime(2026, 12, 29, 12, 30, 15, tzinfo=timezone.utc).timestamp()),
+            ("try again at 2026-12-29 12:30 GMT",
+             datetime(2026, 12, 29, 12, 30, tzinfo=timezone.utc).timestamp()),
+            ("resets at 2026-12-29 12:30 Z",
+             datetime(2026, 12, 29, 12, 30, tzinfo=timezone.utc).timestamp()),
+            ("resets 2026-12-29 18:00 (Asia/Calcutta)",
+             datetime(2026, 12, 29, 12, 30, tzinfo=timezone.utc).timestamp()),
+            ("resets at 2026-12-29T18:00:00+05:30",
+             datetime(2026, 12, 29, 12, 30, tzinfo=timezone.utc).timestamp()),
+            ("resets at 2026-12-29T04:30:00-08:00",
+             datetime(2026, 12, 29, 12, 30, tzinfo=timezone.utc).timestamp()),
+            ("resets 2026-12-29 12:30",
+             datetime(2026, 12, 29, 12, 30, tzinfo=timezone.utc).timestamp()),
+            ("resets after 1h 30m", now + 90 * M),
+            ("Resets Jan 2 at 10:00 AM GMT",
+             datetime(2027, 1, 2, 10, 0, tzinfo=timezone.utc).timestamp()),
+            ("resets 2026-12-29 12:30 (Mars/Olympus)", None),
+            ("resets 2027-02-30 12:30 UTC", None),
+            ("resets 2027-01-15 00:00 UTC", None),  # beyond 8-day window
+        )
+        for module in (self.f, self.r):
+            for text, want in cases:
+                with self.subTest(module=module.__name__, text=text):
+                    self.assertEqual(module.parse_reset(text, now=now), want)
 
 
 class LimitWordingTest(unittest.TestCase):
@@ -425,6 +493,55 @@ class LimitWordingTest(unittest.TestCase):
                 self.assertEqual(module.limit_error_lines(prose, ""), [])
             with self.subTest(module=module.__name__, stream="stderr"):
                 self.assertEqual(module.limit_error_lines("", prose), [])
+
+    def test_real_provider_messages_detect_in_both_modules(self):
+        import runner
+        stderr_cases = (
+            # Mistral Vibe
+            "Error: Your plan's monthly included Vibe usage is used up \u00b7 "
+            "resets 2027-01-01 00:00 UTC. Enable pay-as-you-go to keep going.",
+            "Your plan's monthly included Vibe usage is used up \u00b7 "
+            "resets 2027-01-01 00:00 UTC. Enable pay-as-you-go to keep going.",
+            # Google Antigravity / Gemini (agy)
+            "agy: 429 RESOURCE_EXHAUSTED: quota exhausted",
+            "Error: RESOURCE_EXHAUSTED: You have exhausted your capacity on this model. "
+            "Your quota will reset after 2h15m.",
+            "Error: Model quota limit reached. Quota will reset after 3h 20m.",
+            "RESOURCE_EXHAUSTED: Quota exceeded for model Gemini Neon (High). "
+            "Resets at 2026-12-29T12:00:00Z",
+            "agy: error: model quota exhausted, resets in 45m",
+            # Claude
+            "claude: 429 RESOURCE_EXHAUSTED: usage limit reached",
+            "Error: You have reached your weekly limit. Resets Jan 2 at 10:00 AM UTC",
+            # Other CLI prefixes & credit wordings
+            "vibe: insufficient credits",
+            "codex: out of credits",
+        )
+        stdout_cases = (
+            '{"event": "result", "result": {"status": "RESOURCE_EXHAUSTED", "error": "quota exhausted"}}',
+            '{"event": "result", "result": {"status": "RESOURCE_EXHAUSTED"}}',
+            "You've hit your limit \u00b7 resets 7pm (Asia/Calcutta)",
+            "You've hit your 5-hour limit \u00b7 resets 9:30pm (UTC)",
+            "Your plan's monthly included Vibe usage is used up \u00b7 resets 2027-01-01 00:00 UTC.",
+            "RESOURCE_EXHAUSTED: Quota exceeded for model Gemini Neon (High). Resets at 2026-12-29T12:00:00Z",
+        )
+        rejected = (
+            '{"event": "result", "result": {"status": "ok", "output": "quota exhausted"}}',
+            'The mock returns "RESOURCE_EXHAUSTED: quota exhausted" in api.py',
+            'The doc mentions "Your plan\'s monthly included Vibe usage is used up"',
+            "Handling RESOURCE_EXHAUSTED errors in client.py",
+        )
+        for module in (self.f, runner):
+            for text in stderr_cases:
+                with self.subTest(module=module.__name__, stream="stderr", text=text):
+                    self.assertEqual(module.limit_error_lines("", text), [text])
+            for text in stdout_cases:
+                with self.subTest(module=module.__name__, stream="stdout", text=text):
+                    self.assertEqual(module.limit_error_lines(text, ""), [text])
+            for text in rejected:
+                with self.subTest(module=module.__name__, rejected=text):
+                    self.assertEqual(module.limit_error_lines(text, ""), [])
+                    self.assertEqual(module.limit_error_lines("", text), [])
 
 
 class BenchTest(unittest.TestCase):

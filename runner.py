@@ -66,6 +66,10 @@ _LIMIT_WORDING_RE = re.compile(
     r"|(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+(?:[\w -]{1,30}\s+)?limit\b"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|usage limit\s+(?:reached|exceeded)\b"
+    r"|usage is used up"
+    r"|\bresource[_ ]exhausted\b"
+    r"|exhausted your (?:[\w -]{1,20}\s+)?(?:capacity|quota|usage|credits)\b"
+    r"|insufficient credits|out of credits"
     r"|\blimit will reset\b"
     r"|overloaded_error"
     r"|please try again in \d",
@@ -85,6 +89,8 @@ _STDOUT_NOTICE_RE = re.compile(
     r"^\s*(?:(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+(?:[\w -]{1,30}\s+)?limit\b"
     r"|(?:your\s+(?:[\w -]{1,30}\s+)?)?limit\s+will\s+reset\b"
     r"|(?:(?:session|weekly|daily|monthly|usage|rate|token|message|plan|account|5[- ]hour|five[- ]hour)\s+){1,2}limit\s+will\s+reset\b"
+    r"|your\s+plan['’]s\s+(?:[\w -]{1,50}\s+)?usage\s+is\s+used\s+up\b"
+    r"|resource[_ ]exhausted\s*:"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|(?:429\s+too many requests|too many requests|rate[- ]?limit\s+(?:exceeded|reached))"
     r"\s*(?:[:.\-·(].*)?$)",
@@ -102,6 +108,8 @@ _STDERR_ERROR_PREFIX_RE = re.compile(
     r"(?:(?:ERROR|FATAL|API\s+Error|Exception|stream\s+error)\s*:"
     r"|\[\s*(?:ERROR|FATAL|API\s+Error)\s*(?:\](?:\s*[:\-])?(?:\s|$)|:)"
     r"|(?-i:ERROR|FATAL)\s+[A-Za-z0-9_.\[\]/@-]{1,60}(?:\s+[A-Za-z0-9_.\[\]/@-]{1,40}){0,2}\s*:"
+    r"|(?:agy|claude|vibe|codex)\s*:"
+    r"|RESOURCE_EXHAUSTED\s*:"
     r"|HTTP(?:/\d+(?:\.\d+)?)?\s+429\b"
     r"|(?:status(?:\s+code)?|error\s+code)\s*[:\s]\s*429\b"
     r"|(?:[A-Za-z_]\w*\.)*(?:RateLimitError|APIStatusError|OverloadedError"
@@ -111,6 +119,8 @@ _STDERR_NOTICE_RE = re.compile(
     r"^\s*(?:(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+(?:[\w -]{1,30}\s+)?limit\b"
     r"|(?:your\s+(?:[\w -]{1,30}\s+)?)?limit\s+will\s+reset\b"
     r"|(?:(?:session|weekly|daily|monthly|usage|rate|token|message|plan|account|5[- ]hour|five[- ]hour)\s+){1,2}limit\s+will\s+reset\b"
+    r"|your\s+plan['’]s\s+(?:[\w -]{1,50}\s+)?usage\s+is\s+used\s+up\b"
+    r"|resource[_ ]exhausted\s*:"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|429\s+too\s+many\s+requests\b"
     r"|too\s+many\s+requests\b"
@@ -762,6 +772,20 @@ def _parse_csv(raw):
     return out
 
 
+def _json_limit_error(parsed):
+    """Copied verbatim from fleet.py: True when a parsed JSON object carries a
+    provider error (top-level or a nested {"event": "result", "result": ...})."""
+    if not isinstance(parsed, dict):
+        return False
+    if parsed.get("type") == "error" or "error" in parsed:
+        return True
+    if parsed.get("event") == "result":
+        result = parsed.get("result")
+        if isinstance(result, dict):
+            return result.get("status") == "RESOURCE_EXHAUSTED" or "error" in result
+    return False
+
+
 def _stdout_limit_line(line):
     """Copied verbatim from fleet.py: whether one trimmed stdout line is the
     provider's own limit error rather than model prose that mentions one. Fail
@@ -776,7 +800,7 @@ def _stdout_limit_line(line):
         parsed = json.loads(line)
     except (ValueError, RecursionError):
         return False
-    return isinstance(parsed, dict) and (parsed.get("type") == "error" or "error" in parsed)
+    return _json_limit_error(parsed)
 
 
 def _stderr_limit_line(line):
@@ -793,7 +817,7 @@ def _stderr_limit_line(line):
         parsed = json.loads(line)
     except (ValueError, RecursionError):
         return False
-    return isinstance(parsed, dict) and (parsed.get("type") == "error" or "error" in parsed)
+    return _json_limit_error(parsed)
 
 
 def limit_error_lines(out_text, err_text):
@@ -821,7 +845,7 @@ def _reset_text(out_text, err_text):
     return "\n".join(matched + [line for line in stderr if line not in matched])
 
 
-def _parse_reset(text, now):
+def _parse_reset(text, now=None):
     """fleet.parse_reset on the RAW adapter output, imported lazily inside
     this function and never copied here. fleet.py parses FLEET_COOLDOWN and
     FLEET_MISMATCH_BENCH at import time, so an invalid value makes the import
@@ -831,6 +855,9 @@ def _parse_reset(text, now):
         return parse_reset(text, now)
     except Exception:
         return None
+
+
+parse_reset = _parse_reset
 
 
 def _mismatch_line(out_s, err_s):

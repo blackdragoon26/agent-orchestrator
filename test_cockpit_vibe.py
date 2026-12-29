@@ -984,3 +984,39 @@ class StderrStatusPatternTest(unittest.TestCase):
         for text in ("quota exceeded", "RESOURCE_EXHAUSTED", "please log in",
                      "Error: permission denied"):
             self.assertTrue(looks_provider_unavailable(text), text)
+
+    def test_real_provider_quota_messages_are_detected(self):
+        messages = (
+            # Mistral Vibe
+            "Error: Your plan's monthly included Vibe usage is used up \u00b7 "
+            "resets 2027-01-01 00:00 UTC. Enable pay-as-you-go to keep going.",
+            # Google Antigravity / Gemini (agy)
+            "agy: 429 RESOURCE_EXHAUSTED: quota exhausted",
+            "Error: RESOURCE_EXHAUSTED: You have exhausted your capacity on this model. "
+            "Your quota will reset after 2h15m.",
+            "You have exhausted your capacity on this model.",
+            "Error: Model quota limit reached. Quota will reset after 3h 20m.",
+            "RESOURCE_EXHAUSTED: Quota exceeded for model Gemini Neon (High). "
+            "Resets at 2026-12-29T12:00:00Z",
+            "agy: error: model quota exhausted, resets in 45m",
+            '{"event": "result", "result": {"status": "RESOURCE_EXHAUSTED", '
+            '"error": "quota exhausted"}}',
+            # Claude
+            "You've hit your limit \u00b7 resets 7pm (Asia/Calcutta)",
+            "You've hit your 5-hour limit \u00b7 resets 9:30pm (UTC)",
+            "claude: 429 RESOURCE_EXHAUSTED: usage limit reached",
+            "Error: You have reached your weekly limit. Resets Jan 2 at 10:00 AM UTC",
+            "Your limit will reset at 3pm",
+        )
+        for text in messages:
+            with self.subTest(text=text):
+                self.assertTrue(looks_provider_unavailable(text), text)
+
+    def test_non_quota_messages_and_bare_limit_are_not_detected(self):
+        for text in ("indexed 1429 files",
+                     "vibe output unreadable",
+                     "vibe exited with status 1",
+                     "limit",
+                     "run interrupted by the time limit"):
+            with self.subTest(text=text):
+                self.assertFalse(looks_provider_unavailable(text), text)

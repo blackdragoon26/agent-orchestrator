@@ -43,7 +43,7 @@ import tempfile
 import threading
 import time
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import budget
@@ -95,6 +95,10 @@ _LIMIT_WORDING_RE = re.compile(
     r"|(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+(?:[\w -]{1,30}\s+)?limit\b"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|usage limit\s+(?:reached|exceeded)\b"
+    r"|usage is used up"
+    r"|\bresource[_ ]exhausted\b"
+    r"|exhausted your (?:[\w -]{1,20}\s+)?(?:capacity|quota|usage|credits)\b"
+    r"|insufficient credits|out of credits"
     r"|\blimit will reset\b"
     r"|overloaded_error"
     r"|please try again in \d",
@@ -114,6 +118,8 @@ _STDOUT_NOTICE_RE = re.compile(
     r"^\s*(?:(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+(?:[\w -]{1,30}\s+)?limit\b"
     r"|(?:your\s+(?:[\w -]{1,30}\s+)?)?limit\s+will\s+reset\b"
     r"|(?:(?:session|weekly|daily|monthly|usage|rate|token|message|plan|account|5[- ]hour|five[- ]hour)\s+){1,2}limit\s+will\s+reset\b"
+    r"|your\s+plan['’]s\s+(?:[\w -]{1,50}\s+)?usage\s+is\s+used\s+up\b"
+    r"|resource[_ ]exhausted\s*:"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|(?:429\s+too many requests|too many requests|rate[- ]?limit\s+(?:exceeded|reached))"
     r"\s*(?:[:.\-·(].*)?$)",
@@ -130,6 +136,8 @@ _STDERR_ERROR_PREFIX_RE = re.compile(
     r"(?:(?:ERROR|FATAL|API\s+Error|Exception|stream\s+error)\s*:"
     r"|\[\s*(?:ERROR|FATAL|API\s+Error)\s*(?:\](?:\s*[:\-])?(?:\s|$)|:)"
     r"|(?-i:ERROR|FATAL)\s+[A-Za-z0-9_.\[\]/@-]{1,60}(?:\s+[A-Za-z0-9_.\[\]/@-]{1,40}){0,2}\s*:"
+    r"|(?:agy|claude|vibe|codex)\s*:"
+    r"|RESOURCE_EXHAUSTED\s*:"
     r"|HTTP(?:/\d+(?:\.\d+)?)?\s+429\b"
     r"|(?:status(?:\s+code)?|error\s+code)\s*[:\s]\s*429\b"
     r"|(?:[A-Za-z_]\w*\.)*(?:RateLimitError|APIStatusError|OverloadedError"
@@ -139,6 +147,8 @@ _STDERR_NOTICE_RE = re.compile(
     r"^\s*(?:(?:you(?:['’]ve|\s+have)\s+)?(?:hit|reached)\s+your\s+(?:[\w -]{1,30}\s+)?limit\b"
     r"|(?:your\s+(?:[\w -]{1,30}\s+)?)?limit\s+will\s+reset\b"
     r"|(?:(?:session|weekly|daily|monthly|usage|rate|token|message|plan|account|5[- ]hour|five[- ]hour)\s+){1,2}limit\s+will\s+reset\b"
+    r"|your\s+plan['’]s\s+(?:[\w -]{1,50}\s+)?usage\s+is\s+used\s+up\b"
+    r"|resource[_ ]exhausted\s*:"
     r"|claude\s+[\w -]{1,30}\s+limit\s+(?:reached|exceeded)\b"
     r"|429\s+too\s+many\s+requests\b"
     r"|too\s+many\s+requests\b"
@@ -162,21 +172,51 @@ _MONTH_PART = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|
 # read as an hour; the word boundary keeps "9:31 PMX" out.
 _CLOCK_PART = (r"(?P<hour>[0-9]{1,2})(?::(?P<minute>[0-9]{2})(?![0-9]))?"
                r"(?:\s*(?P<period>[ap]m)\b)?")
-# "(Asia/Calcutta)" after the clock: the zone the reset time is printed in.
-_ZONE_PART = r"\s*\((?P<zone>[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*)\)"
+# "(Asia/Calcutta)" or bare "UTC"/"GMT" after the clock: the zone the reset
+# time is printed in.
+_ZONE_PART = (r"(?:\s*\((?P<zone>[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*)\)"
+              r"|\s+(?P<bare_zone>UTC|GMT)\b)")
+_ISO_ZONE_PART = (
+    r"(?:(?P<offset>[+-][0-9]{2}:?[0-9]{2})(?![0-9])"
+    r"|\s*(?P<bare_zone>UTC|GMT|Z)\b"
+    r"|\s*\((?P<zone>[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)*)\))"
+)
 # "try again at 9:31 PM", "resets 7:30pm (Asia/Calcutta)", "resets at 07:26",
-# and dated forms like "try again at Dec 8th, 2026 2:46 AM" or "try again at
-# Dec 9th 9:05 PM" (no year: the next such date not in the past).
+# and dated forms like "try again at Dec 8th, 2026 2:46 AM", "try again at
+# Dec 9th 9:05 PM", or "Resets Jan 2 at 10:00 AM UTC" (no year: the next such
+# date not in the past).
 _RESET_AT_RE = re.compile(
-    r"\b(?:(?:try\s+again|resets?)\s+(?:at\s+)?"
+    r"\b(?:(?:try\s+again|will\s+reset|resets?)\s+(?:at\s+)?"
     rf"(?:(?P<mon>{_MONTH_PART})\s+(?P<day>[0-9]{{1,2}})(?:st|nd|rd|th)?\s*,?\s*"
-    rf"(?:(?P<year>[0-9]{{4}})\s*,?\s*)?)?"
+    rf"(?:(?P<year>[0-9]{{4}})\s*,?\s*)?(?:at\s+)?)?"
     rf"{_CLOCK_PART})"
     rf"(?:{_ZONE_PART})?",
     re.I)
-_RESET_IN_RE = re.compile(
-    rf"\b(?:(?:try\s+again|resets?)\s+in\s+(?P<duration>(?:{_DURATION_PART}\s*)+))",
+# ISO timestamps after "resets"/"resets at"/"try again at":
+# "resets 2027-01-01 00:00 UTC" and "Resets at 2026-12-29T12:00:00Z".
+_RESET_ISO_RE = re.compile(
+    r"\b(?:try\s+again|will\s+reset|resets?)\s+(?:at\s+)?"
+    r"(?P<year>[0-9]{4})-(?P<month>[0-9]{2})-(?P<day>[0-9]{2})"
+    r"[T ](?P<hour>[0-9]{2}):(?P<minute>[0-9]{2})(?::(?P<second>[0-9]{2})(?:\.[0-9]+)?)?(?![0-9])"
+    rf"{_ISO_ZONE_PART}?",
     re.I)
+_RESET_IN_RE = re.compile(
+    rf"\b(?:(?:try\s+again|will\s+reset|resets?)\s+(?:in|after)\s+(?P<duration>(?:{_DURATION_PART}\s*)+))",
+    re.I)
+
+
+def _json_limit_error(parsed):
+    """True when a parsed JSON object carries a provider error (top-level or a
+    nested {"event": "result", "result": {"status": "RESOURCE_EXHAUSTED"|error}})."""
+    if not isinstance(parsed, dict):
+        return False
+    if parsed.get("type") == "error" or "error" in parsed:
+        return True
+    if parsed.get("event") == "result":
+        result = parsed.get("result")
+        if isinstance(result, dict):
+            return result.get("status") == "RESOURCE_EXHAUSTED" or "error" in result
+    return False
 
 
 def _stdout_limit_line(line):
@@ -192,7 +232,7 @@ def _stdout_limit_line(line):
         parsed = json.loads(line)
     except (ValueError, RecursionError):
         return False
-    return isinstance(parsed, dict) and (parsed.get("type") == "error" or "error" in parsed)
+    return _json_limit_error(parsed)
 
 
 def _stderr_limit_line(line):
@@ -209,7 +249,7 @@ def _stderr_limit_line(line):
         parsed = json.loads(line)
     except (ValueError, RecursionError):
         return False
-    return isinstance(parsed, dict) and (parsed.get("type") == "error" or "error" in parsed)
+    return _json_limit_error(parsed)
 
 
 def limit_error_lines(out_text, err_text):
@@ -262,6 +302,7 @@ _ZONE_ALIASES = {
     "us/alaska": "America/Anchorage",
     "us/hawaii": "Pacific/Honolulu",
     "gmt": "UTC",
+    "utc": "UTC",
     "etc/gmt": "UTC",
     "etc/utc": "UTC",
     "z": "UTC",
@@ -339,7 +380,7 @@ def _at_reset(match, now, deadline):
     if hour > 23 or minute > 59:
         return None
 
-    zone_name = match["zone"]
+    zone_name = match["zone"] or match["bare_zone"]
     tz = _zone(zone_name)
     if zone_name and tz is None:
         # an unknown printed zone leaves the clock unreadable: guessing this
@@ -371,6 +412,34 @@ def _at_reset(match, now, deadline):
     return None
 
 
+def _iso_reset(match, now, deadline):
+    """The epoch an ISO timestamp after "resets"/"try again" prints, or None
+    when invalid or outside (now, deadline]."""
+    year = int(match["year"])
+    month = int(match["month"])
+    day_num = int(match["day"])
+    hour = int(match["hour"])
+    minute = int(match["minute"])
+    second = int(match["second"] or 0)
+    if hour > 23 or minute > 59 or second > 59:
+        return None
+    offset = match["offset"]
+    if offset is not None:
+        sign = 1 if offset[0] == "+" else -1
+        digits = offset[1:].replace(":", "")
+        oh, om = int(digits[:2]), int(digits[2:])
+        if oh > 23 or om > 59:
+            return None
+        tz = timezone(timedelta(minutes=sign * (oh * 60 + om)))
+    else:
+        zone_name = match["zone"] or match["bare_zone"]
+        tz = _zone(zone_name)
+        if zone_name and tz is None:
+            return None
+    return _clock_epoch((year, month, day_num, hour, minute, second),
+                        now, deadline, tz)
+
+
 def parse_reset(text, now=None) -> float | None:
     """Return the first printed reset as an epoch in the next eight days.
 
@@ -382,6 +451,10 @@ def parse_reset(text, now=None) -> float | None:
         now = time.time()
     deadline = now + _MAX_RESET_DELAY
     found = []
+    for match in _RESET_ISO_RE.finditer(text or ""):
+        reset = _iso_reset(match, now, deadline)
+        if reset is not None:
+            found.append((match.start(), reset))
     for match in _RESET_AT_RE.finditer(text or ""):
         reset = _at_reset(match, now, deadline)
         if reset is not None:

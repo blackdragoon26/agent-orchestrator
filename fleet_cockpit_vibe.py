@@ -89,7 +89,13 @@ class VibeFailure(ProviderUnavailableError):
 QUOTA_PHRASES = ("resource_exhausted", "resource exhausted",
                  "quota", "rate limit", "rate_limit", "rate-limited",
                  "too many requests", "usage limit", "usage_limit",
+                 "usage is used up", "exhausted your capacity",
                  "insufficient credits", "out of credits", "exceeded your")
+QUOTA_PATTERNS = (
+    re.compile(r"\b(?:hit|reached)\s+your\s+(?:[\w -]{1,30}\s+)?limit\b"),
+    re.compile(r"\blimit\s+will\s+reset\b"),
+    re.compile(r"\bexhausted\s+your\s+(?:[\w -]{1,20}\s+)?(?:capacity|quota|usage|credits)\b"),
+)
 AUTH_PHRASES = ("unauthorized", "unauthenticated", "not signed in",
                 "signed out", "login required", "please log in",
                 "auth failed", "authentication failed", "invalid api key",
@@ -105,7 +111,7 @@ def looks_provider_unavailable(text):
     haystack = (text or "").lower()
     if not haystack:
         return False
-    for pattern in STATUS_CODE_PATTERNS:
+    for pattern in STATUS_CODE_PATTERNS + QUOTA_PATTERNS:
         if pattern.search(haystack):
             return True
     for phrase in QUOTA_PHRASES + AUTH_PHRASES:
