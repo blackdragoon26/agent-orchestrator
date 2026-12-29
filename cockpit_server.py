@@ -90,7 +90,6 @@ from fleet_cockpit_claude import (DEFAULT_EFFORT as CLAUDE_DEFAULT_EFFORT,
                                   ClaudeRunner, ClaudeSessions)
 from fleet_cockpit_vibe import (ConfirmWaits, ProviderUnavailableError,
                                 SessionEnvMixin, VibeFailure, VibeRunner, tail)
-import fleet
 import fleet_ai_config
 import fleet_cockpit_chat
 import fleet_notes
@@ -4071,6 +4070,10 @@ QUOTA_CONTINUE_PROMPT = (
     "[auto] AI provider is available again. "
     "Continue from where you left off and finish the current job."
 )
+QUOTA_CONTINUE_WITH_TEXT_PROMPT = (
+    QUOTA_CONTINUE_PROMPT
+    + "\n\nOriginal message to handle if not already completed:\n%s"
+)
 REVIEW_CONTINUE_PROMPT = (
     "[auto] Code review did not pass (%s). "
     "Fix the remaining issues, verify the relevant tests, and finish the current job."
@@ -4149,6 +4152,15 @@ def _conversation_providers(state, conversation, errors=()):
     return providers
 
 
+def _parse_reset(text, now=None):
+    """Best-effort quota reset parser via lazy ``fleet`` import."""
+    try:
+        import fleet
+        return fleet.parse_reset(text, now=now)
+    except Exception:
+        return None
+
+
 def _compute_quota_resume_at(state, conversation, error):
     """Earliest future reset + 60s across primary/fallback errors and active
     benches for this conversation's actual providers, or ``now + cooldown``."""
@@ -4158,12 +4170,12 @@ def _compute_quota_resume_at(state, conversation, error):
     for err in all_errors:
         msg = str(getattr(err, "message", "") or "")
         if msg:
-            parsed = fleet.parse_reset(msg, now=now)
+            parsed = _parse_reset(msg, now=now)
             if parsed is not None and parsed > now:
                 candidates.append(float(parsed))
         raw = getattr(err, "raw", None)
         if raw:
-            parsed = fleet.parse_reset(redact.redact(str(raw)), now=now)
+            parsed = _parse_reset(redact.redact(str(raw)), now=now)
             if parsed is not None and parsed > now:
                 candidates.append(float(parsed))
     allowed = _conversation_providers(state, conversation, errors=all_errors)
@@ -4393,9 +4405,14 @@ class MessageQueueDispatcher:
                 waiting_tasks.append(tid)
         turn_live = self.state.active_turns.get(conversation_id) is not None
         confirm_live = self.state.confirms.pending(conversation_id) is not None
-        needs_continue = bool(job.get("needs_continue") or job.get("review_failed"))
-        continue_reason = ("review_failed" if job.get("review_failed")
-                           else str(job.get("continue_reason") or ""))
+        pending_user_text = str(job.get("pending_user_text") or "")
+        needs_continue = bool(job.get("needs_continue") or job.get("review_failed")
+                              or pending_user_text)
+        continue_reason = (
+            "review_failed" if job.get("review_failed")
+            else (str(job.get("continue_reason") or "")
+                  or ("quota" if pending_user_text else ""))
+        )
         stuck_paused = bool(job.get("stuck_paused"))
         stuck_reason = str(job.get("stuck_reason") or "")
         resume_at = float(job.get("resume_at") or 0.0)
@@ -4435,10 +4452,11 @@ class MessageQueueDispatcher:
                 acted.append((cid, outcome))
         return acted
 
-    def _start_continue(self, conversation_id, prompt):
+    def _start_continue(self, conversation_id, prompt, replaying_pending=False):
         try:
             start_async_turn(self.state, conversation_id, prompt,
-                             is_continue=True)
+                             is_continue=True,
+                             replaying_pending=replaying_pending)
             return True
         except HttpError:
             return False
@@ -4588,27 +4606,39 @@ class MessageQueueDispatcher:
                     return "paused"
                 nudge_boss = bool(self.auto_nudge_boss)
                 outcome = "waiting_tasks"
-            elif job.get("needs_continue"):
+            elif (not job.get("stuck_paused")
+                  and (job.get("needs_continue") or job.get("pending_user_text"))):
                 # 4. Turn stopped at a limit or quota wait -> continue the old job first.
                 attempts = int(job.get("continue_attempts") or 0)
                 reason = str(job.get("continue_reason") or "")
                 detail = str(job.get("continue_detail") or reason
                              or "limit reached")
-                is_quota_continue = (reason == "quota")
+                pending_text = str(job.get("pending_user_text") or "")
+                is_quota_continue = (
+                    reason == "quota"
+                    or (not job.get("needs_continue") and bool(pending_text))
+                )
                 if is_quota_continue or attempts < self.max_auto_continues:
                     next_attempts = attempts if is_quota_continue else attempts + 1
+                    prev_needs_continue = bool(job.get("needs_continue"))
                     store.update_job_state(
                         conversation_id,
                         needs_continue=False,
                         continue_attempts=next_attempts,
                     )
-                    prompt = (QUOTA_CONTINUE_PROMPT if is_quota_continue
-                              else (LIMIT_CONTINUE_PROMPT % detail))
-                    if self._start_continue(conversation_id, prompt):
+                    if is_quota_continue:
+                        prompt = (QUOTA_CONTINUE_WITH_TEXT_PROMPT % pending_text
+                                  if pending_text else QUOTA_CONTINUE_PROMPT)
+                    else:
+                        prompt = LIMIT_CONTINUE_PROMPT % detail
+                    if self._start_continue(
+                        conversation_id, prompt,
+                        replaying_pending=(is_quota_continue and bool(pending_text)),
+                    ):
                         return "continued"
                     store.update_job_state(
                         conversation_id,
-                        needs_continue=True,
+                        needs_continue=prev_needs_continue,
                         continue_attempts=attempts,
                     )
                     return "busy"
@@ -7382,7 +7412,9 @@ def run_turn(state, conversation, text, stop=None, finish_board=True):
 
 
 def _record_turn_job_outcome(state, conversation_id, run, failed, stopped,
-                             auto=None, failure_reason="", quota_until=0.0):
+                             auto=None, failure_reason="", quota_until=0.0,
+                             text="", is_continue=False,
+                             replaying_pending=False):
     """Persist whether ``conversation_id``'s current job finished or must continue."""
     store = getattr(state, "store", None)
     if store is None or not hasattr(store, "update_job_state"):
@@ -7393,6 +7425,13 @@ def _record_turn_job_outcome(state, conversation_id, run, failed, stopped,
         stop_kind = str(getattr(run, "stop_kind", "") or "")
         limit_reason = str(getattr(run, "limit_reason", "") or "")
         user_stopped = bool(stopped or stop_kind == "user_stop")
+        prev_job = (store.get_job_state(conversation_id)
+                    if hasattr(store, "get_job_state") else {})
+        has_parked_user = bool(str(prev_job.get("pending_user_text") or ""))
+        keep_parked_user = bool(
+            has_parked_user
+            and (auto is not None or (is_continue and not replaying_pending))
+        )
 
         if user_stopped:
             # An explicit user stop (ctrl+x) always wins over quota pause,
@@ -7411,6 +7450,7 @@ def _record_turn_job_outcome(state, conversation_id, run, failed, stopped,
                 review_failed=False,
                 continue_reason="",
                 continue_detail="",
+                pending_user_text="",
                 stuck_paused=False,
                 stuck_reason="",
             )
@@ -7420,19 +7460,22 @@ def _record_turn_job_outcome(state, conversation_id, run, failed, stopped,
             # Provider quota/outage pause: park until resume_at without setting
             # stuck_paused or incrementing continue_attempts.
             if auto is None:
-                store.update_job_state(
-                    conversation_id,
-                    turn_in_progress=False,
-                    resume_at=float(quota_until),
-                    needs_continue=True,
-                    continue_reason="quota",
-                    continue_detail=str(failure_reason or "provider unavailable")[:400],
-                    stuck_paused=False,
-                    stuck_reason="",
-                )
+                fields = {
+                    "turn_in_progress": False,
+                    "resume_at": float(quota_until),
+                    "needs_continue": True,
+                    "continue_reason": "quota",
+                    "continue_detail": str(failure_reason or "provider unavailable")[:400],
+                    "stuck_paused": False,
+                    "stuck_reason": "",
+                }
+                if not is_continue and isinstance(text, str) and text.strip():
+                    fields["pending_user_text"] = text
+                store.update_job_state(conversation_id, **fields)
             else:
-                # Auto-wake hit quota: leave needs_continue/continue_reason
-                # untouched and do NOT mark_job_task_handled (watcher requeues).
+                # Auto-wake hit quota: leave needs_continue/continue_reason/
+                # pending_user_text untouched and do NOT mark_job_task_handled
+                # (watcher requeues).
                 store.update_job_state(
                     conversation_id,
                     turn_in_progress=False,
@@ -7451,70 +7494,108 @@ def _record_turn_job_outcome(state, conversation_id, run, failed, stopped,
             if tid and st and hasattr(store, "mark_job_task_handled"):
                 store.mark_job_task_handled(conversation_id, tid, st)
         if failed:
-            # Pause the queue on a non-quota failed turn so the periodic
-            # dispatcher never burns through remaining queued messages.
-            reason = str(failure_reason or "turn failed")[:400]
-            store.update_job_state(
-                conversation_id,
-                turn_in_progress=False,
-                resume_at=0.0,
-                needs_continue=False,
-                review_failed=False,
-                stuck_paused=True,
-                stuck_reason=reason,
-            )
-            return
-        if review_failed:
-            store.update_job_state(
-                conversation_id,
-                turn_in_progress=False,
-                resume_at=0.0,
-                needs_continue=True,
-                review_failed=True,
-                review_detail=review_detail or "code review did not pass",
-                continue_reason="review_failed",
-                continue_detail=review_detail or "code review did not pass",
-                stuck_paused=False,
-                stuck_reason="",
-            )
-            return
-        if stop_kind == "limit":
-            # Waiting for an active worker task must never count as stuck or
-            # trigger a redundant auto-continue loop: BossAutoWatcher will wake
-            # this conversation when the worker task finishes.
-            if conversation_has_active_worker_tasks(state, conversation_id):
-                store.update_job_state(
-                    conversation_id,
-                    turn_in_progress=False,
-                    resume_at=0.0,
-                    needs_continue=False,
-                    review_failed=False,
-                    continue_attempts=0,
-                    stuck_paused=False,
-                    stuck_reason="",
-                )
-            else:
+            if keep_parked_user:
                 store.update_job_state(
                     conversation_id,
                     turn_in_progress=False,
                     resume_at=0.0,
                     needs_continue=True,
                     review_failed=False,
-                    continue_reason="limit",
-                    continue_detail=limit_reason or "stopped at limit",
+                    continue_reason="quota",
                     stuck_paused=False,
                     stuck_reason="",
                 )
+            else:
+                # Pause the queue on a non-quota failed turn so the periodic
+                # dispatcher never burns through remaining queued messages.
+                reason = str(failure_reason or "turn failed")[:400]
+                store.update_job_state(
+                    conversation_id,
+                    turn_in_progress=False,
+                    resume_at=0.0,
+                    needs_continue=False,
+                    review_failed=False,
+                    pending_user_text="",
+                    stuck_paused=True,
+                    stuck_reason=reason,
+                )
+            return
+        if review_failed:
+            fields = {
+                "turn_in_progress": False,
+                "resume_at": 0.0,
+                "needs_continue": True,
+                "review_failed": True,
+                "review_detail": review_detail or "code review did not pass",
+                "continue_reason": "review_failed",
+                "continue_detail": review_detail or "code review did not pass",
+                "stuck_paused": False,
+                "stuck_reason": "",
+            }
+            if not keep_parked_user:
+                fields["pending_user_text"] = ""
+            store.update_job_state(conversation_id, **fields)
+            return
+        if stop_kind == "limit":
+            # Waiting for an active worker task must never count as stuck or
+            # trigger a redundant auto-continue loop: BossAutoWatcher will wake
+            # this conversation when the worker task finishes.
+            if conversation_has_active_worker_tasks(state, conversation_id):
+                fields = {
+                    "turn_in_progress": False,
+                    "resume_at": 0.0,
+                    "needs_continue": bool(keep_parked_user),
+                    "review_failed": False,
+                    "continue_attempts": 0,
+                    "stuck_paused": False,
+                    "stuck_reason": "",
+                }
+                if keep_parked_user:
+                    fields["continue_reason"] = "quota"
+                else:
+                    fields["pending_user_text"] = ""
+                store.update_job_state(conversation_id, **fields)
+            else:
+                fields = {
+                    "turn_in_progress": False,
+                    "resume_at": 0.0,
+                    "needs_continue": True,
+                    "review_failed": False,
+                    "continue_reason": "limit",
+                    "continue_detail": limit_reason or "stopped at limit",
+                    "stuck_paused": False,
+                    "stuck_reason": "",
+                }
+                if not keep_parked_user:
+                    fields["pending_user_text"] = ""
+                store.update_job_state(conversation_id, **fields)
             return
         # Clean completion!
         if auto is not None:
             # Auto-wake succeeded cleanly: clear resume_at and continue_attempts
-            # while preserving any pre-existing needs_continue (e.g. a parked
-            # user turn waiting behind the auto-wake).
+            # while preserving any pre-existing needs_continue / pending_user_text
+            # (e.g. a parked user turn waiting behind the auto-wake).
             store.update_job_state(
                 conversation_id,
                 turn_in_progress=False,
                 resume_at=0.0,
+                continue_attempts=0,
+                stuck_paused=False,
+                stuck_reason="",
+            )
+        elif keep_parked_user:
+            # A limit-continue or review-fix turn for an earlier auto-wake
+            # finished cleanly: restore quota continue so post-turn dispatch
+            # immediately replays the parked user turn.
+            store.update_job_state(
+                conversation_id,
+                turn_in_progress=False,
+                resume_at=0.0,
+                needs_continue=True,
+                continue_reason="quota",
+                continue_detail="",
+                review_failed=False,
+                review_detail="",
                 continue_attempts=0,
                 stuck_paused=False,
                 stuck_reason="",
@@ -7530,6 +7611,7 @@ def _record_turn_job_outcome(state, conversation_id, run, failed, stopped,
                 continue_reason="",
                 continue_detail="",
                 continue_attempts=0,
+                pending_user_text="",
                 stuck_paused=False,
                 stuck_reason="",
             )
@@ -7537,7 +7619,8 @@ def _record_turn_job_outcome(state, conversation_id, run, failed, stopped,
         pass
 
 
-def _async_turn(state, conversation_id, text, lock, stop=None, auto=None):
+def _async_turn(state, conversation_id, text, lock, stop=None, auto=None,
+                is_continue=False, replaying_pending=False):
     """Body of an asynchronous turn: run it, record a plain-English failure
     message when it cannot finish, then clear the live turn and free the
     conversation. Never raises into the request thread that started it.
@@ -7625,10 +7708,9 @@ def _async_turn(state, conversation_id, text, lock, stop=None, auto=None):
     finally:
         _record_turn_job_outcome(state, conversation_id, run, failed, stopped,
                                  auto=auto, failure_reason=failure_reason,
-                                 quota_until=quota_until)
-        if auto is not None:
-            finish_boss_auto_turn(state, auto, message, stopped=stopped,
-                                  requeue=bool(quota_until > 0.0 and not stopped))
+                                 quota_until=quota_until, text=text,
+                                 is_continue=is_continue,
+                                 replaying_pending=replaying_pending)
         state.active_turns.finish(conversation_id,
                                   status="stopped" if stopped else status)
         state.end_stop_signal(conversation_id)
@@ -7636,6 +7718,9 @@ def _async_turn(state, conversation_id, text, lock, stop=None, auto=None):
             lock.release()
         except RuntimeError:
             pass
+        if auto is not None:
+            finish_boss_auto_turn(state, auto, message, stopped=stopped,
+                                  requeue=bool(quota_until > 0.0 and not stopped))
     if auto is None and isinstance(message, dict) and not stopped:
         announce_chat_reply(state, conversation_id, message)
     dispatcher = getattr(state, "queue_dispatcher", None)
@@ -7656,7 +7741,8 @@ def _store_turn_failure(state, conversation_id, reason):
         pass
 
 
-def start_async_turn(state, conversation_id, text, auto=None, is_continue=False):
+def start_async_turn(state, conversation_id, text, auto=None, is_continue=False,
+                     replaying_pending=False):
     """Start one user message in a background thread and answer 202 straight
     away, so a long multi-step turn never hits a client HTTP timeout.
 
@@ -7732,9 +7818,11 @@ def start_async_turn(state, conversation_id, text, auto=None, is_continue=False)
             machine=fleet_cockpit_chat.local_machine(),
             short_name=turn_name)
         signal = state.begin_stop_signal(conversation_id)
-        thread = threading.Thread(target=_async_turn,
-                                  args=(state, conversation_id, text, lock, signal, auto),
-                                  name="cockpit-turn", daemon=True)
+        thread = threading.Thread(
+            target=_async_turn,
+            args=(state, conversation_id, text, lock, signal, auto,
+                  bool(is_continue), bool(replaying_pending)),
+            name="cockpit-turn", daemon=True)
         if hasattr(state, "_turn_threads_lock") and hasattr(state, "_turn_threads"):
             with state._turn_threads_lock:
                 state._turn_threads = [t for t in state._turn_threads if t.is_alive()]

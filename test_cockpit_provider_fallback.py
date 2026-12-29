@@ -23,6 +23,8 @@ import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -981,6 +983,92 @@ class QuotaResumeCalculationTest(unittest.TestCase):
         self.assertEqual(qa.benches(), {"antigravity": 2500.0, "vibe": 3000.0})
         mode[0] = "404"
         self.assertEqual(qa.benches(), {})
+
+    def test_first_turn_quota_twice_preserves_pending_text_and_replays_once(self):
+        vibe = FakeVibe([
+            ProviderUnavailableError("vibe", "quota hit 1", raw="resets in 5m"),
+            ProviderUnavailableError("vibe", "quota hit 2", raw="resets in 5m"),
+            finished("handled original request"),
+        ])
+        vibe.provider = "vibe"
+        state = self._make_state(
+            {"vibe": vibe},
+            primary_role=FALLBACK_ROLE,
+            fallback_role=None,
+        )
+
+        # Turn 1 (first turn of conversation) hits quota -> saves pending_user_text.
+        cockpit_server.start_async_turn(state, self.cid, "please deploy the fix")
+        state.join_turns(timeout=5.0)
+        job1 = self.store.get_job_state(self.cid)
+        self.assertTrue(job1["needs_continue"])
+        self.assertEqual(job1["continue_reason"], "quota")
+        self.assertEqual(job1["pending_user_text"], "please deploy the fix")
+        self.assertIn(self.cid, self.store.conversations_with_pending_work())
+        view1 = state.queue_dispatcher.job_status_view(self.cid)
+        self.assertTrue(view1["needs_continue"])
+        self.assertEqual(view1["continue_reason"], "quota")
+
+        # Retry 1 hits quota again -> original pending_user_text is preserved.
+        self.now[0] = job1["resume_at"] + 1.0
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "continued")
+        state.join_turns(timeout=5.0)
+        job2 = self.store.get_job_state(self.cid)
+        self.assertTrue(job2["needs_continue"])
+        self.assertEqual(job2["continue_reason"], "quota")
+        self.assertEqual(job2["pending_user_text"], "please deploy the fix")
+        self.assertIn(cockpit_server.QUOTA_CONTINUE_PROMPT, vibe.calls[1]["prompt"])
+        self.assertIn("please deploy the fix", vibe.calls[1]["prompt"])
+
+        # Retry 2 succeeds -> clears pending_user_text, no duplicate [auto] rows.
+        self.now[0] = job2["resume_at"] + 1.0
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "continued")
+        state.join_turns(timeout=5.0)
+        job3 = self.store.get_job_state(self.cid)
+        self.assertFalse(job3["needs_continue"])
+        self.assertEqual(job3["resume_at"], 0.0)
+        self.assertEqual(job3["pending_user_text"], "")
+        self.assertFalse(job3["stuck_paused"])
+        self.assertEqual(len(vibe.calls), 3)
+        self.assertIn(cockpit_server.QUOTA_CONTINUE_PROMPT, vibe.calls[2]["prompt"])
+        self.assertIn("please deploy the fix", vibe.calls[2]["prompt"])
+
+        msgs = self.store.read_messages(self.cid)
+        user_rows = [m["text"] for m in msgs if m["role"] == "user"]
+        auto_rows = [t for t in user_rows if t.startswith("[auto]")]
+        self.assertEqual(user_rows[0], "please deploy the fix")
+        self.assertEqual(len(auto_rows), 1)
+        self.assertEqual(msgs[-1]["role"], "assistant")
+        self.assertEqual(msgs[-1]["text"], "handled original request")
+
+    def test_subprocess_import_cockpit_server_with_invalid_fleet_env_vars(self):
+        env = dict(os.environ)
+        env["FLEET_COOLDOWN"] = "not-an-int"
+        env["FLEET_MISMATCH_BENCH"] = "also-invalid"
+        script = (
+            "import cockpit_server\n"
+            "from fleet_cockpit_vibe import ProviderUnavailableError\n"
+            "class _S:\n"
+            "    clock = staticmethod(lambda: 1000.0)\n"
+            "    quota_cooldown = None\n"
+            "    chat = None\n"
+            "    queue_actions = None\n"
+            "    runners = {}\n"
+            "    fallback_role = None\n"
+            "err = ProviderUnavailableError('vibe', 'quota', raw='resets in 5m')\n"
+            "until = cockpit_server._compute_quota_resume_at(_S(), {}, err)\n"
+            "assert until == 1000.0 + cockpit_server.DEFAULT_QUOTA_COOLDOWN, until\n"
+        )
+        repo_dir = str(Path(__file__).resolve().parent)
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=repo_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
 
 if __name__ == "__main__":

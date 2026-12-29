@@ -944,6 +944,7 @@ class AutoWakeQuotaResumeTest(unittest.TestCase):
         job = self.store.get_job_state(self.cid)
         self.assertTrue(job["needs_continue"])
         self.assertEqual(job["continue_reason"], "quota")
+        self.assertEqual(job["pending_user_text"], "follow up while worker runs")
         self.assertIn("t_work1", job["tracked_tasks"])
         resume_at = job["resume_at"]
         self.assertGreater(resume_at, self.now[0])
@@ -967,11 +968,190 @@ class AutoWakeQuotaResumeTest(unittest.TestCase):
         self.assertEqual(len(seen_prompts), 3)
         self.assertIn("follow up while worker runs", seen_prompts[0])
         self.assertIn("t_work1 is ready", seen_prompts[1])
-        self.assertEqual(seen_prompts[2], cockpit_server.QUOTA_CONTINUE_PROMPT)
+        self.assertIn(cockpit_server.QUOTA_CONTINUE_PROMPT, seen_prompts[2])
+        self.assertIn("follow up while worker runs", seen_prompts[2])
         job_done = self.store.get_job_state(self.cid)
         self.assertEqual(job_done["resume_at"], 0.0)
         self.assertFalse(job_done["needs_continue"])
+        self.assertEqual(job_done["pending_user_text"], "")
         self.assertFalse(job_done["stuck_paused"])
+
+    def test_parked_user_turn_survives_autowake_hitting_limit(self):
+        queue = _TaskDetailQueue([task("t_lim1", "running", 1.0)])
+        seen_prompts = []
+
+        def handler(idx, kind, sid, workdir, prompt, out, on_step=None, budget=None):
+            seen_prompts.append(prompt)
+            if idx == 0:
+                raise fleet_cockpit_vibe.ProviderUnavailableError(
+                    "vibe", "quota hit", raw="resets in 5m")
+            if idx == 1:
+                return fleet_cockpit_vibe.TurnResult(
+                    reply="partial auto-wake", stopped=True, usage=None,
+                    stop_reason="max_tokens", steps=1)
+            return fleet_cockpit_vibe.TurnResult(
+                reply="ok %d" % idx, stopped=False, usage=None,
+                stop_reason="", steps=1)
+
+        state = self._make_state(_AutoScriptedVibe(handler), queue)
+        self.assertIsNone(state.boss_auto.tick())
+        self.store.record_task(self.cid, "t_lim1")
+        self.store.record_job_task(self.cid, "t_lim1")
+
+        cockpit_server.start_async_turn(state, self.cid, "parked across limit")
+        state.join_turns(timeout=5.0)
+        job = self.store.get_job_state(self.cid)
+        self.assertEqual(job["pending_user_text"], "parked across limit")
+        resume_at = job["resume_at"]
+
+        queue.set_status("t_lim1", READY)
+        self.now[0] = resume_at + 1.0
+        self.assertEqual(state.boss_auto.tick(), "t_lim1")
+        state.join_turns(timeout=5.0)
+
+        self.assertEqual(len(seen_prompts), 4)
+        self.assertIn("parked across limit", seen_prompts[0])
+        self.assertIn("t_lim1 is ready", seen_prompts[1])
+        self.assertIn("max_tokens", seen_prompts[2])
+        self.assertIn(cockpit_server.QUOTA_CONTINUE_PROMPT, seen_prompts[3])
+        self.assertIn("parked across limit", seen_prompts[3])
+        job_done = self.store.get_job_state(self.cid)
+        self.assertEqual(job_done["resume_at"], 0.0)
+        self.assertFalse(job_done["needs_continue"])
+        self.assertEqual(job_done["pending_user_text"], "")
+        self.assertFalse(job_done["stuck_paused"])
+
+    def test_parked_user_turn_survives_autowake_vibe_failure_and_review_failed(self):
+        queue = _TaskDetailQueue([task("t_err1", "running", 1.0)])
+        seen_prompts = []
+
+        def handler(idx, kind, sid, workdir, prompt, out, on_step=None, budget=None):
+            seen_prompts.append(prompt)
+            if idx == 0:
+                raise fleet_cockpit_vibe.ProviderUnavailableError(
+                    "vibe", "quota hit", raw="resets in 5m")
+            if idx == 1:
+                raise fleet_cockpit_vibe.VibeFailure("unexpected tool error")
+            if idx == 3:
+                raise fleet_cockpit_vibe.ProviderUnavailableError(
+                    "vibe", "quota hit again", raw="resets in 5m")
+            return fleet_cockpit_vibe.TurnResult(
+                reply="ok %d" % idx, stopped=False, usage=None,
+                stop_reason="", steps=1)
+
+        state = self._make_state(_AutoScriptedVibe(handler), queue)
+        self.assertIsNone(state.boss_auto.tick())
+        self.store.record_task(self.cid, "t_err1")
+        self.store.record_job_task(self.cid, "t_err1")
+
+        # Part 1: Auto-wake raises non-quota VibeFailure -> parked user turn
+        # stays intact and queue is NOT frozen with stuck_paused.
+        cockpit_server.start_async_turn(state, self.cid, "parked across error")
+        state.join_turns(timeout=5.0)
+        resume_at = self.store.get_job_state(self.cid)["resume_at"]
+        queue.set_status("t_err1", READY)
+        self.now[0] = resume_at + 1.0
+        self.assertEqual(state.boss_auto.tick(), "t_err1")
+        state.join_turns(timeout=5.0)
+
+        job_mid = self.store.get_job_state(self.cid)
+        self.assertFalse(job_mid["stuck_paused"])
+        self.assertTrue(job_mid["needs_continue"])
+        self.assertEqual(job_mid["continue_reason"], "quota")
+        self.assertEqual(job_mid["pending_user_text"], "parked across error")
+
+        self.assertEqual(state.queue_dispatcher.maybe_dispatch(self.cid), "continued")
+        state.join_turns(timeout=5.0)
+        self.assertIn(cockpit_server.QUOTA_CONTINUE_PROMPT, seen_prompts[2])
+        self.assertIn("parked across error", seen_prompts[2])
+        self.assertEqual(self.store.get_job_state(self.cid)["pending_user_text"], "")
+
+        # Part 2: Auto-wake hits review_failed -> review-fix runs, then parked
+        # user turn replays immediately.
+        queue.set_tasks([task("t_err1", READY, 1.0), task("t_rev1", "running", 2.0)])
+        self.assertIsNone(state.boss_auto.tick())
+        self.store.record_task(self.cid, "t_rev1")
+        self.store.record_job_task(self.cid, "t_rev1")
+
+        cockpit_server.start_async_turn(state, self.cid, "parked across review")
+        state.join_turns(timeout=5.0)
+        resume_at_2 = self.store.get_job_state(self.cid)["resume_at"]
+        self.assertEqual(self.store.get_job_state(self.cid)["pending_user_text"],
+                         "parked across review")
+
+        orig_run_turn_full = cockpit_server.run_turn_full
+
+        def wrapped_run_turn_full(st, conv, txt, stop=None, finish_board=True):
+            res = orig_run_turn_full(st, conv, txt, stop=stop,
+                                     finish_board=finish_board)
+            if "t_rev1 is ready" in txt:
+                res.review_failed = True
+                res.review_detail = "missing edge case"
+            return res
+
+        cockpit_server.run_turn_full = wrapped_run_turn_full
+        self.addCleanup(setattr, cockpit_server, "run_turn_full", orig_run_turn_full)
+
+        queue.set_status("t_rev1", READY)
+        self.now[0] = resume_at_2 + 1.0
+        self.assertEqual(state.boss_auto.tick(), "t_rev1")
+        state.join_turns(timeout=5.0)
+
+        # idx 3: user turn (quota), idx 4: auto-wake (review_failed),
+        # idx 5: review-fix continue, idx 6: parked user text replay
+        self.assertEqual(len(seen_prompts), 7)
+        self.assertIn("parked across review", seen_prompts[3])
+        self.assertIn("t_rev1 is ready", seen_prompts[4])
+        self.assertIn("missing edge case", seen_prompts[5])
+        self.assertIn(cockpit_server.QUOTA_CONTINUE_PROMPT, seen_prompts[6])
+        self.assertIn("parked across review", seen_prompts[6])
+        job_end = self.store.get_job_state(self.cid)
+        self.assertFalse(job_end["needs_continue"])
+        self.assertFalse(job_end["review_failed"])
+        self.assertEqual(job_end["pending_user_text"], "")
+        self.assertFalse(job_end["stuck_paused"])
+
+    def test_finish_boss_auto_turn_runs_after_active_turns_finish_and_unlock(self):
+        queue = _TaskDetailQueue([task("t_fin1", "queued", 1.0)])
+
+        def handler(idx, kind, sid, workdir, prompt, out, on_step=None, budget=None):
+            return fleet_cockpit_vibe.TurnResult(
+                reply="done fin1", stopped=False, usage=None,
+                stop_reason="", steps=1)
+
+        state = self._make_state(_AutoScriptedVibe(handler), queue)
+        self.assertIsNone(state.boss_auto.tick())
+        queue.set_status("t_fin1", READY)
+
+        observed = {}
+        orig_finish = cockpit_server.finish_boss_auto_turn
+
+        def spy_finish(st, auto, message, stopped=False, requeue=False):
+            observed["active_turn"] = st.active_turns.get(self.cid)
+            lock = st.conversation_lock(self.cid)
+            acquired = lock.acquire(blocking=False)
+            observed["lock_unlocked"] = acquired
+            if acquired:
+                lock.release()
+            return orig_finish(st, auto, message, stopped=stopped, requeue=requeue)
+
+        orig_dispatch = state.queue_dispatcher.maybe_dispatch
+
+        def spy_dispatch(cid):
+            observed["in_flight_at_dispatch"] = state.boss_auto.status()["in_flight"]
+            return orig_dispatch(cid)
+
+        cockpit_server.finish_boss_auto_turn = spy_finish
+        self.addCleanup(setattr, cockpit_server, "finish_boss_auto_turn", orig_finish)
+        state.queue_dispatcher.maybe_dispatch = spy_dispatch
+
+        self.assertEqual(state.boss_auto.tick(), "t_fin1")
+        state.join_turns(timeout=5.0)
+
+        self.assertIn("active_turn", observed)
+        self.assertIsNone(observed["active_turn"])
+        self.assertTrue(observed["lock_unlocked"])
+        self.assertIs(observed.get("in_flight_at_dispatch"), False)
 
 
 if __name__ == "__main__":

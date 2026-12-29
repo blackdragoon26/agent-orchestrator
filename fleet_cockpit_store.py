@@ -37,6 +37,7 @@ MESSAGE_QUEUES_NAME = "message_queues.json"
 MAX_QUEUED_MESSAGES = 50
 EDIT_LEASE_SECONDS = 120.0
 MAX_TRACKED_JOB_TASKS = 50
+MAX_PENDING_USER_TEXT_CHARS = 20000
 # How many task ids the watcher remembers: the oldest entries are forgotten
 # first, so the document cannot grow without bound on a long-lived server. An
 # entry recording an actionable state is protected while its task is still in
@@ -1214,6 +1215,7 @@ class CockpitStore:
             "continue_reason": "",
             "continue_detail": "",
             "continue_attempts": 0,
+            "pending_user_text": "",
             "review_failed": False,
             "review_detail": "",
             "stuck_paused": False,
@@ -1236,6 +1238,7 @@ class CockpitStore:
         attempts = raw.get("continue_attempts", 0)
         if isinstance(attempts, int) and not isinstance(attempts, bool) and attempts >= 0:
             doc["continue_attempts"] = attempts
+        doc["pending_user_text"] = str(raw.get("pending_user_text") or "")[:MAX_PENDING_USER_TEXT_CHARS]
         doc["review_failed"] = bool(raw.get("review_failed", False))
         doc["review_detail"] = str(raw.get("review_detail") or "")[:400]
         doc["stuck_paused"] = bool(raw.get("stuck_paused", False))
@@ -1629,6 +1632,7 @@ class CockpitStore:
                 st = self._normalize_job_state(raw)
                 if (st["turn_in_progress"] or st["needs_continue"]
                         or st["review_failed"] or st["tracked_tasks"]
-                        or st["resume_at"] > 0.0):
+                        or st["resume_at"] > 0.0
+                        or bool(st["pending_user_text"])):
                     cids.add(str(cid))
             return sorted(cids)
